@@ -735,9 +735,13 @@
           const std::string call = text.substr(call_from);
           bool first = true;
           int refused = -1;  // (the first choice, when it was refused)
+          // (the step's candidates share the call so far: tools/tool_constraint.h Step; ARC_TOOL_PREFIX=0: every
+          //  candidate parsed from the call's start, as before)
+          static const bool tool_memo = !getenv("ARC_TOOL_PREFIX") || atoi(getenv("ARC_TOOL_PREFIX")) != 0;
+          tcon::Step step(*tcc, call, tool_memo);
           t = sampler.sample_allowed(logits, gen, [&](int tok) {
             const std::string pc = tok_.piece(tok);
-            bool ok = !pc.empty() && (!tok_.is_special(tok) || tcc->special_ok(pc)) && tcc->check(call + pc) != jcon::FAIL;
+            bool ok = !pc.empty() && (!tok_.is_special(tok) || tcc->special_ok(pc)) && step.ok(pc);
             if (first && !ok) { ++n_tool_fixed; refused = tok; }
             first = false;
             return ok;

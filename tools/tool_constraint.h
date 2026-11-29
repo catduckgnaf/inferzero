@@ -13,7 +13,9 @@
 #include "../src/json.h"
 #include "json_constraint.h"
 #include <cstring>
+#include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace tcon {
@@ -36,6 +38,10 @@ class ToolCon {
   virtual bool special_ok(const std::string& piece) const { return piece == close(); }
   // FAIL, PARTIAL (it can still become a valid call) or DONE (the call is complete, the close marker included)
   virtual Res check(const std::string& s) const = 0;
+  // The call so far: until the next set_prefix every check is of a text that starts with it (one sampling step's
+  // candidates are the call plus one token each). A format that can resume keeps what it parsed of the call, so
+  // that a check costs the part being written and not the whole call; no verdict changes.
+  virtual void set_prefix(const std::string& /*call*/) {}
   bool empty() const { return tools_.empty(); }
 
   // The text after the last open marker when that call is still open, else npos.
@@ -262,22 +268,48 @@ class QwenCall : public ToolCon {
   const char* open() const override { return "<tool_call>"; }
   const char* close() const override { return "</tool_call>"; }
 
+  // The call so far (ToolCon::set_prefix). A parameter block that is closed inside it (its </parameter> read) is
+  // parsed the same in every text that starts with it: where it ends and which keys were seen by then are kept (at_),
+  // and a check of such a text starts there. The value being written, when it is JSON, keeps its completed members
+  // in its checker's own memo (jcon set_prefix), on all of it but the last characters, which may yet be the start
+  // of "\n</parameter>" and are cut off in turn below. Without this every candidate token was the whole call parsed
+  // again, each closed JSON argument and each cut of the open one with a checker (and a copy of the schema) of its
+  // own: a call with an array of objects ran at 22.8 tok/s where a call with a text argument ran at 56.1 (35B-A3B)
+  void set_prefix(const std::string& p) override {
+    if (p.size() < prefix_.size() || p.compare(0, prefix_.size(), prefix_) != 0) at_ = At();
+    prefix_ = p;
+    base_ = p.size();
+    priming_ = true;
+    (void)check(p);
+    priming_ = false;
+  }
+
   Res check(const std::string& s) const override {
+    // (only for a text that starts with the prefix; any other is parsed from its start, as without a prefix)
+    const bool live = base_ > 0 && s.size() >= base_ && s.compare(0, base_, prefix_) == 0;
     size_t i = 0;
     Res r;
-    if ((r = ws_lit(s, i, "<function=")) != DONE) return r;
-    const size_t n0 = i;
-    while (i < s.size() && s[i] != '>' && s[i] != '\n') ++i;
-    const std::string name = s.substr(n0, i - n0);
-    bool prefix = false;
-    const Json* params = find(name, &prefix);
-    if (i >= s.size()) return prefix ? PARTIAL : FAIL;
-    if (s[i] != '>' || !params) return FAIL;
-    ++i;
+    const Json* params = nullptr;
+    std::vector<std::string> seen;
+    if (live && at_.params) {
+      i = at_.i;
+      params = at_.params;
+      seen = at_.seen;
+    } else {
+      if ((r = ws_lit(s, i, "<function=")) != DONE) return r;
+      const size_t n0 = i;
+      while (i < s.size() && s[i] != '>' && s[i] != '\n') ++i;
+      const std::string name = s.substr(n0, i - n0);
+      bool prefix = false;
+      params = find(name, &prefix);
+      if (i >= s.size()) return prefix ? PARTIAL : FAIL;
+      if (s[i] != '>' || !params) return FAIL;
+      ++i;
+      if (live && i <= base_) at_ = At{i, params, {}};
+    }
     const Json& props = (*params)["properties"];
     const Json& addl = (*params)["additionalProperties"];
     const bool any_key = addl.is_object() || addl.as_bool(false) || (!props.is_object() && !addl.is_bool());
-    std::vector<std::string> seen;
     for (;;) {
       // the next part: a parameter, or the end of the function (only once every required parameter is there)
       size_t j = i;
@@ -347,12 +379,19 @@ class QwenCall : public ToolCon {
         }
         if (is_str || !vs.has("type")) return PARTIAL;
         // a JSON value so far, possibly followed by the start of "\n</parameter>"
-        const std::string v = s.substr(i);
-        for (size_t cut = v.size() + 1; cut-- > 0 && v.size() - cut <= kend.size() + 1;) {
-          const std::string tail = v.substr(cut);
-          const std::string closing = "\n" + kend;
-          const bool tail_ok = closing.compare(0, tail.size(), tail) == 0 || kend.compare(0, tail.size(), tail) == 0;
-          if (tail_ok && jcon::Checker(vs, false).check(v.substr(0, cut)) != FAIL) return PARTIAL;
+        std::string v = s.substr(i);
+        const size_t n = v.size(), tail_max = kend.size() + 1;
+        static const std::string closing = "\n" + kend;
+        jcon::Checker& ck = checker(vs);
+        // (the call so far: the value's text without the characters a cut below may take off is in every text
+        //  checked until the next step)
+        if (priming_) ck.set_prefix(n > tail_max ? v.substr(0, n - tail_max) : std::string());
+        for (size_t cut = n + 1; cut-- > 0 && n - cut <= tail_max;) {
+          const size_t tl = n - cut;  // (the tail: the text from cut)
+          const bool tail_ok = closing.compare(0, tl, s, i + cut, tl) == 0 || kend.compare(0, tl, s, i + cut, tl) == 0;
+          if (!tail_ok) continue;
+          v.resize(cut);  // (the cuts only shorten it)
+          if (ck.check(v) != FAIL) return PARTIAL;
         }
         return FAIL;
       }
@@ -362,12 +401,33 @@ class QwenCall : public ToolCon {
       // (checked as a value that has ended: a number at the text's end is PARTIAL to jcon, "12" may become "123", which
       //  refused every token after an integer's </parameter> to the call's end, each draw a scan of the whole
       //  vocabulary: 7 tokens of every read_file with a section, Qwen 3.5 4B's tool calls at ~14 tok/s instead of ~18)
-      if (!is_str && vs.has("type") && jcon::Checker(vs, false).check(v + "\n") != DONE) return FAIL;
+      if (!is_str && vs.has("type") && checker(vs).check(v + "\n") != DONE) return FAIL;
       i = e + kend.size();
+      if (live && i <= base_) {
+        at_.i = i;
+        at_.params = params;
+        at_.seen = seen;
+      }
     }
   }
 
  private:
+  struct At {  // the end of the last parameter block closed inside the prefix (or of <function=NAME>)
+    size_t i = 0;
+    const Json* params = nullptr;
+    std::vector<std::string> seen;
+  };
+  std::string prefix_;
+  size_t base_ = 0;
+  bool priming_ = false;
+  mutable At at_;
+  // a parameter's checker, made once (it was made, schema copied, for every check)
+  mutable std::unordered_map<const Json*, std::unique_ptr<jcon::Checker>> checkers_;
+  jcon::Checker& checker(const Json& vs) const {
+    auto it = checkers_.find(&vs);
+    if (it == checkers_.end()) it = checkers_.emplace(&vs, std::make_unique<jcon::Checker>(vs, false)).first;
+    return *it->second;
+  }
   static void skip_ws(const std::string& s, size_t& i) {
     for (int n = 0; n < 2 && i < s.size() && (s[i] == '\n' || s[i] == ' '); ++n) ++i;
   }
@@ -376,6 +436,52 @@ class QwenCall : public ToolCon {
     if (i >= s.size()) return PARTIAL;
     return literal(s, i, t);
   }
+};
+
+// One sampling step inside an open call: whether a token's text keeps the call valid (the predicate of
+// Sampler::sample_allowed). Where few tokens fit (a parameter's name, an enum value, a closing tag) the sampler goes
+// far down the vocabulary, up to all of it, and each candidate was the call copied and parsed. The checks are
+// prefix-closed (a text that cannot become a call has no continuation that can), so after the first few candidates
+// the verdict on a candidate's first byte and on its first two bytes is kept for the step, and a token whose prefix
+// failed is refused without a parse (as json answers since #80). The same verdicts, so the same tokens.
+class Step {
+ public:
+  // call: the open call's text so far; memo: false = every candidate parsed from the call's start, as before
+  Step(ToolCon& tc, const std::string& call, bool memo) : tc_(tc), buf_(call), base_(call.size()), memo_(memo) {
+    if (memo_) {
+      tc_.set_prefix(call);
+      std::memset(pre1_, -1, sizeof pre1_);
+    }
+  }
+  // piece: a token's text (not empty)
+  bool ok(const std::string& piece) {
+    if (memo_ && ++tried_ > 8) {
+      const uint8_t b0 = (uint8_t)piece[0];
+      if (pre1_[b0] < 0) pre1_[b0] = fits(piece.data(), 1) ? 1 : 0;
+      if (pre1_[b0] == 0) return false;
+      if (piece.size() == 1) return true;
+      const uint16_t k2 = (uint16_t)(b0 << 8 | (uint8_t)piece[1]);
+      auto it = pre2_.find(k2);
+      if (it == pre2_.end()) it = pre2_.emplace(k2, fits(piece.data(), 2)).first;
+      if (!it->second) return false;
+      if (piece.size() == 2) return true;
+    }
+    return fits(piece.data(), piece.size());
+  }
+
+ private:
+  bool fits(const char* p, size_t n) {
+    buf_.resize(base_);
+    buf_.append(p, n);
+    return tc_.check(buf_) != FAIL;
+  }
+  ToolCon& tc_;
+  std::string buf_;
+  size_t base_;
+  bool memo_;
+  int tried_ = 0;
+  int8_t pre1_[256];
+  std::unordered_map<uint16_t, bool> pre2_;
 };
 
 }  // namespace tcon
