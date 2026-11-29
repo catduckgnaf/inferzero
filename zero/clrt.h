@@ -1478,6 +1478,23 @@ struct ClRt {
   // The Level Zero runtime, once per process (init, before the OpenCL compiler is chosen): a second engine (the
   // server switching models, after the first one freed its memory) keeps it: the context, its command lists and
   // events, the staging buffer (all of zrt:: belongs to that context)
+  // ARC_GPU_ORDER=a,b,...: the driver's GPUs taken in this order (their numbers in the driver's own list, from 0),
+  // e.g. 1,2,0 on three cards whose first sits in a PCIe x4 slot. GPU 0 takes the largest shares of a split model,
+  // the shared expert and the head, and the server's threads work on it: the best-linked card should be GPU 0 and
+  // the slow one last. GPUs not named follow in the driver's order. Not set: the driver's order, as before.
+  static const std::vector<int>& gpu_order() {
+    static const std::vector<int> ord = [] {
+      std::vector<int> o;
+      if (const char* e = getenv("ARC_GPU_ORDER")) {
+        std::stringstream ss(e);
+        std::string part;
+        while (std::getline(ss, part, ','))
+          if (!part.empty()) o.push_back(atoi(part.c_str()));
+      }
+      return o;
+    }();
+    return ord;
+  }
   static bool ze_start() {
     if (zrt::ctx) return true;
     gpufail::check_marker();  // (a GPU hang since this computer started: no GPU work, code 3; src/gpu_fail.h)
@@ -1491,9 +1508,13 @@ struct ClRt {
     ZE_CHECK(zeDriverGet(&nd, drvs.data()));
     ze_driver_handle_t drvh = nullptr;
     for (ze_driver_handle_t d : drvs) {
-      uint32_t n = 1;
-      ze_device_handle_t x = nullptr;
-      if (zeDeviceGet(d, &n, &x) != 0 || !n) continue;
+      uint32_t n = 0;
+      if (zeDeviceGet(d, &n, nullptr) != 0 || !n) continue;
+      std::vector<ze_device_handle_t> all_x(n);
+      if (zeDeviceGet(d, &n, all_x.data()) != 0 || !n) continue;
+      // (the driver's first GPU, or ARC_GPU_ORDER's first)
+      const std::vector<int>& ord = gpu_order();
+      ze_device_handle_t x = !ord.empty() && ord[0] >= 0 && ord[0] < (int)n ? all_x[(size_t)ord[0]] : all_x[0];
       ze_device_properties_t p{};
       p.stype = ZE_STYPE_DEVICE_PROPERTIES;
       if (zeDeviceGetProperties(x, &p) == 0 && p.type == 1) {
@@ -1575,6 +1596,30 @@ struct ClRt {
       if (mixed)
         for (auto* o : {&same_other, &others[0], &others[1]})
           for (auto& g : *o) gpus.push_back(g.first), gpu_drv.push_back(g.second);
+      // (ARC_GPU_ORDER: GPU 0 is its first, chosen at the start; the others in its order, then the rest)
+      if (const std::vector<int>& ord = gpu_order(); !ord.empty()) {
+        uint32_t c = 0;
+        std::vector<ze_device_handle_t> all;
+        if (zeDeviceGet(zrt::driver, &c, nullptr) == 0 && c) {
+          all.resize(c);
+          if (zeDeviceGet(zrt::driver, &c, all.data()) != 0) all.clear();
+        }
+        std::vector<ze_device_handle_t> g2;
+        std::vector<ze_driver_handle_t> d2;
+        auto take = [&](ze_device_handle_t x) {
+          for (size_t k = 0; k < gpus.size(); ++k)
+            if (gpus[k] == x && std::find(g2.begin(), g2.end(), x) == g2.end()) {
+              g2.push_back(x);
+              d2.push_back(gpu_drv[k]);
+            }
+        };
+        take(zrt::dev0.dev);
+        for (int k : ord)
+          if (k >= 0 && k < (int)all.size()) take(all[(size_t)k]);
+        for (size_t k = 0, e = gpus.size(); k < e; ++k) take(gpus[k]);
+        gpus.swap(g2);
+        gpu_drv.swap(d2);
+      }
       if ((int)gpus.size() < n) {
         err = std::to_string(n) + " GPUs asked for, " + (mixed ? "the drivers have " : "the driver has ") +
               std::to_string(gpus.size()) + (mixed ? "" : " of GPU 0's kind") +
