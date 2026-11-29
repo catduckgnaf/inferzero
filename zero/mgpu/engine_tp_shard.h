@@ -64,6 +64,13 @@
   //  the attention output is summed like the other layers'. 35B over 4: 4 q-heads of one kv-head each, the kernels'
   //  4 q-heads per kv-head of the 9B. ARC_TP_ATT_QSPLIT=1 turns it on)
   bool tp_att_qsplit_ = false;
+  // (fewer kv-heads than GPUs, ARC_TP_ATT_KVSPLIT=1: the first GPUs hold one kv-head each with its q-heads, as a
+  //  split over as many GPUs as kv-heads would; the GPUs after them hold none (tp_att_idle_): they skip the attention
+  //  layers, send a part of zeros and take the sum. With ARC_GPU_ORDER the GPUs that work on the attention are the
+  //  well-linked ones. The idle shards keep one kv-head's shapes (its weights loaded, its caches made, neither
+  //  used), so no kernel or buffer sees zero heads. 35B over 3: each of 2 GPUs reads half the K / V where each of 3
+  //  read all of it, for 10 more sums per token)
+  bool tp_att_kv_ = false, tp_att_idle_ = false;
   TpRange tpq_{0, 0};  // (this shard's q-heads, global ids; with tp_att_qsplit_ only)
   cl_kernel k_tp_moe_mask_ = nullptr, k_tp_moe_scatter_ = nullptr, k_tp_moe_tiles1_ = nullptr, k_tp_moe_combine_ = nullptr;
   // rank r's part of `total` in whole units (the first total / unit % N ranks one unit more)
@@ -129,8 +136,14 @@
         const int g = r / per, sub = r % per, nq = hpg_g / per;
         tpq_ = {(int64_t)g * hpg_g + (int64_t)sub * nq, (int64_t)g * hpg_g + (int64_t)(sub + 1) * nq};
       }
+      const bool kvs = getenv("ARC_TP_ATT_KVSPLIT") && atoi(getenv("ARC_TP_ATT_KVSPLIT")) != 0 && !hp.hc && !hp.ds41;
+      if (tp_att_whole_ && kvs && nkv > 0 && nkv < N && hp.n_head % nkv == 0 && (hpg_g * hp.head_dim) % 256 == 0) {
+        tp_att_whole_ = false;
+        tp_att_kv_ = true;
+        tp_att_idle_ = r >= nkv;
+      }
     }
-    need(tp_att_whole_ || tp_att_qsplit_ || (hp.n_head_kv >= N && hp.n_head % hp.n_head_kv == 0 && (hp.n_head / hp.n_head_kv * hp.head_dim) % 256 == 0),
+    need(tp_att_whole_ || tp_att_qsplit_ || tp_att_kv_ || (hp.n_head_kv >= N && hp.n_head % hp.n_head_kv == 0 && (hp.n_head / hp.n_head_kv * hp.head_dim) % 256 == 0),
          "attention heads");
     if (moe) {
       need(hp.n_expert >= N && hp.n_expert_used > 0, "experts");
@@ -142,6 +155,7 @@
     need(hp.n_vocab % 16 == 0 && hp.n_vocab / 16 >= N, "vocabulary");  // (each GPU some rows of it: MG8)
     tpk_ = tp_range(hp.ssm_nk, 2, N, r);
     tpkv_ = tp_att_whole_ ? TpRange{0, hp.n_head_kv}
+            : tp_att_kv_ ? TpRange{tp_att_idle_ ? 0 : r, tp_att_idle_ ? 1 : r + 1}
             : tp_att_qsplit_ ? TpRange{r / (N / hp.n_head_kv), r / (N / hp.n_head_kv) + 1}
                              : tp_range(hp.n_head_kv, 1, N, r);
     tpf_ = moe ? TpRange{0, 0} : tp_range(hp.n_ff, 256, N, r);
@@ -168,7 +182,7 @@
     if (moe)
       zlog::eprintf("inferzero: GPU %d of %d: %d of %d DeltaNet k-heads, %d of %d kv-heads%s, experts %lld-%lld of %d, %lld of %d vocabulary rows\n",
               r, N, hp.ssm_nk, tpg_.nk, hp.n_head_kv, tpg_.nkv,
-              tp_att_whole_ ? " (whole on every GPU)" : tp_att_qsplit_ ? (" (q-heads " + std::to_string(tpq_.first) + "-" + std::to_string(tpq_.second - 1) + " of " + std::to_string(tpg_.nh) + ")").c_str() : "",
+              tp_att_whole_ ? " (whole on every GPU)" : tp_att_idle_ ? " (not used here: the attention runs on the first GPUs)" : tp_att_qsplit_ ? (" (q-heads " + std::to_string(tpq_.first) + "-" + std::to_string(tpq_.second - 1) + " of " + std::to_string(tpg_.nh) + ")").c_str() : "",
               (long long)tpe_.first, (long long)tpe_.second - 1, hp.n_expert, (long long)(tpv_.second - tpv_.first), tpg_.vocab);
     else
       zlog::eprintf("inferzero: GPU %d of %d: %d of %d DeltaNet k-heads, %d of %d kv-heads, %d of %d FFN columns, %lld of %d vocabulary rows\n",
@@ -334,6 +348,14 @@
     if (tpo_ && tpo_out(name, w, Mp, act32)) return;  // (ARC_TP_OVERLAP: the sum on the sum thread)
     if (!tp_part_) tp_part_ = buf((size_t)max_chunk * hp.n_embd * 4);
     matmul(name, w, Mp, tp_part_, hp.n_embd, 0, 0, act32);
+    tp_reduce(cur_T_);
+  }
+  // An attention layer on a shard without kv-heads (tp_att_idle_): no part of its own, the other shards' summed
+  // into x_ as everywhere
+  void tp_attn_idle() {
+    if (!tp_part_) tp_part_ = buf((size_t)max_chunk * hp.n_embd * 4);
+    const float z = 0.0f;
+    CL_CHECK(clEnqueueFillBuffer(cl_.queue, tp_part_, &z, sizeof z, 0, (size_t)cur_T_ * hp.n_embd * 4, 0, nullptr, nullptr));
     tp_reduce(cur_T_);
   }
   // Flash Next's block output (ssm_out, attn_output): into hco_, which hc_combine then adds to the residual streams;
