@@ -283,6 +283,7 @@ inline constexpr std::string_view kArcSwitches[] = {
     "ARC_TEST_DRIVER",
     "ARC_TIGHT_SMALL",
     "ARC_TOOL_CONSTRAINT",
+    "ARC_TOOL_PREFIX",
     "ARC_TP_ATT_QSPLIT",
     "ARC_TP_DEVSYNC",
     "ARC_TP_DEVSYNC_WRAP",
