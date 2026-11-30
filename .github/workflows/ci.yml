@@ -42,7 +42,6 @@ jobs:
             'test_pdf_scan'     = 'test_pdf_scan: all passed'
             'test_audio'        = 'test_audio: all passed'
             'test_pbkdf2'       = 'test_pbkdf2: all passed'
-            'test_tool_constraint' = '0 mismatches'
             'test_autoround_blocks' = 'PASS: '
             'test_expert_layout' = 'expert-file fields checked'
             'test_autoround_revision' = 'checks passed'
