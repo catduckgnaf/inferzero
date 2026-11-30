@@ -203,6 +203,7 @@ Unit "the RAM tier's room and its runtime guard (PR #100's numbers)" .\bin\test_
 if (Test-Path .\bin\test_json.exe) { Unit "JSON parser (numbers, escapes, repeated keys)" .\bin\test_json.exe @() "test_json: all passed" }
 if (Test-Path .\bin\test_sampler.exe) { Unit "sampler" .\bin\test_sampler.exe @() "ALL OK" }
 Unit "tool call streaming" .\bin\tool_stream_test.exe @("3000") "ALL OK"
+Unit "tool constraint memo (same verdicts)" .\bin\test_tool_constraint.exe @() "0 mismatches"
 
 # chat template rendering (the native Qwen one and minja's Gemma 4 ones) against committed goldens, byte for byte;
 # the goldens are what Jinja2 rendered (tests\test_chat_golden.ps1 says how they were made). No Python
