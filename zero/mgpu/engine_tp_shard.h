@@ -155,7 +155,7 @@
     need(hp.n_vocab % 16 == 0 && hp.n_vocab / 16 >= N, "vocabulary");  // (each GPU some rows of it: MG8)
     tpk_ = tp_range(hp.ssm_nk, 2, N, r);
     tpkv_ = tp_att_whole_ ? TpRange{0, hp.n_head_kv}
-            : tp_att_kv_ ? TpRange{tp_att_idle_ ? 0 : r, tp_att_idle_ ? 1 : r + 1}
+            : tp_att_kv_ ? (tp_att_idle_ ? TpRange{0, 0} : TpRange{r, r + 1})
             : tp_att_qsplit_ ? TpRange{r / (N / hp.n_head_kv), r / (N / hp.n_head_kv) + 1}
                              : tp_range(hp.n_head_kv, 1, N, r);
     tpf_ = moe ? TpRange{0, 0} : tp_range(hp.n_ff, 256, N, r);
