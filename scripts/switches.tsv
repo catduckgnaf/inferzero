@@ -153,6 +153,7 @@ ARC_GEMV_WAVE_MT	the generation GEMVs and the head	yes	kind	catalog + tuner
 ARC_GPREP_GRF	the prompt GEMMs	yes	none	catalog GRF setting, the switch retired
 ARC_GPU_FAULT_TEST	the failsafe	no	kind	stays hidden: test / log / profile
 ARC_GPU_MEM_GB	memory and the memory plan	no	kind	registry row
+ARC_GPU_ORDER	GPU enumeration order	no	user	stays: a user option
 ARC_GPU_WAIT_S	the failsafe	no	kind,userdoc	stays: the failsafe
 ARC_GV_IQ3S	the generation GEMVs and the head	yes	sweep,kind	catalog + tuner
 ARC_GV_K4	the generation GEMVs and the head	yes	docs	catalog + tuner
@@ -280,6 +281,8 @@ ARC_SPEECH_OOM	tests	no	none	stays hidden: test / log / profile
 ARC_TEST_DRIVER	tests	no	kind	stays hidden: test / log / profile
 ARC_TIGHT_SMALL	the prompt GEMMs	yes	kind	registry row
 ARC_TOOL_CONSTRAINT	the server and its files	no	userdoc	stays: a user option
+ARC_TOOL_PREFIX	tool constraint prefix	no	user	stays: a user option
+ARC_TP_ATT_KVSPLIT	KV head attention split across tensor parallel shards	no	user	stays: a user option
 ARC_TP_ATT_QSPLIT	multi-GPU	no	kind	registry row
 ARC_TP_DEVSYNC	multi-GPU	no	kind,userdoc	stays: a user option (README.md advertises it)
 ARC_TP_DEVSYNC_WRAP	multi-GPU	no	none	stays hidden: test / log / profile
