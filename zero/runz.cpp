@@ -162,22 +162,99 @@ static void warn_gpu_neighbours() {
   }
   CloseHandle(snap);
 #endif
-  if (!found.empty())
+  if (!found.empty()) {
     zlog::eprintf("note: other GPU processes are running: %s. They share the iGPU and its memory, so the speeds "
                     "measured now are not representative.\n", found.c_str());
+    Engine::peaks_keep = false;  // (--prof's int8 peak probed now is used but not kept: audit 2026-11-30 #2)
+  }
 }
 
+// the read bandwidth measured once per engine (Engine::read_gbs), 0 when it could not be measured. Per engine, not
+// once per process: a split's stages and shards are other GPUs, each measured on its own (the caller sets zrt::cur to
+// that engine's GPU; audit 2026-11-30 #1)
+static double peak_gbs(Engine& eng) {
+  static std::map<const Engine*, double> known;
+  auto it = known.find(&eng);
+  if (it != known.end()) return it->second;
+  double peak = 0;
+  const bool prof = eng.profile;
+  eng.profile = false;  // (its own launches are no kernel of the model's: not in the profile)
+  try { peak = eng.read_gbs(); } catch (const std::exception&) { peak = 0; }  // (no room left for its buffer)
+  eng.profile = prof;
+  return known[&eng] = peak;
+}
+// this engine's GPU's int8 peaks {DP4a, XMX} (Engine::int8_tops: measured once per device and driver and kept in the
+// data folder), 0 where not measured
+static std::pair<double, double> peak_tops(Engine& eng) {
+  static std::map<const Engine*, std::pair<double, double>> known;
+  auto it = known.find(&eng);
+  if (it != known.end()) return it->second;
+  std::pair<double, double> v{0, 0};
+  const bool prof = eng.profile;
+  eng.profile = false;  // (its own launches are no kernel of the model's)
+  try { v = eng.int8_tops(); } catch (const std::exception&) { v = {0, 0}; }
+  eng.profile = prof;
+  return known[&eng] = v;
+}
+// whether some kernel of the profile counted int8 operations (a generation profile has none: no probe then)
+static bool prof_has_ops(Engine& eng) {
+  for (auto& [n, o] : eng.prof_ops) if (o > 0) return true;
+  for (auto& [n, o] : eng.prof_ops_x) if (o > 0) return true;
+  return false;
+}
+// the profile header's " and their share of this GPU's measured int8 TOPS (D on DP4a[, X on XMX])", or nothing when
+// no row has operations or the peak was not measured
+static std::string tops_note(Engine& eng) {
+  if (!prof_has_ops(eng)) return "";
+  const auto [dp4a, xmx] = peak_tops(eng);
+  if (dp4a <= 0) return "";
+  char s[256];  // (the fixed text is ~120 characters: 128 cut the XMX figure off, audit 2026-12-01)
+  int k = snprintf(s, sizeof s, " (the products as launched, tokens padded to the tile) and their share of this GPU's measured "
+                   "int8 TOPS: %.1f on DP4a", dp4a);
+  if (xmx > 0) snprintf(s + k, sizeof s - k, ", %.1f on XMX", xmx);
+  return s;
+}
+// the profile header's read bandwidth: "measured N GB/s", or "read bandwidth (not measured)" when the probe could not run
+static std::string gbs_note(Engine& eng) {
+  const double p = peak_gbs(eng);
+  if (p <= 0) return "read bandwidth (not measured)";
+  char s[64];
+  snprintf(s, sizeof s, "measured %.0f GB/s", p);
+  return s;
+}
 // " (P % of this GPU's measured N GB/s)": the read bandwidth measured once on this machine (Engine::read_gbs)
 static std::string peak_note(Engine& eng, double gbs) {
-  static double peak = -1;
-  if (peak < 0) {
-    try { peak = eng.read_gbs(); } catch (const std::exception&) { peak = 0; }  // (no room left for its buffer)
-  }
+  const double peak = peak_gbs(eng);
   // (a pass that read its weights faster than the probe's figure: the probe timed something else, so no figure; #45, #80)
   if (peak <= 0 || gbs > peak * 1.1) return "";
   char s[96];
   snprintf(s, sizeof(s), " (%.0f %% of this GPU's measured %.0f GB/s)", gbs / peak * 100, peak);
   return s;
+}
+
+// --prof / --prof-gen's bytes per kernel (Engine::launch_bytes, logging only): "  B MB a call, G GB/s, P % of the
+// measured peak[, T TOPS]". G is the bytes every call read and wrote at least once over its GPU time, so it is the least
+// it moved (a GEMM's tiles re-read through the caches). Where only some of a kernel's launches know their bytes, the
+// figure would mix them: "  (bytes for k of n launches)"; where none does, "  -"
+static std::string prof_bw(Engine& e, const std::string& n, double ms) {
+  const int nb = e.prof_nb.count(n) ? e.prof_nb[n] : 0, nn = e.prof_n[n];
+  if (nb == 0) return "  -";
+  if (nb != nn) return "  (bytes for " + std::to_string(nb) + " of " + std::to_string(nn) + " launches)";
+  const double bytes = e.prof_bytes[n], od = e.prof_ops[n], ox = e.prof_ops_x[n], s = ms / 1000.0, peak = peak_gbs(e);
+  char b[160];
+  int k = snprintf(b, sizeof b, "  %8.3f MB a call  %7.1f GB/s", bytes / nb / 1e6, s > 0 ? bytes / s / 1e9 : 0.0);
+  if (peak > 0 && s > 0) k += snprintf(b + k, sizeof b - k, "  %4.0f %%", bytes / s / 1e9 / peak * 100);
+  if (od + ox > 0 && s > 0) {
+    k += snprintf(b + k, sizeof b - k, "  %6.2f TOPS%s", (od + ox) / s / 1e12, ox > 0 ? (od > 0 ? " DP4a+XMX" : " XMX") : "");
+    // (the share: the time the operations need at their engines' peaks over the time they took; launches on DP4a
+    //  against its peak, on XMX against XMX's, so a kernel whose launches took either is measured right)
+    const auto [pd, px] = peak_tops(e);
+    if ((od == 0 || pd > 0) && (ox == 0 || px > 0)) {
+      const double need = (od > 0 ? od / (pd * 1e12) : 0.0) + (ox > 0 ? ox / (px * 1e12) : 0.0);
+      snprintf(b + k, sizeof b - k, "  %4.0f %%", need / s * 100);
+    }
+  }
+  return b;
 }
 
 // (--prof / --prof-gen on a split model, 2026-11-23: the split paths took no profile flags, so they printed nothing
@@ -190,9 +267,10 @@ static void print_split_prof(Engine& e, const char* what, int r) {
   for (auto& [n, ms] : e.prof_ms) rows.push_back({ms, n});
   std::sort(rows.rbegin(), rows.rend());
   printf("GPU time by kernel, %s %d: total %.1f ms\n", what, r, total);
-  for (auto& [ms, n] : rows) printf("  %-20s %8.2f ms  %5.1f%%  (%d launches)\n", n.c_str(), ms, total > 0 ? 100 * ms / total : 0.0, e.prof_n[n]);
-  e.prof_ms.clear();
-  e.prof_n.clear();
+  for (auto& [ms, n] : rows)
+    printf("  %-20s %8.2f ms  %5.1f%%  (%d launches)%s\n", n.c_str(), ms, total > 0 ? 100 * ms / total : 0.0, e.prof_n[n],
+           prof_bw(e, n, ms).c_str());
+  e.prof_clear();
 }
 // --gpus N --split layer: the model's layers over N GPUs (zero/mgpu/engine_pp.h): the prompt (or --bench-pp N), then
 // greedy generation, as run_tp; --tensor-split a,b,...: each GPU's share of the layers
@@ -227,11 +305,19 @@ static int run_pp(const std::string& model, const EngineOptions& eo, int gpus, c
     printf("pp%zu run %d: %.1f ms  ->  %.1f tokens/s%s\n", prompt.size(), r, ms, prompt.size() / ms * 1000.0,
            prof && !prof_gen && r == runs - 1 ? " (profiled)" : "");
   }
-  if (prof && !prof_gen)
+  // (each stage's table on its own GPU: the bandwidth and int8 probes run there and are kept under its id, as the
+  //  tensor split's shard_tables; audit 2026-11-30 #1)
+  auto stage_tables = [&](const char* what, const char* note) {
+    zrt::Dev* const saved = zrt::cur;
     for (int s = 0; s < pp.stages(); ++s) {
+      zrt::cur = zrt::devs[PpEngine::gpu_of(s, pp.stages())];
       pp.stage(s).profile = false;
-      print_split_prof(pp.stage(s), "prompt, stage", s);
+      if (note) printf("%s", note);
+      print_split_prof(pp.stage(s), what, s);
     }
+    zrt::cur = saved;
+  };
+  if (prof && !prof_gen) stage_tables("prompt, stage", nullptr);
   for (int s = 0; s < pp.stages(); ++s) pp.stage(s).profile = prof_gen;  // (--prof-gen: the generation steps below)
   if (bench_pp <= 0) {
     std::vector<std::pair<int, float>> tk;
@@ -271,12 +357,10 @@ static int run_pp(const std::string& model, const EngineOptions& eo, int gpus, c
     printf("tg%zu: %.1f ms  ->  %.2f tokens/s | steps min %.1f, median %.1f ms%s\n", step_ms.size(), gms,
            step_ms.size() / gms * 1000.0, st.front(), st[st.size() / 2], prof_gen ? " (profiled: slower)" : "");
   }
-  if (prof_gen)
-    for (int s = 0; s < pp.stages(); ++s) {
-      pp.stage(s).profile = false;
-      printf("(over %zu generation steps)\n", step_ms.size());
-      print_split_prof(pp.stage(s), "generation, stage", s);
-    }
+  if (prof_gen) {
+    const std::string over = "(over " + std::to_string(step_ms.size()) + " generation steps)\n";
+    stage_tables("generation, stage", over.c_str());
+  }
   if (show) printf("----- text -----\n%s\n----------------\n", vocab.decode(gen).c_str());
   return 0;
 }
@@ -582,6 +666,13 @@ static int run_main(int argc, char** argv) {
             "   top two and their margin)\n"
             "  (the same-top-token share is also given without near-ties: positions whose reference top two are within\n"
             "   ARC_KL_TIE nats, default 0.08, left out of it; the KL counts every position)\n"
+            "  --spill-scan          every kernel form the load and short passes (1, 2, 4, 8, 9, 16, 512 rows and the\n"
+            "                        chunk, then a token; drafting with --mtp / --dflash / --dspark; 2 slots batched;\n"
+            "                        the chunk and a token from --spill-depth N, default 20000, 0 none) create on this\n"
+            "                        GPU, each with the driver's spill bytes and its build options, worst first, and\n"
+            "                        what it could not reach; no text made, exit 0 (docs/spills.md). The memory plan\n"
+            "                        leaves out the depth pass and the second slot where they do not fit (said);\n"
+            "                        --spill-no-batch leaves the second slot out\n"
             "  --slots-check        two conversations (the prompt's halves) alone, then held at once in slots 0 and 1\n"
             "                        with their steps interleaved and batched: every logit must be bit for bit the same\n"
             "  --bench-batch N       time of a batched decoding step over 1..N slots against one slot alone; with --gpus,\n"
@@ -643,6 +734,9 @@ static int run_main(int argc, char** argv) {
   std::vector<double> split_shares;   // (--tensor-split a,b,...: each GPU's share of the layers with --split layer)
   bool ring_snap_test = false;  // Gemma: a snapshot's ring copy restored after the rings moved on, logits bitwise
   bool snap_test = false;       // (--snap-test: a snapshot restored after other tokens, logits bitwise)
+  bool spill_scan = false;      // (--spill-scan: every kernel form a load and short passes create, with its spill bytes)
+  int spill_depth = 20000;      // (--spill-depth N: the scan's passes at position N too, the forms past 16K; 0: none)
+  bool spill_batch = true;      // (--spill-no-batch: the scan without its second slot and batched pass)
   std::string dump_logits;  // every generation step's logits (f32), to compare two builds / settings bitwise
   for (int i = 2; i < argc; ++i) {
     std::string a = argv[i];
@@ -700,6 +794,9 @@ static int run_main(int argc, char** argv) {
     else if (a == "--bench-batch") bench_batch = atoi(next());
     else if (a == "--ring-snap-test") ring_snap_test = true;
     else if (a == "--snap-test") snap_test = true;
+    else if (a == "--spill-scan") spill_scan = true;
+    else if (a == "--spill-depth") spill_depth = std::max(0, atoi(next()));
+    else if (a == "--spill-no-batch") spill_batch = false;  // (the kit's retry after a scan that did not load)
     else if (a == "--kl-decode") kl_decode = true;  // with --kl-ref of every position: feed the prompt token by token
     else if (a == "--perplexity") ppl_file = next();
     else if (a == "--ppl-dump") ppl_dump = next();
@@ -752,8 +849,46 @@ static int run_main(int argc, char** argv) {
   const int need = std::max((bench_pp > 0 ? bench_pp : (int)toks.size()) + n_gen + 16 + (bench_batch > 1 ? 1024 : 0),
                             ppl_file.empty() ? 0 : ppl_ctx + 16);
   if (!ppl_file.empty() && chunk == 0) chunk = std::min(ppl_ctx, 8192);  // (longer chunks: fed in pieces of 8192)
-  eo.ctx = std::max(ctx, need);
+  // (--spill-scan: room for its longest pass, one chunk of the largest the engine picks on its own and a token after
+  //  it, from position 0 and from --spill-depth; two slots, for the batched forms)
+  eo.ctx = std::max(ctx, spill_scan ? std::max(need, spill_depth + 8192 + 64) : need);
   eo.chunk = chunk;
+  std::vector<std::string> scan_dropped;  // (--spill-scan: what the memory plan left out, said as "not reached")
+  bool scan_slots = false;
+  if (spill_scan) {
+    if (gpus > 1) { zlog::eprintf("--spill-scan: one GPU for now (a split model's own kernels, tp.cl, not scanned yet)\n"); return 1; }
+    // (the memory plan first, a dry load as --ctx auto's: a 16 GB card with the 27B or Inkling may not hold the depth
+    //  pass's context and a second slot, and a scan that fails to load loses that card's whole scan (the Researcher's
+    //  review). So the depth pass, then the second slot, then both are left out until it fits, each said as "not
+    //  reached: ... (memory)". A model that does not fit even so is scanned as it is: its load says so)
+    const int base_ctx = std::max(ctx, std::max(need, 8192 + 64));
+    EngineOptions e2 = eo;
+    e2.dry = true;
+    Engine probe(model, e2);
+    const double lim = (double)probe.device_mem() - Engine::driver_slack();
+    auto need_at = [&](int c, int s) {
+      return (double)probe.gpu_bytes - (double)probe.ctx_bytes(probe.ctx) + (double)probe.ctx_bytes(c) +
+             (double)(s - 1) * (double)probe.slot_bytes(c);
+    };
+    const double GiB = 1073741824.0;
+    int c = eo.ctx, s = spill_batch ? 2 : 1;
+    if (!spill_batch) scan_dropped.push_back("batched slots (--spill-no-batch)");
+    if (need_at(c, s) > lim) {
+      if (need_at(c, 1) <= lim) s = 1;
+      else if (need_at(base_ctx, 2) <= lim) c = base_ctx;
+      else { c = base_ctx; s = 1; }
+      if (c != eo.ctx)
+        scan_dropped.push_back("position " + std::to_string(spill_depth) + " (memory: " +
+                               std::to_string(need_at(eo.ctx, 1) / GiB).substr(0, 5) + " GiB for its context, " +
+                               std::to_string(lim / GiB).substr(0, 5) + " GiB to hold it)");
+      if (s == 1 && spill_batch) scan_dropped.push_back("batched slots (memory: a second slot does not fit)");
+      if (c != eo.ctx) spill_depth = 0;
+      eo.ctx = c;
+    }
+    scan_slots = s == 2;
+    eo.slots = std::max(eo.slots, s);
+    zrt::spill_scan_on = true;  // (from the load on: its start checks' kernels are forms this GPU takes too)
+  }
   // (ARC_KL_PACK=OUT [ARC_KL_PACK_K=128] with --kl-ref FULL: the full reference written as the compact one, read_kl_ref,
   //  the vocabulary's size from the model's token_embd; nothing run on the GPU. 512: Flash Next's prose KL 0.00894 against the
   //  full reference's 0.00914 (128: 0.00860), 1 MB a prompt)
@@ -840,6 +975,107 @@ static int run_main(int argc, char** argv) {
     }
   }
 
+  // --spill-scan (docs/spills.md): the kernel forms this model takes on this GPU, each with the driver's spill bytes.
+  // The load's are recorded already (its start and self-checks included); then short passes of each row class the
+  // engine tells apart: 1 (generation), 2, 4, 8 (the 2-8-row GEMVs and expert forms), 9, 16 (the smallest GEMM and
+  // tile forms), 512 and the engine's chunk (the prompt tiles, decode + GEMM), and one token after the chunk (the
+  // decode attention over a context). Then, where the model has them: drafting (the engine's warm-up, forced: every
+  // draft count's drafter and verification passes), two slots in one batched pass, and the chunk and a token from
+  // position --spill-depth (default 20,000: the forms past 16K, attn_dsplit's among them; the values there are not
+  // the model's, a kernel's build does not depend on them). Real passes, so each form is the one the engine picks, the
+  // routing and the expert cache included; no text is made. What it could not reach is said by name ("not reached").
+  // A spill is reported, not an error: exit 0. The switches read once a process (ARC_*) are a run each:
+  // bench/contrib_kit's step S runs this once per set
+  if (spill_scan) {
+    zrt::spill_scan_phase = 1;
+    const int vmax = (int)std::min<size_t>(VK, 50000);
+    auto ids = [&](int T) {
+      std::vector<int> t(T);
+      for (int i = 0; i < T; ++i) t[i] = 1000 % vmax + (i * 7919) % std::max(1, vmax - 1000 % vmax);
+      return t;
+    };
+    std::vector<int> Ts = {1, 2, 4, 8, 9, 16, 512, eng.max_chunk};
+    std::sort(Ts.begin(), Ts.end());
+    Ts.erase(std::unique(Ts.begin(), Ts.end()), Ts.end());
+    std::vector<std::string> not_reached = scan_dropped;  // (what the memory plan left out, first)
+    const auto t0 = std::chrono::steady_clock::now();
+    int last = 0;
+    for (int T : Ts) {
+      if (T > eng.max_chunk || T + 2 > eng.ctx) {
+        not_reached.push_back("a pass of " + std::to_string(T) + " rows (chunk " + std::to_string(eng.max_chunk) +
+                              ", ctx " + std::to_string(eng.ctx) + ")");
+        continue;
+      }
+      const std::vector<int> t = ids(T);
+      eng.reset();
+      eng.forward(t.data(), T);
+      last = T;
+    }
+    const int tok = 1000 % vmax;
+    if (last > 1) eng.forward(&tok, 1);  // (one token after the longest pass: generation's attention over that context)
+    eng.reset();
+    if (eng.has_mtp) eng.warm_up_once(tok, false, std::string(), true);  // (drafting: every draft count, forced)
+    else not_reached.push_back("drafting (no drafter loaded: --mtp, --dflash or --dspark)");
+    if (scan_slots) try {  // (two slots in one batched pass: the server's batched forms)
+      eng.add_slots(2);
+      if (eng.batch_ok()) {
+        const std::vector<int> t = ids(16);
+        for (int s = 0; s < 2; ++s) {
+          eng.bind(s);
+          eng.reset();
+          eng.forward(t.data(), 16);
+        }
+        eng.forward_batch({0, 1}, {tok, tok});
+      } else {
+        not_reached.push_back("batched slots (no batched pass for this model or these options)");
+      }
+      eng.bind(0);
+    } catch (const std::exception& e) {
+      not_reached.push_back(std::string("batched slots (") + e.what() + ")");
+      eng.bind(0);
+    }
+    if (spill_depth > 0 && spill_depth + eng.max_chunk + 2 <= eng.ctx) {
+      try {  // (the chunk and a token from position spill_depth: the caches zeroed first, so every value is finite)
+        const std::vector<int> t = ids(eng.max_chunk);
+        eng.reset();
+        eng.zero_context();
+        eng.pos = spill_depth;
+        eng.forward(t.data(), eng.max_chunk);
+        const std::vector<float>& lg = eng.forward(&tok, 1);
+        size_t bad = 0;
+        for (size_t i = 0; i < std::min(lg.size(), VK); ++i) bad += !std::isfinite(lg[i]);
+        if (bad) printf("spill-scan: depth pass: non-finite values (%zu of the last token's %zu logits)\n", bad, std::min(lg.size(), VK));
+      } catch (const std::exception& e) {
+        not_reached.push_back("position " + std::to_string(spill_depth) + " (" + e.what() + ")");
+      }
+      eng.reset();
+    } else if (spill_depth > 0) {
+      not_reached.push_back("position " + std::to_string(spill_depth) + " (ctx " + std::to_string(eng.ctx) + ")");
+    }
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::vector<zrt::SpillScanRow> rows;
+    {
+      std::lock_guard<std::mutex> g(zrt::spill_scan_mu);
+      rows = zrt::spill_scan_rows;
+    }
+    std::stable_sort(rows.begin(), rows.end(), [](const zrt::SpillScanRow& a, const zrt::SpillScanRow& b) {
+      return a.spill != b.spill ? a.spill > b.spill : a.name < b.name;
+    });
+    int nspill = 0;
+    for (const zrt::SpillScanRow& r : rows) {
+      nspill += r.spill > 0;
+      printf("spill-scan: %s | spill %u | private %u | %s | %s\n", r.name.c_str(), r.spill, r.priv,
+             r.phase ? "forward" : "load", r.opts.c_str());
+    }
+    printf("spill-scan: %zu kernel forms (chunk %d; passes of", rows.size(), eng.max_chunk);
+    for (int T : Ts)
+      if (T <= eng.max_chunk && T + 2 <= eng.ctx) printf(" %d", T);
+    printf(" rows%s%s%s, %.1f s): %d of them spill\n", eng.has_mtp ? ", drafting" : "",
+           scan_slots && eng.batch_ok() ? ", 2 slots batched" : "", spill_depth > 0 && spill_depth + eng.max_chunk + 2 <= eng.ctx
+               ? (", from position " + std::to_string(spill_depth)).c_str() : "", s, nspill);
+    for (const std::string& n : not_reached) printf("spill-scan: not reached: %s\n", n.c_str());
+    return 0;
+  }
   // --ring-snap-test (Gemma): the prompt to a, a snapshot, 6,000 more tokens (the sliding-window rings move on, so
   // rewind() to a fails), the snapshot restored, 600 tokens from a: their logits against the same tokens fed after a
   // fresh start (the same pieces), bit for bit
@@ -1086,8 +1322,7 @@ static int run_main(int argc, char** argv) {
       if (prof_gen) {  // (--prof-gen: GPU time per kernel of a step, alone and batched, over `reps` steps each)
         std::map<std::string, double> a, b;
         auto run_prof = [&](std::map<std::string, double>& out, bool batched) {
-          eng.prof_ms.clear();
-          eng.prof_n.clear();
+          eng.prof_clear();
           eng.profile = true;
           for (int r = 0; r < reps; ++r) {
             if (batched) eng.forward_batch(sl, tk);
@@ -1436,8 +1671,7 @@ static int run_main(int argc, char** argv) {
     const int runs = getenv("ARC_BENCH_RUNS") ? std::max(1, atoi(getenv("ARC_BENCH_RUNS"))) : 3;
     for (int r = 0; r < runs; ++r) {
       eng.reset();
-      eng.prof_ms.clear();
-      eng.prof_n.clear();
+      eng.prof_clear();
       eng.profile = prof && r == runs - 1;
       auto t0 = std::chrono::steady_clock::now();
       eng.forward(bt.data(), bench_pp);
@@ -1445,7 +1679,7 @@ static int run_main(int argc, char** argv) {
       printf("pp%d run %d: %.1f ms  ->  %.1f tokens/s\n", bench_pp, r, ms, bench_pp / ms * 1000.0);
     }
     eng.profile = prof_gen;  // (--prof-gen: the per-kernel profile below is of generation instead)
-    if (prof_gen) { eng.prof_ms.clear(); eng.prof_n.clear(); prof = true; }
+    if (prof_gen) { eng.prof_clear(); prof = true; }
     int tok = 1000;
     const uint64_t b0 = eng.rd_bytes;
     std::vector<double> step_ms;
@@ -1671,7 +1905,7 @@ static int run_main(int argc, char** argv) {
       }
     }
     eng.profile = prof_gen;
-    if (prof_gen) { eng.prof_ms.clear(); eng.prof_n.clear(); prof = true; }
+    if (prof_gen) { eng.prof_clear(); prof = true; }
     std::vector<int> gen;
     int tok = tk[0].first;
     const uint64_t rb0 = eng.rd_bytes;
@@ -1769,7 +2003,12 @@ static int run_main(int argc, char** argv) {
     for (auto& [n, ms] : eng.prof_ms) rows.push_back({ms, n});
     std::sort(rows.rbegin(), rows.rend());
     printf("GPU time by kernel (last profiled forward): total %.1f ms\n", total);
-    for (auto& [ms, n] : rows) printf("  %-20s %8.2f ms  %5.1f%%  (%d launches)\n", n.c_str(), ms, 100 * ms / total, eng.prof_n[n]);
+    printf("  (each kernel's bytes read + written a call, its GB/s and its share of this GPU's %s; a GEMM's\n"
+           "   int8 TOPS%s;\n   \"-\": its bytes are not known to the code that launches it)\n", gbs_note(eng).c_str(),
+           tops_note(eng).c_str());
+    for (auto& [ms, n] : rows)
+      printf("  %-20s %8.2f ms  %5.1f%%  (%d launches)%s\n", n.c_str(), ms, 100 * ms / total, eng.prof_n[n],
+             prof_bw(eng, n, ms).c_str());
   }
   return 0;
 }

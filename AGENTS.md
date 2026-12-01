@@ -11,7 +11,7 @@ A C++ LLM inference engine for Intel Arc GPUs on Windows, built on Level Zero, w
 - `tools/server.cpp`: an HTTP server with a web UI (`webui/index.html`).
 
 It was tuned on a Core Ultra 5 125H iGPU (Xe-LPG: DP4a, no XMX). Discrete Arc B-series cards run it too:
-- `zero/xe2/`: their switches;
+- `zero/xe2/`: the switches and defaults per GPU kind (every kind, iGPUs included, despite the folder's name) and the XMX kernels' code;
 - `zero/mgpu/`: one model over several GPUs.
 
 Their speed can only be measured by users who have those cards (GitHub issue #4).
@@ -35,7 +35,8 @@ Their speed can only be measured by users who have those cards (GitHub issue #4)
   and a CHANGELOG entry.
 - **Where code goes:**
   - multi-GPU code in `zero/mgpu/` and `zero/kernels/tp.cl`;
-  - code only for discrete cards in `zero/xe2/` and kernel files of its own;
+  - code only for discrete cards or XMX in `zero/xe2/` and kernel files of its own; a GPU kind's measured defaults go in
+    `zero/xe2/engine_xe2.h`, each kind in a section of its own (until the shared GEMM layer's per-kind catalogs replace it);
   - the iGPU path must stay bit-identical when such code is added.
 - **Work-group sizes:** a kernel launched without a local size (`run(..., nullptr)`) gets the driver's suggestion
   shrunk until it divides the grid (`zero/clrt.h`), so its group size depends on the data: such a kernel must not
@@ -70,7 +71,7 @@ Their speed can only be measured by users who have those cards (GitHub issue #4)
 | | |
 |---|---|
 | `zero/engine.h` | the Engine class: forward passes, dispatch; parts included in its body: setup `engine_setup.h`, `engine_load.h`, `engine_load_gemma.h`, `engine_alloc.h`, `engine_stream.h`; slots `engine_slots.h`, `engine_sessions.h`; layers `engine_qwen.h`, `engine_gemma.h`, `engine_moe.h`, `engine_drafters.h`, `engine_flashnext.h`, `engine_ds41.h` (DeepSeek-V4.1), `engine_h8.h` (the H8 prompt GEMMs) |
-| `zero/xe2/` | GPUs with XMX, parts of the Engine class too: `engine_xe2.h` (the switches and their defaults per GPU kind, the Arc 140T preset, attention on XMX, the f16 GEMM), `engine_xw.h` (the wide-tile H8 GEMM), `engine_moe_xw.h` (the MoE expert GEMM on XMX) |
+| `zero/xe2/` | the per-GPU-kind defaults and the XMX code, parts of the Engine class too: `engine_xe2.h` (the switches and their defaults for every GPU kind, iGPUs without XMX included; the Arc 140T preset, attention on XMX, the f16 GEMM), `engine_xw.h` (the wide-tile H8 GEMM), `engine_moe_xw.h` (the MoE expert GEMM on XMX) |
 | `zero/mgpu/` | one model over several GPUs: `engine_tp.h` (`TpEngine`, the shards' threads, the sums and their failsafes), `engine_tp_shard.h` (what a shard holds), `tp_mirror.h` (the server's calls mirrored on every shard) |
 | `zero/kernels/ops*.cl` | non-GEMM kernels in parts (`KernelParts`, `zero/clrt.h`): `ops.cl` norms / DeltaNet, `ops_attn.cl`, `ops_attn_g.cl`, `ops_vit.cl`, `ops_flashnext.cl`, `ops_dflash.cl`, `ops_gdn.cl` (chunked DeltaNet), `ops_ds41.cl` (DeepSeek-V4.1); `decode.cl` + `decode_moe.cl` likewise; a kernel builds from its part and the ones before. GEMMs: `gemm.cl` (DP4a and 16-lane XMX), `moe.cl` (expert routing and tiles), `tp.cl` (the multi-GPU sums). XMX kernels in files of their own: `gemm_x8.cl` (8-lane XMX: the 140T, Alchemist), `gemm_xw.cl` / `gemm_xw8.cl` (the wide-tile H8 GEMM, 16 / 8 lanes), `h8.cl` + `rot.cl` (H8's rotation; `rot.cl` is put in front of `h8.cl`, `decode.cl` and `ops.cl` for the H8R kernels), `gdn_x.cl`, `attn_x.cl` (put in front of the ops parts for `attn_q8`), `attn_fx.cl` (the prompt attention as flash attention), `gemm_x16.cl`. Speech: `whisper.cl`, `asr.cl` |
 | `zero/clrt.h` | the OpenCL-style calls on Level Zero (kernels compiled through OpenCL, cached in `%USERPROFILE%\.inferzero\kernels`) |

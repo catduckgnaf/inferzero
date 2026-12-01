@@ -887,7 +887,7 @@ bench/gemm_fit.cpp   fits each catalog entry's model from gemm_bench runs (3.0, 
 - The encoders (`audio_*`, `vision_*`) call `linear`.
 - Whisper drops its own split-K and grid and calls the shared layer through a thin adapter for its weights.
 - `zero/mgpu/` shrinks to the shard threads and the device-sum forms (3.15). The sharding itself is a field of `GemmOp`, and the stages of a layer split come from the planner, so shards and stages get every new kernel and fusion too.
-- `zero/xe2/` shrinks to traits, presets and the XMX strategies' host code. "Code only for discrete cards in `zero/xe2/`" stays true, now as strategies.
+- `zero/xe2/` shrinks to the XMX strategies' host code; each GPU kind's traits and presets move to its catalog (step 4, 6.0a point 4).
 
 ## 6. Migration, step by step
 
@@ -902,7 +902,7 @@ Each step:
 | 1 | `GemmOp` and `gemm::run`, wrapping today's `matmul` / `matmul1` unchanged; dense model calls move to `linear` / `linear_gu` | hashes equal |
 | 2 | Experts: `layer_moe`'s choices (per tile, `moe_rg`, `moe_gemm`, GSQ legacy, CPU) move into the planner as strategies with `ExpertTiles` | hashes equal, Inkling's switches included |
 | 3 | Encoders and Whisper through the layer, keeping each one's current kernels | hashes equal |
-| 4 | Traits and presets replace the card checks, with the same pick per card | the laptop (iGPU) now; discrete cards by contributors: `gemm_check` + hashes |
+| 4 | Traits and presets replace the card checks, with the same pick per card. **One catalog per GPU kind** (Xe-LP, Xe-LPG, the 140T, Xe2, Alchemist, Xe-HPC) replaces `zero/xe2/engine_xe2.h`, which today holds every kind's defaults under an Xe2 name (the user, 2026-11-30: fix the boundaries): afterwards `zero/xe2/` holds only XMX code, and no file mixes kinds | the laptop (iGPU) now; discrete cards by contributors: `gemm_check` + hashes |
 | 5 | `ARC_GEMM_PLAN` / `FORCE`; old switches become aliases | hashes equal; a table of each alias in docs |
 | 6 | The tuning cache, exact candidates only, opt-in | hashes equal with it on and off |
 | 7 | New kernels behind the layer, each its own row in before-after.md (below) | per kernel: `gemm_check`, spills, speed |
@@ -934,7 +934,122 @@ Every path that exists today gets a row in a route table (`docs/routes.md`): its
 
 So an unmeasured family can delay a deletion but can't keep a dual path forever.
 
-**The route table, first version:**
+### 6.0a Nothing left behind: the three checks of 2026-11-30, and the fixes
+
+The user asked for the migration plan to be triple-checked ("don't leave anything behind"). Three independent reads
+compared it with the code: the Researcher's own, a fresh reviewer's, and the Developer's fresh reviewer's. They agreed:
+- **~100 live kernels had no destination;**
+- **~60-110 switches had no fate,** and nothing updated what reads them outside the engine;
+- **the per-step checks promised models the laptop can't run;**
+- **the order still named Inkling as the pilot in places, and some steps depended on later ones.**
+
+These are the fixes. Each is binding on every step below.
+
+**1. Every kernel has a row: [docs/routes.md](routes.md).**
+- It's generated from the code: one row per `__kernel` in `zero/kernels/*.cl` and per inline kernel in the engine, 212
+  today. Each row gives its turn, its destination (a strategy, a prologue / epilogue, "stays its own kernel", or
+  "deleted") and what checks it.
+- `tests/test_route_table.ps1` (to build, as `test_switch_list.ps1` is built) fails when a kernel has no row.
+- Kernels the earlier table missed are now routed. Among them:
+  - the MoE routing in `moe.cl` (`moe_route`, `moe_scan`, `moe_scatter`, `moe_combine`): ExpertTiles' prologue and
+    epilogue, never deleted with the GSQ kernels;
+  - the pilot's own `attn_fa`, `attn_ps`, `gdn_gates`, `conv_state_update`, `rope_table`, `mtp_concat`;
+  - the drafters' `dfl_*` and `dsp_*`;
+  - every encoder kernel, Flash Next's `hc_*` / `qsa_*` / `ple_*`, DeepSeek's non-attention kernels, `tp_pack`, the
+    NPU's inline kernels.
+
+**2. Every switch has a fate, and its readers move with it.**
+- The registry's first step (plan section 6: one list of every switch with its kind and fate) comes **before Phase 1**,
+  seeded from `src/arc_switches.h` (361 names, the one count used everywhere). Table H stays the GEMM-steering subset,
+  and its ~60 missing steering switches are added: attention, the encoders' GEMMs, the head, `ARC_X8_W`,
+  `ARC_GEMM_2D*`, `ARC_FN_PRECISE`, `ARC_QSA`.
+- Each route row that moves gets a **switch-retirement sub-step** for its switches. It updates, in the same commit:
+  - `scripts/options.tsv` and `best-setups.tsv`;
+  - `tools/server_catalog.h`'s memory estimates;
+  - the launcher tests (`launcher_switch_cases.tsv`, `test_launcher_*`);
+  - `bench/gpu_sweep.*`, `kl_options.*`, `f33_sweep.ps1`;
+  - `docs/xe2-tuning.md`, USAGE.md (which carries the alias table, since packages ship it), `site/`;
+  - `src/arc_switches.h` (both names listed during the alias release).
+- Switches the migration adds have fates too:
+  - `ARC_GEMM_SHARED` (Phase 1's gate) is deleted at Phase 4;
+  - `ARC_GEMM_PLAN` is extended with its format kept, since the kit parses it;
+  - `ARC_GEMM_FORCE` stays as the one override;
+  - the tuning cache is defined once (plan section 6's `--tune`, `\tune\<GPU id>-<driver>-<model hash>`), replacing
+    this design's `ARC_GEMM_TUNE`.
+
+**3. Every model and step has a check that can run.**
+- **Laptop hashes for models the laptop lacks:** the tiny-model generators (`tools/make_tiny_deepseek41.cpp`,
+  `make_tiny_inkling2.cpp`, plus new ones for Gemma 4 and Flash Next) give golden rows on the laptop. The golden set
+  gains kinds for DFlash2, DSpark, the encoders and the NPU.
+- **Each route row names its measurer:** the laptop, a tiny model, or a named contributor per GPU kind.
+- **The kit carries hashes:** `bench/contrib_kit` gains `--dump-logits` hashes of the golden prompts and a `gemm_check
+  --quick` run, and `tools/gemm_check` is added to the release package. Then "discrete paths checked by contributors bit
+  for bit" has a tool.
+- **No old route is deleted without its check.** A model nobody has measured keeps its old route past the deadline,
+  marked "waiting on a measurement" in routes.md. A shared route goes only when every model on it is measured.
+- **After deletion:** the baseline is the deletion commit's hashes, and after a driver update a KL run against f32 on
+  each model replaces the lost "old" comparison.
+- **`gemm_check` moves with the layer:** it drives `gemm::run` instead of `matmul`, and stores today's kernels' outputs
+  as reference cases before those kernels go.
+
+**4. One order, one numbering.**
+- **The design's steps map onto the plan's phases:**
+  - Phase 0 is step 0;
+  - Phase 1 is step 1;
+  - Phase 2 (the 27B pilot) holds steps 2-4's first parts for the dense path, and the catalog's first GPU kinds;
+  - the expert path (step 2) completes with Inkling and the 35B;
+  - the encoders (step 3) in their turn;
+  - steps 5-6 (aliases, the tuning cache) run per route row from Phase 2 on;
+  - step 8 (the layer chains and fusion) per model.
+- **Phase 4:** every routes.md row "old deleted" or "stays", no switch left without a registry fate, the names table
+  done, `ARC_GEMM_SHARED` gone.
+- **The GPU kinds, one list everywhere:** Xe-LP (Iris Xe / UHD), Xe-LPG (Meteor Lake, Arrow Lake-S), Xe-LPG+ (the 140T),
+  Xe2-LPG (the 140V), Xe3-LPG (the B390), Xe-HPG (Alchemist), Xe2-HPG (B-series), Xe-HPC (Data Center Max). Each gets a
+  catalog and a measurer column.
+
+**5. The pilot covers its neighbours (Phase 2):**
+- **the 4B and 9B,** whose iGPU H8 routes the 27B never takes;
+- **the NPU path:** `best-setups.tsv`'s `mtl-npu` applies it to the 27B on Meteor Lake;
+- **the host-CPU GEMV and the CPU experts** (`zero/xe2/engine_hostcpu.h`, `engine_xcpu.h`, `cpu_experts.h`);
+- **MTP and DFlash2;**
+- **load-time stacking** (`engine_load.h`, `engine_stream.h`);
+- **the 27B's discrete H8 / XMX routes,** through contributors;
+- **the start-up failsafes** (`xmx_check`, `xw_check`, `x16_check`, `rgx_first_use`, `gemm_self_check`,
+  `h8_e2e_check`), which stay as the planner's first-use checks against new drivers.
+
+**6. Dependencies in the queue's order.** Items that need code moved later are either moved after it or done on the old
+path and re-checked in that turn:
+- **Spark-X (Phase 3.1)** needs its architecture in the engine and in `tools/ref_forward.cpp`, and it uses Gemma 4's
+  head-256 sliding-window attention through the layer's "stays" row. Its attention and splits are re-checked when
+  Gemma 4's turn moves those kernels.
+- **The spills (item 8):** kernels already on the layer by then are fixed in their new form. Those whose turn comes
+  later (`attn_prep_g`, `gemm_x8`, `attn_fx`) are fixed in place and re-checked in their turn, since a spill costs speed
+  every day until then.
+- **Vision and audio on splits (item 9):** the hand-off between the encoder and the shards is built once, on the
+  layer's device-sum post-op. The encoders' own kernels stay as they are until their turn.
+- **`--fit kv` (item 10)** covers the models whose attention is already on the layer, and the others join in their turn.
+- **The after-Phase-0 fixes (item 3)** run before Phase 1 starts, not beside it: table B's findings sit in `matmul1`,
+  the code Phase 1 wraps.
+
+**7. File moves are a step of their own.** `KernelParts` builds each kernel from its part file and every part before
+it, and the cache key hashes that text. So splitting or renaming `ops.cl` or `decode.cl` changes every later kernel's
+key, and every user recompiles once. Section 7's "the cache keys are the same" holds only for steps that move no file.
+Therefore:
+- the names table's moves are batched into one release, bit-identical, with a notice in its release notes;
+- the loader learns subfolders first;
+- the tests and benches that read kernel files by path move in the same commit: `tests/test_fa.cpp`, `test_hc.cpp`,
+  `test_qsa_float.cpp`, `test_route.cpp`, `test_autoround_decode.cpp`, and `bench/xw_peak.cpp`, `gemm_w8_bench.cpp`,
+  `gemv_bench.cpp`, `moe_bench.cpp`, `tools/kernel_isa.sh`.
+
+**8. The rules docs move with the code.** At Phase 1, these say "call `linear` / `linear_gu`", not `matmul`, and where
+code goes by GPU kind:
+- CONTRIBUTING.md section 3, which Spark-X follows;
+- docs/coding-standards.md;
+- docs/architecture.md;
+- README.md;
+- AGENTS.md's map.
+
+**The route table, first version** (superseded by [routes.md](routes.md), which has every kernel; kept for the switch and measurer notes):
 
 | Old route (kernels; host; switches) | New route | Who measures |
 |---|---|---|
@@ -959,11 +1074,13 @@ So an unmeasured family can delay a deletion but can't keep a dual path forever.
 | the expert split (`tp_moe_mask / _scatter / _tiles1 / _combine`, `tp_reduce_hc`) | expert sharding of `ExpertTiles` | the multi-GPU boxes |
 | the layer split (`engine_pp.h`, its hand-off) | stages planned from the layer chain, per-device catalogs (3.15) | the multi-GPU boxes, the mixed B60 + A770 box |
 
+**The order changed on 2026-11-30, by risk** (the user, accepting the Researcher's suggestion; docs/plan-2026-11-30.md's queue): **the 27B is the pilot**, then **Spark-X2.6-4B** (#95, a new model on the proven dense path, Phase 3.1), then **Inkling 2 Mini with the 35B's experts**, then Flash Next, the encoders, Gemma 4 and DeepSeek-V4.1. The 27B proves the layer bit for bit on the simplest dense chain, before a new model (checked by KL only) or the most complex one uses it. The table below is the order of 2026-11-25, kept for what each model brings; its first two rows swap.
+
 **Order: model by model** (the user, 2026-11-25). Each model is moved whole onto the new path, and its old routes are retired, before the next one starts:
 
 | # | Model | What it brings into the shared layer |
 |---|---|---|
-| 1 | **Inkling 2 Mini, the pilot** | the catalog, the planner, the budgets and the route table themselves; the dense tile and GEMV strategies; ExpertTiles with the fused loader (NVFP4 per 16, the Q5_K / Q4_K / IQ4_XS layers); the controllers as GEMMs; its attention on tile functions; the looped-layer plan (3.13, 3.17). Why first: the largest gap (1,356 → 385 launches; 2-6x behind Basalt), and its correctness path (I1.5) as the KL reference |
+| 1 | **Inkling 2 Mini** (the pilot until 2026-11-30; now after the 27B pilot and Spark-X, with the 35B's experts: 6.0a) | the catalog, the planner, the budgets and the route table themselves; the dense tile and GEMV strategies; ExpertTiles with the fused loader (NVFP4 per 16, the Q5_K / Q4_K / IQ4_XS layers); the controllers as GEMMs; its attention on tile functions; the looped-layer plan (3.13, 3.17). Why first: the largest gap (1,356 → 385 launches; 2-6x behind Basalt), and its correctness path (I1.5) as the KL reference |
 | 2 | **Qwen 27B (dense)** | the DeltaNet chain (3.6), the attention with q / k norm and RoPE, the H8 / XMX dense strategies on discrete cards. The most-used model, measured on the most cards |
 | 3 | **Qwen3.6 35B-A3B (MoE)** | the 35B's expert path, the shared expert, larger chunks, the expert split over GPUs |
 | 4 | **Qwen3.8 Flash Next** (the user: Flash Next before Gemma 4) | the hc mixers, QSA, the precise / `--fast` modes. Its tensor split moves onto 3.15's sharding (it splits today, with the experts by range and the hc reduce). The layer split, which today is Qwen-only ("not Gemma, DeepSeek or Flash Next yet", engine_load.h:718), could be added in this turn too; that's a proposal for the user's review |
@@ -985,7 +1102,7 @@ So an unmeasured family can delay a deletion but can't keep a dual path forever.
 - **The accuracy class holds per shard:** two int8 passes or better, no H8. The device sum is added in fixed rank order. As for Qwen's tensor split, this isn't bit-identical to one GPU (3.15), so its KL against one GPU and against f32 is measured over hundreds of positions. A layer split of like cards is bit for bit against one GPU.
 - **Measured** at 1 / 2 / 3 / 4 GPUs on the owners' boxes: manoreken2's B60s, Daleang's B70s, hansong80's A770s, skipzx-lab, MaineTim, catduckgnaf. The 26B MoE and the 31B dense gain most from a split. Gemma's multi-GPU route rows land in its turn, after Flash Next's and the encoders'.
 
-- **Shared rows move with the first model that needs them.** A dense-GEMM strategy and the submission layer arrive with Inkling. Each later model reuses them and adds only its own steps. When a later model uses a shared route, that route is checked on that model too: its hashes, and its KL where the route is approximate.
+- **Shared rows move with the first model that needs them.** A dense-GEMM strategy and the submission layer arrive with the 27B pilot (since 2026-11-30). Each later model reuses them and adds only its own steps. When a later model uses a shared route, that route is checked on that model too: its hashes, and its KL where the route is approximate.
 - **A model is done when:**
   - its launches and activation bytes are at or near its floor (3.7, 3.14);
   - its KL or bit-identity passes as the rules require;
@@ -995,8 +1112,18 @@ So an unmeasured family can delay a deletion but can't keep a dual path forever.
   - Every deletion is listed in the CHANGELOG and before-after.md.
   - A shared old route (`gemm.cl`, the GEMVs) is deleted only when no model uses it any more.
 
-**The trade-off of piloting with Inkling** (an open question, 9.6). Inkling is the most complex model: it has experts, loops, controllers and an attention of its own. The pilot therefore builds the most new code at once, and Inkling has few contributor runs to measure it on the discrete cards. Starting with the 27B would build the dense tile, the GEMV and the planner on the model measured on the most cards, and with the simplest chain. Inkling would come second, adding experts, loops and controllers on a proven base. The cost of that order is that Inkling's largest gap waits one model longer. Both can be checked on the laptop for correctness and speed, since both run on the 125H.
+**The trade-off of piloting with Inkling** (question 9.6, answered on 2026-11-30: the 27B is the pilot, by risk; kept for the reasoning). Inkling is the most complex model: it has experts, loops, controllers and an attention of its own. The pilot therefore builds the most new code at once, and Inkling has few contributor runs to measure it on the discrete cards. Starting with the 27B would build the dense tile, the GEMV and the planner on the model measured on the most cards, and with the simplest chain. Inkling would come second, adding experts, loops and controllers on a proven base. The cost of that order is that Inkling's largest gap waits one model longer. Both can be checked on the laptop for correctness and speed, since both run on the 125H.
 
+**Names match their contents when the migration is done** (the user, 2026-11-30: "remove gargantuan non relevant name to contents like this"). Each route row that moves a part of today's code also moves it under a name that says what it holds, and Phase 4 checks that none is left. Known so far:
+
+| Today | What it holds | After |
+|---|---|---|
+| `zero/xe2/`, `engine_xe2.h` | every GPU kind's defaults and presets (Xe-LP to Xe-HPC, iGPUs without XMX included), and the XMX code | one catalog per GPU kind; `zero/xe2/` only XMX code, or the XMX code under a name for XMX |
+| `zero/kernels/decode.cl` | the one-token GEMVs (`gemv`, `gemv_v`, `gemv_mt`, `gemv_mt_v`) and the W8 decodes (`decode_w8_*`, `h8r_decode`) | the GEMVs as the layer's GEMV strategies, the decodes as the weight loaders: each in a file named for it |
+| `zero/kernels/ops.cl` | the norms and their quantization, Whisper's layer norm and GELU (`wh_*`), DeltaNet's conv, gates and recurrence | prologues / epilogues (the norms), the encoder's file (Whisper's), the DeltaNet chain's file |
+| `docs/xe2-tuning.md` | every GPU kind's switches, measurements and defaults | one page per GPU kind's catalog, or a name for all of them |
+
+The inventory (docs/gemm-inventory.md, table I) adds a row whenever another one is found.
 **The code shrinks visibly.** `ARC_GEMM_PLAN=1` prints the counts of routes, kernel files and switches. `docs/routes.md` keeps them per release, and they only go down: a change that adds a route without retiring one says why in its commit.
 
 ### 6.1 Alternative: rewrite instead of migrate
@@ -1033,7 +1160,7 @@ It's fewer steps than the migration in 6, but step 2 is one large change. It nee
 
 | Risk | Answer |
 |---|---|
-| The migration touches every path, but the laptop can only test the iGPU paths | Steps 1-6 keep the kernels and their options as they are, so the kernel cache keys are the same; discrete paths are checked with `gemm_check` + hashes by contributors before main takes them. Until then they stay on the branch |
+| The migration touches every path, but the laptop can only test the iGPU paths | Steps 1-6 keep the kernels and their options as they are, so the kernel cache keys are the same, except where a kernel file moves (6.0a point 7: those moves are one batched release); discrete paths are checked with `gemm_check` + hashes by contributors before main takes them. Until then they stay on the branch |
 | Dispatch overhead in generation (hundreds of GEMVs a token) | The plan is cached on the weight; the call is a pointer and a switch, as today. Checked with `--prof-gen` launch time before / after step 1 |
 | A preset table drifts from measurements | Each entry names its measurement and issue; `gemm_check` and `ARC_GEMM_PLAN` show it on any card |
 | Switch aliases break users' scripts | One release of aliases with a one-line notice each, and the table in docs |

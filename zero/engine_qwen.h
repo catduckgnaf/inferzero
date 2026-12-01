@@ -79,6 +79,7 @@
         set_args(k, 0, cq, C, gq, nk, nv, L.S, Tq, oq, L.S);
         if (fuse) set_args(k, 9, L.dt_bias, L.ssm_a);
         size_t g1 = xmx ? (size_t)nv * gdnx_wg() : (size_t)nv * 2 * 256, l1 = xmx ? gdnx_wg() : 256;
+        launch_bytes(gdn_bytes(L.S, Tq, C, nv, Di));
         run(xmx ? gdnx_name() : "gdn_chunk", k, 1, &g1, &l1);
       } else {
         // (a T = 1 kernel with 4 lanes per state column and 128 GRF, bit-identical, was slower: 35B 248-341 vs 226-254
@@ -90,6 +91,7 @@
         set_args(k, 0, cq, C, gq, nk, nv, L.S, Tq, oq, spec_ ? L.S_next : L.S);
         if (fuse) set_args(k, 9, L.dt_bias, L.ssm_a);
         size_t g1 = (size_t)nv * 128, l1 = 64;
+        launch_bytes(gdn_bytes(L.S, Tq, C, nv, Di));
         run("gdn_recur", k, 1, &g1, &l1);
       }
     };
@@ -441,6 +443,7 @@
       int p0 = pos, cx = ctx, nn = nh, TT = T, w = 0;
       set_args(kp, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cx, nn, p0, TT, o_, w);
       size_t gws[2] = {(size_t)(T + c.tpw - 1) / c.tpw * lsz, (size_t)nkv}, lws[2] = {(size_t)lsz, 1};
+      launch_bytes(attn_bytes(nkv, hd, pos + T, T, nh, 0));  // (--prof's bytes: every position to the chunk's end)
       run("attention", kp, 2, gws, lws);
     } else if (opt.attn_int8 && k_attn_fx_) {
       // (plain causal prompts as flash attention on XMX, ARC_ATTN_FX=1: zero/xe2/engine_xe2.h)
@@ -449,6 +452,7 @@
       set_args(k_attn_fx_, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cx, nh, p0, T, o_, win, nlo, nhi);
       size_t gws[2], lws[2];
       attnfx_grid(T, nkv, gws, lws);
+      launch_bytes(attn_bytes(nkv, hd, pos + T, T, nh, 0));
       run("attention", k_attn_fx_, 2, gws, lws);
     } else if (opt.attn_int8) {
       int p0 = pos, cx = ctx;
@@ -456,6 +460,7 @@
       set_args(k_attn_q8_, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cx, nh, p0, T, o_, win, nlo, nhi);
       const int tpw = attn_tpw();
       size_t gws[2] = {(size_t)(T + tpw - 1) / tpw * 512, (size_t)nkv}, lws[2] = {512, 1};
+      launch_bytes(attn_bytes(nkv, hd, pos + T, T, nh, 0));
       run("attention", k_attn_q8_, 2, gws, lws);
     } else {
       int p0 = pos, cx = ctx;

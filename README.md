@@ -1,8 +1,5 @@
 # inferzero
 
-*Formerly arcinferzero (renamed 2026-11-10): links to the old GitHub address still lead here, and an existing data
-folder and Pi setup carry over by themselves.*
-
 **Fast local LLMs on an Intel laptop iGPU.** A from-scratch inference engine for **Intel integrated GPUs
 (Xe-LPG / Meteor Lake "Arc Graphics"; Xe2 / Xe3 such as Lunar Lake and Panther Lake's Arc B390 too)**, written in
 C++ on **Level Zero**. It loads GGUF files directly, serves an **OpenAI-, Anthropic- and Ollama-compatible API with
@@ -243,7 +240,8 @@ its failsafes: [docs/multi-gpu.md](docs/multi-gpu.md). The plan: QUEUE.md, F31.
 inferzero is built by one person on one laptop; today the speed work on discrete cards (B60, B70, A770) and the
 iGPUs with XMX (B390, 140V, 140T) is measured only by the users who own them, so every change waits for someone's run. Sponsorship buys test hardware, so
 each change can be measured and checked before it reaches you:
-[sponsor it on GitHub](https://github.com/sponsors/rizagp). What it pays for and other ways to help: the website's
+[sponsor it on GitHub](https://github.com/sponsors/rizagp). The goals in order and how each purchase is reported:
+[issue #116](https://github.com/rizagp/inferzero/issues/116). Other ways to help: the website's
 [Help out page](https://rizagp.github.io/inferzero/help.html#sponsor).
 
 ## License

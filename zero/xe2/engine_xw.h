@@ -335,7 +335,10 @@
         //  ARC_GEMM_XW_SLM_WG_GU=4,8 give the shapes of before; ARC_GEMM_XW_SPLIT=0 gives them too)
         b.y = 8;
       } else if (zrt::integrated() && p140_big_env() && !getenv("ARC_GEMM_XW_SLM_TILE") && !getenv("ARC_GEMM_XW_SLM_CPS")) {
-        // (the 140T preset with ARC_140T_BIG: 4 x 8 sub-groups, PascalSoftwares' phase X best, #5)
+        // (the 140T preset with ARC_140T_BIG, its default since 2026-11-30: 4 x 8 sub-groups, PascalSoftwares' phase X
+        //  best, #5. Per GPU kind, not per engine: an 8-lane iGPU that takes the big tile without the preset (only with
+        //  ARC_GEMM_XW_BIG=1 by hand) gets 4 x 8 too now, the same results bit for bit (checked at start);
+        //  ARC_140T_BIG=0 or ARC_GEMM_XW_SLM_WG=4,4 gives 4 x 4)
         b.y = 8;
       }
       if (const char* c2 = getenv("ARC_GEMM_XW_SLM_CPS")) {
@@ -483,14 +486,18 @@
     static const int e = getenv("ARC_GEMM_XW_PTR") ? (atoi(getenv("ARC_GEMM_XW_PTR")) != 0 ? 1 : 0) : -1;
     return e >= 0 ? e == 1 : (cl_.sg8 && !zrt::integrated()) || p140_big();
   }
-  // ARC_140T_BIG=1 (2026-11-23, opt-in until a 140T confirms it with generation; then the preset's default): the Arc
-  // 140T preset's prompt GEMMs on the big tile as PascalSoftwares' gpu_sweep phase X found best (#5, .20, driver 8864,
-  // the 27B with the same logits): 32 x 32 at 4 x 8 sub-groups, the epilogue a row at a time (EPI2), the pointer form,
-  // one chunk a stage, and ARC_GEMM_RG 2 for chunks of 2,048+ tokens and 8 below (its best at 4K and at 512: 4K 405.0 ->
+  // ARC_140T_BIG (2026-11-23 opt-in; the Arc 140T preset's default since 2026-11-30, the user; ARC_140T_BIG=0 off): the
+  // preset's prompt GEMMs on the big tile as PascalSoftwares' gpu_sweep phase X found best (#5, .20, driver 8864, the
+  // 27B with the same logits): 32 x 32 at 4 x 8 sub-groups, the epilogue a row at a time (EPI2), the pointer form, one
+  // chunk a stage, and ARC_GEMM_RG 2 for chunks of 2,048+ tokens and 8 below (its best at 4K and at 512: 4K 405.0 ->
   // 469.9 tok/s, +16 %; 512 247.8 -> 268.8). ARC_GEMM_XW_BIG=1 alone lost 10 % there: it took Alchemist's settings.
-  // Each of these switches set by hand still wins. Bit for bit, checked at start as every big-tile form
+  // Confirmed on two more machines before it became the default: mejoudeh's 255H (#84, Windows, driver 9030), the 27B
+  // Q4_K_S +13 % / +14 % at 4K / 8K, Gemma 4 mxfp4 unchanged; tof06's 285H (#11, Linux, driver 26.40), +8.5 % (329.6 ->
+  // 357.7; the big tile alone -7 %, EPI2 alone -3 %: the pair is the gain), generation unchanged in every run (5.23-5.26
+  // tok/s: the prompt GEMMs only). Each of these switches set by hand still wins. Bit for bit, checked at start as every
+  // big-tile form. Only the 140T preset takes it (p140_big: p140_, an iGPU with 8-lane sub-groups); no other GPU changes
   static bool p140_big_env() {
-    static const bool on = getenv("ARC_140T_BIG") && atoi(getenv("ARC_140T_BIG")) != 0;
+    static const bool on = !getenv("ARC_140T_BIG") || atoi(getenv("ARC_140T_BIG")) != 0;
     return on;
   }
   bool p140_big() const { return p140_big_env() && p140_ && zrt::integrated() && cl_.sg8; }
@@ -567,7 +574,15 @@
     size_t gws[2] = {(size_t)ln * nb * (M / tm / wgy), (size_t)wgy}, lws[2] = {(size_t)ln * wgx, (size_t)wgy};
     if (ln == 8) set_args(k, 0, wq, wh, aq, asc, C, M, N, K, ldc, c_off, a, rgroup, s0, s1);
     else set_args(k, 0, wq, wh, aq, asc, C, M, N, K, ldc, c_off, a, rgroup, s0, s1, g_base);
+    xw_launch_bytes(M, N, (uint64_t)(s1 - s0) * 256, 1, a);
     run(name, k, 2, gws, lws);
+  }
+  // (--prof's bytes and int8 operations of an H8 GEMM on XMX over kp values of its rows, as h8_matmul's gemm.cl
+  //  launch counts them: nw weights of N rows, the rotated int8 weight and its scales (a column's, H8R; a superblock's,
+  //  per-256), the rotated int8 activations and theirs, the output (read too, a > 0). Logging only)
+  void xw_launch_bytes(uint64_t M, uint64_t N, uint64_t kp, int nw, int a) {
+    const uint64_t sc = h8_row() ? 4 : (kp / 256) * 4;
+    launch_bytes(nw * N * (kp + sc) + M * (kp + sc) + M * N * 4 * (a ? 2 : 1), 2ull * nw * M * N * kp, true);
   }
   // gate and up in one launch (-DXW_GU): N output columns, the sub-grid of xw_run with NC / 2 output groups a sub-group
   void xw_gu_run(const char* name, cl_mem wqg, cl_mem whg, cl_mem wqu, cl_mem whu, cl_mem aq, cl_mem asc, int M, int N,
@@ -581,6 +596,7 @@
     size_t gws[2] = {(size_t)16 * nb * (M / tm / wgy), (size_t)wgy}, lws[2] = {(size_t)16 * wgx, (size_t)wgy};
     int a = 2, s0 = 0, s1 = K / 256, gb = 0;
     set_args(k, 0, wqg, whg, aq, asc, C, M, N, K, ldc, c_off, a, rgroup, s0, s1, gb, wqu, whu);
+    xw_launch_bytes(M, N, K, 2, 0);  // (gate and up, each N x K; one output written)
     run(name, k, 2, gws, lws);
   }
   // the FFN's gate and up (H8, prompt chunks) in one gemm_xw launch into C = big_ (row stride ldc): true when taken;
@@ -745,6 +761,7 @@
     size_t gws[2] = {(size_t)8 * nb * (M / 32 / b.y), (size_t)b.y}, lws[2] = {(size_t)8 * wgx, (size_t)b.y};
     int MM = M, NN = N, KK = K, ld = ldc, co = c_off, a = 2, rg = rgroup, s0 = 0, s1 = K / 256;
     set_args(k, 0, wqg, whg, aq, asc, C, MM, NN, KK, ld, co, a, rg, s0, s1, wqu, whu);
+    xw_launch_bytes(M, N, K, 2, 0);  // (gate and up, each N x K; one output written)
     run(name, k, 2, gws, lws);
   }
   bool xw_gu_matmul8(const GpuWeight& gw, const GpuWeight& uw, int Mp, cl_mem C, int ldc, bool act32) {

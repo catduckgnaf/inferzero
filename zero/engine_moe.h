@@ -278,6 +278,10 @@
       }
       if (ink) set_last_arg(k, ink_esc_gu(L.il));  // (-DMOE_SITU's gate-up scales: the last argument, 11 / 14)
       size_t gws[2] = {((size_t)(F + grows - 1) / grows * 16 + 255) / 256 * 256, max_tiles}, lws[2] = {256, 1};
+      // (--prof's bytes, one token over its whole tile list: its NU experts' gate and up rows, its int8 row and scales,
+      //  the h rows written. A prompt's tiles and their experts are known on the GPU only: no figure there)
+      if (T == 1 && tiles == mtiles_)
+        launch_bytes((uint64_t)NU * (2ull * F * (E / 256) * gguf_sb_bytes(L.ex_type[0]) + (uint64_t)F * 4) + E + E / 32 * 4);
       run("moe_gateup", k, 2, gws, lws);
     };
     auto quant_h = [&] {
@@ -304,6 +308,10 @@
       else
         set_args(k, 0, L.ex_q[2], NN, K, tabs_, mhq_, mhsc_, S, tiles, swt_, my_);
       size_t gws[2] = {((size_t)(E + grows - 1) / grows * 16 + 255) / 256 * 256, max_tiles}, lws[2] = {256, 1};
+      // (--prof's bytes, one token over its whole tile list: its NU experts' down rows, their int8 h rows and scales,
+      //  each expert's output row written)
+      if (T == 1 && tiles == mtiles_)
+        launch_bytes((uint64_t)NU * ((uint64_t)E * (Fp / 256) * gguf_sb_bytes(L.ex_type[2]) + Fp + Fp / 32 * 4 + (uint64_t)E * 4));
       run("moe_down", k, 2, gws, lws);
     };
     // One token whose experts are partly not cached: the cached ones' gate / up and down run while stream_layer reads

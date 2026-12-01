@@ -1,12 +1,23 @@
 # The contributor kit (docs/gemm-inventory.md table J; the user, 2026-11-27): one command on a contributor's card that
 # writes one file to attach to the GitHub issue, with what the shared GEMM layer's inventory needs from that card:
 #   A  which kernel and options each matrix product takes (ARC_GEMM_PLAN=1), and the start-up lines (XMX, H8, spills);
+#   P  the proof: the hashes of the golden prompts' logits (tests\gemm_golden.ps1's base and short) and gemm_check
+#      --quick (the matrix products against a CPU reference on this card);
+#   S  the spill scan: every kernel form the model takes on this GPU with the driver's spill bytes (runz --spill-scan),
+#      one run a switch set: the defaults, the launcher's options for this PC's kind, best-setups' rows for it;
 #   E  the speed: prompt 512 and 4,096 tokens, generation 128 tokens, two runs each;
 #   G  the launches a generated token (ARC_LAUNCH_STATS=1) and the kernels' launch counts (--prof / --prof-gen);
-#   F  what --ctx auto picks and the GPU memory the server reports for it.
+#   F  what --ctx auto picks and the GPU memory the server reports for it;
+#   E at depth (-Depth): generation after long prompts, the prompt's speed at their length.
 #   powershell -NoProfile -ExecutionPolicy Bypass -File bench\contrib_kit.ps1 -Model <a.gguf>[,<b.gguf>] [-Device N]
-#       [-Out <file>] [-Quick] [-SelfTest]
-# -Device N: which GPU (ZE_AFFINITY_MASK). -Quick: one speed run each instead of two. About 10-20 minutes a model.
+#       [-Out <file>] [-Quick] [-Depth] [-Full] [-SelfTest]
+# -Device N: which GPU (ZE_AFFINITY_MASK). -Quick: one speed run each instead of two. Measured on a Core Ultra 5 125H:
+# the 4B with -Quick 282 s in all, step S about 1.5 minutes of it (18 sets); more for larger models (one load a set).
+# -Full: step S also over the tuner's forms (bench\gpu_sweep.ps1's lists, one value a run): for fitting kernels, many
+# more runs (an hour or more a model).
+# -Depth: after F, a prompt of 4,096, 32,768 and 131,072 tokens and the model's limit (the context --ctx auto chose in F,
+# less the 128 generated and 16), each up to the limit, then 128 generated tokens, once each (one prompt pass: the
+# per-step times show the slope over depth); ~10-30 more minutes a model. Off with -Quick.
 # -SelfTest: the name hiding over fixed sample lines, no GPU run; exit 1 on any line that does not come out as expected.
 # bench/contrib_kit.sh is the same for Linux; the two must stay the same (change both together). Every GPU run goes
 # through bench\gpu_guard.ps1. It starts only when no other GPU job runs (a server of yours included: close it first),
@@ -22,6 +33,8 @@ param(
   [string]$Device = "",
   [string]$Out = "",
   [switch]$Quick,
+  [switch]$Depth,
+  [switch]$Full,
   [switch]$SelfTest
 )
 $ErrorActionPreference = "Stop"
@@ -162,7 +175,7 @@ foreach ($m in $Model) { if (-not (Test-Path $m)) { throw "model not found: $m" 
 if (-not (Test-Path $runz)) { throw "bin\runz.exe not found: run setup, or build it (.\build.ps1 zero\runz.cpp zero\serverz.cpp)" }
 # (no other GPU job, a server of the user's included: gpu_guard would refuse every step, and the memory step must not
 #  stop anything it did not start)
-$busy = @(Get-Process runz, serverz, attn_bench, xw_peak, gpu_bench, ref_forward -ErrorAction SilentlyContinue)
+$busy = @(Get-Process runz, serverz, attn_bench, xw_peak, gpu_bench, ref_forward, gemm_check -ErrorAction SilentlyContinue)
 if ($busy.Count) {
   Write-Host ("Another GPU job runs: " + (($busy | ForEach-Object { "$($_.ProcessName) ($($_.Id))" }) -join ", ") +
               ". Close it (a server of yours too) and start the kit again.") -ForegroundColor Red
@@ -200,6 +213,159 @@ $hadMask = Test-Path Env:ZE_AFFINITY_MASK
 $oldMask = $env:ZE_AFFINITY_MASK
 if ($Device) { $env:ZE_AFFINITY_MASK = $Device }
 
+# P: the proof that this card computes what the engine should. The logits of tests\gemm_golden.ps1's base and short
+# prompts, hashed as it hashes them (SHA-256, the first 16 hex digits of the --dump-logits file): equal hashes across a
+# change, or across owners of the same card and driver, show the same numbers. Then gemm_check --quick: the matrix
+# products against a CPU reference on this card, its summary and every case not ok.
+function Invoke-Proof([string]$m) {
+  Add-Line ""
+  Add-Line "## P. proof: the golden prompts' logits (tests\gemm_golden.ps1's base and short) and gemm_check --quick"
+  # (the ARC_* / INFERZERO_* switches are cleared for every run, as golden clears them; the driver's own variables
+  #  stay as set, so their names head the proof: a hash unlike the reference may come from one of them)
+  if ($rtVars.Count) { Add-Line "(driver variables set, not cleared: $($rtVars -join ' '); a hash unlike golden's may come from them)" }
+  $prompt = Join-Path $root "tests\gemm_golden_prompt.txt"
+  $eap = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
+  foreach ($k in @(@{ id = "base"; a = @("--text-file", $prompt, "--chunk", "512", "--n", "16") },
+                   @{ id = "short"; a = @("--tokens", "1,2,3,4", "--n", "16") })) {
+    $dump = Join-Path $tmp "logits-$($k.id).bin"
+    Remove-Item $dump -ErrorAction SilentlyContinue
+    $o = & powershell -NoProfile -ExecutionPolicy Bypass -File $guard -TimeoutS 1800 -- $runz $m @($k.a) --dump-logits $dump 2>&1 | Out-String
+    $code = $LASTEXITCODE
+    $gen = $(if ($o -match "generation: (\d+) tokens") { $Matches[1] } else { "?" })
+    if ($code -eq 0 -and (Test-Path $dump)) {
+      Add-Line ("logits $($k.id): " + (Get-FileHash -Algorithm SHA256 $dump).Hash.Substring(0, 16) + ", $gen tokens generated")
+    } else {
+      Add-Line "logits $($k.id): not made (exit code $code)"
+      foreach ($l in (($o -split "`r?`n") | Where-Object { -not (Test-Dropped $_) } | Select-Object -Last 8)) { Add-Line $l.TrimEnd() }
+    }
+  }
+  $gc = Join-Path $root "bin\gemm_check.exe"
+  if (-not (Test-Path $gc)) { Add-Line "gemm_check: not in bin\ (a package before 2026-12-01: build it, .\build.ps1 tools\gemm_check.cpp)" }
+  else {
+    $tsv = Join-Path $tmp "gemm_check.tsv"
+    $o = & powershell -NoProfile -ExecutionPolicy Bypass -File $guard -TimeoutS 1800 -- $gc --model $m --quick --out $tsv 2>&1 | Out-String
+    $code = $LASTEXITCODE
+    foreach ($l in ($o -split "`r?`n")) { if ($l -match "^(gemm_check:|error:)") { Add-Line $l.TrimEnd() } }
+    if (Test-Path $tsv) {
+      # (the cases FAIL or ERROR, and a pair of forms that "differs" (recorded, not failed), with the header that names
+      #  their columns; at most 40. "ran", "not taken" and "skipped" are notes, not faults)
+      $lines = @(Get-Content -Encoding UTF8 $tsv | Where-Object { $_ -notmatch '^#' })
+      $bad = @($lines | Select-Object -Skip 1 | Where-Object { $c = $_ -split "`t"; $c.Count -gt 7 -and $c[7] -match '^(FAIL|ERROR|differs)$' })
+      if ($bad.Count) { Add-Line $lines[0]; foreach ($l in ($bad | Select-Object -First 40)) { Add-Line $l } }
+    }
+    if ($code -ne 0) { Add-Line "(gemm_check exit code $code)"; foreach ($l in (($o -split "`r?`n") | Where-Object { -not (Test-Dropped $_) } | Select-Object -Last 8)) { Add-Line $l.TrimEnd() } }
+  }
+  $ErrorActionPreference = $eap
+}
+# S: the spill scan (docs/spills.md: the gate is each family's driver count). runz --spill-scan builds every kernel
+# form the model takes on this GPU and prints each with the driver's spill bytes; the switches read once a process
+# are a run each, so one run a switch set: the defaults; each env option of scripts\options.tsv that applies to this
+# PC's kind (scripts\pc-kinds.ps1, as the launcher reads it) at its other value (both when the engine picks it);
+# best-setups.tsv's rows for this PC's kind; with -Full the tuner's forms too (bench\gpu_sweep.ps1's lists, one value
+# a run: for fitting kernels, not a merge gate). The forms that spill, merged over the sets, with the sets that made
+# them; the forms in all and "not reached" once (the defaults' run)
+function Get-SpillSets {
+  $sets = [ordered]@{ "defaults" = @{} }
+  $pc = @()
+  try { . (Join-Path $root "scripts\pc-kinds.ps1"); $pc = @(Get-PcKinds) } catch {}
+  $pcWords = @("b-series", "alchemist", "igpu-140t", "igpu-xe2", "igpu-xe-lpg", "igpu-xe-lp", "multi-gpu")
+  $opts = @()
+  $ot = Join-Path $root "scripts\options.tsv"
+  if (Test-Path $ot) { $opts = @(Import-Csv $ot -Delimiter "`t" -Encoding UTF8) }
+  $idName = @{}
+  foreach ($o in $opts) {
+    if ($o.kind -ne "env" -or "$($o.on)".StartsWith("<") -or $o.name -notmatch '^ARC_') { continue }
+    $idName[$o.id] = $o
+    $pw = @("$($o.applies)" -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $pcWords -contains $_ })
+    if ($pc.Count -and $pw.Count -and -not @($pw | Where-Object { $pc -contains $_ }).Count) { continue }
+    $d = "$($o.default)".Trim()
+    $vals = $(if ($d -match '^off\b') { @($o.on) } elseif ($d -match '^on\b' -and $d -notmatch '^on\s*:') { @($o.off) } else { @($o.on, $o.off) })
+    foreach ($v in $vals) { if ("$v" -ne "") { $sets["$($o.name)=$v"] = @{ $o.name = "$v" } } }
+  }
+  $bt = Join-Path $root "scripts\best-setups.tsv"
+  if (Test-Path $bt) {
+    foreach ($b in @(Import-Csv $bt -Delimiter "`t" -Encoding UTF8)) {
+      $bw = @("$($b.pc)" -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -ne "-" })
+      if (@($bw | Where-Object { $pc -notcontains $_ }).Count) { continue }
+      $e = @{}
+      foreach ($t in @("$($b.settings)" -split '[;, ]+' | Where-Object { $_ })) {
+        $k, $v = $t -split '=', 2
+        if ($k -eq "Opt" -and $idName.ContainsKey($v)) { $e[$idName[$v].name] = "$($idName[$v].on)" }
+        elseif ($k -eq "Npu" -and $v -eq "on") { $e["ARC_NPU"] = "1" }  # (the launcher's -Npu: serverz --npu on, ARC_NPU=1)
+      }
+      if ($e.Count) { $sets["best $($b.id)"] = $e }
+    }
+  }
+  if ($Full) {
+    $gs = Join-Path $root "bench\gpu_sweep.ps1"
+    if (Test-Path $gs) {
+      $txt = [IO.File]::ReadAllText($gs)
+      foreach ($m in [regex]::Matches($txt, '"(ARC_[A-Z0-9_]+)\|([0-9 ]+)\|')) {
+        foreach ($v in ($m.Groups[2].Value -split ' ' | Where-Object { $_ })) { $sets["$($m.Groups[1].Value)=$v"] = @{ $m.Groups[1].Value = $v } }
+      }
+      foreach ($m in [regex]::Matches($txt, '"[^"|]*\|((?:ARC_[A-Z0-9_]+=\S+ ?)+)"')) {
+        $e = @{}
+        foreach ($p in ($m.Groups[1].Value.Trim() -split ' ')) { $k, $v = $p -split '=', 2; $e[$k] = $v }
+        $sets[$m.Groups[1].Value.Trim()] = $e
+      }
+    }
+  }
+  return @{ sets = $sets; pc = $pc }
+}
+function Invoke-SpillScan([string]$m) {
+  Add-Line ""
+  $g = Get-SpillSets
+  $sets = $g.sets
+  Add-Line "## S. spill scan (runz --spill-scan once a switch set; this PC: $(if ($g.pc.Count) { $g.pc -join ' ' } else { 'kind not known' }); $($sets.Count) sets$(if ($Full) { ', -Full' }))"
+  $forms = @{}  # (kernel|options -> spill, private, the sets)
+  $eap = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
+  foreach ($s in $sets.Keys) {
+    $envs = $sets[$s]
+    foreach ($e in $envs.Keys) { Set-Item "Env:$e" $envs[$e] }
+    # (the depth pass, the forms past 16K, with the defaults only: a switch set's run is the load and the short passes,
+    #  so 18 sets on a 125H stay minutes, not an hour)
+    # (@(...) around it: a one-element array from $(if) comes out a string, and a splatted string broke gpu_guard's
+    #  arguments: the defaults' run failed, "the value of argument name is not valid", 2026-12-01)
+    $sa = @(if ($s -eq "defaults") { "--spill-scan" } else { "--spill-scan", "--spill-depth", "0" })
+    $o = & powershell -NoProfile -ExecutionPolicy Bypass -File $guard -TimeoutS 1800 -- $runz $m @sa 2>&1 | Out-String
+    $code = $LASTEXITCODE
+    $sum = [regex]::Match($o, '(?m)^spill-scan: (\d+ kernel forms .*?)\r?$')
+    if ($code -ne 0 -or -not $sum.Success) {
+      # (a scan that did not finish, a load out of memory most likely: once more without the depth pass and the second
+      #  slot, so the card's forms are still had; the Researcher's review)
+      Add-Line "set $s : the scan failed (exit code $code); again without the depth pass and the second slot"
+      foreach ($l in (($o -split "`r?`n") | Where-Object { $_.Trim() -and -not (Test-Dropped $_) } | Select-Object -Last 4)) { Add-Line "  $($l.TrimEnd())" }
+      $o = & powershell -NoProfile -ExecutionPolicy Bypass -File $guard -TimeoutS 1800 -- $runz $m --spill-scan --spill-depth 0 --spill-no-batch 2>&1 | Out-String
+      $code = $LASTEXITCODE
+      $sum = [regex]::Match($o, '(?m)^spill-scan: (\d+ kernel forms .*?)\r?$')
+      if ($code -eq 0 -and $sum.Success) { Add-Line "set $s : depth pass / batched slots not reached: memory (the first run failed)" }
+    }
+    foreach ($e in $envs.Keys) { Remove-Item "Env:$e" -ErrorAction SilentlyContinue }
+    if ($code -ne 0 -or -not $sum.Success) {
+      Add-Line "set $s : the scan failed (exit code $code)"
+      foreach ($l in (($o -split "`r?`n") | Where-Object { -not (Test-Dropped $_) } | Select-Object -Last 6)) { Add-Line $l.TrimEnd() }
+      continue
+    }
+    Add-Line "set $s : $($sum.Groups[1].Value)"
+    foreach ($x in [regex]::Matches($o, '(?m)^spill-scan: ((?:not reached|depth pass): .*?)\r?$')) {
+      if ($s -eq "defaults" -or $x.Groups[1].Value -like "depth pass*") { Add-Line "  $($x.Groups[1].Value)" }
+    }
+    foreach ($f in [regex]::Matches($o, '(?m)^spill-scan: (\S+) \| spill (\d+) \| private (\d+) \| \w+ \| (.*?)\r?$')) {
+      $key = $f.Groups[1].Value + "|" + $f.Groups[4].Value.Trim()
+      if (-not $forms.ContainsKey($key)) { $forms[$key] = @{ kernel = $f.Groups[1].Value; opts = $f.Groups[4].Value.Trim(); spill = [int]$f.Groups[2].Value; priv = [int]$f.Groups[3].Value; sets = @() } }
+      $forms[$key].sets += $s
+    }
+  }
+  $ErrorActionPreference = $eap
+  $sp = @($forms.Values | Where-Object { $_.spill -gt 0 } | Sort-Object { -$_.spill }, { $_.kernel })
+  Add-Line "forms over every set: $($forms.Count), of them spilling: $($sp.Count) (spill and private bytes a thread; the sets that made each)"
+  foreach ($f in $sp) {
+    $ss = $(if ($f.sets.Count -eq $sets.Count) { "every set" } elseif ($f.sets.Count -gt 4) { "$($f.sets[0..3] -join ', ') and $($f.sets.Count - 4) more" } else { $f.sets -join ", " })
+    Add-Line ("spill {0} | private {1} | {2} | {3} | {4}" -f $f.spill, $f.priv, $f.kernel, $ss, $f.opts)
+  }
+}
 # one runz run through gpu_guard: its lines matching $keep go into the file under a heading
 function Invoke-Step([string]$title, [string]$m, [string[]]$a, [hashtable]$envs, [string]$keep, [int]$t = 1800) {
   Add-Line ""
@@ -260,6 +426,10 @@ try {
     Add-Line "# model: $([IO.Path]::GetFileName($m)) ($([math]::Round((Get-Item $m).Length / 1GB, 2)) GB)"
     # A: the plan log and the start lines (gemm-plan anywhere in a line: a glued fragment must not hide one)
     Invoke-Step "A. kernels (ARC_GEMM_PLAN=1)" $m @("--bench-pp", "512", "--n", "16") @{ ARC_GEMM_PLAN = "1" } "(gemm-plan|^inferzero:|^loaded:)"
+    # P: the proof (the logits' hashes, gemm_check --quick)
+    Invoke-Proof $m
+    # S: the spill scan (every kernel form on this GPU, the driver's spill count; one run a switch set)
+    Invoke-SpillScan $m
     # E: speed
     for ($i = 1; $i -le $runs; $i++) {
       Invoke-Step "E. speed, prompt 512 + generation 128 (run $i)" $m @("--bench-pp", "512", "--n", "128") @{} "^(pp\d|tg\d|prompt:|generation:)"
@@ -267,8 +437,10 @@ try {
     }
     # G: launches and the kernels' counts
     Invoke-Step "G. launches a generated token (ARC_LAUNCH_STATS=1)" $m @("--bench-pp", "512", "--n", "32") @{ ARC_LAUNCH_STATS = "1" } "^(launches:|tg\d)"
-    Invoke-Step "G. generation profile (--prof-gen)" $m @("--bench-pp", "512", "--n", "32", "--prof-gen") @{} "(launches\)|tg steps)"
-    Invoke-Step "G. prompt profile (--prof)" $m @("--bench-pp", "512", "--n", "1", "--prof") @{} "launches\)"
+    # (each kernel's row: its time, launches, bytes a call, GB/s and share of the GPU's measured peak, a GEMM's TOPS; the
+    #  table's first lines say the peak and the GPU time in all)
+    Invoke-Step "G. generation profile (--prof-gen)" $m @("--bench-pp", "512", "--n", "32", "--prof-gen") @{} "(launches\)|tg steps|GPU time by kernel|measured [0-9]+ GB/s|int8 TOPS \()"
+    Invoke-Step "G. prompt profile (--prof)" $m @("--bench-pp", "512", "--n", "1", "--prof") @{} "(launches\)|GPU time by kernel|measured [0-9]+ GB/s|int8 TOPS \()"
     # F: --ctx auto in the server: its memory line, then the server it started is stopped (by process, not by name)
     Add-Line ""
     Add-Line "## F. memory (serverz --ctx auto)"
@@ -287,13 +459,28 @@ try {
     $p.WaitForExit(30000) | Out-Null
     # (each line once: gpu_guard copies the server's lines to both of its outputs)
     $seenF = New-Object 'System.Collections.Generic.HashSet[string]'
+    $autoCtx = 0
     foreach ($f in @($log, "$log.out")) {
       if (Test-Path $f) {
         foreach ($l in (Get-Content -Encoding UTF8 $f)) {
           if ($l -notmatch "memory \(--ctx auto\)|--ctx auto|loaded|context|error|failed") { continue }
           $l2 = ($l -replace '^\S+ \S+ [IWE] ', '').TrimEnd()
+          # (the context the server chose: its "loaded in ... | ctx N |" line. Not "--ctx auto: N tokens", the model
+          #  list's line, which a loading server does not print: the first version read that one and a mock printing it
+          #  passed, 2026-11-30. A mock must print the real program's lines, checked against a real log)
+          # (with several slots the line says "ctx N in each of K slots": N, one slot's, which one prompt can fill)
+          if ($l2 -match '^loaded in [\d.]+ s \|.*\| ctx (\d+)( in each of \d+ slots)? \|' -and $autoCtx -eq 0) { $autoCtx = [int]$Matches[1] }
           if ($seenF.Add($l2)) { Add-Line $l2 }
         }
+      }
+    }
+    # E at depth: one prompt pass (ARC_BENCH_RUNS=1) of each length up to the limit F found, then 128 generated tokens
+    if ($Depth -and -not $Quick) {
+      $lim = $(if ($autoCtx -gt 0) { $autoCtx - 128 - 16 } else { 0 })
+      if ($lim -le 0) { Add-Line ""; Add-Line "## E at depth: skipped (F gave no --ctx auto context)" }
+      $lens = @(4096, 32768, 131072 | Where-Object { $_ -lt $lim }) + $(if ($lim -gt 0) { @($lim) } else { @() })
+      foreach ($L in $lens) {
+        Invoke-Step "E at depth, prompt $L + generation 128$(if ($L -eq $lim) { ' (the limit)' })" $m @("--bench-pp", "$L", "--n", "128") @{ ARC_BENCH_RUNS = "1" } "^(pp\d|tg\d|tg steps)" (600 + [int]($L / 20))
       }
     }
   }

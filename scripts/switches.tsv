@@ -1,0 +1,365 @@
+# scripts/switches.tsv: every ARC_* switch with its kind and fate (written by scripts\gen-switch-registry.ps1; do not
+# edit, run it again; its header says what each column means). The registry's first step (design 6.0a point 2).
+switch	kind	steers	lists	fate
+ARC_140T	the wide-tile XMX GEMM and the GPU kind	yes	sweep,kind	catalog + tuner
+ARC_140T_BIG	the wide-tile XMX GEMM and the GPU kind	yes	kind	catalog + tuner
+ARC_140T_MIN	the wide-tile XMX GEMM and the GPU kind	yes	docs	catalog + tuner
+ARC_140T_RES	the wide-tile XMX GEMM and the GPU kind	yes	user,best,sweep	stays: a user option
+ARC_ARDEFS	the wide-tile XMX GEMM and the GPU kind	yes	none	retire
+ARC_ARG_CACHE	command submission	no	docs	registry row
+ARC_ARSG	the wide-tile XMX GEMM and the GPU kind	yes	none	retire
+ARC_ASR_Q2	the encoders (vision, audio, speech)	yes	docs	registry row
+ARC_ATTN_DEC_GRF	attention	yes	sweep,kind	catalog + tuner
+ARC_ATTN_DEC_KW8	attention	yes	kind	catalog + tuner
+ARC_ATTN_DEC_SG	attention	yes	sweep,kind	catalog + tuner
+ARC_ATTN_DEC_SMAX	attention	yes	sweep,kind	catalog + tuner
+ARC_ATTN_FX	attention	yes	sweep,kind	catalog + tuner
+ARC_ATTN_FX_DEFS	attention	yes	kind	catalog + tuner
+ARC_ATTN_FX_GRF	attention	yes	kind	catalog + tuner
+ARC_ATTN_FX_PF	attention	yes	kind	catalog + tuner
+ARC_ATTN_FX_PFD	attention	yes	kind	catalog + tuner
+ARC_ATTN_FX_WG	attention	yes	kind	catalog + tuner
+ARC_ATTN_XEMU	tests	no	kind,test	stays hidden: test / log / profile
+ARC_ATTN_XMX	attention	yes	sweep,kind,test	catalog + tuner
+ARC_AUDIO_EMB	tests	no	userdoc	stays: a documented diagnostic
+ARC_AUDIO_PREP	tests	no	none	stays hidden: test / log / profile
+ARC_AUDIO_REPLY	tests	no	none	stays hidden: test / log / profile
+ARC_AUDIO_WAV	tests	no	none	stays hidden: test / log / profile
+ARC_BATCH	command submission	no	user,sweep,kind,userdoc,test	stays: a user option
+ARC_BENCH_RUNS	logs, profiles and the KL tools	no	sweep,test	stays hidden: test / log / profile
+ARC_CONV_GRF	DeltaNet	yes	docs	retire
+ARC_COPY_DRAFT	drafting	no	kind	alias of a user option (--copy-draft)
+ARC_COPY_MIN	drafting	no	kind	registry row
+ARC_COPY_NGRAM	drafting	no	kind	registry row
+ARC_CT	the prompt GEMMs	yes	none	retire
+ARC_DATA_DIR	the server and its files	no	userdoc,test	stays: a user option
+ARC_DBG_MOE	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
+ARC_DBG_PLE	logs, profiles and the KL tools	no	kind	stays hidden: test / log / profile
+ARC_DBG_QSA	logs, profiles and the KL tools	no	none	stays hidden: test / log / profile
+ARC_DEBUG_JSON	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
+ARC_DEBUG_TOOLFIX	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
+ARC_DFL_GAPMAX	drafting	no	none	registry row
+ARC_DFL_MIN	drafting	no	docs	registry row
+ARC_DFL_P	drafting	no	docs	registry row
+ARC_DIST_KEEP	packaging and setup	no	docs	stays hidden: packaging
+ARC_DRIVER_RESERVE_GB	memory and the memory plan	no	kind,userdoc	stays: a user option
+ARC_DS_ATTN_GH	a model's own path: DeepSeek-V4.1	yes	docs	retire
+ARC_DS_ATTN_HPW	a model's own path: DeepSeek-V4.1	yes	none	catalog + tuner
+ARC_DS_ATTN1	a model's own path: DeepSeek-V4.1	yes	docs	retire
+ARC_DS_IX1	a model's own path: DeepSeek-V4.1	yes	docs	retire
+ARC_DS_KV32	a model's own path: DeepSeek-V4.1	yes	docs	registry row
+ARC_DS_LM	a model's own path: DeepSeek-V4.1	yes	kind	registry row
+ARC_DS_MIX1	a model's own path: DeepSeek-V4.1	yes	docs	retire
+ARC_DSP_CHECK	tests	no	docs	stays hidden: test / log / profile
+ARC_DSP_CMP	tests	no	docs	stays hidden: test / log / profile
+ARC_DSP_DRAFTS	drafting	no	docs	registry row
+ARC_DSP_DUMP	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
+ARC_DSP_ORACLE	tests	no	docs	stays hidden: test / log / profile
+ARC_DSP_SAMPLED	drafting	no	docs	registry row
+ARC_DSP_TOPK	drafting	no	docs	registry row
+ARC_DUMP_PROMPT	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
+ARC_DUMP_ROUTES	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
+ARC_DUMP_ROWS	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
+ARC_ECOQOS	command submission	no	none	registry row
+ARC_EXPERTS_CHECK	tests	no	docs	stays: the failsafe
+ARC_FA_FS	attention	yes	docs	catalog + tuner
+ARC_FA_GH	attention	yes	docs	retire
+ARC_FA_GQ	attention	yes	none	catalog + tuner
+ARC_FA_GR	attention	yes	docs	catalog + tuner
+ARC_FA_HL	attention	yes	docs	catalog + tuner
+ARC_FA_KB	attention	yes	none	catalog + tuner
+ARC_FA_QB	attention	yes	docs	catalog + tuner
+ARC_FA_ROWS	attention	yes	none	catalog + tuner
+ARC_FA_SPLIT	attention	yes	none	catalog + tuner
+ARC_FAIL_PASS	tests	no	docs	stays hidden: test / log / profile
+ARC_FAKE_OOM	tests	no	docs	stays hidden: test / log / profile
+ARC_FIT_PARTS	memory and the memory plan	no	docs	stays hidden: test / log / profile
+ARC_FN_AB32	a model's own path: Flash Next	yes	docs	registry row
+ARC_FN_HCBF16	a model's own path: Flash Next	yes	docs	registry row
+ARC_FN_KV16	a model's own path: Flash Next	yes	docs	stays hidden: test / log / profile
+ARC_FN_PRECISE	a model's own path: Flash Next	yes	user,userdoc,test	stays: a user option
+ARC_FN_Q2	a model's own path: Flash Next	yes	docs	retire
+ARC_FN_RT32	a model's own path: Flash Next	yes	docs	registry row
+ARC_G4_ATT8	a model's own path: Gemma 4	yes	docs	registry row
+ARC_G4_KF16	a model's own path: Gemma 4	yes	docs	registry row
+ARC_G4_ONE	a model's own path: Gemma 4	yes	docs	registry row
+ARC_G4_Q2MM	a model's own path: Gemma 4	yes	docs	registry row
+ARC_G4_RG_GU	the experts	yes	docs	catalog + tuner
+ARC_G4_RTILE	the experts	yes	docs	catalog + tuner
+ARC_GC_TRACE	logs, profiles and the KL tools	no	none	stays hidden: test / log / profile
+ARC_GDN_CHUNK	DeltaNet	yes	sweep,kind,test	catalog + tuner
+ARC_GDN_FUSE	DeltaNet	yes	test	stays hidden: test / log / profile
+ARC_GDN_FUSE2	DeltaNet	yes	kind,test	catalog + tuner
+ARC_GDN_L1PF	DeltaNet	yes	sweep,kind	catalog + tuner
+ARC_GDN_PF	DeltaNet	yes	sweep,kind	catalog + tuner
+ARC_GDN_XEMU	tests	no	kind,test	stays hidden: test / log / profile
+ARC_GEMM_2D	the prompt GEMMs	yes	sweep,kind	catalog + tuner
+ARC_GEMM_2D_PF	the prompt GEMMs	yes	sweep,kind	catalog + tuner
+ARC_GEMM_CG	the prompt GEMMs	yes	sweep,kind	catalog + tuner
+ARC_GEMM_DEFS	the prompt GEMMs	yes	docs	stays hidden: test / log / profile
+ARC_GEMM_GRF	the prompt GEMMs	yes	sweep,kind	catalog + tuner
+ARC_GEMM_PLAN	logs, profiles and the KL tools	no	test	stays hidden: test / log / profile
+ARC_GEMM_RG	the prompt GEMMs	yes	sweep,kind	catalog + tuner
+ARC_GEMM_SPLIT	the prompt GEMMs	yes	sweep,kind,userdoc	catalog + tuner
+ARC_GEMM_TM	the prompt GEMMs	yes	sweep,kind	catalog + tuner
+ARC_GEMM_WGY	the prompt GEMMs	yes	sweep,kind	catalog + tuner
+ARC_GEMM_WPF	the prompt GEMMs	yes	sweep,kind	catalog + tuner
+ARC_GEMM_XW	the wide-tile XMX GEMM and the GPU kind	yes	kind	catalog + tuner
+ARC_GEMM_XW_2D	the wide-tile XMX GEMM and the GPU kind	yes	sweep,kind	catalog + tuner
+ARC_GEMM_XW_BG	the wide-tile XMX GEMM and the GPU kind	yes	kind	catalog + tuner
+ARC_GEMM_XW_BIG	the wide-tile XMX GEMM and the GPU kind	yes	sweep,kind	catalog + tuner
+ARC_GEMM_XW_C_RND	the wide-tile XMX GEMM and the GPU kind	yes	sweep	catalog + tuner
+ARC_GEMM_XW_DB	the wide-tile XMX GEMM and the GPU kind	yes	sweep,kind	catalog + tuner
+ARC_GEMM_XW_DIAG	tests	no	docs	stays hidden: test / log / profile
+ARC_GEMM_XW_DPASW	the wide-tile XMX GEMM and the GPU kind	yes	kind	catalog + tuner
+ARC_GEMM_XW_EPI2	the wide-tile XMX GEMM and the GPU kind	yes	sweep	catalog + tuner
+ARC_GEMM_XW_GRF	the wide-tile XMX GEMM and the GPU kind	yes	docs	catalog + tuner
+ARC_GEMM_XW_GU	the wide-tile XMX GEMM and the GPU kind	yes	sweep,kind	catalog + tuner
+ARC_GEMM_XW_K128	the wide-tile XMX GEMM and the GPU kind	yes	docs	catalog + tuner
+ARC_GEMM_XW_LANES	the wide-tile XMX GEMM and the GPU kind	yes	docs	stays hidden: test / log / profile
+ARC_GEMM_XW_LOCK	the wide-tile XMX GEMM and the GPU kind	yes	sweep,kind	catalog + tuner
+ARC_GEMM_XW_LSC	the wide-tile XMX GEMM and the GPU kind	yes	kind	catalog + tuner
+ARC_GEMM_XW_NC	the wide-tile XMX GEMM and the GPU kind	yes	sweep,kind	catalog + tuner
+ARC_GEMM_XW_NC_E	the wide-tile XMX GEMM and the GPU kind	yes	sweep,kind	catalog + tuner
+ARC_GEMM_XW_PACK	the wide-tile XMX GEMM and the GPU kind	yes	kind	catalog + tuner
+ARC_GEMM_XW_PF	the wide-tile XMX GEMM and the GPU kind	yes	sweep,kind	catalog + tuner
+ARC_GEMM_XW_PFD	the wide-tile XMX GEMM and the GPU kind	yes	sweep,kind	catalog + tuner
+ARC_GEMM_XW_PFL	the wide-tile XMX GEMM and the GPU kind	yes	sweep,kind	catalog + tuner
+ARC_GEMM_XW_PTR	the wide-tile XMX GEMM and the GPU kind	yes	sweep,kind	catalog + tuner
+ARC_GEMM_XW_SHAPE	the wide-tile XMX GEMM and the GPU kind	yes	kind	catalog + tuner
+ARC_GEMM_XW_SLM	the wide-tile XMX GEMM and the GPU kind	yes	docs	catalog + tuner
+ARC_GEMM_XW_SLM_CPS	the wide-tile XMX GEMM and the GPU kind	yes	sweep,kind	catalog + tuner
+ARC_GEMM_XW_SLM_TILE	the wide-tile XMX GEMM and the GPU kind	yes	sweep,kind	catalog + tuner
+ARC_GEMM_XW_SLM_WG	the wide-tile XMX GEMM and the GPU kind	yes	sweep,kind	catalog + tuner
+ARC_GEMM_XW_SLM_WG_GU	the wide-tile XMX GEMM and the GPU kind	yes	kind	catalog + tuner
+ARC_GEMM_XW_SLM_WG_ROLES	the wide-tile XMX GEMM and the GPU kind	yes	kind	catalog + tuner
+ARC_GEMM_XW_SPLIT	the wide-tile XMX GEMM and the GPU kind	yes	kind	catalog + tuner
+ARC_GEMM_XW_TM	the wide-tile XMX GEMM and the GPU kind	yes	sweep,kind	catalog + tuner
+ARC_GEMM_XW_TRY	the wide-tile XMX GEMM and the GPU kind	yes	docs	stays hidden: test / log / profile
+ARC_GEMM_XW_WGL	the wide-tile XMX GEMM and the GPU kind	yes	kind	catalog + tuner
+ARC_GEMM_XW_WGX	the wide-tile XMX GEMM and the GPU kind	yes	sweep,kind,userdoc	catalog + tuner
+ARC_GEMV_DB	the generation GEMVs and the head	yes	sweep,kind	catalog + tuner
+ARC_GEMV_DEEP	the generation GEMVs and the head	yes	sweep,kind	catalog + tuner
+ARC_GEMV_GRF	the generation GEMVs and the head	yes	sweep,kind	catalog + tuner
+ARC_GEMV_GU	the generation GEMVs and the head	yes	user,sweep,kind,test	stays: a user option
+ARC_GEMV_MT_GRF	the generation GEMVs and the head	yes	sweep,kind	catalog + tuner
+ARC_GEMV_PF	the generation GEMVs and the head	yes	sweep,kind	catalog + tuner
+ARC_GEMV_ROWS	the generation GEMVs and the head	yes	docs	catalog + tuner
+ARC_GEMV_SMALL_WG	the generation GEMVs and the head	yes	sweep,kind	catalog + tuner
+ARC_GEMV_SPLITK	the generation GEMVs and the head	yes	kind	catalog + tuner
+ARC_GEMV_SPLITK_FORCE	the generation GEMVs and the head	yes	kind	catalog + tuner
+ARC_GEMV_WAVE	the generation GEMVs and the head	yes	sweep,kind	catalog + tuner
+ARC_GEMV_WAVE_MT	the generation GEMVs and the head	yes	kind	catalog + tuner
+ARC_GPREP_GRF	the prompt GEMMs	yes	none	catalog GRF setting, the switch retired
+ARC_GPU_FAULT_TEST	the failsafe	no	kind	stays hidden: test / log / profile
+ARC_GPU_MEM_GB	memory and the memory plan	no	kind	registry row
+ARC_GPU_WAIT_S	the failsafe	no	kind,userdoc	stays: the failsafe
+ARC_GV_IQ3S	the generation GEMVs and the head	yes	sweep,kind	catalog + tuner
+ARC_GV_K4	the generation GEMVs and the head	yes	docs	catalog + tuner
+ARC_GV_PROBE	tests	no	kind	stays hidden: test / log / profile
+ARC_GV_SGNPOP	the generation GEMVs and the head	yes	kind	catalog + tuner
+ARC_GV_SMALL	the generation GEMVs and the head	yes	docs	catalog + tuner
+ARC_GV_SMALL_ANY	the generation GEMVs and the head	yes	docs	catalog + tuner
+ARC_GV4	the generation GEMVs and the head	yes	docs	catalog + tuner
+ARC_GVROWS	the generation GEMVs and the head	yes	sweep,kind	catalog + tuner
+ARC_H8	H8 (rotated int8 prompt GEMMs)	yes	user,sweep,kind,test	stays: a user option
+ARC_H8_D	H8 (rotated int8 prompt GEMMs)	yes	kind	catalog + tuner
+ARC_H8_DEC_PRIV	H8 (rotated int8 prompt GEMMs)	yes	kind	catalog + tuner
+ARC_H8_DEC_R	H8 (rotated int8 prompt GEMMs)	yes	kind	catalog + tuner
+ARC_H8_E2E	tests	no	docs	stays: the failsafe
+ARC_H8_FUSE	H8 (rotated int8 prompt GEMMs)	yes	sweep,kind	catalog + tuner
+ARC_H8_GRF	H8 (rotated int8 prompt GEMMs)	yes	sweep,kind	catalog + tuner
+ARC_H8_HB	H8 (rotated int8 prompt GEMMs)	yes	kind	catalog + tuner
+ARC_H8_INT	H8 (rotated int8 prompt GEMMs)	yes	kind	catalog + tuner
+ARC_H8_MIN	H8 (rotated int8 prompt GEMMs)	yes	user,sweep	stays: a user option
+ARC_H8_NORM	H8 (rotated int8 prompt GEMMs)	yes	sweep,kind,userdoc,test	catalog + tuner
+ARC_H8_OUT	H8 (rotated int8 prompt GEMMs)	yes	kind	catalog + tuner
+ARC_H8_Q2	H8 (rotated int8 prompt GEMMs)	yes	user,kind,test	stays: a user option
+ARC_H8_REUSE	H8 (rotated int8 prompt GEMMs)	yes	sweep,kind,test	catalog + tuner
+ARC_H8_SB	H8 (rotated int8 prompt GEMMs)	yes	kind	catalog + tuner
+ARC_H8_SWI	H8 (rotated int8 prompt GEMMs)	yes	sweep,kind,test	catalog + tuner
+ARC_HC_F32	a model's own path: Flash Next	yes	docs	registry row
+ARC_HC_UPQ	a model's own path: Flash Next	yes	docs	catalog + tuner
+ARC_HCF_NB	a model's own path: Flash Next	yes	kind	catalog + tuner
+ARC_HCF_ROWS	a model's own path: Flash Next	yes	docs	catalog + tuner
+ARC_HEAD_Q	the generation GEMVs and the head	yes	docs	registry row
+ARC_HEAD_Q4	the generation GEMVs and the head	yes	docs	registry row
+ARC_HF_RATE	the server and its files	no	userdoc	stays: a user option
+ARC_HOST_CPU	the host CPU	yes	kind	catalog + tuner
+ARC_HOST_CPU_NATIVE	the host CPU	yes	kind	registry row
+ARC_HOST_CPU_THREADS	the host CPU	yes	kind	registry row
+ARC_HOST_GEMV_MB	the host CPU	yes	docs	catalog + tuner
+ARC_HOST_KEEP_GB	memory and the memory plan	no	kind,userdoc	stays: a user option
+ARC_HOST_WEIGHTS_GB	memory and the memory plan	no	kind,test	registry row
+ARC_IGNORE_HANG	the failsafe	no	kind,userdoc	stays: the failsafe
+ARC_INK_DUMP	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
+ARC_INK_F32SG	a model's own path: Inkling 2	yes	docs	retire (after the pilot)
+ARC_INK_FUSE	a model's own path: Inkling 2	yes	test	stays hidden: test / log / profile
+ARC_INK_RESIDENT	a model's own path: Inkling 2	yes	docs	registry row
+ARC_INK_STACK	a model's own path: Inkling 2	yes	docs	retire (after the pilot)
+ARC_IQ3S_TILE	the prompt GEMMs	yes	sweep,kind	catalog + tuner
+ARC_JSON_PREFIX	the server and its files	no	docs	registry row
+ARC_KCACHE_GB	the kernels' build and cache	no	docs	registry row
+ARC_KL_FLIPS	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
+ARC_KL_FROM	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
+ARC_KL_PACK	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
+ARC_KL_PACK_K	logs, profiles and the KL tools	no	none	stays hidden: test / log / profile
+ARC_KL_SAVE	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
+ARC_KL_SHOW	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
+ARC_KL_TIE	logs, profiles and the KL tools	no	test	stays hidden: test / log / profile
+ARC_KLIST	logs, profiles and the KL tools	no	userdoc	stays: a documented diagnostic
+ARC_LAUNCH_STATS	logs, profiles and the KL tools	no	kind,test	stays hidden: test / log / profile
+ARC_LOG_DIR	logs, profiles and the KL tools	no	userdoc	stays: a user option
+ARC_LOG_LEVEL	logs, profiles and the KL tools	no	userdoc	stays: a user option
+ARC_LOG_ROLL_KB	logs, profiles and the KL tools	no	kind	stays hidden: test / log / profile
+ARC_LOG_TOOLCALLS	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
+ARC_MEDIA_PASSES	the encoders (vision, audio, speech)	no	docs	stays hidden: test / log / profile
+ARC_MODEL_DIRS	the server and its files	no	userdoc	stays: a user option
+ARC_MOE_ASCT	the experts	yes	docs	catalog + tuner
+ARC_MOE_BIG_CHUNK	the experts	yes	user,best	stays: a user option
+ARC_MOE_CG	the experts	yes	sweep,kind	catalog + tuner
+ARC_MOE_DPASW	the experts	yes	sweep,kind	catalog + tuner
+ARC_MOE_G	the experts	yes	docs	catalog + tuner
+ARC_MOE_GEMM_MIN	the experts	yes	kind,test	catalog + tuner
+ARC_MOE_GEMM_PAD	the experts	yes	sweep,kind	catalog + tuner
+ARC_MOE_GR_DN	the experts	yes	sweep,kind	catalog + tuner
+ARC_MOE_GR_DN_S	the experts	yes	kind	catalog + tuner
+ARC_MOE_GR_GU	the experts	yes	sweep,kind	catalog + tuner
+ARC_MOE_GRF	the experts	yes	sweep,kind	catalog + tuner
+ARC_MOE_RG_MAX	the experts	yes	docs	catalog + tuner
+ARC_MOE_RG_MIN	the experts	yes	kind,test	catalog + tuner
+ARC_MOE_RG_NY	the experts	yes	docs	catalog + tuner
+ARC_MOE_RG_XEMU	tests	no	kind	stays hidden: test / log / profile
+ARC_MOE_RG_XMX	the experts	yes	sweep,kind	catalog + tuner
+ARC_MOE_TM	the experts	yes	sweep,kind	catalog + tuner
+ARC_MOE_TM_SMALL	the experts	yes	kind	catalog + tuner
+ARC_MOE_WY	the experts	yes	sweep,kind	catalog + tuner
+ARC_MOE_X8	the experts	yes	sweep,kind	catalog + tuner
+ARC_MTP_VOCAB	drafting	no	user,test	stays: a user option
+ARC_NO_BATCH	command submission	no	userdoc	stays: a user option
+ARC_NO_GU_FLT	the prompt GEMMs	yes	docs	retire
+ARC_NO_KCACHE	the kernels' build and cache	no	docs	registry row
+ARC_NO_QKV_FLT	the prompt GEMMs	yes	docs	retire
+ARC_NO_QZ_FLT	the prompt GEMMs	yes	docs	retire
+ARC_NO_QZAB16	the prompt GEMMs	yes	docs	retire
+ARC_NO_SG8	the wide-tile XMX GEMM and the GPU kind	yes	kind	catalog + tuner
+ARC_NO_XMX	the wide-tile XMX GEMM and the GPU kind	yes	sweep,kind	catalog + tuner
+ARC_NPU	the NPU	yes	best,test	stays: a user option
+ARC_NPU_DOWN	the NPU	yes	docs	registry row
+ARC_NPU_MIN	the NPU	yes	docs	registry row
+ARC_NPU_QKV	the NPU	yes	docs	registry row
+ARC_NPU_SHARE	the NPU	yes	kind	registry row
+ARC_NVFP4_FOLD	the experts	yes	docs	retire
+ARC_PACK_CHECK	tests	no	docs	stays: the failsafe
+ARC_PROF	logs, profiles and the KL tools	no	userdoc	stays: a documented diagnostic
+ARC_PROF_GVTYPE	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
+ARC_PROF_LAYERS	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
+ARC_PROF_REQ	logs, profiles and the KL tools	no	none	stays hidden: test / log / profile
+ARC_PROF_W8TYPE	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
+ARC_PROMPT_WARM	memory and the memory plan	no	none	stays hidden: test / log / profile
+ARC_Q3_KF32	a model's own path: Qwen3	yes	docs	registry row
+ARC_Q3_Q2	a model's own path: Qwen3	yes	docs	registry row
+ARC_QSA	a model's own path: Flash Next	yes	user,test	stays: a user option
+ARC_QSA_ALWAYS	a model's own path: Flash Next	yes	kind	stays hidden: test / log / profile
+ARC_QSA_DENSE	a model's own path: Flash Next	yes	docs	retire (an alias of ARC_QSA=0)
+ARC_QSA_RT	a model's own path: Flash Next	yes	none	catalog + tuner
+ARC_QSA_TOPK	a model's own path: Flash Next	yes	test	stays hidden: test / log / profile
+ARC_QWEN_DS_S	attention	yes	kind	catalog + tuner
+ARC_QWEN_DSPLIT	attention	yes	kind	catalog + tuner
+ARC_QWEN_DSPLIT_FROM	attention	yes	kind	catalog + tuner
+ARC_QWEN_PS	attention	yes	docs	retire
+ARC_RG_IMUL	the prompt GEMMs	yes	docs	retire
+ARC_SELF_CHECK	tests	no	docs	stays: the failsafe
+ARC_SELFTEST_DRAFT	tests	no	none	stays hidden: test / log / profile
+ARC_SELFTEST_IMAGES	tests	no	none	stays hidden: test / log / profile
+ARC_SELFTEST_MODEL	tests	no	none	stays hidden: test / log / profile
+ARC_SELFTEST_OPTS	tests	no	none	stays hidden: test / log / profile
+ARC_SELFTEST_PRESET	tests	no	none	stays hidden: test / log / profile
+ARC_SLOT_BYTES	memory and the memory plan	no	docs	stays hidden: test / log / profile
+ARC_SPEECH_OOM	tests	no	none	stays hidden: test / log / profile
+ARC_TEST_DRIVER	tests	no	kind	stays hidden: test / log / profile
+ARC_TIGHT_SMALL	the prompt GEMMs	yes	kind	registry row
+ARC_TOOL_CONSTRAINT	the server and its files	no	userdoc	stays: a user option
+ARC_TP_ATT_QSPLIT	multi-GPU	no	kind	registry row
+ARC_TP_DEVSYNC	multi-GPU	no	kind,userdoc	stays: a user option (README.md advertises it)
+ARC_TP_DEVSYNC_WRAP	multi-GPU	no	none	stays hidden: test / log / profile
+ARC_TP_EVSUM	multi-GPU	no	kind	registry row
+ARC_TP_F16_LIMIT	multi-GPU	no	docs	stays hidden: test / log / profile
+ARC_TP_HANG	the failsafe	no	docs	stays: the failsafe
+ARC_TP_LINKS_SIM	tests	no	docs	stays hidden: test / log / profile
+ARC_TP_LM	multi-GPU	no	kind	retire (an alias of ARC_TP_OVERLAP)
+ARC_TP_OOM	tests	no	docs	stays hidden: test / log / profile
+ARC_TP_OVERLAP	multi-GPU	no	kind	registry row
+ARC_TP_P2P	multi-GPU	no	user,kind,userdoc	stays: a user option
+ARC_TP_PARALLEL_LOAD	multi-GPU	no	docs	registry row
+ARC_TP_PIPE	multi-GPU	no	kind	registry row
+ARC_TP_PIPE_PIECES	multi-GPU	no	docs	registry row
+ARC_TP_RG_GU	the experts	yes	kind	catalog + tuner
+ARC_TP_RS_MIN	multi-GPU	no	kind	registry row
+ARC_TP_SIM	tests	no	kind,test	stays hidden: test / log / profile
+ARC_TP_STAGE_PRE	multi-GPU	no	docs	registry row
+ARC_TP_SUM	multi-GPU	no	kind	registry row
+ARC_TP_TIMEOUT	the failsafe	no	kind	stays: the failsafe
+ARC_VCG	the prompt GEMMs	yes	none	retire
+ARC_VCVARS	the kernels' build and cache	no	userdoc	stays: a user option
+ARC_VGDEFS	the prompt GEMMs	yes	none	retire
+ARC_VIS_EMB	tests	no	docs	stays hidden: test / log / profile
+ARC_VIS_LM	tests	no	userdoc	stays: a documented diagnostic
+ARC_VIS_LM_FORCE	tests	no	none	stays hidden: test / log / profile
+ARC_VIT_F32	the encoders (vision, audio, speech)	yes	none	registry row
+ARC_VIT_Q2	the encoders (vision, audio, speech)	yes	docs	registry row
+ARC_VWGY	the prompt GEMMs	yes	none	retire
+ARC_W8_MINS	the prompt GEMMs	yes	docs	registry row
+ARC_W8_PARTIAL_GB	the prompt GEMMs	yes	sweep,kind	registry row
+ARC_W8_RESIDENT	the prompt GEMMs	yes	kind	registry row
+ARC_WAIT_STATS	the failsafe	no	kind,userdoc	stays: a documented diagnostic
+ARC_WH_ARSG	the encoders (vision, audio, speech)	yes	none	catalog + tuner
+ARC_WH_FT	the encoders (vision, audio, speech)	yes	none	catalog + tuner
+ARC_WH_GEMV	the encoders (vision, audio, speech)	yes	none	retire
+ARC_WH_Q2	the encoders (vision, audio, speech)	yes	none	registry row
+ARC_WH_RB	the encoders (vision, audio, speech)	yes	none	catalog + tuner
+ARC_WIDE_ROWS	the prompt GEMMs	yes	sweep,kind	catalog + tuner
+ARC_X16	the f16 GEMM	yes	sweep,kind	catalog + tuner
+ARC_X16_CG	the f16 GEMM	yes	kind	catalog + tuner
+ARC_X16_GRF	the f16 GEMM	yes	docs	catalog + tuner
+ARC_X16_TM	the f16 GEMM	yes	kind	catalog + tuner
+ARC_X16_TRY	the f16 GEMM	yes	kind	stays hidden: test / log / profile
+ARC_X8_W	the wide-tile XMX GEMM and the GPU kind	yes	kind	catalog + tuner
+ARC_XALL	the expert cache and its file	no	sweep,kind	registry row
+ARC_XBUF	the expert cache and its file	no	user	stays: a user option
+ARC_XBUILD_POOL	the expert cache and its file	no	docs	registry row
+ARC_XBUILD_PREFETCH	the expert cache and its file	no	docs	registry row
+ARC_XBUILD_RESUME	the expert cache and its file	no	docs	registry row
+ARC_XBUILD_STALL_S	the failsafe	no	docs	stays: the failsafe
+ARC_XBUILD_STALL_TEST	tests	no	docs	stays hidden: test / log / profile
+ARC_XBUILD_TEST_FAULT	tests	no	none	stays hidden: test / log / profile
+ARC_XBUILD_TEST_STOP	tests	no	docs	stays hidden: test / log / profile
+ARC_XBUILD_VERIFY	tests	no	docs	stays: the failsafe
+ARC_XCACHE_GB	the expert cache and its file	no	docs	registry row
+ARC_XCHECK	tests	no	none	stays hidden: test / log / profile
+ARC_XCOPY	the expert cache and its file	no	docs	registry row
+ARC_XCPU	the expert cache and its file	no	user,sweep,kind	stays: a user option
+ARC_XCPU_Q2	the expert cache and its file	no	user	stays: a user option
+ARC_XCPU_THREADS	the expert cache and its file	no	docs	registry row
+ARC_XDEEP_MIN	the expert cache and its file	no	docs	registry row
+ARC_XHIST	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
+ARC_XLIST_SYNC	the expert cache and its file	no	kind	stays hidden: test / log / profile
+ARC_XMX_FORCE	the wide-tile XMX GEMM and the GPU kind	yes	sweep,kind	catalog + tuner
+ARC_XMX_SPEED	the wide-tile XMX GEMM and the GPU kind	yes	kind	stays hidden: test / log / profile
+ARC_XMX_TRY	the wide-tile XMX GEMM and the GPU kind	yes	kind	stays hidden: test / log / profile
+ARC_XPF_MIN	the expert cache and its file	no	none	registry row
+ARC_XPLACE	the expert cache and its file	no	kind	registry row
+ARC_XRAM_FILL	the expert cache and its file	no	docs	registry row
+ARC_XRAM_GB	the expert cache and its file	no	kind,userdoc	stays: a user option
+ARC_XSPLIT	the expert cache and its file	no	docs	registry row
+ARC_XSPLIT_TAB	the expert cache and its file	no	kind	registry row
+ARC_XSPLIT_TP	the expert cache and its file	no	docs	stays hidden: test / log / profile
+ARC_XSTAGE	the expert cache and its file	no	docs	registry row
+ARC_XTMP_DAYS	the expert cache and its file	no	docs	registry row
+ARC_XTRACE	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
+ARC_XVERIFY	tests	no	none	stays hidden: test / log / profile
+ARC_XWARM	the expert cache and its file	no	none	registry row
+ARC_ZE_KPROPS	the kernels' build and cache	no	docs	stays: the failsafe
+ARC_ZE_SYNC_EACH	the failsafe	no	docs	stays: the failsafe
+ARC_ZE_WATCH	the failsafe	no	docs	stays: the failsafe
+ARC_ZERO_NO_STREAM	the expert cache and its file	no	none	alias of a user option (--no-stream)

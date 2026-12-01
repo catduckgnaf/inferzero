@@ -925,6 +925,9 @@
   int lm_seg_ = 16384, prog_base_ = 0, prog_total_ = 0;
   std::vector<cl_mem> x_views_;
   std::vector<float> logits_host_, x_host_;
-  std::vector<std::pair<std::string, cl_event>> events_;
+  // (a profiled launch: its name, its event, the bytes it reads and writes and the integer operations it does, where
+  //  the launching code knows them (launch_bytes; 0: not known), for --prof's GB/s per kernel)
+  struct ProfEvent { std::string n; cl_event e; uint64_t bytes, ops; bool xmx; };
+  std::vector<ProfEvent> events_;
   int cur_T_ = 0;
 

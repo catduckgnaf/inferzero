@@ -7,6 +7,7 @@
 #include "../src/app_dir.h"
 #include "../src/kcache.h"
 #include "ze_min.h"
+#include "io_beat.h"  // (g_kernel_builds: a program build counted as a split model's sign of life, ClRt::build)
 #ifdef _WIN32
 #include <dxgi1_4.h>
 #pragma comment(lib, "dxgi.lib")
@@ -120,6 +121,7 @@ struct Dev {
   //  issue #4, 2026-11-21)
   int integ = -1, xehpc_dev = -1;
   int64_t hw_thr = -1, pci_id = -1;
+  char pci[24] = "";  // (its PCI address, ze_pci_address: the hang marker's pci=, read at open; "" when not known)
   ze_command_list_handle_t cl_tp = nullptr;  // (see tp_copy_list)
   ze_event_handle_t tp_ev[32] = {};          // (see tp_event)
   std::vector<ze_event_handle_t> ev_free;  // (see ev_get)
@@ -157,6 +159,24 @@ struct Dev {
 struct GpuWaitError : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
+// runz --spill-scan (docs/spills.md): every distinct kernel and build options this process creates, with the driver's
+// private and spill bytes (zeKernelGetProperties) and the phase that created it: 0 the load (its start checks and
+// self-checks included), 1 a forward pass. Off unless runz sets spill_scan_on; one null test a kernel made otherwise
+struct SpillScanRow {
+  std::string name, opts;
+  uint32_t priv = 0, spill = 0;
+  int phase = 0;
+};
+inline std::atomic<bool> spill_scan_on{false};
+inline std::atomic<int> spill_scan_phase{0};
+inline std::mutex spill_scan_mu;
+inline std::vector<SpillScanRow> spill_scan_rows;
+inline void spill_scan_note(const char* name, const std::string& opts, uint32_t priv, uint32_t spill) {
+  std::lock_guard<std::mutex> g(spill_scan_mu);
+  for (const SpillScanRow& r : spill_scan_rows)
+    if (r.name == name && r.opts == opts) return;  // (a split model's shards, or a second engine: the form once)
+  spill_scan_rows.push_back({name, opts, priv, spill, spill_scan_phase.load(std::memory_order_relaxed)});
+}
 inline ze_context_handle_t ctx = nullptr;
 inline ze_driver_handle_t driver = nullptr;
 inline Dev dev0;
@@ -878,6 +898,11 @@ inline bool load(const char* want_name = nullptr, uint32_t want_id = 0) {
     getDeviceInfo(device, 0x1031 /* CL_DEVICE_PLATFORM */, sizeof pl, &pl, nullptr);
     getDeviceInfo(device, 0x102B /* CL_DEVICE_NAME */, sizeof(dname) - 1, dname, nullptr);
     getDeviceInfo(device, 0x102D /* CL_DRIVER_VERSION */, sizeof(dver) - 1, dver, nullptr);
+    // (the PCI device id after the driver: Meteor Lake's, Arrow Lake H's and the 140T's iGPUs share one OpenCL name,
+    //  tests/test_launch_budget.ps1 keys its rows by both; audit 2026-11-30 #3)
+    cl_uint pci = 0;
+    if (getDeviceInfo(device, 0x4251 /* CL_DEVICE_ID_INTEL */, sizeof pci, &pci, nullptr) == 0 && pci)
+      snprintf(dver + strlen(dver), sizeof dver - strlen(dver), ", PCI id 0x%04x", (unsigned)pci);
     const std::string pn = pl ? platform_name(pl) : std::string();
     std::string all;
     for (void* p : plats) all += (all.empty() ? "" : ", ") + platform_name(p);
@@ -1498,6 +1523,9 @@ struct ClRt {
   static bool ze_start() {
     if (zrt::ctx) return true;
     gpufail::check_marker();  // (a GPU hang since this computer started: no GPU work, code 3; src/gpu_fail.h)
+    // (a marker left to the probe, #114: every GPU call from here to the probe's end is watched, the runtime's start
+    //  on the card that hung included: a call that blocks there ends the process with code 3, as the marker would have)
+    if (!gpufail::pending_probe.empty()) probe_watchdog(true);
     if (!ze_load()) { zlog::eprintf("cannot load ze_loader.dll (Level Zero)\n"); return false; }
     ZE_CHECK(zeInit(1));
     // the first driver whose device is a GPU (zeInit(1) lists GPU drivers only; after a zeInit(0) of the NPU
@@ -1536,6 +1564,97 @@ struct ClRt {
     ze_command_queue_desc_t qd{ZE_STYPE_COMMAND_QUEUE_DESC, nullptr, 0, 0, 2 /* in order */, 2 /* asynchronous */, 0};
     ZE_CHECK(zeCommandListCreateImmediate(zrt::ctx, zrt::dev0.dev, &qd, &zrt::dev0.cl));
     ze_fail_hook = [] { zrt::print_memory(zlog::ERR); };  // (after a fatal error: E lines, kept at -lv 0)
+    ze_pci_address(zrt::dev0.dev, zrt::dev0.pci, sizeof zrt::dev0.pci);
+    (void)zrt::integrated();  // (GPU 0's kind read now: the marker's integrated= then needs no GPU call)
+    gpufail::launch_detail = &marker_detail;
+    // (a marker check_marker left to a probe, #114: tested on its card now, before any other GPU work)
+    if (!gpufail::pending_probe.empty()) {
+      const char* why = "did not run correctly";
+      const bool ok = hang_probe(gpufail::pending_probe["pci"], why);
+      gpufail::probe_done(ok, why);  // (false: the start refused, the process ends here)
+      probe_watchdog(false);
+    }
+    return true;
+  }
+  // The probe's watchdog (#114): on (true) at the start of ze_start when a marker is left to the probe, off (false)
+  // once the probe cleared it. Still on after 30 s: the process ends with code 3 and the marker stays (a Level Zero
+  // call on the card that hung blocked: its start, or the probe's fill, copy or wait)
+  static void probe_watchdog(bool on) {
+    static std::atomic<bool> done{false};
+    if (!on) { done.store(true); return; }
+    std::thread([] {
+      for (int i = 0; i < 300 && !done.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      if (!done.load()) {
+        LOG_ERR("inferzero: the GPU named by the hang marker did not answer in 30 s (its start or its test): restart "
+                "the computer before using the GPU again\n");
+        fflush(stderr);
+        _Exit(gpufail::Hang);
+      }
+    }).detach();
+  }
+  // the hang marker's lines about the last launch of this thread and its GPU (gpufail::launch_detail): kept values
+  // only, no GPU call (it runs after a fault)
+  static std::string marker_detail() {
+    char b[256];
+    const zrt::Dev& d = zrt::D();
+    snprintf(b, sizeof b, "grid=%ux%ux%u\nlocal=%ux%ux%u\npci=%s\nintegrated=%s", zrt::last_gs[0], zrt::last_gs[1],
+             zrt::last_gs[2], zrt::last_ls[0], zrt::last_ls[1], zrt::last_ls[2], d.pci, d.integ < 0 ? "?" : d.integ ? "1" : "0");
+    return b;
+  }
+  // (#114: the probe of a discrete card under Linux whose marker check_marker left to it, src/gpu_fail.h probe_allowed)
+  // The GPU whose PCI address is pci, on any Level Zero driver: in a context of its own, a 1 MiB buffer filled with one
+  // pattern, its first 4 KiB with another (the driver's fill kernels on the compute engine), copied back to host memory
+  // and compared, the whole waited for at most 10 s. The caller's watchdog (probe_watchdog, 30 s from ze_start's
+  // start) ends the process with code 3 if a call itself blocks. True when every word came back right; else false and
+  // why. Nothing is freed after a failure (the driver's cleanup of a stuck GPU can hang): the caller exits
+  static bool hang_probe(const std::string& pci, const char*& why) {
+    why = "did not run correctly";
+    ze_driver_handle_t drv = nullptr;
+    ze_device_handle_t dev = nullptr;
+    uint32_t nd = 0;
+    if (zeDriverGet(&nd, nullptr) != ZE_RESULT_SUCCESS || !nd) { why = "found no Level Zero driver"; return false; }
+    std::vector<ze_driver_handle_t> drvs(nd);
+    if (zeDriverGet(&nd, drvs.data()) != ZE_RESULT_SUCCESS) { why = "found no Level Zero driver"; return false; }
+    for (ze_driver_handle_t dh : drvs) {
+      uint32_t c = 0;
+      if (zeDeviceGet(dh, &c, nullptr) != ZE_RESULT_SUCCESS || !c) continue;
+      std::vector<ze_device_handle_t> all(c);
+      if (zeDeviceGet(dh, &c, all.data()) != ZE_RESULT_SUCCESS) continue;
+      for (ze_device_handle_t x : all) {
+        char a[24];
+        ze_pci_address(x, a, sizeof a);
+        if (pci == a) { drv = dh, dev = x; break; }
+      }
+      if (dev) break;
+    }
+    if (!dev) { why = "could not be run: no GPU at that PCI address now"; return false; }
+    ze_context_handle_t c = nullptr;
+    ze_context_desc_t cd{ZE_STYPE_CONTEXT_DESC, nullptr, 0};
+    if (zeContextCreate(drv, &cd, &c) != ZE_RESULT_SUCCESS) return false;
+    ze_command_queue_desc_t qd{ZE_STYPE_COMMAND_QUEUE_DESC, nullptr, 0, 0, 2 /* in order */, 2 /* asynchronous */, 0};
+    ze_command_list_handle_t l = nullptr;
+    if (zeCommandListCreateImmediate(c, dev, &qd, &l) != ZE_RESULT_SUCCESS) return false;
+    const size_t n = (size_t)1 << 20, head = 4096;
+    void* dm = nullptr;
+    void* hm = nullptr;
+    ze_device_mem_alloc_desc_t dd{ZE_STYPE_DEVICE_MEM_ALLOC_DESC, nullptr, 0, 0};
+    ze_host_mem_alloc_desc_t hd{ZE_STYPE_HOST_MEM_ALLOC_DESC, nullptr, 0};
+    if (zeMemAllocDevice(c, &dd, n, 64, dev, &dm) != ZE_RESULT_SUCCESS || zeMemAllocHost(c, &hd, n, 64, &hm) != ZE_RESULT_SUCCESS)
+      return false;
+    memset(hm, 0, n);
+    const uint32_t p1 = 0x5a17c3e1u, p2 = 0x0badf00du;
+    if (zeCommandListAppendMemoryFill(l, dm, &p1, 4, n, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS ||
+        zeCommandListAppendMemoryFill(l, dm, &p2, 4, head, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS ||
+        zeCommandListAppendMemoryCopy(l, hm, dm, n, nullptr, 0, nullptr) != ZE_RESULT_SUCCESS)
+      return false;
+    if (zeCommandListHostSynchronize(l, 10ull * 1000000000ull) != ZE_RESULT_SUCCESS) { why = "did not finish in 10 s"; return false; }
+    const uint32_t* w = (const uint32_t*)hm;
+    for (size_t i = 0; i < n / 4; ++i)
+      if (w[i] != (i < head / 4 ? p2 : p1)) { why = "gave wrong values"; return false; }
+    zeMemFree(c, dm);
+    zeMemFree(c, hm);
+    zeCommandListDestroy(l);
+    zeContextDestroy(c);
     return true;
   }
   // GPUs 1..n-1 of the driver next to device 0 (after init), each with its own command list: zrt::devs. sim: n
@@ -1663,6 +1782,13 @@ struct ClRt {
       mp.stype = ZE_STYPE_DEVICE_MEMORY_PROPERTIES;
       ZE_CHECK(zeDeviceGetMemoryProperties(d->dev, &nm, &mp));
       d->global_mem = mp.totalSize;
+      // (its PCI address and kind for the hang marker, read now: after a fault no GPU call is made)
+      ze_pci_address(d->dev, d->pci, sizeof d->pci);
+      {
+        ze_device_properties_t dp{};
+        dp.stype = ZE_STYPE_DEVICE_PROPERTIES;
+        if (d->integ < 0) d->integ = zeDeviceGetProperties(d->dev, &dp) == 0 && (dp.flags & 1u) ? 1 : 0;
+      }
       // (its own ARC_BATCH default, P0; a simulated shard is GPU 0 again: GPU 0's)
       d->batch_def = sim ? std::max(0, zrt::dev0.batch_def) : zrt::batch_default_for(d->dev);
       // (a GPU of another driver: ARC_BATCH's list append only where the loader exports it, as batch_fns otherwise
@@ -1683,6 +1809,13 @@ struct ClRt {
 
   // The native binary for (source, options): from the shared kernel cache, else compiled by OpenCL and saved there.
   cl_program build(const std::string& src, const std::string& opts) {
+    // (a sign of life for a split model's waits, as an expert read is: its start and its end counted (zero/io_beat.h),
+    //  so a shard compiling a program, the first pass after an update, is slow, not hung. 4 Pro B60s' first runz after
+    //  an update gave up at the first chunk, "no sum completed for 120 s", while the shards compiled; PR #100)
+    struct Beat {
+      Beat() { g_kernel_builds.fetch_add(1, std::memory_order_relaxed); }
+      ~Beat() { g_kernel_builds.fetch_add(1, std::memory_order_relaxed); }
+    } beat;
     std::string path;
     std::vector<uint8_t> bin;
     if (!cache_dir.empty()) {
@@ -1798,11 +1931,15 @@ struct ClRt {
     //  register spills"; the laptop builds nothing now, so the users' own compilers are the check); ARC_ZE_KPROPS=0
     //  turns that off too. One zeKernelGetProperties a kernel made, at its creation)
     static const int kprops = getenv("ARC_ZE_KPROPS") ? (atoi(getenv("ARC_ZE_KPROPS")) != 0 ? 1 : 0) : -1;
-    if (kprops != 0) {
+    const bool scan = zrt::spill_scan_on.load(std::memory_order_relaxed);
+    if (kprops != 0 || scan) {
       ze_kernel_properties_t kp{};
       kp.stype = (ze_structure_type_t)0x1e;
       if (zeKernelGetProperties(k->k, &kp) == ZE_RESULT_SUCCESS) {
-        if (kprops == 1 && (kp.privateMemSize || kp.spillMemSize))
+        if (scan) zrt::spill_scan_note(name, prog->opts, kp.privateMemSize, kp.spillMemSize);
+        if (kprops == 0) {
+          // (runz --spill-scan with ARC_ZE_KPROPS=0: recorded, not said)
+        } else if (kprops == 1 && (kp.privateMemSize || kp.spillMemSize))
           zlog::eprintf("kernel %s: private %u bytes, spill %u bytes per work-item/thread [%s]\n", name, kp.privateMemSize,
                         kp.spillMemSize, prog->opts.c_str());
         else if (kp.spillMemSize) {

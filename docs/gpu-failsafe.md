@@ -120,14 +120,65 @@ kernel=attn_x8
 kind=hang
 gpu=Intel(R) Arc(TM) Graphics
 boot=<this boot's id>
+grid=4096x1x1
+local=256x1x1
+pci=0000:00:02.0
+integrated=1
+layer=17
+rows=512
+elapsed_s=84.2
 ```
 
+- **What ran** (since 2026-11-30, #114), so a rare hang can be read from the marker alone. These are the last launch *queued*, not the one that hung: launches are asynchronous, so the kernel that hung may be an earlier one of the same pass.
+  - `grid=` / `local=`: the last launch's global and work-group sizes.
+  - `layer=` / `rows=`: the last layer queued and its token rows (`-1`: none yet, or a model whose forward pass does not go through
+    `run_layer`, such as Flash Next's or DeepSeek-V4.1's own layer loops).
+  - `bytes=`: that launch's bytes, where its code knows them (`launch_bytes`).
+  - `pci=` / `integrated=`: the GPU's PCI address and whether it's an iGPU, read when the device opened (no GPU call after the fault).
+  - `elapsed_s=`: seconds since the process started.
 - **The boot id:** on Linux `/proc/sys/kernel/random/boot_id`. On Windows the boot time (now minus `GetTickCount64`), counted as the same boot within ±2 minutes.
 - **The check:** every program built on `clrt.h` checks the marker when it opens the device, before creating a queue. A marker from this boot means it refuses, exit code 3:
 
   `inferzero: a GPU hang at 03:51 in attn_x8 (attn_bench): restart the computer before using the GPU again (or delete <path>, or set ARC_IGNORE_HANG=1)`
 - **Clearing it:** a restart clears it by itself (a marker from an older boot is deleted with an info line). `runz --clear-hang` deletes it.
 - **A marker that can't be read** is ignored with a warning, never treated as a hang: a corrupt file must not lock anyone out.
+
+### Linux discrete cards: probe and clear
+
+On Linux, the `xe` driver resets an engine whose job runs past its timeout, and the card usually works again a moment
+later. metalchef1's B60 (#114) lost its device in `decode_w8_sb` on the first 24K prompt after a driver install;
+llama.cpp ran on the same card minutes later, while our marker asked for a restart. So since 2026-11-30 (the user:
+"probe and clear"):
+
+- **When:** a marker from this boot, of a hang or a lost device, that names a discrete card (`integrated=0`) and its
+  PCI address (`pci=`), under Linux. The decision is `probe_allowed` in `src/gpu_fail.h`, tested host-only by
+  `tests/test_hang_probe.cpp`.
+- **The probe** (`hang_probe`, `zero/clrt.h`), on the card the marker names, in a context of its own, before any
+  other GPU work:
+  - it fills a 1 MiB buffer with one pattern and its first 4 KiB with another, using the driver's fill kernels on
+    the compute engine;
+  - it copies the buffer back to host memory and compares every word;
+  - it waits at most 10 s for the GPU;
+  - a watchdog runs from the start of the Level Zero runtime (its init, the device list, the context on the card that
+    hung) to the probe's end: past 30 s, a blocked call ends the process with code 3 and the marker stays.
+- **Passed:** the marker is deleted with one warning line ("the GPU (0000:03:00.0) was reset by the driver after a lost
+  device in decode_w8_sb at ...; a test fill and copy on it ran correctly, so the marker was cleared"), and the program goes on.
+- **Failed:** exit code 3, as before, with what went wrong.
+- **Unchanged:**
+  - an iGPU still needs a restart, because a hung iGPU can freeze the screen (the laptop, 2026-11-23);
+  - Windows is as before;
+  - a marker written before this change (no `pci=` or `integrated=`) is refused as before;
+  - `ARC_IGNORE_HANG=1` still runs anyway;
+  - the OpenCL-only path (`src/clrt.h`) has no probe, so it refuses, and a Level Zero program started first clears
+    the marker;
+  - `bench/gpu_guard.sh` refuses on any marker from this boot. It is the laptop's tool for test runs, and the
+    developer clears the marker by hand.
+- **The driver's job timeout:** `xe` reads it per engine from
+  `/sys/class/drm/card*/device/tile0/gt0/engines/ccs*/job_timeout_ms` (root can raise it). A kernel that runs longer
+  is reset as a hang. A very long prompt chunk on a slow card can reach it; inferzero's own wait limit
+  (`ARC_GPU_WAIT_S`) is separate.
+- **With several GPUs:** the marker names the card whose wait failed (its `pci=`), so the probe tests that card,
+  whichever GPU 0 is.
 
 ## 5. `bench/gpu_guard.ps1` / `gpu_guard.sh`: the watchdog for test runs
 

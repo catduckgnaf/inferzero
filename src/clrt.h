@@ -26,6 +26,9 @@ struct ClRt {
     // (a GPU hang since this computer started: no GPU work, code 3. This OpenCL path's waits have no limit: its
     //  programs, attn_bench among them, run under bench/gpu_guard.ps1 on the laptop; docs/gpu-failsafe.md)
     gpufail::check_marker();
+    // (a marker a probe may clear: this path has no probe of its own (zero/clrt.h's runs on Level Zero), so it refuses
+    //  as before; a program on zero/clrt.h started first clears it)
+    if (!gpufail::pending_probe.empty()) gpufail::probe_done(false, "cannot be run by this program (no Level Zero test)");
     if (!cl_load()) { zlog::eprintf("cannot load OpenCL.dll\n"); return false; }
     cl_uint np = 0;
     CL_CHECK(clGetPlatformIDs(0, nullptr, &np));

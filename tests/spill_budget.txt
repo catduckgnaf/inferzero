@@ -1,0 +1,47 @@
+# Register spills per model and card: every kernel form that spills on this card's driver today, with its bytes a
+# thread (docs/spills.md, "The rule"). From runz MODEL --spill-scan (ARC_XSPLIT=0, the defaults), through
+# tests/test_spill_budget.ps1, which fails on a new spilling form or one that spills more; a form that spills less or no
+# more is lowered or removed in the same commit. tests\test_spill_budget.ps1 -Write prints the rows of a run.
+# A kernel "-" row: the model was scanned on that card (a model that spills nothing has that row alone).
+# The card: the GPU's OpenCL name and PCI device id as runz prints them, written "NAME 0xID" (as tests/launch_budget.txt).
+# Columns, tab-separated: model file, card, kernel, build options (as built), spill bytes a thread, why or its turn
+# Measured 2026-12-01 on the Core Ultra 5 125H (driver 32.0.101.9175), main 5151c8f + fix/spill-scan, runz --spill-scan with
+# ARC_XSPLIT=0 (tests\test_spill_budget.ps1 -Write). Their turn: gdn_conv and attn_prep in Phase 2 (in place), the expert
+# tiles with item 7 and item 8 (docs/spills.md).
+Qwen3.5-4B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) Graphics 0x7d55	gdn_conv	-cl-std=CL3.0 -cl-mad-enable -DCT=1 -DCONV_UPD	1600	-
+Qwen3.5-4B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) Graphics 0x7d55	gdn_conv	-cl-std=CL3.0 -cl-mad-enable -DCT=1	1024	-
+Qwen3.5-4B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) Graphics 0x7d55	attn_prep	-cl-std=CL3.0 -cl-mad-enable  -DSB=1	224	-
+Qwen3.5-4B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) Graphics 0x7d55	-	-	0	the model on this card: every form above, none other spills
+Qwen3.5-9B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) Graphics 0x7d55	gdn_conv	-cl-std=CL3.0 -cl-mad-enable -DCT=1 -DCONV_UPD	1600	-
+Qwen3.5-9B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) Graphics 0x7d55	gdn_conv	-cl-std=CL3.0 -cl-mad-enable -DCT=1	1024	-
+Qwen3.5-9B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) Graphics 0x7d55	attn_prep	-cl-std=CL3.0 -cl-mad-enable  -DSB=1	224	-
+Qwen3.5-9B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) Graphics 0x7d55	-	-	0	the model on this card: every form above, none other spills
+Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf	Intel(R) Arc(TM) Graphics 0x7d55	gdn_conv	-cl-std=CL3.0 -cl-mad-enable -DCT=1 -DCONV_UPD	1600	-
+Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf	Intel(R) Arc(TM) Graphics 0x7d55	gdn_conv	-cl-std=CL3.0 -cl-mad-enable -DCT=1	1024	-
+Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf	Intel(R) Arc(TM) Graphics 0x7d55	attn_prep	-cl-std=CL3.0 -cl-mad-enable  -DSB=1	224	-
+Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf	Intel(R) Arc(TM) Graphics 0x7d55	-	-	0	the model on this card: every form above, none other spills
+Qwen3.6-35B-A3B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) Graphics 0x7d55	gdn_conv	-cl-std=CL3.0 -cl-mad-enable -DCT=1 -DCONV_UPD	1600	-
+Qwen3.6-35B-A3B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) Graphics 0x7d55	moe_gateup_q	-cl-std=CL3.0 -cl-mad-enable -DMOE_Q -DQT=21 -DGROWS=1 -DTM=16 -DXCACHE -DASCT	1280	-
+Qwen3.6-35B-A3B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) Graphics 0x7d55	moe_down_q	-cl-std=CL3.0 -cl-mad-enable -DMOE_Q -DQT=14 -DGROWS=4 -DTM=8 -DXCACHE	1248	-
+Qwen3.6-35B-A3B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) Graphics 0x7d55	moe_gateup_q	-cl-std=CL3.0 -cl-mad-enable -DMOE_Q -DQT=23 -DGROWS=1 -DTM=16 -DXCACHE -DASCT	1152	-
+Qwen3.6-35B-A3B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) Graphics 0x7d55	gdn_conv	-cl-std=CL3.0 -cl-mad-enable -DCT=1	1024	-
+Qwen3.6-35B-A3B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) Graphics 0x7d55	moe_down_q	-cl-std=CL3.0 -cl-mad-enable -DMOE_Q -DQT=23 -DGROWS=4 -DTM=8 -DXCACHE	832	-
+Qwen3.6-35B-A3B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) Graphics 0x7d55	moe_gateup_q	-cl-std=CL3.0 -cl-mad-enable -DMOE_Q -DQT=21 -DGROWS=1 -DTM=8 -DXCACHE -DASCT	416	-
+Qwen3.6-35B-A3B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) Graphics 0x7d55	attn_prep	-cl-std=CL3.0 -cl-mad-enable  -DSB=1	224	-
+Qwen3.6-35B-A3B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) Graphics 0x7d55	moe_down_q	-cl-std=CL3.0 -cl-mad-enable -DMOE_Q -DQT=14 -DGROWS=4 -DTM=4 -DXCACHE	128	-
+Qwen3.6-35B-A3B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) Graphics 0x7d55	-	-	0	the model on this card: every form above, none other spills
+Inkling-2-Mini-UD-IQ4_XS.gguf	Intel(R) Arc(TM) Graphics 0x7d55	moe_gateup_q	-cl-std=CL3.0 -cl-mad-enable -DMOE_Q -DQT=13 -DGROWS=1 -DTM=16 -DXCACHE -DHLD=1280 -DMOE_SITU -DSITU_B=4.0f -DSITU_LB=25.0f -DASCT	1600	-
+Inkling-2-Mini-UD-IQ4_XS.gguf	Intel(R) Arc(TM) Graphics 0x7d55	moe_gateup_q	-cl-std=CL3.0 -cl-mad-enable -DMOE_Q -DQT=12 -DGROWS=1 -DTM=16 -DXCACHE -DHLD=1280 -DMOE_SITU -DSITU_B=4.0f -DSITU_LB=25.0f -DASCT	1536	-
+Inkling-2-Mini-UD-IQ4_XS.gguf	Intel(R) Arc(TM) Graphics 0x7d55	moe_down_q	-cl-std=CL3.0 -cl-mad-enable -DMOE_Q -DQT=6 -DGROWS=4 -DTM=8 -DXCACHE -DFV=1152	1088	-
+Inkling-2-Mini-UD-IQ4_XS.gguf	Intel(R) Arc(TM) Graphics 0x7d55	moe_gateup_q	-cl-std=CL3.0 -cl-mad-enable -DMOE_Q -DQT=13 -DGROWS=1 -DTM=8 -DXCACHE -DHLD=1280 -DMOE_SITU -DSITU_B=4.0f -DSITU_LB=25.0f -DASCT	992	-
+Inkling-2-Mini-UD-IQ4_XS.gguf	Intel(R) Arc(TM) Graphics 0x7d55	moe_gateup_q	-cl-std=CL3.0 -cl-mad-enable -DMOE_Q -DQT=12 -DGROWS=1 -DTM=8 -DXCACHE -DHLD=1280 -DMOE_SITU -DSITU_B=4.0f -DSITU_LB=25.0f -DASCT	928	-
+Inkling-2-Mini-UD-IQ4_XS.gguf	Intel(R) Arc(TM) Graphics 0x7d55	moe_gateup_q	-cl-std=CL3.0 -cl-mad-enable -DMOE_Q -DQT=23 -DGROWS=1 -DTM=16 -DXCACHE -DHLD=1280 -DMOE_SITU -DSITU_B=4.0f -DSITU_LB=25.0f -DASCT	896	-
+Inkling-2-Mini-UD-IQ4_XS.gguf	Intel(R) Arc(TM) Graphics 0x7d55	moe_down_q	-cl-std=CL3.0 -cl-mad-enable -DMOE_Q -DQT=40 -DGROWS=4 -DTM=8 -DXCACHE -DFV=1152	800	-
+Inkling-2-Mini-UD-IQ4_XS.gguf	Intel(R) Arc(TM) Graphics 0x7d55	moe_down_q	-cl-std=CL3.0 -cl-mad-enable -DMOE_Q -DQT=20 -DGROWS=4 -DTM=8 -DXCACHE -DFV=1152	768	-
+Inkling-2-Mini-UD-IQ4_XS.gguf	Intel(R) Arc(TM) Graphics 0x7d55	moe_rg	-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread -DMOE_RG -DQT=20 -DXCACHE	768	-
+Inkling-2-Mini-UD-IQ4_XS.gguf	Intel(R) Arc(TM) Graphics 0x7d55	moe_gateup_q	-cl-std=CL3.0 -cl-mad-enable -DMOE_Q -DQT=40 -DGROWS=1 -DTM=16 -DXCACHE -DHLD=1280 -DMOE_SITU -DSITU_B=4.0f -DSITU_LB=25.0f -DASCT	704	-
+Inkling-2-Mini-UD-IQ4_XS.gguf	Intel(R) Arc(TM) Graphics 0x7d55	moe_gateup_q	-cl-std=CL3.0 -cl-mad-enable -DMOE_Q -DQT=13 -DGROWS=1 -DTM=1 -DXCACHE -DHLD=1280 -DMOE_SITU -DSITU_B=4.0f -DSITU_LB=25.0f	320	-
+Inkling-2-Mini-UD-IQ4_XS.gguf	Intel(R) Arc(TM) Graphics 0x7d55	moe_gateup_q	-cl-std=CL3.0 -cl-mad-enable -DMOE_Q -DQT=13 -DGROWS=1 -DTM=4 -DXCACHE -DHLD=1280 -DMOE_SITU -DSITU_B=4.0f -DSITU_LB=25.0f -DASCT	160	-
+Inkling-2-Mini-UD-IQ4_XS.gguf	Intel(R) Arc(TM) Graphics 0x7d55	moe_down_q	-cl-std=CL3.0 -cl-mad-enable -DMOE_Q -DQT=6 -DGROWS=4 -DTM=4 -DXCACHE -DFV=1152	128	-
+Inkling-2-Mini-UD-IQ4_XS.gguf	Intel(R) Arc(TM) Graphics 0x7d55	moe_gateup_q	-cl-std=CL3.0 -cl-mad-enable -DMOE_Q -DQT=12 -DGROWS=1 -DTM=4 -DXCACHE -DHLD=1280 -DMOE_SITU -DSITU_B=4.0f -DSITU_LB=25.0f -DASCT	96	-
+Inkling-2-Mini-UD-IQ4_XS.gguf	Intel(R) Arc(TM) Graphics 0x7d55	-	-	0	the model on this card: every form above, none other spills

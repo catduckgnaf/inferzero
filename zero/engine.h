@@ -308,9 +308,194 @@ __kernel void rd_strip(__global const uint* p, __global uint* out, int per_item)
       throw std::runtime_error("read_gbs: the buffer was placed in system memory (" + std::to_string((int)gbs) + " GB/s)");
     return gbs;
   }
+  // this GPU's int8 peak in TOPS (--prof's share for a GEMM): {DP4a on the vector engines, XMX (0 where there is none)},
+  // measured once per device and driver with bench/gpu_bench.cpp's probes (one instruction's chains repeated, every
+  // thread slot filled) and kept in the data folder's int8_peak.txt ("device|driver<TAB>dp4a<TAB>xmx" a line), so a
+  // later run reads it instead. A probe that does not build or run: 0 (no share printed). Logging only.
+  // (audit 2026-11-30 #2: a line is used only when it parses whole, the newest of its key wins, and a new measurement
+  //  rewrites the file with that key's old lines left out, in one write renamed into place, so a killed process or
+  //  two at once leave no cut or mixed line and the file does not grow. Not kept: a 0 XMX figure where the driver
+  //  offers XMX, and a probe taken while other GPU processes ran (peaks_keep, runz's warn_gpu_neighbours))
+  static inline bool peaks_keep = true;
+  // one cache line "device|driver<TAB>dp4a<TAB>xmx": true and its key and figures when it parses whole
+  static bool int8_line(const std::string& line, std::string& key, std::pair<double, double>& v) {
+    const size_t t1 = line.find('\t'), t2 = t1 == std::string::npos ? t1 : line.find('\t', t1 + 1);
+    if (t1 == 0 || t2 == std::string::npos || line.find('\t', t2 + 1) != std::string::npos) return false;
+    char* end = nullptr;
+    const std::string a = line.substr(t1 + 1, t2 - t1 - 1), b = line.substr(t2 + 1);
+    if (a.empty() || b.empty()) return false;
+    v.first = strtod(a.c_str(), &end);
+    if (*end) return false;
+    v.second = strtod(b.c_str(), &end);
+    if (*end || !(v.first > 0) || !(v.second >= 0) || v.first > 1e4 || v.second > 1e5) return false;
+    key = line.substr(0, t1);
+    return true;
+  }
+  std::pair<double, double> int8_tops() {
+    static std::mutex mu;
+    std::lock_guard<std::mutex> g(mu);
+    static std::map<std::string, std::pair<double, double>> known;
+    if (auto it = known.find(cl_.device_id); it != known.end()) return it->second;
+    const std::string path = app_dir() + PLAT_SEP "int8_peak.txt";
+    std::vector<std::string> others;  // (the file's whole lines of other keys, kept as they are on a rewrite)
+    {
+      std::ifstream f(path);
+      std::string line, key;
+      std::pair<double, double> v, mine{0, 0};
+      bool have = false;
+      while (std::getline(f, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (!int8_line(line, key, v)) continue;  // (a cut or foreign line: dropped on the next rewrite)
+        if (key != cl_.device_id) { others.push_back(line); continue; }
+        mine = v, have = true;  // (the newest wins)
+      }
+      // (an XMX figure of 0 where the driver offers XMX, from a run with ARC_NO_XMX=1 or a probe that failed, is
+      //  measured again rather than used)
+      if (have && (mine.second > 0 || !cl_.xmx)) return known[cl_.device_id] = mine;
+    }
+    static const char* src = R"CLC(
+#if defined(K_I8_16)
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void probe(__global const int* x, int iters, __global int* out) {
+  const int l = get_sub_group_local_id();
+  const short8 a = as_short8(vload4(0, x + 4 * l));
+  const int8 b = vload8(0, x + 64 + 8 * l);
+  int8 c[8];
+  for (int i = 0; i < 8; ++i) c[i] = (int8)(i);
+  for (int it = 0; it < iters; ++it) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) c[i] = intel_sub_group_i8_i8_matrix_mad_k32(a, b, c[i]);
+  }
+  int s = 0;
+  for (int i = 0; i < 8; ++i) s += c[i].s0 ^ c[i].s1 ^ c[i].s2 ^ c[i].s3 ^ c[i].s4 ^ c[i].s5 ^ c[i].s6 ^ c[i].s7;
+  if (s == 0x7f3e9a15) out[get_global_id(0)] = s;
+}
+#elif defined(K_I8_8)
+__attribute__((intel_reqd_sub_group_size(8)))
+__kernel void probe(__global const int* x, int iters, __global int* out) {
+  const int l = get_sub_group_local_id();
+  const int8 a = vload8(0, x + 8 * l), b = vload8(0, x + 64 + 8 * l);
+  int8 c[8];
+  for (int i = 0; i < 8; ++i) c[i] = (int8)(i);
+  for (int it = 0; it < iters; ++it) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) c[i] = intel_sub_group_i8_i8_matrix_mad_k32(a, b, c[i]);
+  }
+  int s = 0;
+  for (int i = 0; i < 8; ++i) s += c[i].s0 ^ c[i].s1 ^ c[i].s2 ^ c[i].s3 ^ c[i].s4 ^ c[i].s5 ^ c[i].s6 ^ c[i].s7;
+  if (s == 0x7f3e9a15) out[get_global_id(0)] = s;
+}
+#else
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void probe(__global const int* x, int iters, __global int* out) {
+  const int l = get_sub_group_local_id();
+  const int a = x[l], b = x[64 + l];
+  int c[16];
+  for (int i = 0; i < 16; ++i) c[i] = i;
+  for (int it = 0; it < iters; ++it) {
+#pragma unroll
+    for (int i = 0; i < 16; ++i) c[i] = dot_acc_sat_4x8packed_ss_int(a + i, b, c[i]);
+  }
+  int s = 0;
+  for (int i = 0; i < 16; ++i) s ^= c[i];
+  if (s == 0x7f3e9a15) out[get_global_id(0)] = s;
+}
+#endif
+)CLC";
+    // (gpu_bench's grid: 4 sub-groups a work-group, two work-groups per hardware thread slot, at least 256)
+    const size_t groups = std::max<size_t>(256, (size_t)zrt::hw_threads() * 2);
+    const int iters = 2048;
+    std::vector<int> host(256);
+    for (int i = 0; i < 256; ++i) host[i] = (int)((0x01020304u * (uint32_t)(i + 1)) ^ 0x5a5a5a5au) & 0x3f3f3f3f;
+    cl_mem bx = nullptr, bo = nullptr;
+    const bool was = zrt::oom_throws;
+    zrt::oom_throws = true;
+    try {
+      bx = buf(host.size() * 4);
+      bo = buf(groups * 64 * 4);
+    } catch (...) {
+      zrt::oom_throws = was;
+      if (bx) free_buf(bx);
+      return {0, 0};  // (no room: not measured, not kept)
+    }
+    zrt::oom_throws = was;
+    clEnqueueWriteBuffer(cl_.queue, bx, CL_TRUE, 0, host.size() * 4, host.data(), 0, nullptr, nullptr);
+    // one probe's TOPS: groups x 4 sub-groups, each step `chains` instructions of ops_per_step operations
+    auto probe = [&](const std::string& def, int lanes, int chains, double ops_per_step) -> double {
+      const bool soft = cl_.soft_fail;
+      cl_.soft_fail = true;
+      double tops = 0;
+      cl_program p = nullptr;
+      cl_kernel k = nullptr;
+      try {
+        p = cl_.build(src, "-cl-std=CL3.0" + def);
+        k = cl_.kernel(p, "probe");
+        double best = 1e30;
+        for (int r = 0; r < 6; ++r) {
+          set_args(k, 0, bx, iters, bo);
+          size_t gws[1] = {groups * 4 * lanes}, lws[1] = {(size_t)(4 * lanes)};
+          clFinish(cl_.queue);
+          const auto t0 = std::chrono::steady_clock::now();
+          run("int8_peak", k, 1, gws, lws);
+          clFinish(cl_.queue);
+          const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+          if (r > 0) best = std::min(best, s);  // (the first: warm-up)
+        }
+        tops = (double)groups * 4 * ops_per_step * chains * iters / best / 1e12;
+      } catch (const std::exception&) {
+        tops = 0;
+      }
+      cl_.soft_fail = soft;
+      if (k) clReleaseKernel(k);
+      if (p) progs_.push_back(p);  // (released with the others, release_all)
+      return tops;
+    };
+    const int L = cl_.sg8 ? 8 : 16;  // (DPAS: 8 lanes on Alchemist and the 140T, 16 on Xe2 / Xe3)
+    const double dp4a = probe("", 16, 16, 2.0 * 4 * 16);
+    const double xmx = cl_.xmx ? probe(L == 8 ? " -DK_I8_8" : " -DK_I8_16", L, 8, 2.0 * 8 * L * 32) : 0;
+    free_buf(bx);
+    free_buf(bo);
+    const std::pair<double, double> v{dp4a, xmx};
+    known[cl_.device_id] = v;
+    if (dp4a > 0 && (xmx > 0 || !cl_.xmx) && peaks_keep) {  // (kept only when measured whole on an idle GPU)
+      char nums[64];
+      snprintf(nums, sizeof nums, "\t%.3f\t%.3f\n", dp4a, xmx);
+      std::string all;
+      for (const std::string& l : others) all += l + "\n";
+      all += cl_.device_id + nums;
+      const std::string tmp = kcache_tmp(path);
+      std::error_code ec;
+      bool ok = false;
+      {
+        std::ofstream o(tmp, std::ios::binary);
+        o.write(all.data(), (std::streamsize)all.size());  // (one write: no line of another process in between)
+        o.close();
+        ok = !o.fail();
+      }
+      if (ok) std::filesystem::rename(tmp, path, ec);
+      if (!ok || ec) std::filesystem::remove(tmp, ec);  // (not kept: measured again next time)
+    }
+    return v;
+  }
   static uint64_t raw_bytes(const GpuWeight& w) { return (uint64_t)w.N * (w.K / 256) * gguf_sb_bytes(w.type); }
   std::map<std::string, double> prof_ms;
   std::map<std::string, int> prof_n;
+  // (--prof / --prof-gen: per kernel name the bytes its launches read and wrote, and their integer operations, summed
+  //  over the launches whose code knows them (launch_bytes); prof_nb: how many of its launches did. A kernel none of
+  //  whose launches knows them is "-" in the table: its bytes are not guessed)
+  // (prof_ops: the int8 operations that ran on DP4a; prof_ops_x: on XMX. Each share is against its own engine's peak,
+  //  so a kernel name whose launches took either (the 140T preset's GEMMs that pt does not take) is measured right)
+  std::map<std::string, double> prof_bytes, prof_ops, prof_ops_x;
+  std::map<std::string, int> prof_nb;
+  // the next launch's bytes read + written and its int8 operations (2 x M x N x K for a GEMM; 0 for others) and whether
+  // they run on XMX, set by the code that knows its shapes just before run(), which takes them for the profile and
+  // ARC_GEMM_PLAN's line and clears them. Logging only: no launch depends on them
+  uint64_t lb_bytes_ = 0, lb_ops_ = 0;
+  bool lb_xmx_ = false;
+  void launch_bytes(uint64_t bytes, uint64_t ops = 0, bool xmx = false) { lb_bytes_ = bytes, lb_ops_ = ops, lb_xmx_ = xmx; }
+  void prof_clear() {
+    prof_ms.clear(), prof_n.clear(), prof_bytes.clear(), prof_ops.clear(), prof_ops_x.clear(), prof_nb.clear();
+  }
   // (runz's --prof on a tensor split: a shard's pending events into prof_ms, on its own GPU (zrt::cur set by the caller);
   //  the shards' passes do not collect them themselves)
   void collect_profile_pub() { collect_profile(); }
@@ -699,6 +884,28 @@ __kernel void rd_strip(__global const uint* p, __global uint* out, int per_item)
       }
     clFinish(cl_.queue);
   }
+  // runz --spill-scan's depth pass (a pass from a position the cache never reached): every context buffer of the bound
+  // slot filled with zeros first, its whole size: the KV caches and their scales (every layer's, the MTP block's,
+  // DFlash2's rings, the DSpark drafter's), QSA's pooled keys, Inkling's slots, DeepSeek-V4.1's compressed and indexer
+  // caches, its pending rows and windows. Zero keys and values keep every softmax finite, so the layers after the
+  // attention, a router among them, see ordinary numbers, not what the allocation held (the Researcher: a NaN top-k
+  // could hand the expert gather an index out of range). Recurrent states as reset() leaves them
+  void zero_context() {
+    std::set<cl_mem> seen;
+    auto z = [&](cl_mem m) {
+      if (m && seen.insert(m).second) fill(m, m->size / 4 * 4);  // (fill's pattern is 4 bytes)
+    };
+    auto zl = [&](Layer& L) {
+      for (cl_mem m : {L.kq, L.vq, L.ksc, L.vsc, L.kc, L.vc, L.pk}) z(m);
+    };
+    for (Layer& L : layers_) zl(L);
+    if (mtp_block_) zl(mtp_);
+    for (auto& D : dfl_l_) { z(D.rk); z(D.rv); }
+    for (auto& S : inks_) { z(S.kc); z(S.vc); }
+    for (auto& S : dsl_) { z(S.cc); z(S.ic); z(S.pend); z(S.ring); }
+    for (auto& L : dsp_l_) { z(L.kc); z(L.vc); }
+    clFinish(cl_.queue);
+  }
 
   // Feeds tokens at the current position; returns the logits for the last token.
   // ---- a layer split's stage (opt.pp_begin / pp_end, zero/mgpu/engine_pp.h): a stage after the first takes each
@@ -1019,7 +1226,8 @@ __kernel void rd_strip(__global const uint* p, __global uint* out, int per_item)
   // mirrored on every GPU (zero/mgpu/tp_mirror.h), so each shard or stage builds its own kernels; split_key names the
   // split (its shape, every stage's GPU, the sums' kernels) so a one-GPU run's marker does not stand for it. Empty
   // on one GPU: the marker as before
-  bool warm_up_once(int tok, bool prompt = true, const std::string& split_key = std::string()) {
+  // (force: runz --spill-scan, every pass whatever the marker says, and no marker written)
+  bool warm_up_once(int tok, bool prompt = true, const std::string& split_key = std::string(), bool force = false) {
     const std::string& dir = cl_.cache_dir;
     char hex[17];
     snprintf(hex, sizeof hex, "%016llx",
@@ -1027,7 +1235,7 @@ __kernel void rd_strip(__global const uint* p, __global uint* out, int per_item)
                                              "|" + std::to_string(opt.mtp) + "|" + opt.dflash + (opt.mtp_block ? "" : "|nomtp") +
                                              "|" + std::to_string(opt.mtp_drafts) +
                                              "|" + std::to_string(max_chunk) + "|" + cl_.device_id + "|w3"));
-    const std::string marker = dir.empty() ? std::string() : dir + PLAT_SEP "warm-" + hex;
+    const std::string marker = dir.empty() || force ? std::string() : dir + PLAT_SEP "warm-" + hex;
     // (every start (prompt = true): a prompt long enough for the large-chunk kernels (moe_rg from 320 rows), then a token: their first
     //  use in a process cost seconds even from the kernel cache; 35B with drafters, a first 1,749-token request 8.6 s
     //  (203 tok/s), the next ones 3.5 s)
@@ -1255,18 +1463,29 @@ __kernel void rd_strip(__global const uint* p, __global uint* out, int per_item)
            const std::source_location loc = std::source_location::current()) {
     cl_event e = nullptr;
     CL_CHECK(clEnqueueNDRangeKernel(cl_.queue, k, dims, nullptr, gws, lws, 0, nullptr, profile ? &e : nullptr));
-    if (profile) events_.push_back({prof_group_ >= 0 ? std::string(name) + "@" + std::to_string(prof_group_) : std::string(name), e});
+    if (profile)
+      events_.push_back({prof_group_ >= 0 ? std::string(name) + "@" + std::to_string(prof_group_) : std::string(name), e,
+                         lb_bytes_, lb_ops_, lb_xmx_});
     if (plan_on()) plan_note(name, k, dims, gws, lws, loc);  // (after the launch: the group size clrt chose is set)
     if (gc_log_) gc_note(k);  // (tools/gemm_check.cpp: the kernels a check launched, zero/gemm_check.h)
+    // (the hang marker's bytes=: this launch's, 0 when unknown, so a later launch never shows an earlier one's;
+    //  one relaxed store, src/gpu_fail.h)
+    gpufail::last_bytes.store(lb_bytes_, std::memory_order_relaxed);
+    lb_bytes_ = lb_ops_ = 0;  // (this launch's: the next one's are set by its own code, or unknown)
+    lb_xmx_ = false;
   }
 #include "gemm_plan.h"  // (ARC_GEMM_PLAN=1: the log of each launch's kernel and options)
   void collect_profile() {
     if (!profile) return;
     clFinish(cl_.queue);
-    for (auto& [n, e] : events_) {
-      prof_ms[n] += ClRt::event_ms(e);
-      prof_n[n]++;
-      clReleaseEvent(e);
+    for (auto& ev : events_) {
+      prof_ms[ev.n] += ClRt::event_ms(ev.e);
+      prof_n[ev.n]++;
+      if (ev.bytes) {
+        prof_bytes[ev.n] += (double)ev.bytes, prof_nb[ev.n]++;
+        (ev.xmx ? prof_ops_x : prof_ops)[ev.n] += (double)ev.ops;
+      }
+      clReleaseEvent(ev.e);
     }
     events_.clear();
   }
@@ -1300,12 +1519,15 @@ __kernel void rd_strip(__global const uint* p, __global uint* out, int per_item)
     // whole rows of up to 16 superblocks, staged in local memory with coalesced loads (decode_w8_sl): types without
     // mins (Qwen3.6 35B prompt experts, 2048-token chunk: IQ3_XXS 1038 -> 518 ms, IQ4_XS 433 -> 303 ms)
     const int nsb = K / 256;
+    // (--prof's bytes: the raw rows read, the W8 form written, its header 8 or 10 words a row and superblock)
+    const uint64_t dec_bytes = (uint64_t)N * nsb * (raw_padded_sb_bytes(type) + 256 + (is_per32_type(type) && !mins ? 32 : 40));
     const bool sl = !w8_requant(type) && nsb <= 16 && N % 16 == 0 &&
                     16 * nsb * raw_padded_sb_bytes(type) <= 32768 && type != GGML_IQ1_M && type != GGML_IQ1_S;
     if (sl) {
       cl_kernel k = kernel("decode", "-DQT=" + std::to_string(type) + " -DSL_NSB=" + std::to_string(nsb) + (iq3t ? " -DIQ3T" : ""), "decode_w8_sl");
       set_args(k, 0, raw, N, K, tabs_, dq, dh);
       size_t g1 = (size_t)N * nsb, l1 = (size_t)16 * nsb;
+      launch_bytes(dec_bytes);
       run(nm.c_str(), k, 1, &g1, &l1);
       return;
     }
@@ -1313,6 +1535,7 @@ __kernel void rd_strip(__global const uint* p, __global uint* out, int per_item)
                          vb ? "decode_w8_vb" : "decode_w8_sb");
     set_args(k, 0, raw, N, K, tabs_, dq, dh);
     size_t gws[2] = {(size_t)N, (size_t)K / 256}, lws[2] = {lx, 1};
+    launch_bytes(dec_bytes);
     run(nm.c_str(), k, 2, gws, lws);
   }
 
@@ -1550,6 +1773,7 @@ __kernel void rd_strip(__global const uint* p, __global uint* out, int per_item)
     set_args(k, 0, g.raw, N, K, tabs_, aq_, asc_, absum_, M, C, c_off, a, u.raw);
     const size_t sgs = (size_t)N / grows, l1 = vk ? 256 : xe2_gemv_wg(sgs);  // (the work-group of one matrix's launch)
     size_t g1 = (2 * sgs * 16 + l1 - 1) / l1 * l1;
+    launch_bytes(gemv_bytes(raw_bytes(g) + raw_bytes(u), K, 2ull * N, 1, a));  // (both matrices, one input, 2N outputs)
     run("gemm_gate_up", k, 1, &g1, &l1);
     return true;
   }
@@ -1663,6 +1887,7 @@ __kernel void rd_strip(__global const uint* p, __global uint* out, int per_item)
           set_args(k, 0, from(w.raw, (size_t)r0 * row_bytes), n, K, tabs_, aq_, asc_, absum_, M, C, co, a);
           const size_t sgp = (size_t)(n + grows - 1) / grows, lp = vk ? 256 : xe2_gemv_wg(sgp);
           size_t gp = (sgp * 16 + lp - 1) / lp * lp;
+          launch_bytes(gemv_bytes((uint64_t)row_bytes * n, K, n, 1, a));
           run(name, k, 1, &gp, &lp);
         }
         return;
@@ -1673,6 +1898,8 @@ __kernel void rd_strip(__global const uint* p, __global uint* out, int per_item)
       size_t g1 = (sgs * 16 + l1 - 1) / l1 * l1;
       // (ARC_PROF_GVTYPE=1, profiling: each one-token GEMV's row of --prof-gen split by weight type, "gemm_gate Q4_K")
       static const bool by_type = getenv("ARC_PROF_GVTYPE") && atoi(getenv("ARC_PROF_GVTYPE")) != 0;
+      // (the two-pass GEMV, -DQ2F: the same weights once, both passes' activations and outputs)
+      launch_bytes(gemv_bytes(raw_bytes(w), K, N, fz ? 2 : 1, a));
       if (by_type && profile) {
         const std::string nm = std::string(name) + " " + ggml_type_name(w.type);
         run(nm.c_str(), k, 1, &g1, &l1);
@@ -1717,6 +1944,7 @@ __kernel void rd_strip(__global const uint* p, __global uint* out, int per_item)
       rd_bytes += raw_bytes(w);
       set_args(k, 0, w.raw, N, K, tabs_, aq_, asc_, absum_, M, T, C, ldc, c_off, a);
       size_t g1 = ((size_t)(N + gr - 1) / gr * 16 + 255) / 256 * 256, l1 = 256;
+      launch_bytes(gemv_bytes(raw_bytes(w), K, N, fuse ? 2 * T : T, a));
       run(name, k, 1, &g1, &l1);
       return;
     }
@@ -1770,8 +1998,42 @@ __kernel void rd_strip(__global const uint* p, __global uint* out, int per_item)
     for (int sp = 0; sp < splits; ++sp) {
       int s0 = nsb * sp / splits, s1 = nsb * (sp + 1) / splits, ac = sp == 0 ? a : 1;
       set_args(k, 0, wq, wh, aq_, asc_, absum_, C, M, N, K, ldc, c_off, ac, rgroup, s0, s1);
+      launch_bytes(gemm_bytes((uint64_t)(s1 - s0) * 256, N, Mp, w8_hdr_bytes(w.gemm_qtype), ac),
+                   2ull * Mp * N * (uint64_t)(s1 - s0) * 256, gemm_on_xmx(w.gemm_qtype, pt ? 1 : p140_ ? 0 : -1));
       run(name, k, 2, gws, lws);
     }
+  }
+  // (--prof's bytes, zero/engine.h launch_bytes: the bytes a launch reads and writes at least once, its weight's
+  //  form as that kernel reads it, the activations' int8 rows and their per-32 scales, the output's floats (read too
+  //  when added to, a > 0). A GEMM's tiles may read a weight more than once through the caches: the figure is the
+  //  traffic it must have, so its GB/s is the least the kernel moved)
+  static uint64_t gemv_bytes(uint64_t weight, uint64_t K, uint64_t N, uint64_t T, int acc) {
+    return weight + T * (K + K / 32 * 4) + T * N * 4 * (acc ? 2 : 1);
+  }
+  // (a GEMM piece over Kp values of its rows: the int8 weight values, hdr bytes of scales per row and superblock, the
+  //  int8 activations with their per-32 scales, the output)
+  static uint64_t gemm_bytes(uint64_t Kp, uint64_t N, uint64_t M, uint64_t hdr, int acc) {
+    return N * Kp + N * (Kp / 256) * hdr + M * (Kp + Kp / 32 * 4) + M * N * 4 * (acc ? 2 : 1);
+  }
+  // (the W8 form's header bytes per row and superblock, decode.cl HSTR: 8 words for the per-32 Q8_0 form, 10 else)
+  static uint64_t w8_hdr_bytes(int gemm_qtype) { return gemm_qtype == (int)GGML_Q8_0 ? 32 : 40; }
+  // (--prof's bytes of int8 attention: a position's K and V in one kv head, hd int8 values each and their f32 scales,
+  //  one a row (Qwen, SB = 1) or hd / 64 (Gemma 4's rings, sb_opt). A launch reads each kv head's positions in its
+  //  range at least once, its rows' int8 queries and scales, and writes its output: the split partials (o and the two
+  //  softmax terms a split, head and row) or o_'s floats)
+  uint64_t kv_pos_bytes(int hd) const { return 2ull * ((uint64_t)hd + 4ull * (hp.swa_rings ? hd / 64 : 1)); }
+  uint64_t attn_bytes(int nkv, int hd, int npos, int rows, int nq, int splits) const {
+    const uint64_t out = splits > 0 ? (uint64_t)rows * splits * nq * (hd + 2) * 4 : (uint64_t)rows * nq * hd * 4;
+    return (uint64_t)nkv * std::max(0, npos) * kv_pos_bytes(hd) + (uint64_t)rows * nq * (hd + 4) + out;
+  }
+  // (DeltaNet's recurrence (gdn_recur, gdn_chunk): the state read and written once (its buffer), each row's conv output
+  //  (C floats: q, k, v) and gates (2 x nv) read, its Di floats written)
+  static uint64_t gdn_bytes(cl_mem S, int T, int C, int nv, int Di) {
+    return 2ull * (S ? S->size : 0) + (uint64_t)T * ((uint64_t)C + 2ull * nv + Di) * 4;
+  }
+  // (attn_combine: a row's split partials read, its output row written)
+  static uint64_t attn_comb_bytes(int hd, int nq, int splits) {
+    return (uint64_t)splits * nq * (hd + 2) * 4 + (uint64_t)nq * hd * 4;
   }
 
   // Activation layout for a GEMM input: per-32 scales for sensitive inputs, the single-token GEMV, or on request.
@@ -1789,6 +2051,10 @@ __kernel void rd_strip(__global const uint* p, __global uint* out, int per_item)
       gws[0] = 256 * (size_t)((K / 256 + 15) / 16);
       gws[1] = (size_t)T;
     }
+    // (--prof's bytes: the valid rows' floats and the norm weight read; the int8 rows, their scales (per 32 or 256)
+    //  and per-16 sums written, and H8R's float copy where the engine keeps one, H8F)
+    launch_bytes((uint64_t)T * K * 4 + (uint64_t)K * 4 +
+                 (uint64_t)T * (K + K / (act32 ? 32 : 256) * 4 + K / 16 * 2 + (h8f_off_ ? (uint64_t)K * 4 : 0)));
     run("rmsnorm_quant", k_rmsnorm_, 2, gws, lws);
   }
 
@@ -1863,6 +2129,11 @@ __kernel void rd_strip(__global const uint* p, __global uint* out, int per_item)
   void run_layer(Layer& L, int T, int Mp) {
     static const int pg = getenv("ARC_PROF_LAYERS") ? atoi(getenv("ARC_PROF_LAYERS")) : 0;
     prof_group_ = pg > 0 ? L.il / pg : -1;
+    // (the hang marker's layer= and rows=, #114: two stores a layer, src/gpu_fail.h. Kept after the layer: the launches
+    //  are asynchronous and a hang shows at a later wait, so the marker names the last layer queued, as kernel= names
+    //  the last kernel queued)
+    gpufail::last_layer.store(L.il, std::memory_order_relaxed);
+    gpufail::last_rows.store(T, std::memory_order_relaxed);
     struct Reset { int& g; ~Reset() { g = -1; } } reset{prof_group_};
     if (hp.gemma) {
       layer_gemma_attn(L, T, Mp);
@@ -2074,11 +2345,13 @@ __kernel void rd_strip(__global const uint* p, __global uint* out, int per_item)
                                         " -DTR=" + std::to_string(tr) + " -DROWVMT", "attn_dsplit");
         set_args(k, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cp, nn, p0, nv, apart_, w, ks, SS, nss, q0);
         size_t gws[2] = {(size_t)ns * lsz, (size_t)nkv}, lws[2] = {(size_t)lsz, 1};
+        launch_bytes(attn_bytes(nkv, hd, plast - lo + 1, n, nn, ns));
         run(name, k, 2, gws, lws);
         for (int m = 0; m < n; ++m) {
           int orow = r0 + m, prow = m;
           set_args(k_attn_comb_, 0, apart_, nss, nn, o_, orow, hdd, prow);
           size_t g1 = (size_t)nn * hd, l1 = 64;
+          launch_bytes(attn_comb_bytes(hd, nn, ns));
           run("attn_combine", k_attn_comb_, 1, &g1, &l1);
         }
         r0 += n;
@@ -2103,11 +2376,13 @@ __kernel void rd_strip(__global const uint* p, __global uint* out, int per_item)
         cl_kernel k = kernel("ops", opts(tpw), "attn_split");
         set_args(k, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cp, nn, p0, nv, apart_, w, kstart, S, ns, q0);
         size_t gws[2] = {(size_t)ns * lsz, (size_t)nkv}, lws[2] = {(size_t)lsz, 1};
+        launch_bytes(attn_bytes(nkv, hd, plast - lo + 1, n, nn, ns));
         run(name, k, 2, gws, lws);
         for (int m = 0; m < n; ++m) {
           int orow = r0 + m, prow = m;
           set_args(k_attn_comb_, 0, apart_, ns, nn, o_, orow, hdd, prow);
           size_t g1 = (size_t)nn * hd, l1 = 64;
+          launch_bytes(attn_comb_bytes(hd, nn, ns));
           run("attn_combine", k_attn_comb_, 1, &g1, &l1);
         }
       } else {
@@ -2118,9 +2393,11 @@ __kernel void rd_strip(__global const uint* p, __global uint* out, int per_item)
           pick_split(lo, p, nsp, dec_smax, dec_sg, S, kstart, ns);
           set_args(kd, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cp, nn, pp, apart_, row, w, kstart, S);
           size_t gws[2] = {(size_t)ns * 16, (size_t)(nkv * nsp)}, lws[2] = {16, (size_t)nsp};
+          launch_bytes(attn_bytes(nkv, hd, p - lo + 1, 1, nn, ns));
           run(name, kd, 2, gws, lws);
           set_args(k_attn_comb_, 0, apart_, ns, nn, o_, row, hdd, prow);
           size_t g1 = (size_t)nn * hd, l1 = 64;
+          launch_bytes(attn_comb_bytes(hd, nn, ns));
           run("attn_combine", k_attn_comb_, 1, &g1, &l1);
         }
       }
@@ -2175,6 +2452,9 @@ __kernel void rd_strip(__global const uint* p, __global uint* out, int per_item)
     int E = hp.n_embd, M = 16, nn = n, wh = hout ? 1 : 0, a32 = 1;
     set_args(k_rmsnorm_, 0, x_, r0, normw, E, M, nn, eps, aq_, asc_, absum_, hout ? hout : big_, wh, a32);
     size_t gws[2] = {256, (size_t)n}, lws[2] = {256, 1};
+    // (--prof's bytes, as rmsnorm_quant's: the rows and the norm weight read, the int8 rows, per-32 scales and per-16
+    //  sums written, and the f32 rows to hout when asked)
+    launch_bytes((uint64_t)n * E * 4 + (uint64_t)E * 4 + (uint64_t)n * (E + E / 32 * 4 + E / 16 * 2 + (hout ? (uint64_t)E * 4 : 0)));
     run("rmsnorm_quant", k_rmsnorm_, 2, gws, lws);
     matmul(hw ? "lm_head_draft" : "lm_head", H, 16, logits_, nl, 0, 0, true);
     if (hp.inkling) ink_mask_logits(n, nl);  // (the head's rows past the vocabulary)

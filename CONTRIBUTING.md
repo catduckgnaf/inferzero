@@ -39,7 +39,8 @@ number.
 ## 2. Code
 
 The engine is C++20 on Level Zero, with kernels in OpenCL C. Start with [AGENTS.md](AGENTS.md): the rules every
-change follows, and a map of the source.
+change follows, and a map of the source. [docs/coding-standards.md](docs/coding-standards.md) says how the code is
+written (layout, switches, kernels, comments, scripts, tests), so a pull request reads like the rest of the engine.
 
 **Build.** Windows: Visual Studio Build Tools (C++), then `.\build.ps1 zero\runz.cpp zero\serverz.cpp`. Linux: g++ 13
 or newer, then `./build.sh` ([docs/install.md](docs/install.md)). Rebuild both runz and serverz after any change to

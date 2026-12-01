@@ -476,3 +476,65 @@ predicating the loads gave 905 -> 843 ms, bit-identical. Check bit identity afte
 - **The failsafe that came of it** ([gpu-failsafe.md](gpu-failsafe.md)): `ARC_GPU_WAIT_S`, a wait limit that names
   the last kernel and ends the process (code 3); a hang marker that refuses GPU work until the computer restarts;
   `bench/gpu_guard.ps1` / `.sh`, which every GPU test on the laptop runs through.
+
+## 13. Later lessons (25-30 November 2026)
+
+**Measuring speed:**
+- **Count each kernel's bytes, then its GB/s against the card's peak.** A kernel's milliseconds alone can't say whether
+  it's slow. Its share of the measured bandwidth can. On the 125H the 4B's large GEMVs read at 87-93 %. Inkling 2's
+  decode attention reads at 5 % while taking 26 % of a step, so its time isn't bytes but occupancy: 24 work-groups,
+  uncoalesced per-lane dots, and each query head of a group re-reading the same KV rows. (`--prof` / `--prof-gen`,
+  docs/gemm-inventory.md G.)
+- **Fewer launches alone gain little.** Gate and up in one GEMV launch was −3 % on the 125H's 27B and −4 % on a B60, and
+  command-list batching gained nothing on the B60. The ~7 µs idle a launch on the 125H is an average over a model's
+  token, not what removing one launch saves. Fusion pays by removing passes over memory (a norm and its quantization,
+  an epilogue), not by the count.
+- **Heat dominates the small models on the laptop.** The 4B ran ~18 % faster when it went first on a cool machine than
+  in every later run. A speed change is judged on before / after pairs after a heat soak, never against one table
+  (gemm-inventory.md E).
+- **An MoE token's host waits come from the expert cache, not the routing.** Routing already runs on the GPU. The
+  waits are the cache reading which experts a layer uses, to find the misses. With every expert cached,
+  `ARC_XALL` skips them (a B60's 35B: 43 → 3 waits a token, +12 %).
+
+**Accuracy:**
+- **A "bit-identical" claim can break silently later.** Gemma 4's `add_norm_quant` was "identical to the two separate
+  kernels" when written, and isn't now. `tools/gemm_check` compares each fused form with its unfused chain at random
+  sizes and runs each twice, so such a drift shows. Same trap as section 12's fma: `-cl-mad-enable` across a fused
+  boundary.
+- **H8's rotation costs more where a row's mean over K is large:** one scale a row must cover the coefficient the mean
+  goes into. Real rows are centred, except the DeltaNet output projections (`ssm_out`, ~3x the others), the first
+  place to check if H8's KL moves.
+- **Converting one 4-bit format to another rounds twice.** NVFP4 (a scale per 16) can't go to a 32-block format
+  exactly. Its fast path is a kernel that reads it as it is.
+
+**Memory and failsafes:**
+- **On Windows every GPU counts all of the process's mapped RAM.** A split model's RAM tier must fit one GPU's share of
+  the budget, less what every GPU maps outside it (staging, the sums' buffers). An estimate made before the other GPUs
+  allocate reads "0 in use", so the size also needs a guard while it fills, under a lock across the shards' threads.
+- **A watchdog must count kernel builds as progress.** The first pass after an update compiles every kernel on every
+  GPU between two sums, and a 120 s "no progress" limit took that for a hang.
+- **Two kernel caches:** ours (`.inferzero\kernels`, keyed by source, options, GPU and driver) and the driver's own
+  (`~/.cache/neo_compiler_cache` on Linux). A "cold" test must clear both.
+- **A decode into a buffer that doesn't exist hung the GPU for minutes, with no error.** Every kernel that writes a
+  buffer the host sized checks the size before it launches.
+- **Linux's `xe` driver resets a hung engine by itself,** and the card works afterwards. Windows didn't, in our tests.
+  An iGPU that drives the screen is a different case again (section 12).
+- **Weights or KV in host memory cost the same per byte, each token.** KV there costs only once a conversation grows
+  past the GPU's part, while weights cost on every token.
+
+**Test tools that tell the truth:**
+- **A check that checked nothing must fail:**
+  - a run that skipped every model (NOTHING CHECKED);
+  - a prompt that ended on a finished sentence, so the model stopped after a few tokens (SHORT);
+  - a baseline row that disappeared (GONE);
+  - a fused form that never ran (its "= base" proves nothing).
+- **Windows PowerShell 5.1's traps, each found the hard way:**
+  - a filtered list of one pair unrolls into its two strings;
+  - ConvertFrom-Json sends a whole array down a pipeline as one object;
+  - variable names ignore case (`$long` is `$Long`);
+  - a second `-match` resets `$Matches`;
+  - `$ErrorActionPreference = "Stop"` ends the script at a child's first stderr line.
+- **A test stand-in must print what the real program prints.** A mock that printed a line serverz never prints let a
+  broken regex pass.
+- **Hiding names in a public file:** match case-insensitively, hide from a path's start to the end of the line (folder
+  names hold spaces), and include 8.3 short paths and the console's code page.

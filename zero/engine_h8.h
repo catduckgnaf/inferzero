@@ -631,6 +631,12 @@
     for (int sp = 0; sp < splits; ++sp) {
       int s0 = nsb * sp / splits, s1 = nsb * (sp + 1) / splits, ac = sp == 0 ? a : 1;
       set_args(k, 0, wq, hh, h8_aq_, h8_asc_, absum_, C, M, N, K, ldc, c_off, ac, rgroup, s0, s1);
+      {  // (--prof's bytes: the rotated int8 weight and its scales (a column's, H8R; a superblock's, per-256), the
+         //  rotated int8 activations and theirs, the output; launch_bytes, zero/engine.h)
+        const uint64_t kp = (uint64_t)(s1 - s0) * 256, sc = h8_row() ? 4 : (kp / 256) * 4;
+        launch_bytes((uint64_t)N * (kp + sc) + (uint64_t)Mp * (kp + sc) + (uint64_t)Mp * N * 4 * (ac ? 2 : 1),
+                     2ull * Mp * N * kp, gemm_on_xmx(h8_qtype(), pt ? 1 : -1));
+      }
       run(name, k, 2, gws, lws);
     }
   }

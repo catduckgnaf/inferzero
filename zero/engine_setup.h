@@ -550,6 +550,10 @@
                               ((xmx < 0 ? xmx_ : xmx != 0) ? xmx_defs() + xe2_x2d() + xe2_wpf() : std::string()),
                   "gemm");
   }
+  // whether gemm_kernel(qtype, ..., xmx) runs its products on XMX (--prof's int8 share, launch_bytes): logging only
+  bool gemm_on_xmx(int qtype, int xmx = -1) const {
+    return (xmx < 0 ? xmx_ : xmx != 0) && (!cl_.sg8 || qtype >= 100);
+  }
   // the mixture-of-experts prompt GEMM over slot tiles (gemm.cl MOE_TILES; W8 layouts 100..103, per-32 scales)
   // (situ: Inkling 2's up pass, gemm.cl -DMOE_SITU with the gate-up scales as the last argument, I1.7 step 4)
   // (8-lane GPUs, Alchemist and the 140T: gemm_x8.cl -DMOE_TILES with ARC_MOE_X8=1, where XMX is on and its tile

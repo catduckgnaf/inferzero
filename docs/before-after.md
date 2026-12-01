@@ -80,6 +80,21 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-11-30, the Arc 140T preset: `ARC_140T_BIG` on by default** (`zero/xe2/engine_xw.h` `p140_big_env`; the user,
+  "make ARC_140T_BIG the default"; `ARC_140T_BIG=0` turns it off). The preset's prompt GEMMs take the big tile with
+  PascalSoftwares' sweep settings: 32 x 32, 4 x 8 sub-groups, `EPI2`, `PTR`, one chunk a stage, `ARC_GEMM_RG` 2 from
+  2K tokens and 8 below. Bit for bit, checked at start like every big-tile form. Measured on contributors' 140Ts, not
+  on the laptop, opt-in against off:
+  - PascalSoftwares (#5, Windows, driver 8864), the 27B IQ3_S: pp4096 405.0 -> 469.9 tok/s (+16 %), pp512 247.8 ->
+    268.8 (+8.5 %), the same logits.
+  - mejoudeh (#84, Core Ultra 255H, Windows, driver 9030), the 27B Q4_K_S: +13 % at 4K, +14 % at 8K. Gemma 4 mxfp4
+    unchanged (174 / 175, 204 / 208): the preset doesn't take it.
+  - tof06 (#11, Core Ultra 285H, Linux, driver 26.40): 329.6 -> 357.7 (+8.5 %). The big tile alone was -7 % and
+    `EPI2` alone -3 %, so the pair is the gain. Generation was unchanged in every run (5.23-5.26 tok/s): only the
+    prompt GEMMs change.
+  - Laptop (the 125H, no XMX: it never takes the preset): the golden base hashes equal the earlier full run's, so
+    the iGPU path is untouched.
+
 - **2026-11-27, serverz warms up split models too** (`tools/server_load.h`, `zero/engine.h`; the user: "maybe we need
   to add warm up for all gpus", zchef2k's first request ~15 s on 2 x A770 with `--split layer`, #102).
   - **The change:**

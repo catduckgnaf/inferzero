@@ -106,6 +106,15 @@ inline std::string utc_now() {
 // the GPU's name, set when the device is opened (for the marker; never asked of the GPU after a fault)
 inline char gpu_name[256] = "";
 
+// (#114, 2026-11-30: the marker says what ran, so a rare hang can be read from it alone. What the launch path already
+//  knows, stored as it goes: the layer and its rows (one store a layer, Engine::run_layer), the launch's bytes when its
+//  code set them (Engine::run). The grid, the local size and the GPU's PCI address and kind come from launch_detail,
+//  set by the runtime (zero/clrt.h), which reads what it kept of the last launch: no GPU call)
+inline std::atomic<int> last_layer{-1}, last_rows{0};
+inline std::atomic<uint64_t> last_bytes{0};
+inline std::string (*launch_detail)() = nullptr;  // ("grid=...\nlocal=...\npci=...\nintegrated=0|1" lines, or "")
+inline const std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
+
 // the marker written atomically (a temporary file, then a rename); false when it could not be written
 inline bool write_marker(Kind k, const char* kernel, const char* extra = nullptr) {
   const std::string p = marker_path(), tmp = p + "." + std::to_string(plat::process_id()) + ".tmp";  // (one per process)
@@ -114,6 +123,16 @@ inline bool write_marker(Kind k, const char* kernel, const char* extra = nullptr
   fprintf(f, "time=%s\nprogram=%s\nkernel=%s\nkind=%s\ngpu=%s\nboot=%s\n", utc_now().c_str(), program().c_str(),
           kernel && *kernel ? kernel : "(none)", kind_name(k), gpu_name, boot_id().c_str());
   if (*zlog::default_log_path()) fprintf(f, "log=%s\n", zlog::default_log_path());  // (the server's log of that run)
+  // (the last launch queued: its grid and local size, the last layer queued and its rows (-1: none yet), its bytes
+  //  when known, the GPU's PCI address and kind, the seconds since the process started. Queued, not running: the
+  //  launches are asynchronous, so the kernel that hung may be an earlier one of the same pass)
+  if (launch_detail) {
+    const std::string d = launch_detail();
+    if (!d.empty()) fprintf(f, "%s\n", d.c_str());
+  }
+  fprintf(f, "layer=%d\nrows=%d\n", last_layer.load(), last_rows.load());
+  if (const uint64_t b = last_bytes.load()) fprintf(f, "bytes=%llu\n", (unsigned long long)b);
+  fprintf(f, "elapsed_s=%.1f\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
   if (extra) fprintf(f, "%s\n", extra);
   const bool ok = fclose(f) == 0;
   if (!ok || !plat::replace_file(tmp.c_str(), p.c_str())) {
@@ -156,8 +175,50 @@ inline bool marker_live() {
   const long long at = parse_utc(kv["time"]);
   return !(at > 0 && (long long)std::time(nullptr) - at > kStaleS);
 }
-// Before a program starts the GPU: a marker from this boot ends it with code 3 (ARC_IGNORE_HANG=1: a warning only);
-// one from an older boot is deleted with an info line; one that cannot be read is ignored with a warning
+// (#114, the user 2026-11-30, "probe and clear": a discrete card under Linux whose hang or lost device the driver
+//  recovered (xe's engine reset: metalchef1's B60 ran llama.cpp minutes later while the marker asked for a restart)
+//  may be tested instead of refused. Pure: the marker's lines and the OS in, whether a probe may decide. Only a marker
+//  that names the card (pci=) and says it is discrete (integrated=0): an iGPU keeps requiring a restart (a hung iGPU
+//  can freeze the screen), Windows stays as it is, and an older marker without those lines is refused as before)
+inline bool probe_allowed(const std::map<std::string, std::string>& kv, bool linux_os) {
+  auto get = [&](const char* k) { auto it = kv.find(k); return it == kv.end() ? std::string() : it->second; };
+  const std::string kind = get("kind");
+  return linux_os && (kind == "hang" || kind == "lost") && get("integrated") == "0" && !get("pci").empty();
+}
+// the start's verdict after a probe (pure): cleared only where a probe was allowed and passed
+inline bool probe_clears(bool allowed, bool probe_ok) { return allowed && probe_ok; }
+constexpr bool kLinux =
+#ifdef _WIN32
+    false;
+#else
+    true;
+#endif
+// a marker the runtime is to probe before refusing (check_marker sets it; zero/clrt.h's ze_start runs the probe on
+// the card pci= names and then calls probe_done)
+inline std::map<std::string, std::string> pending_probe;
+// after the probe: clear the marker with one warning line, or refuse as check_marker would have (code 3)
+// (why: what became of the test, said when it refuses)
+inline void probe_done(bool ok, const char* why = "did not run correctly") {
+  std::map<std::string, std::string>& kv = pending_probe;
+  if (probe_clears(probe_allowed(kv, kLinux), ok)) {
+    plat::remove_file(marker_path().c_str());
+    LOG_WRN("inferzero: the GPU (%s) was reset by the driver after %s in %s at %s; a test fill and copy on it ran correctly, "
+            "so the marker was cleared\n", kv["pci"].c_str(), kv["kind"] == "lost" ? "a lost device" : "a hang",
+            kv["kernel"].c_str(), kv["time"].c_str());
+    kv.clear();
+    return;
+  }
+  LOG_ERR("inferzero: a GPU %s at %s in %s (%s), and a test on that GPU (%s) %s: restart the computer before "
+          "using the GPU again (or delete %s, run runz --clear-hang, or set ARC_IGNORE_HANG=1)\n",
+          kv["kind"].c_str(), kv["time"].c_str(), kv["kernel"].c_str(), kv["program"].c_str(), kv["pci"].c_str(), why,
+          marker_path().c_str());
+  if (!kv["log"].empty()) LOG_ERR("inferzero: the log of that run: %s\n", kv["log"].c_str());
+  fflush(stderr);
+  _Exit(Hang);
+}
+// Before a program starts the GPU: a marker from this boot ends it with code 3 (ARC_IGNORE_HANG=1: a warning only),
+// but one a probe may decide (probe_allowed: pending_probe set, the runtime probes the card next); one from an older
+// boot is deleted with an info line; one that cannot be read is ignored with a warning
 inline void check_marker() {
   std::map<std::string, std::string> kv;
   if (!read_marker(kv)) return;
@@ -185,6 +246,12 @@ inline void check_marker() {
   if (ign && atoi(ign) != 0) {
     LOG_WRN("inferzero: a GPU %s at %s in %s (%s) since this computer started; ARC_IGNORE_HANG is set: running anyway\n",
             kv["kind"].c_str(), when.c_str(), kv["kernel"].c_str(), kv["program"].c_str());
+    return;
+  }
+  if (probe_allowed(kv, kLinux)) {  // (a discrete card under Linux: tested on it before anything else, probe_done)
+    LOG_WRN("inferzero: a GPU %s at %s in %s (%s) on %s since this computer started: testing that GPU before refusing\n",
+            kv["kind"].c_str(), when.c_str(), kv["kernel"].c_str(), kv["program"].c_str(), kv["pci"].c_str());
+    pending_probe = kv;
     return;
   }
   LOG_ERR("inferzero: a GPU %s at %s in %s (%s): restart the computer (Restart, not Shut down) before using the GPU again (or delete %s, run "

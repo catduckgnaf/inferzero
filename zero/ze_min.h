@@ -169,6 +169,27 @@ typedef ze_result_t(__stdcall* PFN_zeCommandListAppendMemoryRangesBarrier)(ze_co
                                                                            const void**, ze_event_handle_t, uint32_t,
                                                                            ze_event_handle_t*);
 inline PFN_zeCommandListAppendMemoryRangesBarrier zeCommandListAppendMemoryRangesBarrier = nullptr;
+// (optional too: a GPU's PCI address, for the hang marker and the probe that may clear it, src/gpu_fail.h; ze_api.h's
+//  ze_pci_ext_properties_t, ZE_STRUCTURE_TYPE_PCI_EXT_PROPERTIES)
+#define ZE_STYPE_PCI_EXT_PROPERTIES 0x10008u
+struct ze_pci_ext_properties_t {
+  ze_structure_type_t stype;
+  void* pNext;
+  uint32_t domain, bus, device, function;  // (ze_pci_address_ext_t)
+  int32_t gen, width;                      // (ze_pci_speed_ext_t)
+  int64_t max_bandwidth;
+};
+typedef ze_result_t(__stdcall* PFN_zeDevicePciGetPropertiesExt)(ze_device_handle_t, ze_pci_ext_properties_t*);
+inline PFN_zeDevicePciGetPropertiesExt zeDevicePciGetPropertiesExt = nullptr;
+// a GPU's PCI address "dddd:bb:dd.f", or "" when the loader or the driver does not say
+inline void ze_pci_address(ze_device_handle_t d, char* out, size_t n) {
+  if (n) out[0] = 0;
+  if (!d || !zeDevicePciGetPropertiesExt) return;
+  ze_pci_ext_properties_t p{};
+  p.stype = ZE_STYPE_PCI_EXT_PROPERTIES;
+  if (zeDevicePciGetPropertiesExt(d, &p) == ZE_RESULT_SUCCESS)
+    snprintf(out, n, "%04x:%02x:%02x.%x", p.domain, p.bus, p.device, p.function);
+}
 
 inline bool ze_load() {
   void* m = plat::dl_open("ze_loader.dll", "libze_loader.so.1");
@@ -181,6 +202,7 @@ inline bool ze_load() {
   zeDeviceCanAccessPeer = (PFN_zeDeviceCanAccessPeer)plat::dl_sym(m, "zeDeviceCanAccessPeer");
   zeCommandListAppendMemoryRangesBarrier =
       (PFN_zeCommandListAppendMemoryRangesBarrier)plat::dl_sym(m, "zeCommandListAppendMemoryRangesBarrier");
+  zeDevicePciGetPropertiesExt = (PFN_zeDevicePciGetPropertiesExt)plat::dl_sym(m, "zeDevicePciGetPropertiesExt");
   return true;
 }
 

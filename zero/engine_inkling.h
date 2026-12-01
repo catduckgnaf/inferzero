@@ -975,6 +975,11 @@
       cl_kernel ka = ink_k("ink_attn");
       int ext = L.ext, nrel = k.nrel, HH = H, HK = HKV, win = L.glob ? 0 : k.swa;
       set_args(ka, 0, ink_q_, ink_r_, ink_s_, ink_g_, S.kc, S.vc, L.rel_bias, ext, nrel, ink_att_, HH, HK, p0, win, cap);
+      {  // (--prof's bytes: the half K and V of the positions in range, each kv head's once (the window's on a sliding
+         //  layer, from 0 on a global one), the rows' q / r / sink / gate floats read, the output floats written)
+        const int lo = win ? std::max(0, p0 - win + 1) : 0, npos = p0 + T - lo;
+        launch_bytes((uint64_t)std::max(0, npos) * KG * 2 * 2 + (uint64_t)T * H * ((uint64_t)D + nrel + 2 + D) * 4);
+      }
       ink_rung("ink_attn", ka, (size_t)T * H, (size_t)D);
     }
     ink_dump("att", ip, ink_att_, (size_t)T * H * D, T);

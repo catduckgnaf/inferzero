@@ -1,5 +1,105 @@
 # Changelog
 
+## 2026-12-01 (unreleased): the spill scan, in runz and the contributor kit
+
+- **`runz MODEL --spill-scan`** lists every kernel form the engine builds for that model on your GPU, with the bytes
+  each one spills to memory (the driver's own count; 0 is the goal), worst first, and exits without writing text. It
+  runs short passes of each kind the engine tells apart, drafting when a drafter is loaded, two conversations at once,
+  and a pass deep in the context (`--spill-depth N`, default 20,000), and names what it could not reach.
+- **The contributor kit has a step S:** the scan once with the defaults and once for each option the launcher offers
+  on your kind of PC and each best-setup row for it (18 runs on a Core Ultra 5 125H). The report lists the forms that
+  spill and which settings made them. `-Full` / `--full` adds the tuner's settings (many more runs).
+- **For developers:** `tests/test_spill_budget.ps1` (in `run_tests`) fails when a model's kernel forms on the laptop
+  spill where `tests/spill_budget.txt` says they do not, or spill more.
+
+## 2026-12-01 (unreleased): the contributor kit proves the numbers; gemm_check in the packages
+
+- **`gemm_check` comes built in the Windows and Linux packages** (`bin\gemm_check.exe`, `bin/gemm_check`). It checks
+  the engine's matrix products on your card against a CPU reference.
+- **The contributor kit proves the numbers too** (`bench\contrib_kit.ps1`, `bench/contrib_kit.sh`, a new step P): the
+  hashes of the logits of the golden prompts (the same ones `tests/gemm_golden.ps1` hashes) and `gemm_check --quick`
+  with any case that is not right. A report then shows that the card computes the right numbers as well as how fast.
+  About 2 more minutes for a 4B model on a laptop's Arc iGPU (`gemm_check --quick` 83 s of it; the whole kit took 3.5
+  minutes there); a larger model takes longer to load.
+- **For developers:** `tests/test_route_table.ps1` (in `run_tests`) fails when a kernel in `zero/kernels/*.cl` or an
+  engine header has no row in `docs/routes.md`, when a row has no destination, or when a row names a kernel that is
+  gone. `scripts/gen-routes.ps1` now reads every engine header and writes a kernel defined twice under `#if` once;
+  the int8 peak probe got its row. `scripts/switches.tsv` (`scripts\gen-switch-registry.ps1`,
+  `tests/test_switch_registry.ps1`) lists all 362 `ARC_*` switches with what they touch and what the migration does
+  with each. It is the switch registry's first step.
+
+## 2026-12-01 (unreleased): the Linux launcher's menu answers keys faster again (#81)
+
+- **The menu no longer starts a stack of small programs on every key.** d-dorok saw the CPU use and the input delay
+  come back over SSH. Each redraw still ran a few dozen subshells for the model's fields, the drafting default and
+  every row. These are now read once when the menu opens, and the rows are built in place. The menu shows the same
+  text, with one change: the folded options' row reads "N more that do not apply, folded" (or "..., shown"), and the
+  `a` key that folds them appears only once, in the keys line at the bottom.
+
+## 2026-11-30 (unreleased): Arc 140T prompts 8-16 % faster by default
+
+- **The Arc 140T preset's prompt GEMMs now use the big tile by default** (`ARC_140T_BIG`, opt-in since 2026-11-23).
+  Three owners measured it on the 27B, with the same logits:
+  - PascalSoftwares (Windows): 4K prompt 405.0 -> 469.9 tok/s (+16 %), 512 +8.5 %.
+  - mejoudeh (255H, Windows): +13 % at 4K and +14 % at 8K.
+  - tof06 (285H, Linux): +8.5 %.
+
+  Generation speed is unchanged. `ARC_140T_BIG=0` turns it off, and each of its switches set by hand still wins.
+  Other GPUs, the laptop's iGPU among them, are unchanged.
+
+## 2026-11-30 (unreleased): on Linux, a discrete card the driver recovered is tested instead of asking for a restart (#114)
+
+- **A discrete card under Linux no longer needs a restart after a hang the driver recovered from.** On Linux the
+  `xe` driver resets an engine whose job stops answering, and the card usually works again. A Pro B60 lost its
+  device once on the first long prompt after a driver install; llama.cpp ran on the same card minutes later, but
+  inferzero's hang marker refused every start until a restart. Now the next start tests that card first, with a
+  small fill and copy whose result is checked, waiting at most 10 s. If the test passes, the marker is deleted with
+  one warning line and the program goes on. If it fails, the start is refused as before (exit code 3). If the card
+  does not answer at all, from the start of the GPU runtime to the end of the test, the program ends after 30 s with
+  code 3 instead of waiting forever.
+- **Unchanged:** an iGPU still needs a restart, because a hung iGPU can freeze the screen. Windows is as before. A
+  marker written by an older version is refused as before. `ARC_IGNORE_HANG=1` still runs anyway.
+- **The marker says what ran:** besides the kernel, the last launch's grid and work-group size, the layer and its
+  token rows, the GPU's PCI address and kind, and the seconds since the program started. These are values the
+  program already kept, so nothing new is computed while it runs. docs/gpu-failsafe.md has the details, with the
+  driver's job timeout on Linux.
+- **Tested:** the decision is a plain function, tested without a GPU by `tests/test_hang_probe.cpp`. On the laptop's
+  iGPU the marker is still refused. The probe itself needs a discrete card under Linux, so it is proven by a user's
+  run.
+
+## 2026-11-30 (unreleased): a split model's first run after an update no longer gives up while it compiles
+
+- **A model split over several GPUs no longer stops at its first prompt after an update.** The first run after an
+  update compiles the kernels, on every GPU, in the middle of the first prompt. The multi-GPU safety timer, which gives
+  up when no sum completes for 120 s, took that for a GPU that hangs: 4 Pro B60s with DeepSeek-V4.1-Flash stopped at
+  the first chunk ("no sum completed for 120 s", every GPU "does not answer"), and ran on the next start. A kernel
+  compiling now counts as progress, as an expert read from the SSD already did, so a slow first run is waited for
+  and a real hang is still caught.
+
+## 2026-11-30 (unreleased): each kernel's GB/s in the profile
+
+- **`--prof` and `--prof-gen` show how close each kernel comes to the card's memory speed.** Each kernel's row now
+  also gives its bytes read and written a call, its GB/s, and its share of the bandwidth the engine measures on that
+  card; a prompt's matrix product its int8 TOPS. `ARC_GEMM_PLAN=1`'s lines end with the launch's bytes. The bytes are
+  counted where the code that launches a kernel knows its shapes: the matrix products and their decode, the norm, one
+  token's experts, attention and DeltaNet's recurrence. Others show "-" (a prompt chunk's experts, Inkling 2's mixes),
+  never a guess. Logging only: the output is unchanged. On the laptop the large one-token products read at 82-100 %
+  of its 72-77 GB/s; Inkling 2's attention, a quarter of its generation step, at 5 %.
+- **A matrix product's TOPS gets a share of the card's int8 peak.** The engine measures that peak once per GPU and
+  driver (DP4a, and XMX where the card has it, with gpu_bench's probes) and keeps it in the data folder's
+  `int8_peak.txt`, so later runs read it instead of measuring again. The laptop's DP4a: 13.0 TOPS; the 4B's prompt
+  products reach 58-69 % of it. A product on the matrix units (XMX) is counted against the XMX peak and one on DP4a
+  against the DP4a peak, so a prompt mixing both gets one share. A model split over several GPUs by layers gets each
+  GPU's tables against that GPU's own peaks. The peak is kept only when the measurement ran alone (no other GPU
+  program running) and the file is written whole or not at all; a damaged line is measured again.
+- **The launch-budget test** (`tests/test_launch_budget.ps1`) tells cards apart by their PCI id too: one OpenCL name
+  covers several iGPUs. runz's "kernels compiled by" line now ends with the PCI id.
+- **The contributor kit** keeps those rows, the measured bandwidth and the int8 peak in its file (both
+  `contrib_kit.ps1` and `.sh`).
+- **The contributor kit measures generation after long prompts** with `-Depth` (`--depth` on Linux): after prompts
+  of 4,096, 32,768 and 131,072 tokens and at the model's longest context on that card, how fast the prompt ran and
+  each generated token's time, once each. About 10-30 more minutes a model.
+
 ## 2026-11-28 (unreleased): the RAM tier no longer runs a split model out of memory (PR #100)
 
 - **The RAM tier stops itself before Windows' limit.** On Windows, before the tier takes each new 1 GiB of pinned

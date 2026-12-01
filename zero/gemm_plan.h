@@ -152,10 +152,14 @@ void plan_note(const char* name, cl_kernel k, int dims, const size_t* gws, const
   std::string gpu = cl_.device_id.substr(0, 40);
   if (tp_on()) gpu += " shard " + std::to_string(opt.tp_rank);
   if (opt.pp_size > 1) gpu += " stage " + std::to_string(opt.pp_begin) + "-" + std::to_string(opt.pp_end);
-  LOG_INF("gemm-plan: %s | %s | M %s | %s -> %s [%s] grid %s local %s | fused: %s | at %s%s%s | gpu %s\n", name,
+  // (the launch's bytes read and written, where its code knows them (launch_bytes, zero/engine.h), else "-"; last, so the
+  //  fields before keep their places for the scripts that read them)
+  char bytes[32] = "-";
+  if (lb_bytes_) snprintf(bytes, sizeof bytes, "%.3f MB", lb_bytes_ / 1e6);
+  LOG_INF("gemm-plan: %s | %s | M %s | %s -> %s [%s] grid %s local %s | fused: %s | at %s%s%s | gpu %s | bytes %s\n", name,
           type.c_str(), mcls, mem, kn.c_str(), ko.c_str(), dim(gws).c_str(), loc_s.c_str(),
           fused.empty() ? "-" : fused.c_str(), plan_at(loc).c_str(), from.empty() ? "" : " from ", from.c_str(),
-          gpu.c_str());
+          gpu.c_str(), bytes);
 }
 // when: "freed" (the engine's destructor: runz's end, the server's model switch) or "after the warm-up" (serverz's
 // start: the server is stopped by a kill, Ctrl+C or _exit, so no destructor runs; that summary holds the routes the

@@ -1018,8 +1018,7 @@
       for (size_t r = 0; r < rows.size() && r < 12; ++r)
         zlog::eprintf(" %s %.0f (%d)", rows[r].second.c_str(), rows[r].first, eng_.prof_n[rows[r].second]);
       zlog::eprintf("\n");
-      eng_.prof_ms.clear();
-      eng_.prof_n.clear();
+      eng_.prof_clear();
     }
     // (streamed MoE: the expert reads so far, as runz prints them at its end: what each request read from the SSD and
     //  the RAM tier shows as the difference to the line before; issue #47, a B65 whose later prompts were not faster)
