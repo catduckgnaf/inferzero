@@ -79,7 +79,11 @@
     static const std::vector<double> weights = [&] {
       std::vector<double> out;
       const char* raw = getenv("ARC_TP_WEIGHTS");
-      if (!raw || !*raw) return out;
+      if (!raw) return out;
+      if (!*raw) {
+        LOG_ERR("ARC_TP_WEIGHTS is set but empty; provide one positive weight per GPU\n");
+        throw std::runtime_error("invalid ARC_TP_WEIGHTS");
+      }
       const char* p = raw;
       while (*p) {
         char* end = nullptr;
@@ -125,12 +129,13 @@
       LOG_ERR("ARC_TP_WEIGHTS cannot split %lld units across %d GPUs\n", (long long)units, N);
       throw std::runtime_error("weighted tensor split would leave a GPU without a unit");
     }
+    const double max_weight = *std::max_element(weights.begin(), weights.end());
     long double sum = 0;
-    for (double w : weights) sum += w;
+    for (double w : weights) sum += (long double)w / max_weight;
     int64_t b = 0;
     for (int i = 0; i < r; ++i) {
       long double cumulative = 0;
-      for (int j = 0; j <= i; ++j) cumulative += weights[j];
+      for (int j = 0; j <= i; ++j) cumulative += (long double)weights[j] / max_weight;
       int64_t edge = (int64_t)std::floor(cumulative * units / sum + 0.5L);
       edge = std::max(b + 1, std::min(edge, units - (N - i - 1)));
       b = edge;
@@ -138,7 +143,7 @@
     int64_t e = units;
     if (r + 1 < N) {
       long double cumulative = 0;
-      for (int j = 0; j <= r; ++j) cumulative += weights[j];
+      for (int j = 0; j <= r; ++j) cumulative += (long double)weights[j] / max_weight;
       e = (int64_t)std::floor(cumulative * units / sum + 0.5L);
       e = std::max(b + 1, std::min(e, units - (N - r - 1)));
     }
