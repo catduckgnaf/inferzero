@@ -74,10 +74,74 @@
   bool tp_att_kv_ = false, tp_att_idle_ = false;
   TpRange tpq_{0, 0};  // (this shard's q-heads, global ids; with tp_att_qsplit_ only)
   cl_kernel k_tp_moe_mask_ = nullptr, k_tp_moe_scatter_ = nullptr, k_tp_moe_tiles1_ = nullptr, k_tp_moe_combine_ = nullptr;
-  // rank r's part of `total` in whole units (the first total / unit % N ranks one unit more)
+  // ARC_TP_WEIGHTS is rank ordered. An unset value deliberately keeps the old integer partition exactly.
+  static const std::vector<double>& tp_weights(int N) {
+    static const std::vector<double> weights = [&] {
+      std::vector<double> out;
+      const char* raw = getenv("ARC_TP_WEIGHTS");
+      if (!raw || !*raw) return out;
+      const char* p = raw;
+      while (*p) {
+        char* end = nullptr;
+        const double w = strtod(p, &end);
+        if (end == p || !std::isfinite(w) || w <= 0.0 || (*end && *end != ',')) {
+          LOG_ERR("ARC_TP_WEIGHTS must be comma-separated positive finite numbers: '%s'\n", raw);
+          throw std::runtime_error("invalid ARC_TP_WEIGHTS");
+        }
+        out.push_back(w);
+        if (!*end) break;
+        p = end + 1;
+        if (!*p) {
+          LOG_ERR("ARC_TP_WEIGHTS has an empty weight: '%s'\n", raw);
+          throw std::runtime_error("invalid ARC_TP_WEIGHTS");
+        }
+      }
+      if ((int)out.size() != N) {
+        LOG_ERR("ARC_TP_WEIGHTS has %d weights, but tensor split has %d GPUs\n", (int)out.size(), N);
+        throw std::runtime_error("ARC_TP_WEIGHTS count does not match tensor split");
+      }
+      return out;
+    }();
+    if (!weights.empty() && (int)weights.size() != N) {
+      LOG_ERR("ARC_TP_WEIGHTS has %d weights, but tensor split has %d GPUs\n", (int)weights.size(), N);
+      throw std::runtime_error("ARC_TP_WEIGHTS count does not match tensor split");
+    }
+    return weights;
+  }
+  static std::string tp_weights_label(int N) {
+    const auto& w = tp_weights(N);
+    return w.empty() ? "even (default)" : std::string(getenv("ARC_TP_WEIGHTS"));
+  }
+  // rank r's part of `total` in whole units. Without weights, retain the historical partition bit for bit.
   static TpRange tp_range(int64_t total, int64_t unit, int N, int r) {
-    const int64_t units = total / unit, base = units / N, extra = units % N;
-    const int64_t b = r * base + std::min<int64_t>(r, extra), e = b + base + (r < extra ? 1 : 0);
+    const int64_t units = total / unit;
+    const auto& weights = tp_weights(N);
+    if (weights.empty()) {
+      const int64_t base = units / N, extra = units % N;
+      const int64_t b = r * base + std::min<int64_t>(r, extra), e = b + base + (r < extra ? 1 : 0);
+      return {b * unit, e * unit};
+    }
+    if (units < N) {
+      LOG_ERR("ARC_TP_WEIGHTS cannot split %lld units across %d GPUs\n", (long long)units, N);
+      throw std::runtime_error("weighted tensor split would leave a GPU without a unit");
+    }
+    long double sum = 0;
+    for (double w : weights) sum += w;
+    int64_t b = 0;
+    for (int i = 0; i < r; ++i) {
+      long double cumulative = 0;
+      for (int j = 0; j <= i; ++j) cumulative += weights[j];
+      int64_t edge = (int64_t)std::floor(cumulative * units / sum + 0.5L);
+      edge = std::max(b + 1, std::min(edge, units - (N - i - 1)));
+      b = edge;
+    }
+    int64_t e = units;
+    if (r + 1 < N) {
+      long double cumulative = 0;
+      for (int j = 0; j <= r; ++j) cumulative += weights[j];
+      e = (int64_t)std::floor(cumulative * units / sum + 0.5L);
+      e = std::max(b + 1, std::min(e, units - (N - r - 1)));
+    }
     return {b * unit, e * unit};
   }
   std::deque<std::vector<uint8_t>> tp_keep_;               // (the cut tensors' bytes, freed after the load: tp_loaded)
@@ -181,13 +245,13 @@
     opt.dflash.clear();
     opt.npu = 0;  // (slots stay: batched decoding over a split model, TpEngine::forward_batch)
     if (moe)
-      zlog::eprintf("inferzero: GPU %d of %d: %d of %d DeltaNet k-heads, %d of %d kv-heads%s, experts %lld-%lld of %d, %lld of %d vocabulary rows\n",
-              r, N, hp.ssm_nk, tpg_.nk, hp.n_head_kv, tpg_.nkv,
+      zlog::eprintf("inferzero: GPU %d of %d (tensor split weights %s): %d of %d DeltaNet k-heads, %d of %d kv-heads%s, experts %lld-%lld of %d, %lld of %d vocabulary rows\n",
+              r, N, tp_weights_label(N).c_str(), hp.ssm_nk, tpg_.nk, hp.n_head_kv, tpg_.nkv,
               tp_att_whole_ ? " (whole on every GPU)" : tp_att_idle_ ? " (not used here: the attention runs on the first GPUs)" : tp_att_qsplit_ ? (" (q-heads " + std::to_string(tpq_.first) + "-" + std::to_string(tpq_.second - 1) + " of " + std::to_string(tpg_.nh) + ")").c_str() : "",
               (long long)tpe_.first, (long long)tpe_.second - 1, hp.n_expert, (long long)(tpv_.second - tpv_.first), tpg_.vocab);
     else
-      zlog::eprintf("inferzero: GPU %d of %d: %d of %d DeltaNet k-heads, %d of %d kv-heads, %d of %d FFN columns, %lld of %d vocabulary rows\n",
-              r, N, hp.ssm_nk, tpg_.nk, hp.n_head_kv, tpg_.nkv, hp.n_ff, tpg_.ff, (long long)(tpv_.second - tpv_.first), tpg_.vocab);
+      zlog::eprintf("inferzero: GPU %d of %d (tensor split weights %s): %d of %d DeltaNet k-heads, %d of %d kv-heads, %d of %d FFN columns, %lld of %d vocabulary rows\n",
+              r, N, tp_weights_label(N).c_str(), hp.ssm_nk, tpg_.nk, hp.n_head_kv, tpg_.nkv, hp.n_ff, tpg_.ff, (long long)(tpv_.second - tpv_.first), tpg_.vocab);
   }
   bool stream_experts_ok() const { return opt.stream_experts && !getenv("ARC_ZERO_NO_STREAM"); }
   bool tp_moe() const { return tp_on() && tpe_.second > tpe_.first; }
@@ -321,8 +385,12 @@
     const int N = opt.tp_size;
     auto part = [&](int64_t total, int64_t unit) {
       if (total <= 0) return 1.0;
-      const TpRange r0 = tp_range(total, unit, N, 0);
-      return (double)(r0.second - r0.first) / (double)total;
+      int64_t largest = 0;
+      for (int rank = 0; rank < N; ++rank) {
+        const TpRange range = tp_range(total, unit, N, rank);
+        largest = std::max(largest, range.second - range.first);
+      }
+      return (double)largest / (double)total;
     };
     if (!hp.ds41 && hp.recurrent(il)) {  // (rows or columns by k-head, and the v-heads that read them: all in the k-heads' share)
       if (s == "attn_qkv.weight" || s == "ssm_conv1d.weight" || s == "attn_gate.weight" || s == "ssm_alpha.weight" ||
