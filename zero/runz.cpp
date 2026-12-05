@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cwctype>
 #include <fstream>
+#include <map>
 #include <sstream>
 #ifdef _WIN32
 #include <tlhelp32.h>
@@ -292,6 +293,47 @@ static void print_split_prof(Engine& e, const char* what, int r) {
            prof_bw(e, n, ms).c_str());
   e.prof_clear();
 }
+// `tp_weight_share` maps each block tensor's GGUF size to the exact per-rank shard. Whole tensors are counted for
+// every GPU. Routed MoE experts are reported as their full tensor size, not the subset selected by an individual token.
+static void print_tp_block_bytes(TpEngine& tp, int gpus) {
+  Engine& e = tp.shard(0);
+  struct Totals { std::vector<double> per_gpu, replicated; };
+  std::map<std::string, Totals> totals;
+  std::map<std::string, int> counts;
+  for (int il = 0; il < e.hp.n_layer; ++il) {
+    std::string kind = e.hp.ssm_nv > 0 && e.hp.recurrent(il) ? "recurrent" : "attention";
+    if (il < (int)e.hp.qsa_ratio.size() && e.hp.qsa_ratio[il] > 0) kind = "QSA attention";
+    if (e.hp.moe) kind = "MoE " + kind;
+    ++counts[kind];
+  }
+  for (const GgufTensor& t : e.gguf().tensors) {
+    if (t.name.rfind("blk.", 0) != 0) continue;
+    const size_t dot = t.name.find('.', 4);
+    if (dot == std::string::npos) continue;
+    char* end = nullptr;
+    const long il = strtol(t.name.c_str() + 4, &end, 10);
+    if (end != t.name.c_str() + dot || il < 0 || il >= e.hp.n_layer) continue;
+    std::string kind = e.hp.ssm_nv > 0 && e.hp.recurrent((int)il) ? "recurrent" : "attention";
+    if (il < (long)e.hp.qsa_ratio.size() && e.hp.qsa_ratio[il] > 0) kind = "QSA attention";
+    if (e.hp.moe) kind = "MoE " + kind;
+    auto [it, inserted] = totals.try_emplace(kind);
+    if (inserted) { it->second.per_gpu.resize(gpus); it->second.replicated.resize(gpus); }
+    for (int r = 0; r < gpus; ++r) {
+      const double share = tp.shard(r).tp_weight_share_for(t.name, r);
+      it->second.per_gpu[r] += (double)t.nbytes * share;
+      if (share >= 1.0 - 1e-12) it->second.replicated[r] += (double)t.nbytes;
+    }
+  }
+  printf("Block weight bytes per token (static GGUF weights; MoE experts count full tensors, not routed tiles):\n");
+  for (const auto& [kind, b] : totals) {
+    printf("  %-20s %2d blocks: per GPU [", kind.c_str(), counts[kind]);
+    for (int r = 0; r < gpus; ++r) printf("%s%d:%.3f", r ? ", " : "", r, b.per_gpu[r] / 1e6);
+    printf("] MB; read whole on every GPU [");
+    for (int r = 0; r < gpus; ++r) printf("%s%d:%.3f", r ? ", " : "", r, b.replicated[r] / 1e6);
+    printf("] MB/token\n");
+  }
+}
+
 // --gpus N --split layer: the model's layers over N GPUs (zero/mgpu/engine_pp.h): the prompt (or --bench-pp N), then
 // greedy generation, as run_tp; --tensor-split a,b,...: each GPU's share of the layers
 static int run_pp(const std::string& model, const EngineOptions& eo, int gpus, const std::vector<double>& shares,
@@ -395,6 +437,7 @@ static int run_tp(const std::string& model, const EngineOptions& eo, int gpus, c
   printf("loaded: %d GPUs, %d layers, n_embd %d, vocab %d | GPU buffers %.2f GiB per GPU | W8 %s | chunk %d | ctx %d | load %.0f ms (GPU 0)\n",
          gpus, e0.hp.n_layer, e0.hp.n_embd, tp.vocab(), e0.gpu_bytes / 1073741824.0,
          e0.w8_resident ? "resident" : "just-in-time", e0.max_chunk, e0.ctx, e0.load_ms);
+  print_tp_block_bytes(tp, gpus);
   auto ms_since = [](std::chrono::steady_clock::time_point t) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
   };

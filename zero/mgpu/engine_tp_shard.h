@@ -312,7 +312,7 @@
   // Rank 0's share, the largest of every kind (tp_range gives the first ranks the extra unit), on every shard: the
   // shards must all decide alike, or the split's layout check (engine_tp.h) fails it over to one GPU (27B over 3:
   // k-heads 6 / 6 / 4, kv-heads 2 / 1 / 1; review of 2026-11-13).
-  double tp_weight_share(const std::string& name) const {
+  double tp_weight_share(const std::string& name, int rank = 0) const {
     if (!tp_on() || name.rfind("blk.", 0) != 0) return 1.0;
     const size_t dot = name.find('.', 4);
     const int il = atoi(name.c_str() + 4);
@@ -321,7 +321,7 @@
     const int N = opt.tp_size;
     auto part = [&](int64_t total, int64_t unit) {
       if (total <= 0) return 1.0;
-      const TpRange r0 = tp_range(total, unit, N, 0);
+      const TpRange r0 = tp_range(total, unit, N, rank);
       return (double)(r0.second - r0.first) / (double)total;
     };
     if (!hp.ds41 && hp.recurrent(il)) {  // (rows or columns by k-head, and the v-heads that read them: all in the k-heads' share)

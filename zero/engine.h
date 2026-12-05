@@ -1305,6 +1305,7 @@ __kernel void probe(__global const int* x, int iters, __global int* out) {
   }
 
   const GgufFile& gguf() const { return f_; }
+  double tp_weight_share_for(const std::string& name, int rank = 0) const { return tp_weight_share(name, rank); }
   const std::string& gpu_id() const { return cl_.device_id; }  // (this engine's GPU kind: name and driver)
   // Runs the generation kernels once so that a first request does not wait for their just-in-time compilation: a
   // short prompt and a token, then with MTP / DFlash2 drafts and a verification pass of every row count (DFlash2 and
