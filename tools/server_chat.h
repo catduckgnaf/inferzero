@@ -691,7 +691,7 @@
         LOG_INF("DSpark drafts for greedy requests (temperature 0) only: a sampled request decodes without drafts "
                 "(ARC_DSP_SAMPLED=1: drafts anyway; said once)\n");
     }
-    const bool spec = eng_.has_mtp && !dsp_off;
+    const bool spec = (eng_.has_mtp || eng_.copy_on()) && !dsp_off;
     const size_t V = eng_.hp.n_vocab;
     std::vector<int> drafts;  // drafts processed by the last verification, checked against the next sampled tokens
     size_t acc = 0;           // how many of them matched so far

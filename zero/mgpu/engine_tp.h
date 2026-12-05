@@ -1808,15 +1808,15 @@ inline void TpMirror::finish() {
       std::copy(s.begin(), s.begin() + per, l.begin() + at);
       at += per;
     }
-  } else if (g_ == kBatch) {
-    std::vector<float>& l = e.batch_logits_host_;
+  } else if (g_ == kBatch || g_ == kSpecLogits) {
+    std::vector<float>& l = g_ == kBatch ? e.batch_logits_host_ : e.spec_logits_host_;
     const size_t n0 = (size_t)e.n_logits(), B = (size_t)rows_;
     if (l.size() < V * B) l.resize(V * B);
     for (size_t b = B; b-- > 0;) memmove(&l[b * V], &l[b * n0], n0 * 4);  // (rows of n0 -> rows of V, last first)
     size_t at = n0;
     for (int r = 1; r < t.gpus(); ++r) {
       const size_t per = (size_t)t.shard(r).n_logits();
-      const std::vector<float>& s = t.shard(r).batch_logits_host();
+      const std::vector<float>& s = g_ == kBatch ? t.shard(r).batch_logits_host() : t.shard(r).spec_logits_host_;
       for (size_t b = 0; b < B; ++b) std::copy(s.begin() + b * per, s.begin() + (b + 1) * per, l.begin() + b * V + at);
       at += per;
     }

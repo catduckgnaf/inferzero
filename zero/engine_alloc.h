@@ -239,7 +239,7 @@
     }
     fill(x_, M * hp.hce() * 4);
     logits_host_.resize(n_logits());
-    if (has_mtp) spec_logits_host_.resize((size_t)hp.n_vocab * (1 + max_drafts()));
+    if (has_mtp || copy_on()) spec_logits_host_.resize((size_t)n_logits() * (1 + max_drafts()));
     x_host_.resize(M * hp.hce());
   }
   // the layer-major residual stream (x_all_) is made: a model whose prompts can go layer by layer (engine.h forward).

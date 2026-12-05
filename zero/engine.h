@@ -196,6 +196,7 @@ class Engine {
   friend class VisionGemma4V;
   friend class AudioGemma4A;  // the vision encoders use the engine's OpenCL context, kernels and GEMM
   friend class AudioQwen3A;
+  friend struct TpMirror;
 
  public:
   Hparams hp;

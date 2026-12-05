@@ -14,7 +14,7 @@
 class Engine;
 class PpEngine;
 struct TpMirror {
-  enum Gather { kNone, kLogits, kBatch };  // (what to join: logits_host_, or `rows` rows of batch_logits_host_)
+  enum Gather { kNone, kLogits, kBatch, kSpecLogits };  // (what to join: logits_host_, batch rows, or verification rows)
   template <class F>
   TpMirror(bool active, Engine* e, F&& f, Gather g = kNone, int rows = 0) {
     if (active) start(e, std::function<void(Engine&)>(std::forward<F>(f)), g, rows);
