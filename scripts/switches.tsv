@@ -339,6 +339,7 @@ ARC_TP_SIM	tests	no	kind,test	stays hidden: test / log / profile
 ARC_TP_STAGE_PRE	multi-GPU	no	docs	registry row
 ARC_TP_SUM	multi-GPU	no	kind	registry row
 ARC_TP_TIMEOUT	the failsafe	no	kind	stays: the failsafe
+ARC_TP_WEIGHTS	multi-GPU	no	none	registry row
 ARC_VCG	the prompt GEMMs	yes	docs	retire
 ARC_VCVARS	the kernels' build and cache	no	userdoc	stays: a user option
 ARC_VGDEFS	the prompt GEMMs	yes	docs	retire
