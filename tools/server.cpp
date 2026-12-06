@@ -778,12 +778,15 @@ class Server {
       struct Undefer { Engine& e; ~Undefer() { e.defer_logits = false; } } undefer{eng_};
       if (g.max_drafts > 0) {
         g.drafts = eng_.mtp_draft(g.tok, g.max_drafts, hist(g.slot));
+      }
+      if (!g.drafts.empty()) {
         g.dflash = eng_.last_draft_dflash();
         eng_.defer_logits = g.compact;
         const auto& lv = eng_.verify(g.tok, g.drafts);
         eng_.defer_logits = false;
         if (!eng_.compact_pending()) g.rows.assign(lv.begin(), lv.begin() + (1 + g.drafts.size()) * V);
       } else {
+        // Copy drafting on a split can have no continuation to reuse; decode this token normally.
         eng_.defer_logits = g.compact;
         const auto& lv = eng_.forward(&g.tok, 1);
         eng_.defer_logits = false;
