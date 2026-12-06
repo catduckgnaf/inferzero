@@ -876,6 +876,22 @@
       mtp_rows(&d, mtp_h_, 1, pos + 1 + k, true, mtp_h_);
     }
     collect_profile();
+#ifndef NDEBUG
+    // Emit rank-local draft IDs for the first 300 MTP steps. The GPU test harness compares
+    // these logs across tensor shards; keep the drafter itself free of cross-shard traffic.
+    if (tp_on()) {
+      static int mtp_debug_trace_steps = 0;
+      if (mtp_debug_trace_steps < 300) {
+        std::string ids;
+        for (int id : drafts) {
+          if (!ids.empty()) ids += ',';
+          ids += std::to_string(id);
+        }
+        zlog::eprintf("MTP_DRAFT_IDS rank=%d step=%d ids=%s\n", opt.tp_rank, mtp_debug_trace_steps, ids.c_str());
+      }
+      ++mtp_debug_trace_steps;
+    }
+#endif
     return drafts;
   }
   // Main-model pass over [tok, drafts...] at positions pos, pos+1, ... Returns the logits of every row (row i
