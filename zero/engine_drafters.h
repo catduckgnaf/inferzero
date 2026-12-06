@@ -878,7 +878,9 @@
       drafts.push_back(d);
       if ((int)drafts.size() >= max_drafts) break;
       const double z = softmax_den(&*first, nl, *mx);
-      if (1.0 / z < opt.mtp_min_p) break;  // not confident: verify one draft only
+      // A vocab-sharded head has only a local softmax denominator; making this decision
+      // per shard can desynchronize the next draft collective. Keep all TP ranks in lockstep.
+      if (!tp_on() && 1.0 / z < opt.mtp_min_p) break;  // not confident: verify one draft only
       mtp_rows(&d, mtp_h_, 1, pos + 1 + k, true, mtp_h_);
     }
     collect_profile();
