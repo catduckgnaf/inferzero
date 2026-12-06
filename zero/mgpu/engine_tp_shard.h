@@ -219,10 +219,13 @@
     const int E = hp.n_embd;
     if (!tp_part_) tp_part_ = buf((size_t)max_chunk * E * 4);
     int N = E, nu = hp.n_expert_used, shared = opt.tp_rank == 0 ? 1 : 0;
-    set_args(k_tp_moe_combine_, 0, tp_part_, msh_, sgate_, my_, minv_, N, nu, shared);
+    const int overlap_slot = (hp.hc || hp.ds41) ? -1 : tpo_moe_slot();
+    cl_mem partial = overlap_slot >= 0 ? tpo_moe_buffer(overlap_slot) : tp_part_;
+    set_args(k_tp_moe_combine_, 0, partial, msh_, sgate_, my_, minv_, N, nu, shared);
     size_t gws[2] = {((size_t)E + 255) / 256 * 256, (size_t)T}, lws[2] = {256, 1};
     run("moe_combine", k_tp_moe_combine_, 2, gws, lws);
     if (hp.hc || hp.ds41) tp_reduce_hc(T);
+    else if (overlap_slot >= 0) tpo_moe_done(T, overlap_slot);
     else tp_reduce(T);
   }
 
@@ -403,6 +406,9 @@
   void tpo_gpu_done();
   void tpo_wait(ze_event_handle_t e);
   bool tpo_out(const char* name, const GpuWeight& w, int Mp, int act32);
+  int tpo_moe_slot();
+  cl_mem tpo_moe_buffer(int slot) const;
+  void tpo_moe_done(int rows, int slot);
   void tpo_loop();
   struct TpoPass {
     Engine& e;

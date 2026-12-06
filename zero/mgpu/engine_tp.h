@@ -214,8 +214,9 @@ struct TpComm {
 //    main list never waits for good) and thrown on the main thread at its next submit or join; a pass that ends early
 //    with sums queued marks the split model failed (the others leave their barriers) and waits for its sum thread;
 //    a sum thread stuck in a hang keeps its shard's thread waiting, which TpEngine::wait_done gives up on as before
-// Not with MoE (tp_moe_combine's sum stays where it is). Chunk-by-chunk passes have nothing to overlap with, so a dense
-// split with resident weights runs its long prompts layer by layer when this is on (Engine::lm_resident_tp, 2026-11-14).
+// The stage-1 overlap applies to split dense prompts and to a MoE prompt's FFN combine sum. In both cases, an FFN
+// sum can wait until that chunk reaches the next layer; chunk c+1's attention then runs while chunk c's sum completes.
+// Chunk-by-chunk passes that do not advance the layer across chunks have nothing to overlap.
 inline bool tpo_wanted() {
   static const bool on = getenv("ARC_TP_OVERLAP") && atoi(getenv("ARC_TP_OVERLAP")) != 0;
   return on;
@@ -666,7 +667,7 @@ inline void Engine::tp_reduce_rs_pipe(int rows, const TpSum& a) {
 
 // ---- ARC_TP_OVERLAP (see TpOverlap above)
 inline void Engine::tpo_begin(int nch) {
-  if (!tp_on() || !tpo_wanted() || tp_moe() || opt.dry) return;
+  if (!tp_on() || !tpo_wanted() || opt.dry) return;
   TpComm& c = *tp_;
   const int r = opt.tp_rank, E = hp.n_embd;
   if (!tpo_) {
@@ -767,6 +768,48 @@ inline bool Engine::tpo_out(const char* name, const GpuWeight& w, int Mp, int ac
     tpo_wait(j.done);  // (the FFN reads these rows next)
   }
   return true;
+}
+inline int Engine::tpo_moe_slot() {
+  if (!tpo_ || !tpo_->live) return -1;
+  TpOverlap& o = *tpo_;
+  {
+    std::lock_guard<std::mutex> lk(o.mu);
+    if (o.err) {
+      std::exception_ptr e = o.err;
+      o.err = nullptr;
+      std::rethrow_exception(e);
+    }
+  }
+  if (!o.dev.mems.count(x_) || o.chunk < 0 || o.chunk >= (int)o.pend.size()) {
+    tpo_join();
+    return -1;
+  }
+  const int s = o.next_part;
+  o.next_part ^= 1;
+  if (o.part_done[s]) tpo_wait(o.part_done[s]);
+  return s;
+}
+inline cl_mem Engine::tpo_moe_buffer(int slot) const {
+  return tpo_ && slot >= 0 && slot < 2 ? tpo_->parts[slot] : nullptr;
+}
+inline void Engine::tpo_moe_done(int rows, int slot) {
+  TpOverlap& o = *tpo_;
+  TpOverlap::Job j;
+  j.rows = rows;
+  j.x = x_;
+  j.part = o.parts[slot];
+  j.ready = o.event();
+  j.done = o.event();
+  ZE_CHECK(zeCommandListAppendBarrier(zrt::imm(), j.ready, 0, nullptr));
+  o.part_done[slot] = j.done;
+  {
+    std::lock_guard<std::mutex> lk(o.mu);
+    o.q.push_back(j);
+    ++o.queued;
+  }
+  o.cv.notify_one();
+  if (o.pend[o.chunk]) tpo_wait(o.pend[o.chunk]);
+  o.pend[o.chunk] = j.done;
 }
 inline void Engine::tpo_chunk(int c) {
   if (!tpo_ || !tpo_->live) return;

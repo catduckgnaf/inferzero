@@ -278,9 +278,7 @@ A tester's two Arcs (the second on PCIe x4, the 27B IQ4_XS, 32K prompt over 2 GP
 before each sum, but most of it is the GPU idle while its shard's thread waits for a sum. Stage 1 lets the GPU work on
 the next chunk during the FFN sums.
 
-**Where it applies:** prompts that run layer by layer (`forward_layer_major`: just-in-time weights and a prompt longer
-than a chunk, the tester's case), dense split models (not the 35B MoE). Generation, chunk-by-chunk prompts (resident
-weights) and MoE sum as before.
+**Where it applies:** prompts that run layer by layer (`forward_layer_major`), including dense split models and MoE splits (the 35B MoE's combine sum). For resident-weight MoE splits, `ARC_TP_OVERLAP=1` selects layer-major prompt execution so chunk c's FFN sum can run while chunk c+1 computes. Generation and chunk-by-chunk prompts without layer-major execution do not overlap.
 
 **Why the FFN sum can wait:** at layer L, chunk c's FFN sum is read first when layer L+1 reaches chunk c. Before that,
 layer L computes chunk c+1, whose attention reads chunk c's KV cache and DeltaNet state; both were written before that

@@ -248,18 +248,13 @@
   bool lm_stream_alloc() const { return lm_prompts() && !hp.inkling && (!hp.ds41 || ds_lm_on()); }
   // tokens per layer-major prompt segment (Flash Next: 8192, its residual rows are 4 streams wide)
   int lm_seg_for(int c) const { return std::max(max_chunk, std::min(c, hp.ds41 ? ds_lm_seg() : hp.hc ? 8192 : small_plan_ ? small_seg_ : 16384) / max_chunk * max_chunk); }  // (small_plan_: plan_tight)
-  // Prompts longer than a chunk go layer by layer (forward_layer_major) with just-in-time or streamed weights, and,
-  // since 2026-11-14, on a dense split model with resident weights when ARC_TP_OVERLAP=1 (or ARC_TP_LM=1, layer by
-  // layer without the overlap, to measure the two apart): the overlap hides the sums behind the next chunk only in
-  // layer-major passes, so with resident weights (chunk by chunk) it never switched on (manoreken2's 4 B60s, the 27B
-  // at 64K: 1,169 tok/s without it, 1,172 with it, issue #4). The same kernels on the same chunks in the same order
-  // per layer (a chunk's attention and DeltaNet read the earlier chunks' KV and state of that layer, written before
-  // it either way): the logits stay the same bit for bit. MoE splits (their combine sums) and Flash Next's PLE stay
-  // as they were.
+  // Prompts longer than a chunk may go layer by layer with just-in-time or streamed weights. For split models with
+  // resident weights, ARC_TP_OVERLAP=1 also selects layer-major execution so dense output sums and MoE combine sums
+  // can run beside the next chunk. ARC_TP_LM=1 retains the dense-only layer-major experiment without overlap.
   bool lm_resident_tp() const {
-    if (opt.tp_size <= 1 || !w8_resident || stream_ || hp.moe || hp.n_ple || hp.ds41) return false;
-    static const bool on = (getenv("ARC_TP_OVERLAP") && atoi(getenv("ARC_TP_OVERLAP")) != 0) ||
-                           (getenv("ARC_TP_LM") && atoi(getenv("ARC_TP_LM")) != 0);
+    static const bool overlap = getenv("ARC_TP_OVERLAP") && atoi(getenv("ARC_TP_OVERLAP")) != 0;
+    if (opt.tp_size <= 1 || !w8_resident || stream_ || (hp.moe && !overlap) || hp.n_ple || hp.ds41) return false;
+    static const bool on = overlap || (getenv("ARC_TP_LM") && atoi(getenv("ARC_TP_LM")) != 0);
     return on;
   }
   bool lm_prompts() const { return !w8_resident || stream_ || lm_resident_tp(); }
