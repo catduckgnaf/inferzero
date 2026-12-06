@@ -361,6 +361,28 @@ next chunk's attention work.
   sub-chunks of rows and run them as stage 1 / 2 do (sub-chunk b's attention while sub-chunk a's sum is on its way);
   the GEMMs get half as many rows, so only where the sums cost more than the smaller GEMMs lose.
 
+## Battlemage driver notes on a three-GPU tensor split
+
+On a 3x Arc Pro B50 server over PCIe Gen3 (x8 / x8 / x4), tensor split with sums through host memory
+(`ARC_TP_P2P=0`), the Ornith 35B-A3B Q4_K_M, and `--bench-pp 4096 --n 128`, an A B B A comparison
+gave:
+
+| Runtime / IGC | pp4096 samples (tok/s, first phase; second phase) | tg128 (tok/s) |
+|---|---|---:|
+| 26.40.40196.15 / 2.42.14 (A1, A2) | 1505.2, 1517.4, 1514.7; 1500.9, 1509.6, 1512.2 | 72.02, 73.03 (mean 72.53) |
+| 26.44.40734.8 / 2.43.9 (B1, B2) | 1501.0, 1514.5, 1515.9; 1496.6, 1515.1, 1508.7 | 75.15, 75.49 (mean 75.32) |
+
+The mean pp4096 results were effectively flat (1510.0 vs. 1508.6 tok/s); tg128 was 3.9% faster on
+26.44 in this sample. `--dump-logits` was identical on one GPU and three GPUs. The [26.44.40734.8 release log](https://github.com/intel/compute-runtime/releases/tag/26.44.40734.8)
+includes copy-offload improvements in queues and command lists, cross-sync filtering for copy-offload,
+keeping pooled host USM resident, correct USM-host detection for the BCS write split, and lower USM
+allocation/free overhead. This comparison does not isolate which change, if any, caused the decode
+difference.
+
+On Battlemage, writes to xe hwmon `power1_max` were clamped to the boot value; the limit could be
+lowered, not raised. During the tensor-split decode above, the B50s held 2600 MHz at 54–61 W against a
+73 W cap, with no throttling reported. In this run, the clock and power limit did not hold decode back.
+
 ## Mixture of experts (Qwen3.6 35B-A3B, 2026-11-01)
 
 **A MoE model that nearly fills one card: the split can win generation even through host memory.** Two Arc Pro
@@ -825,6 +847,14 @@ A770s under Windows spent 73.5 ms of an 81 ms token in 128 sums (issue #35).
 ```powershell
 .\bin\event_probe.exe
 ```
+
+## Wait-on-memory on Xe2: use 32-bit counters
+
+`zexCommandListAppendWaitOnMemory`'s 64-bit form returned `0x78000003` on Xe2. This is by design: the compute runtime's Xe2 `isQwordInOrderCounter` capability is false, so use 32-bit waits.
+
+A regular command list records the wait and write values when it is built. Replaying that list does not update those encoded values. A replayed synchronization protocol therefore needs its round number in device-side state; otherwise the wait can pass on an old value and the following read can be stale. In a host-flag probe, the recorded-list path produced stale values in 359,928 of 360,000 reads; the immediate-list path produced 0 stale values. This is a correctness limitation, not a usable timing result. The same captured-value / replay pattern is discussed in [SGLang PR #54511](https://github.com/sgl-project/sglang/pull/54511).
+
+Sources: Intel compute-runtime [`cmdlist_hw.inl`](https://github.com/intel/compute-runtime/blob/master/level_zero/core/source/cmdlist/cmdlist_hw.inl) and its Xe2 capability declaration in [`hw_cmds_base.h`](https://github.com/intel/compute-runtime/blob/master/shared/source/xe2_hpg_core/hw_cmds_base.h).
 
 ## DeepSeek-V4.1-Flash (deepseek41, 2026-11-14)
 
