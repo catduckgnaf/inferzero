@@ -827,7 +827,8 @@
       if (!cd.empty()) {
         dfl_used_ = false;
         copy_used_ = true;
-        if (mtp_block_) mtp_sync_rows(tok);  // (the block's KV rows of the pending tokens and `tok`, as its drafts would)
+        // A split with copy drafting has no MTP drafter to consume these synchronized rows later.
+        if (mtp_block_ && !tp_on()) mtp_sync_rows(tok);
         return cd;
       }
     }
