@@ -199,6 +199,7 @@ class Engine {
   friend struct TpMirror;
 
  public:
+  int mtp_global_argmax(float local_max, int local_id, bool reduced);
   Hparams hp;
   EngineOptions opt;
   int ctx = 0, max_chunk = 0, pos = 0;

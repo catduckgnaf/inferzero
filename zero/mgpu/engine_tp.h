@@ -53,6 +53,8 @@ struct TpComm {
   std::vector<char*> inbox;
   size_t half_b = 0;
   std::vector<int> half;   // per shard: the half its next part goes to
+  std::vector<float> mtp_max;
+  std::vector<int> mtp_id, vocab_start;
   std::atomic<int> arrived{0}, gen{0};
   // GPU-side sums (ARC_TP_DEVSYNC=1, 2026-11-18; direct sums of a generated token, tp_reduce_at): no host wait and no
   // host barrier per sum. Every GPU k holds sem[k][s], one 64-byte slot per sender s in its own memory: the number of the
@@ -854,6 +856,25 @@ inline void Engine::tpo_abandon() {
   } catch (...) {  // (a destructor's caller: the pass's own error goes on)
   }
 }
+inline int Engine::mtp_global_argmax(float local_max, int local_id, bool reduced) {
+  if (!tp_on() || opt.tp_size <= 1 || !tp_) return local_id;
+  TpComm& c = *tp_;
+  const int r = opt.tp_rank;
+  const int id = local_id + (reduced ? 0 : c.vocab_start[r]);
+  c.mtp_max[r] = local_max;
+  c.mtp_id[r] = id;
+  c.barrier(r);
+  float best = -INFINITY;
+  int token = -1;
+  for (int k = 0; k < c.n; ++k) {
+    const float value = c.mtp_max[k];
+    const int candidate = c.mtp_id[k];
+    if (value > best || (value == best && (token < 0 || candidate < token))) best = value, token = candidate;
+  }
+  c.barrier(r);
+  return token;
+}
+
 inline void Engine::tpo_loop() {
   TpOverlap& o = *tpo_;
   TpComm& c = *tp_;
@@ -1056,6 +1077,9 @@ class TpEngine {
     zlog::eprintf("inferzero: %d GPUs%s\n", n, sim ? " (ARC_TP_SIM: all on GPU 0)" : "");
     comm_.n = n;
     comm_.half.assign(n, 0);
+    comm_.mtp_max.assign(n, -INFINITY);
+    comm_.mtp_id.assign(n, -1);
+    comm_.vocab_start.assign(n, 0);
     comm_.wait_ms.assign(n, 0.0);
     comm_.reduces.assign(n, 0);
     // (5 s to an hour: a huge value made the nanoseconds' cast below undefined, self audit MG5)
@@ -1124,6 +1148,7 @@ class TpEngine {
                                  (shards_[r]->w8_resident ? "resident" : "just-in-time") + ", chunk " +
                                  std::to_string(shards_[r]->max_chunk) + ", ctx " + std::to_string(shards_[r]->ctx) +
                                  "): give --budget, --chunk and --ctx");
+    for (int r = 1; r < n; ++r) comm_.vocab_start[r] = comm_.vocab_start[r - 1] + shards_[r - 1]->n_logits();
     comm_.slot_floats = (size_t)e0.max_chunk * e0.hp.n_embd;
     zrt::oom_throws = true;
     try {

@@ -867,8 +867,14 @@
     for (int k = 0;; ++k) {
       CL_CHECK(clEnqueueReadBuffer(cl_.queue, logits_, CL_TRUE, 0, nl * 4, mtp_logits_host_.data(), 0, nullptr, nullptr));
       const auto first = mtp_logits_host_.begin(), last = first + nl;
-      const auto mx = std::max_element(first, last);
-      const int d = draft_head_on() ? draft_ids_[(size_t)(mx - first)] : (int)(mx - first);
+      auto mx = first;
+      for (auto it = first + 1; it != last; ++it) {
+        const int id = draft_head_on() ? draft_ids_[(size_t)(it - first)] : (int)(it - first);
+        const int best_id = draft_head_on() ? draft_ids_[(size_t)(mx - first)] : (int)(mx - first);
+        if (*it > *mx || (*it == *mx && id < best_id)) mx = it;
+      }
+      const int local_id = draft_head_on() ? draft_ids_[(size_t)(mx - first)] : (int)(mx - first);
+      const int d = tp_on() ? mtp_global_argmax(*mx, local_id, draft_head_on()) : local_id;
       drafts.push_back(d);
       if ((int)drafts.size() >= max_drafts) break;
       const double z = softmax_den(&*first, nl, *mx);
