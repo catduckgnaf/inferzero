@@ -937,6 +937,11 @@
     if (hp.hc && hp.ple_layer >= 0 && accepted < nd) hc_rollback(accepted + 1);
     else if (hp.qsa_own && accepted < nd) qsa_rollback(accepted + 1);
     if (accepted < nd) pos -= nd - accepted;
+    if (tp_on() && opt.copy_draft) {
+      // A split's copied drafts have no MTP continuation state to save or restore.
+      last_drafts_.clear();
+      return;
+    }
     if (!has_mtp) {
       last_drafts_.clear();
       return;
