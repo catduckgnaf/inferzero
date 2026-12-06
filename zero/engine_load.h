@@ -939,7 +939,7 @@
         L.ssm_norm = load_f32(p + "ssm_norm.weight");
         L.conv_state = buf(conv_bytes());
         L.S = buf((size_t)hp.ssm_nv * hp.ssm_d_state * hp.ssm_d_state * 4);
-        if (opt.mtp && !hp.gemma) {
+        if ((opt.mtp || copy_on()) && !hp.gemma) {
           const size_t g0 = gpu_bytes, rows = 1 + kMaxDrafts;
           L.S_next = buf((size_t)hp.ssm_nv * hp.ssm_d_state * hp.ssm_d_state * 4);
           L.conv_pre = buf(conv_bytes());

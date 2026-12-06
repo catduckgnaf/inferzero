@@ -661,7 +661,7 @@
   //  drafts also S_next, conv_pre, xin, qkvin, abin; hlast_ / hpend_ / hver_; DFlash2's rings and rows)
   size_t slot_bytes(int c) const {
     size_t n = ctx_bytes(c) - ctx_buf_bytes(c);
-    const bool spec = opt.mtp && !hp.gemma;
+    const bool spec = (opt.mtp || copy_on()) && !hp.gemma;
     for (const Layer& L : layers_)
       if (hp.recurrent(L.il)) {
         n += state_bytes() + conv_bytes();
