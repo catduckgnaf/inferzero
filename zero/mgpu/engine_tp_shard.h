@@ -95,7 +95,8 @@
   //  GPU and meets the others at a barrier, so it starts as without the switch; tp_reduce_at)
   bool tp_ev_live_ = false;
   cl_mem tp_part_ = nullptr;                                // (the partial output of a projection, [max_chunk][E])
-  bool tp_on() const { return opt.tp_size > 1; }
+  bool mtp_tp_local_ = false;  // the replicated nextn block has whole weights and no tensor-parallel sums
+  bool tp_on() const { return opt.tp_size > 1 && !mtp_tp_local_; }
 
   // This shard's dimensions in hp (the global ones in tpg_); everything sized from hp is then this shard's.
   void tp_setup() {
@@ -273,7 +274,7 @@
     if (auto it = tp_cut_.find(name); it != tp_cut_.end()) return it->second;
     const size_t dot = name.find('.', 4);
     const int il = atoi(name.c_str() + 4);
-    if (dot == std::string::npos || il < 0 || il > hp.n_layer) return t;  // ("blk.-1." or no layer: not a split tensor, MG7)
+    if (dot == std::string::npos || il < 0 || il >= hp.n_layer) return t;  // MTP layer stays whole on every shard
     const std::string s = name.substr(dot + 1);
     const int64_t D = hp.ssm_d_state, hd = hp.head_dim;
     if (il < hp.n_layer && !hp.ds41 && hp.recurrent(il)) {
@@ -315,7 +316,7 @@
     if (!tp_on() || name.rfind("blk.", 0) != 0) return 1.0;
     const size_t dot = name.find('.', 4);
     const int il = atoi(name.c_str() + 4);
-    if (dot == std::string::npos || il < 0 || il > hp.n_layer) return 1.0;
+    if (dot == std::string::npos || il < 0 || il >= hp.n_layer) return 1.0;
     const std::string s = name.substr(dot + 1);
     const int N = opt.tp_size;
     auto part = [&](int64_t total, int64_t unit) {

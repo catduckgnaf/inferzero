@@ -974,6 +974,8 @@
     const size_t g_mtp = gpu_bytes;
     struct MtpBytes { Engine& e; size_t g0; ~MtpBytes() { e.mem_mtp_ += e.gpu_bytes - g0; } } mtp_bytes{*this, g_mtp};
     if (opt.mtp && opt.mtp_block && pp_last() && f_.find(mp + "nextn.eh_proj.weight")) {
+      struct MtpLoadLocal { bool& flag; bool saved; ~MtpLoadLocal() { flag = saved; } } mtp_load_local{mtp_tp_local_, mtp_tp_local_};
+      mtp_tp_local_ = tp_on() || mtp_tp_local_;
       has_mtp = mtp_block_ = true;
       mtp_.il = hp.n_layer;
       if (hp.hc) {  // (Flash Next, QUEUE F34: a layer as its others, with the mixers; no PLE)

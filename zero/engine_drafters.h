@@ -544,6 +544,8 @@
   // rows from `hsrc` (main-model hidden states after the output norm, one position earlier), then eh_proj, one
   // gated-attention layer and the FFN (own KV cache). With `logits`, the shared head on the last row -> logits_.
   void mtp_rows(const int* toks, cl_mem hsrc, int n, int p0, bool logits, cl_mem hout = nullptr) {
+    struct MtpLocal { bool& flag; bool saved; ~MtpLocal() { flag = saved; } } mtp_local{mtp_tp_local_, mtp_tp_local_};
+    mtp_tp_local_ = tp_on() || mtp_tp_local_;
     if (hp.hc) return mtp_rows_hc(toks, hsrc, n, p0, logits, hout);
     const int E = hp.n_embd;
     const int Mp = n >= 128 ? std::min((n + 127) / 128 * 128, max_chunk) : (n + 15) / 16 * 16;
@@ -720,11 +722,15 @@
     return ids;
   }
   // (from load_head: the head's raw rows on the host, the type they were uploaded in)
-  void load_draft_head(uint32_t type, const uint8_t* data, size_t nbytes) {
-    const int want = mtp_vocab_env(), V = lm_head_.N;
-    if (!want || !opt.mtp || opt.tp_size > 1 || hp.gemma || V <= 0) return;
+  void load_draft_head(uint32_t type, const uint8_t* data, size_t nbytes, int full_vocab = 0) {
+    int want = mtp_vocab_env();
+    const int V = full_vocab > 0 ? full_vocab : lm_head_.N;
+    if (tp_on() && !want) {
+      want = draft_vocab_file(V).empty() ? V : 32768;
+      if (want == V) zlog::eprintf("inferzero: tensor split MTP drafts from the full %d-token head (no reduced-vocabulary list)\n", V);
+    }
+    if (!opt.mtp || hp.gemma || V <= 0 || draft_head_on()) return;
     const int N = std::min(V, (want + 63) / 64 * 64);  // (whole groups of 64 rows: the GEMV's row groups)
-    if (N >= V) return;
     std::vector<char> in(V, 0);
     std::vector<int> ids;
     auto take = [&](int id) {
