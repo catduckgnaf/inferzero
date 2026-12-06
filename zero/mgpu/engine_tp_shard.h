@@ -169,15 +169,14 @@
     hp.n_head_kv = (int)(tpkv_.second - tpkv_.first);
     hp.n_head = tp_att_qsplit_ ? (int)(tpq_.second - tpq_.first) : hp.n_head_kv * hpg;
     hp.n_ff = (int)(tpf_.second - tpf_.first);
-    // Split models leave ordinary MTP / DFlash disabled. Copy drafting needs the MTP verification block, but its
-    // generated drafts are still the context copies selected by mtp_draft (the mirrored rows verify them).
-    if ((opt.mtp && !opt.copy_draft) || !opt.dflash.empty()) {
+    // DFlash2 remains unavailable on a tensor split. The MTP block follows the main layers tensor ranges,
+    // while each shard keeps its own continuation state.
+    if (!opt.dflash.empty()) {
       static std::once_flag said;
       std::call_once(said, [] {
-        zlog::eprintf("inferzero: MTP / drafting is not used on a split model yet (--gpus 2 or more): plain decoding\n");
+        zlog::eprintf("inferzero: DFlash2 drafting is not used on a split model yet (--gpus 2 or more)\n");
       });
     }
-    if (!opt.copy_draft) opt.mtp = false;
     opt.dflash.clear();
     opt.npu = 0;  // (slots stay: batched decoding over a split model, TpEngine::forward_batch)
     if (moe)
@@ -288,7 +287,7 @@
       if (s == "ssm_alpha.weight" || s == "ssm_beta.weight") return tp_slice(t, tp_vheads(1), {});
       if (s == "ssm_a" || s == "ssm_dt.bias") return tp_slice(t, {}, tp_vheads(1));
       if (s == "ssm_out.weight") return tp_slice(t, {}, tp_vheads(D));
-    } else if (il < hp.n_layer && !tp_att_whole_) {
+    } else if (il <= hp.n_layer && !tp_att_whole_) {
       const int64_t hpg = tpg_.nh / tpg_.nkv, g0 = tpkv_.first, g1 = tpkv_.second;
       const int64_t q0 = tp_att_qsplit_ ? tpq_.first : g0 * hpg, q1 = tp_att_qsplit_ ? tpq_.second : g1 * hpg;
       if (s == "attn_q.weight") {  // (each head's rows: query then gate, 2 * head_dim)
@@ -298,7 +297,7 @@
       if (s == "attn_k.weight" || s == "attn_v.weight") return tp_slice(t, {{g0 * hd, g1 * hd}}, {});
       if (s == "attn_output.weight") return tp_slice(t, {}, {{q0 * hd, q1 * hd}});
     }
-    if (il < hp.n_layer && !hp.moe) {
+    if (il <= hp.n_layer && !hp.moe) {
       const int64_t f0 = tpf_.first, f1 = tpf_.second;
       if (s == "ffn_gate.weight" || s == "ffn_up.weight") return tp_slice(t, {{f0, f1}}, {});
       if (s == "ffn_down.weight") return tp_slice(t, {}, {{f0, f1}});
@@ -316,7 +315,7 @@
     if (!tp_on() || name.rfind("blk.", 0) != 0) return 1.0;
     const size_t dot = name.find('.', 4);
     const int il = atoi(name.c_str() + 4);
-    if (dot == std::string::npos || il < 0 || il >= hp.n_layer) return 1.0;
+    if (dot == std::string::npos || il < 0 || il > hp.n_layer) return 1.0;
     const std::string s = name.substr(dot + 1);
     const int N = opt.tp_size;
     auto part = [&](int64_t total, int64_t unit) {
@@ -324,7 +323,7 @@
       const TpRange r0 = tp_range(total, unit, N, 0);
       return (double)(r0.second - r0.first) / (double)total;
     };
-    if (!hp.ds41 && hp.recurrent(il)) {  // (rows or columns by k-head, and the v-heads that read them: all in the k-heads' share)
+    if (il < hp.n_layer && !hp.ds41 && hp.recurrent(il)) {  // (rows or columns by k-head, and the v-heads that read them: all in the k-heads' share)
       if (s == "attn_qkv.weight" || s == "ssm_conv1d.weight" || s == "attn_gate.weight" || s == "ssm_alpha.weight" ||
           s == "ssm_beta.weight" || s == "ssm_out.weight")
         return part(tpg_.nk, 2);
