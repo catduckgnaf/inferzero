@@ -831,6 +831,9 @@
         return cd;
       }
     }
+    // On a split, copy drafting is the only drafter enabled here. In particular, do not fall through to ordinary
+    // MTP (or DFlash) when the context has no reusable continuation.
+    if (tp_on() && opt.copy_draft) return {};
     dfl_used_ = dfl_ && (!mtp_block_ || dfl_pick());
     if (dfl_used_) {
       if (mtp_block_) mtp_sync_rows(tok);
