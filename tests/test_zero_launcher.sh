@@ -117,12 +117,14 @@ done
 TUI_ADV=0
 unset -f model_path; source "$root/zero-launcher.sh"
 [ $bad = 0 ]; ok $? "menu within 80 columns and the terminal's height"
-# 16b. a greyed option is not passed: Copy drafting chosen, the 27B started with Drafting off; on with Drafting on
-cat_load; OPTC=(); OPTC[copy_draft]=on; GPUS=1; SW_PC=""; PORT=8090; HOST=""; EXTRA=()
-SW_WORDS=$(m_words 27b); SW_DRAFTING=0; SW_SKIP=1; SEL_DRAFT=off; server_cmd /m.gguf 1; a="${CMD[*]}"
-SW_DRAFTING=1; SEL_DRAFT=both; server_cmd /m.gguf 1; b="${CMD[*]}"; SW_SKIP=0; SEL_DRAFT=""; OPTC=()
-[[ "$a" != *--copy-draft* ]] && [[ "$a" != *--mtp* ]] && [[ "$b" == *--copy-draft* ]] && [[ "$b" == *--mtp* ]]
-ok $? "greyed option left out ($a | $b)"
+# 16b. a greyed option is not passed: the common-token drafts (needs:mtp) chosen, the 27B started with Drafting off;
+#      on with Drafting on. Copy drafting no longer needs MTP (#127), so it is passed with Drafting off too
+cat_load; OPTC=(); OPTC[mtp_vocab]=on; OPTC[copy_draft]=on; GPUS=1; SW_PC=""; PORT=8090; HOST=""; EXTRA=()
+SW_WORDS=$(m_words 27b); SW_DRAFTING=0; SW_SKIP=1; SEL_DRAFT=off; server_cmd /m.gguf 1; a="${CMD[*]}"; ae="${OPT_ENV[*]}"
+SW_DRAFTING=1; SEL_DRAFT=both; server_cmd /m.gguf 1; b="${CMD[*]}"; be="${OPT_ENV[*]}"; SW_SKIP=0; SEL_DRAFT=""; OPTC=()
+[[ "$ae" != *ARC_MTP_VOCAB* ]] && [[ "$a" != *--mtp* ]] && [[ "$a" == *--copy-draft* ]] &&
+  [[ "$be" == *ARC_MTP_VOCAB* ]] && [[ "$b" == *--mtp* ]] && [[ "$b" == *--copy-draft* ]]
+ok $? "greyed option left out ($a [$ae] | $b [$be])"
 # 16b2. #81: after a toggle the focus stays on the same option when the folded list changes (Drafting off: the
 #       options that need it leave the list, and the focus by index landed on another option)
 cat_load; OPTC=(); GPUS=1; SW_PC=""; TUI_SHOWNA=0; TUI_NA_SET=1
@@ -175,8 +177,8 @@ H=$(bash "$root/zero-launcher.sh" --help 2>&1)
   [ $rc -eq 2 ] && [[ "$OUT" == *"--ctx: a number of tokens"* ]] && [[ "$H" == *"--ctx N"* ]] && [[ "$H" == *"serverz --help all"* ]]
 ok $? "--ctx N of the launcher ($a | $b), a bad --ctx refused, --help names serverz --help all"
 # 17. --opt with --model: an option the model cannot take is refused with the reason, before options.json is written
-T=$(mktemp -d); OUT=$(ARC_DATA_DIR="$T" bash "$root/zero-launcher.sh" --opt copy_draft --model flash 2>&1); rc=$?
-[ $rc -eq 2 ] && [[ "$OUT" == *"--opt copy_draft: for models with MTP only"* ]] && [ ! -f "$T/options.json" ]; ok $? "--opt refused for the model"
+T=$(mktemp -d); OUT=$(ARC_DATA_DIR="$T" bash "$root/zero-launcher.sh" --opt mtp_vocab --model flash 2>&1); rc=$?
+[ $rc -eq 2 ] && [[ "$OUT" == *"--opt mtp_vocab: for models with MTP only"* ]] && [ ! -f "$T/options.json" ]; ok $? "--opt refused for the model"
 rm -rf "$T"
 # 18. best-setups.tsv (the automatic preset): two B-series cards and the 27B get --gpus 2; two unlike cards none; a
 #     35B on a Panther Lake B390 the larger chunks; --no-auto none; a --gpus given wins; two of one family with
