@@ -1310,6 +1310,10 @@
         fill(L.kq, kvi / 2);
         fill(L.vq, vqb);
         for (cl_mem m : {L.ksc, L.vsc}) fill(m, scb);
+        if (kv_v4w()) {  // (ARC_KV_V4R_WIN: the recent keys' int8 V; zeros are empty tags)
+          L.vwin = buf(v4w_bytes());
+          fill(L.vwin, v4w_bytes());
+        }
       }
     }
     if ((hp.hc || hp.qsa_own) && L.il < (int)hp.qsa_ratio.size() && hp.qsa_ratio[L.il] > 0) {

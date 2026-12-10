@@ -95,6 +95,13 @@ gemm::Plan plan_experts(const Layer& L, int T) {
   x.gu_rl = tm == 1 ? (rl_gu_e ? rl_gu_e : rl_gu_d) : 1;
   // (not NVFP4's down rows: Inkling's form (-DFV) spilled 32 bytes a thread on Meteor Lake with R 4, ocloc 26.40)
   x.dn_rl = tm == 1 && L.ex_type[2] != GGML_NVFP4 ? (rl_dn_e ? rl_dn_e : rl_dn_d) : 1;
+  // (a launch over part of the token's experts, ExpertParams::gu_rows_part: the kind's plain forms. Andr010's B580
+  //  (#123), Qwen4 GSQ IQ3_S precise through the expert cache, .05's moe_hc_* in those launches too: moe_down 335 ms
+  //  with the split, 277 with ARC_XSPLIT=0, tg256 37.1 / 57.2 tok/s; the split's launches of 1-7 experts ran a
+  //  quarter of the sub-groups with R 4)
+  x.gu_rows_part = gr_gu_e ? gr_gu_e : gd.moe_gr_gu;
+  x.gu_rl_part = tm == 1 ? (rl_gu_e ? rl_gu_e : gd.moe_rl_gu) : 1;
+  x.dn_rl_part = tm == 1 && L.ex_type[2] != GGML_NVFP4 ? (rl_dn_e ? rl_dn_e : gd.moe_rl_dn) : 1;
   // standard experts, chunks of >= gemm_min tokens: decode + int8 GEMM (moe_gemm). Decoding all experts costs ~1 s
   // per chunk, so shorter chunks keep the per-tile kernels (Qwen3.6 35B: 1024 tokens 499 vs 490 tok/s, 2048 tokens
   // 476 -> 642 tok/s; 512: 450 vs 310)

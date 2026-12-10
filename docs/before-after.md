@@ -80,6 +80,85 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-10, QSA's single-token attention with `ARC_KV_V4R=1`: one q head a sub-group, no spill (bit for bit)**
+  (`zero/engine_qwen.h` qsa_attention):
+  - Before: Qwen4's QSA decode form with the 4-bit V cache (`attn_decode -DHPG=8 -DHS=2 -DQSA -DQR=4 -DV4R -DQLIST`)
+    spilled 384 bytes a thread with the laptop's driver (32.0.101.9175; `runz --spill-scan`, the only one of 113
+    forms). Offline builds of the same source (ocloc 26.40, and the driver's own compiler through
+    `tools\kernel_isa.ps1 -DriverIgc`, every Meteor Lake name) showed none: only the runtime build spills.
+  - After: with `ARC_KV_V4R=1` the form takes 1 q head a sub-group (HS 1): 0 bytes. The key splits are still sized for
+    the usual 2 heads a sub-group, so each partial sum and their combination are unchanged. Without `ARC_KV_V4R` nothing
+    changes.
+  - Bit for bit, Qwen4 35B-A3B UD-IQ4_XS, `--dump-logits` of a 3,949-token prompt and 64 generated tokens, main / this:
+    fast FC98BDEF4F4441DB both, precise B7AA1B01286CEA17 both, fast + `ARC_KV_V4R_WIN=256` 9F6F489C1DA2C64E both. (A
+    first try that sized the splits for 1 head a sub-group changed the fast mode's logits: halving the splits changes
+    the combined sums.)
+  - Speed, the laptop's 125H, fast mode, `--bench-pp 8192 --n 64`, A B B A: tg64 16.83 / 18.21 / 18.24 / 18.03 tok/s
+    (the first run cold). With the window, tg128 17.56 and 18.16 against 18.13 without.
+
+- **2026-12-10, the expert cache's split launches on the GPU kind's plain row forms (bit for bit, #123)**
+  (`zero/engine_moe.h` layer_moe `ex_for`; `zero/gemm/strategies/expert.h` plan_experts' `*_part`;
+  `zero/gemm/gemm_op.h` ExpertParams; the warm-up's `warm_split`, `zero/engine.h`):
+  - Before: a one-token layer whose experts are part cached and part missed (`ARC_XSPLIT`, on by default) ran its
+    cached and its missed experts in two launches, each with the layer's plan made for all NU experts. On the B-series
+    that plan holds the HC models' `moe_hc_*` row groups (R 4), so a launch of 1-7 experts ran a quarter of the
+    sub-groups. Andr010's B580 (#123, release .05, Qwen4 GSQ IQ3_S precise, `--n 256`): moe_down 335.1 ms with the
+    split, 277.3 with `ARC_XSPLIT=0`, tg256 37.1 / 57.2 tok/s.
+  - After: a launch over fewer than NU experts (the split's hits, its misses, or the hits alone under `ARC_XCPU`) takes
+    the kind's plain rows (`moe_gr_gu`, `moe_rl_gu`, `moe_rl_dn`); whole layers keep the plan's. Switches set by hand
+    (`ARC_MOE_GR_GU`, `ARC_MOE_RL_GU`, `ARC_MOE_RL_DN`) still set both. The warm-up runs one token with every layer
+    on the partial forms (the same results) so a first split does not build them after ready.
+  - Bit for bit, the laptop (whose kind has no `moe_hc_*`, so a build whose partial forms ignore the hand switches
+    stood in for the B-series): Qwen4 35B-A3B UD-IQ4_XS, `ARC_XCACHE_GB=4` (1,508-1,603 of 2,600 layers split), 64
+    tokens' logits, main and that build with `ARC_MOE_GR_GU=4 ARC_MOE_RL_GU=4 ARC_MOE_RL_DN=4` (whole layers R 4,
+    partial launches R 1 in the test build): precise 6CA070F8FECDDBA5 both, fast 0B365FB2967E27FC both; this branch
+    without the switches the same two hashes.
+  - Speed: the B580's own run decides (`ARC_XSPLIT=0` against the default, as above). On the laptop nothing changes
+    (no `moe_hc_*` there).
+  - The laptop's `ARC_XSPLIT` on / off with this branch (`ARC_XCACHE_GB=4`, 256 tokens, A B B A): fast 14.44 / 14.56 /
+    14.50 / 15.30 tok/s, precise 14.05 / 14.17 / 14.22 / 14.86. The split is no loss here (+2 %, with drift); the host
+    waits for the GPU once a layer either way (~1.0-1.1 ms at the routing read).
+
+- **2026-12-10, attn_fa at 8 q heads a sub-group: two passes of 4 where the driver still spills it (bit for bit,
+  #123)** (`zero/kernels/ops_attn.cl` -DFA_HP; `zero/clrt.h` narrow_form):
+  - Before: the Linux B-series' default (GQ 8 with FA_U1) builds without a spill with ocloc 26.40, but cbetti's B580
+    (#123, Linux under KVM, compute runtime 26.05, Qwen4 UD-IQ4_XS precise) spilled the QSA forms 3,392 bytes a
+    thread (`-DFA_QSA -DFA_VB`) and 4,288 (`-DFA_QSA -DFA_QSA_SPLIT`) at 256 registers, with no larger register file to
+    rebuild at. The laptop driver's compiler (32.0.101.9175) for bmg-g21 through `tools\kernel_isa.ps1 -DriverIgc`
+    shows the same: 192 / 207 scratch messages (GQ 4: 0).
+  - After: `-DFA_HP=2` runs a sub-group's 8 heads in two passes of 4, each reading the tiles' keys and values again;
+    the grid and each head's sums in the same order. The same compiler: 0 scratch messages for all three QSA forms
+    (2,063 / 1,500 / 1,287 instructions). It is the rebuild on spill's narrower form for attn_fa at GQ 8, so only a
+    driver that spills the usual form takes it. Without it the kernel's code is unchanged (4,257 / 2,926
+    instructions, as before).
+  - Bit for bit, the laptop, Qwen4 35B-A3B UD-IQ4_XS with `ARC_ATTN_PLAN=gq=8`, a 3,949-token prompt in chunks of 512
+    and 16 tokens' logits, GQ 8 / GQ 8 with `ARC_ATTN_FA_DEFS=-DFA_HP=2`: precise 370BD479F099D065 both, fast
+    B3C39C29BB37E0B2 both. (This iGPU spills GQ 8 3-12 KB a thread and keeps GQ 2 by default; there the two passes cut
+    the precise prompt 65.7 -> 19.3 s.)
+  - Speed on the B-series: the owners' run decides (the narrower form engages only where the driver spills).
+  - No extra memory.
+
+- **2026-12-10, `ARC_KV_V4R_WIN=N` (opt-in, with `ARC_KV_V4R=1`, KL-checked): the last N keys' V kept as int8 too**
+  (`zero/kernels/ops_attn.cl` -DV4W: attn_prep writes it, attn_decode / attn_dsplit / attn_split / QSA's attn_decode
+  read it; `zero/engine_setup.h` kv_v4w, `Layer::vwin`):
+  - Before: with `ARC_KV_V4R=1` every key's V in 4 bits. After: also a ring of int8 16-key blocks a layer and kv head
+    (N keys rounded up to 64), each tagged with the cache block it holds; the generation's attention reads a block's
+    int8 copy where the tag matches, else its 4-bit block, which is always written. Prompt chunks read the 4-bit cache
+    as before. Not saved with a session (the tags cleared on load, so loaded positions read 4 bits). The 27B's
+    single-token form at 6 q heads a kv head takes 2 heads a sub-group with the window: at 3 the laptop's driver
+    spilled it 5,664 bytes a thread (0 at 2; each head's sums unchanged).
+  - KL on the laptop's 125H, `runz --kl-decode` (the 480 positions of USAGE.md fed token by token), the same f32
+    reference; int8 / V4R / V4R + `ARC_KV_V4R_WIN=256` (mean, same top token without near-ties): 4B 0.00104 100 % /
+    0.00519 98.3 % / **0.00100 99.6 %**; 27B 0.00065 99.6 % / 0.00314 98.7 % / **0.00085 100 %**; 35B-A3B 0.00477
+    98.7 % / 0.00923 97.6 % / **0.00446 98.9 %**; Qwen4 fast, full attention 0.0208 / 0.0272 / 0.0215; Qwen4 fast, QSA
+    64 keys 0.0521 / 0.0582 / 0.0515. The 35B by window size: 64 keys 0.00549, 128 0.00491, 256 0.00446, 512 and up
+    0.00467. A 2-GPU split (the 4B, `ARC_TP_SIM`): 0.00453 -> 0.00088.
+  - Speed, the 27B GSQ-RCO IQ3_S, V4R alone / with the window, A B B A: 8K tg64 4.51 / 4.53 / 4.53 / 4.54 tok/s, 32K
+    4.26 / 4.28 / 4.23 / 4.23; the prompts 137.3 / 139.6 / 138.5 / 136.4 and 123.3 / 123.8 / 123.6 / 120.4. Flat. MTP
+    with it: 63-69 % of drafts accepted either way (96 tokens of code).
+  - Without the switch: `--dump-logits` the same as 2026.12.10.05's bit for bit (27B and 35B-A3B, int8 and V4R).
+  - Memory: (128 + 4.25 bytes a dim) x 16 keys a block, ~66 KB a layer and kv head at 256 keys; the 27B's 16 attention
+    layers x 4 kv heads 4.2 MB. The memory plan counts it.
 - **2026-12-10, the server drafts only while drafting is faster (#127)** (`tools/server.cpp` DraftGuard, its hooks
   in `tools/server_chat.h`; `ARC_MTP_AUTO=0`: off):
   - The laptop (Core Ultra 5 125H), `serverz --mtp --ctx 8192`, two answers of up to 500 tokens per server start,

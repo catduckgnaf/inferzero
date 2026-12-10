@@ -23,15 +23,22 @@ class PpEngine {
  public:
   // the GPU of stage r of n: the last stage on GPU 0, the others on 1, 2, ...
   static int gpu_of(int r, int n) { return (r + 1) % n; }
-  // the layers' cut over n stages: stage r has the layers [cut[r], cut[r + 1]); shares by GPU (empty: equal)
-  static std::vector<int> cut(const std::string& path, int n, const std::vector<double>& shares) {
-    if (n < 2 || n > 64) throw std::runtime_error("--split layer: 2 to 64 GPUs");
-    int NL = 0;
-    {
-      GgufFile g(path);
-      const std::string a = g.get_str("general.architecture");
-      NL = (int)g.get_int(a + ".block_count", 0) - (int)g.get_int(a + ".nextn_predict_layers", 0);  // (not the MTP layer)
+  // auto VRAM shares (in GiB) per GPU via Level Zero Sysman (zesMemoryGetState, cross-process free VRAM) when
+  // --tensor-split is omitted and GPUs are opened (not ARC_TP_SIM); returns empty (equal shares fallback) where
+  // Sysman is unavailable on any GPU
+  static std::vector<double> auto_shares(int n) {
+    if (sim() || (int)zrt::devs.size() < n) return {};
+    std::vector<double> s(n, 1.0);
+    for (int g = 0; g < n; ++g) {
+      uint64_t free_b = 0, total_b = 0;
+      if (!ze_sysman_mem(zrt::devs[g]->dev, free_b, total_b)) return {};
+      s[g] = std::max(0.1, (double)free_b / 1073741824.0);
     }
+    return s;
+  }
+  // pure layer-cut helper over NL layers and n stages; shares by GPU (empty: equal)
+  static std::vector<int> cut_layers(int NL, int n, const std::vector<double>& shares) {
+    if (n < 2 || n > 64) throw std::runtime_error("--split layer: 2 to 64 GPUs");
     if (NL < n) throw std::runtime_error("--split layer: " + std::to_string(NL) + " layers for " + std::to_string(n) + " GPUs");
     std::vector<double> s = shares;
     if (s.empty()) s.assign(n, 1.0);
@@ -50,6 +57,17 @@ class PpEngine {
       c[r + 1] = r + 1 == n ? NL : std::clamp((int)(NL * acc / sum + 0.5), c[r] + 1, NL - (n - 1 - r));
     }
     return c;
+  }
+  // the layers' cut over n stages: stage r has the layers [cut[r], cut[r + 1]); shares by GPU (empty: auto VRAM shares)
+  static std::vector<int> cut(const std::string& path, int n, const std::vector<double>& shares) {
+    if (n < 2 || n > 64) throw std::runtime_error("--split layer: 2 to 64 GPUs");
+    int NL = 0;
+    {
+      GgufFile g(path);
+      const std::string a = g.get_str("general.architecture");
+      NL = (int)g.get_int(a + ".block_count", 0) - (int)g.get_int(a + ".nextn_predict_layers", 0);  // (not the MTP layer)
+    }
+    return cut_layers(NL, n, shares.empty() ? auto_shares(n) : shares);
   }
   // a stage's options: its layers, the MTP block only on the last, the NPU off (its table is by the global layer
   // number, sized by layers_: a stage not from layer 0 would read past it)
@@ -85,10 +103,18 @@ class PpEngine {
   // < 0: the options')
   PpEngine(const std::string& path, EngineOptions o, int n, const std::vector<double>& shares = {},
            const std::vector<double>& host_gb = {}) {
+    n_ = n;
     open(n);
-    const std::vector<int> c = cut(path, n, shares);
+    const std::vector<double> auto_s = shares.empty() && !sim() ? auto_shares(n) : std::vector<double>{};
+    const bool is_auto = !auto_s.empty();
+    const std::vector<int> c = cut(path, n, is_auto ? auto_s : shares);
     zlog::eprintf("inferzero: %d GPUs by layers%s:", n, sim() ? " (ARC_TP_SIM: all on GPU 0)" : "");
     for (int r = 0; r < n; ++r) zlog::eprintf(" GPU %d layers %d-%d", gpu_of(r, n), c[r], c[r + 1] - 1);
+    if (is_auto) {
+      zlog::eprintf(" (auto VRAM");
+      for (int g = 0; g < n; ++g) zlog::eprintf("%s%.1f", g ? "/" : " ", auto_s[g]);
+      zlog::eprintf(" GiB)");
+    }
     zlog::eprintf("\n");
     zrt::Dev* const saved = zrt::cur;
     struct Back { zrt::Dev* s; ~Back() { zrt::cur = s; } } back{saved};
@@ -120,6 +146,36 @@ class PpEngine {
       for (int r = 0; r < n; ++r) {
         const double part = total * (double)(c[r + 1] - c[r]) / nl;
         ram_gb[r] = (win ? part : std::min(32 * GiB, part)) / GiB;
+      }
+    }
+    // (each stage's fit, said before any of them loads: a dry probe per stage on its own GPU, with the exact plan the
+    //  load gives it (its host weights, the RAM tier), so a GPU that cannot hold its layers is refused here with ways
+    //  out, not paged into a TDR at the first prompt (issue #163). The auto VRAM shares are checked hard: they cut by
+    //  the free VRAM, and a stage that does not fit says the cut itself cannot work; a hand-given --tensor-split keeps
+    //  the one-GPU rule, the load's own warning, unless no context fits at all)
+    if (!o.dry && !sim()) {
+      const double GiB = 1073741824.0;
+      for (int r = 0; r < n; ++r) {
+        zrt::cur = zrt::devs[gpu_of(r, n)];
+        EngineOptions dp = stage_options(o, c, r);
+        if (r < (int)host_gb.size() && host_gb[r] >= 0 && dp.host_weights_gb < 0) dp.host_weights_gb = host_gb[r];
+        if (ram_gb[r] >= 0) dp.expert_ram_gb = ram_gb[r], dp.expert_ram_auto = true;
+        dp.dry = true;
+        Engine probe(path, dp);
+        if (!probe.fits_share() && (is_auto || probe.max_fitting_ctx() == 0)) {
+          const int fit = probe.max_fitting_ctx();
+          std::string host;
+          if (probe.host_weight_bytes() > 0)
+            host = " plus " + std::to_string(probe.host_weight_bytes() >> 20) + " MiB of weights in host memory";
+          char b[512];
+          snprintf(b, sizeof b, "does not fit on GPU %d (stage %d, layers %d-%d): %.2f GiB for a context of %d%s, "
+                                "over the %.2f GiB share less %.1f for the driver; %s--tensor-split moves the cut, "
+                                "or fewer GPUs (--gpus 1)",
+                   gpu_of(r, n), r, c[r], c[r + 1] - 1, probe.gpu_bytes / GiB, probe.ctx, host.c_str(),
+                   probe.device_mem() / GiB, Engine::driver_slack() / GiB,
+                   (fit > 0 ? "--ctx " + std::to_string(fit) + " fits; " : "no context fits; ").c_str());
+          throw std::runtime_error(b);
+        }
       }
     }
     try {
@@ -186,6 +242,31 @@ class PpEngine {
     zrt::cur = saved;
   }
   size_t gpu_bytes(int r) const { return stages_[r]->gpu_bytes; }
+  // A stage whose GPU cannot hold its layers (Engine::fits_share, as one GPU's and a tensor split's shards are
+  // checked): one line each, empty when every stage fits. Each stage on its own GPU: its device_mem is that GPU's
+  // (under the auto VRAM shares its free VRAM, not the card's whole memory)
+  std::vector<std::string> fit_warnings() {
+    std::vector<std::string> out;
+    struct Back {  // (device_mem reads the thread's GPU: restored even if a string throws)
+      zrt::Dev* s;
+      ~Back() { zrt::cur = s; }
+    } back{zrt::cur};
+    const double GiB = 1073741824.0;
+    for (int r = 0; r < n_; ++r) {
+      zrt::cur = zrt::devs[gpu_of(r, n_)];
+      const Engine& e = *stages_[r];
+      if (e.fits_share()) continue;
+      const int fit = e.max_fitting_ctx();
+      char b[512];
+      snprintf(b, sizeof b, "does not fit on GPU %d (stage %d, layers %d-%d): %.2f GiB of its %.2f GiB share less "
+                            "%.1f for the driver for a context of %d; expect paging there and far lower speeds (%s)",
+               gpu_of(r, n_), r, e.pp_lo(), e.pp_hi() - 1, e.gpu_bytes / GiB, (double)e.device_mem() / GiB,
+               Engine::driver_slack() / GiB, e.ctx,
+               (fit > 0 ? "this GPU fits --ctx " + std::to_string(fit) : "no context fits this GPU").c_str());
+      out.push_back(b);
+    }
+    return out;
+  }
   // serverz --split layer: the last stage becomes the server's engine (on GPU 0), its state-changing calls run on
   // the earlier stages first (zero/mgpu/tp_mirror.h); call before the first request
   void serve() { stages_.back()->pp_front_ = this; }
@@ -196,6 +277,7 @@ class PpEngine {
  private:
   friend void pp_mirror_start(Engine& last, const std::function<void(Engine&)>& f);
   friend void pp_mirror_finish(Engine& last, bool threw);
+  int n_ = 1;  // (the split's stage count as given: fit_warnings reads it)
   std::vector<std::unique_ptr<Engine>> stages_;
   std::vector<std::vector<float>> rows_;  // (stage r's output rows, the next stage's input)
   bool broken_ = false;

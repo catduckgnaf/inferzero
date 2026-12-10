@@ -220,6 +220,8 @@ $overrides["GEMV_WIDE"] = "opt-in everywhere (bit for bit): the B60 to measure (
 $overrides["ATTN_PLAN"] = "catalog + tuner: the attention plan by hand (route,key=value; zero/gemm/attn_plan.h)"
 # (feat/kv-v4r: the int8 cache's V rotated per head and stored in 4 bits, opt-in until KL-checked and measured)
 $overrides["KV_V4R"] = "opt-in (KL-checked: the int8 cache's V rotated per head and stored in 4 bits): the laptop's KL and A B B A at depth, then the owners"
+# (2026-12-10: with ARC_KV_V4R, the last N keys' V also kept as int8 for the decode attention)
+$overrides["KV_V4R_WIN"] = "opt-in (KL-checked: with ARC_KV_V4R, the last N keys' V as int8 for the decode attention; the laptop's V4R KL back to the int8 cache's, tg flat at 8K / 32K): the owners' runs at depth, then a default with ARC_KV_V4R"
 $overrides["QWEN_PS"] = "alias of ARC_ATTN_PLAN's ps keys (a one-line note); retire after a release"
 $overrides["ATTN_FX_WG"] = "alias of ARC_ATTN_PLAN's nt= / nh= (a one-line note); retire after a release"
 $overrides["ATTN_FA_GQ"] = "alias of ARC_ATTN_PLAN's gq= (a one-line note); retire after a release"

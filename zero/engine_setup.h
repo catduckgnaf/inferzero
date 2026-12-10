@@ -371,7 +371,25 @@
     return on && opt.attn_int8 && !hp.gemma && !hp.swa_rings && !hp.qwen3 && !hp.ds41 && !hp.inkling &&
            hp.head_dim == 256;
   }
-  std::string v4r_opt() const { return kv_v4r() ? " -DV4R" : ""; }
+  std::string v4r_opt() const { return kv_v4r() ? " -DV4R" + v4w_opt() : ""; }
+  // ARC_KV_V4R_WIN=N (opt-in, with ARC_KV_V4R=1; N keys, rounded up to whole 64-key steps): the last N keys of the
+  // cache also kept as int8 V (rotated as the 4-bit copy, one scale a row), read in place of their 4-bit blocks by the
+  // decode attention (attn_decode, attn_dsplit, attn_split, QSA's attn_decode); older keys stay 4-bit. A ring of
+  // kv_v4w() 16-key blocks a kv head in a buffer of its own a layer (Layer::vwin, ops_attn.cl V4W), each block tagged
+  // with the cache block it holds; a reader takes the int8 copy only where the tag matches, so a reader that does not
+  // know the window, a restored state (its tags cleared) or a rewind reads the 4-bit blocks, which are always written.
+  // Not saved with a state: the saved layout is the 4-bit one (state_flags' bit 128)
+  int kv_v4w() const {
+    static const int keys = getenv("ARC_KV_V4R_WIN") ? std::max(0, atoi(getenv("ARC_KV_V4R_WIN"))) : 0;
+    return kv_v4r() && keys > 0 ? (keys + 63) / 64 * 4 : 0;
+  }
+  std::string v4w_opt() const { return kv_v4w() ? " -DV4W=" + std::to_string(kv_v4w()) : ""; }
+  // bytes of a layer's window (kernels/ops_attn.cl V4W_CH a kv head: the int8 blocks, their scales, the tags)
+  size_t v4w_bytes() const { return (size_t)hp.n_head_kv * kv_v4w() * (hp.head_dim * 16 + 68); }
+  // the window as the last argument of attn_prep and the decode attention kernels built with v4r_opt (V4W_ARG)
+  void v4w_arg(cl_kernel k, const Layer& L) const {
+    if (kv_v4w()) set_last_arg(k, L.vwin);
+  }
 
   int gq() const { return gq_div(hp.n_head / hp.n_head_kv, 4); }
   // (ARC_ATTN_FA_DEFS: further -D options for attn_fa's test forms, -DFA_U1 (kernels/ops_attn.cl, docs/spills.md);

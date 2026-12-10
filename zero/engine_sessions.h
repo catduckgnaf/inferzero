@@ -83,6 +83,9 @@
     for (int i = 0; i < ns; ++i)
       if (sp[i] >= 0) snap_slot(i);
     bool ok = segs_in(state_segs(kl, br, sp), f);
+    // (ARC_KV_V4R_WIN: the window is not saved; its tags cleared, so the loaded positions read their 4-bit blocks)
+    for (auto& L : layers_) fill(L.vwin, L.vwin ? L.vwin->size : 0);
+    if (mtp_block_) fill(mtp_.vwin, mtp_.vwin ? mtp_.vwin->size : 0);
     if (ok && hpos >= 0) {
       for (auto& L : layers_)
         if (hp.recurrent(L.il)) {
@@ -139,6 +142,7 @@
     GpuWeight wq, wk, wv, wo;
     cl_mem q_norm = nullptr, k_norm = nullptr, kc = nullptr, vc = nullptr, kq = nullptr, ksc = nullptr,
            vq = nullptr, vsc = nullptr;
+    cl_mem vwin = nullptr;  // (ARC_KV_V4R_WIN: the recent keys' int8 V, engine_setup.h kv_v4w)
     // FFN
     GpuWeight gate, up, down;
     // MoE FFN: router (+ shared-expert gate row), shared expert, routed experts (gate/up/down codes and scales)
@@ -958,6 +962,7 @@
   cl_mem moe_wq_ = nullptr, moe_wh_ = nullptr;
   // one token, streamed experts: the tiles of its cached and of its missing experts (layer_moe, ARC_XSPLIT)
   cl_mem xt_hit_ = nullptr, xt_miss_ = nullptr;
+  bool xs_warm_ = false;  // (the warm-up's one token whose whole layers take the split's partial forms, layer_moe ex_for)
   uint8_t* xt_lists_h_ = nullptr;  // (the two lists' host memory, copied into xt_hit_ / xt_miss_ without a wait; layer_moe)
   int xt_lists_half_ = 0;          // (which half of it the last write used)
   cl_mem xt_tab_ = nullptr;  // (a split token's expert-table row on the GPU, ARC_XSPLIT_TAB; layer_moe)

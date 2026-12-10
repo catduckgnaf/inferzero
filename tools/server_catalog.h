@@ -870,7 +870,10 @@ static AutoCtx auto_ctx(const std::string& model, EngineOptions eo, bool budget_
                           (asked > 0 ? "|a" + std::to_string(asked) : std::string()) +
                           (reserve ? "|r" + std::to_string(reserve >> 20) : std::string());
   AutoCtx r;
-  if (cached_ctx(key, r)) return r;
+  // (a layer split's auto VRAM shares: a stage's device_mem is its GPU's free VRAM, which other processes move, so a
+  //  row remembered would come back wrong; ctx-auto.txt is neither read nor written)
+  const bool dyn_pp = eo.pp_size > 1 && ClRt::use_sysman();
+  if (!dyn_pp && cached_ctx(key, r)) return r;
   // (the model list's figures kept for the process too, the ones ctx-auto.txt does not remember included (a model
   //  that nearly fills the card): a rescan, run by a request naming a model the list does not have, repeated their dry
   //  loads each time, and the request waited for them; a benchmark saw tens of seconds of "prompt" now and then,
@@ -1119,7 +1122,7 @@ static AutoCtx auto_ctx(const std::string& model, EngineOptions eo, bool budget_
       }
     }
   }
-  if (host || tight) return r;  // (not remembered: see tight above)
+  if (host || tight || dyn_pp) return r;  // (not remembered: see tight above; dyn_pp: the free VRAM moves)
   std::error_code ec;
   fs::create_directories(fs::path(ctx_cache_file()).parent_path(), ec);
   {

@@ -165,7 +165,7 @@ ARC_GPREP_GRF	the prompt GEMMs	yes	docs	catalog GRF setting, the switch retired
 ARC_GPU_FAULT_TEST	the failsafe	no	kind	stays hidden: test / log / profile
 ARC_GPU_MEM_GB	memory and the memory plan	no	kind	registry row
 ARC_GPU_ORDER	multi-GPU	no	userdoc	stays: a user option
-ARC_GPU_WAIT_S	the failsafe	no	kind,userdoc	stays: the failsafe
+ARC_GPU_WAIT_S	the failsafe	no	sweep,kind,userdoc	stays: the failsafe
 ARC_GRF	the kernels' build and cache	no	sweep,kind	stays hidden: test / log / profile
 ARC_GV_DEEP	the generation GEMVs and the head	yes	kind	opt-in everywhere (bit for bit): the B60 to measure (gemv_probe's gvdeep rows), then the default where it wins
 ARC_GV_IQ3S	the generation GEMVs and the head	yes	sweep,kind	catalog + tuner
@@ -254,6 +254,7 @@ ARC_KL_SHOW	logs, profiles and the KL tools	no	docs	stays hidden: test / log / p
 ARC_KL_TIE	logs, profiles and the KL tools	no	test	stays hidden: test / log / profile
 ARC_KLIST	logs, profiles and the KL tools	no	userdoc	stays: a documented diagnostic
 ARC_KV_V4R	attention	yes	userdoc	opt-in (KL-checked: the int8 cache's V rotated per head and stored in 4 bits): the laptop's KL and A B B A at depth, then the owners
+ARC_KV_V4R_WIN	attention	yes	userdoc	opt-in (KL-checked: with ARC_KV_V4R, the last N keys' V as int8 for the decode attention; the laptop's V4R KL back to the int8 cache's, tg flat at 8K / 32K): the owners' runs at depth, then a default with ARC_KV_V4R
 ARC_LAUNCH_STATS	logs, profiles and the KL tools	no	kind,test	stays hidden: test / log / profile
 ARC_LOG_DIR	logs, profiles and the KL tools	no	userdoc	stays: a user option
 ARC_LOG_LEVEL	logs, profiles and the KL tools	no	userdoc	stays: a user option
@@ -298,7 +299,7 @@ ARC_MOE_WY	the experts	yes	sweep,kind	catalog + tuner
 ARC_MOE_X8	the experts	yes	sweep,kind	catalog + tuner
 ARC_MOE_XW8	the experts	yes	sweep,kind	catalog + tuner
 ARC_MOE_XW8_TEST	tests	no	kind	stays hidden: test / log / profile
-ARC_MTP_AUTO	drafting	no	none	stays: the server's drafting guard, on by default since 2026-12-10 (a slot drafts only while drafting is faster than plain decoding, measured per slot); =0 drafts at every step, as before
+ARC_MTP_AUTO	drafting	no	docs	stays: the server's drafting guard, on by default since 2026-12-10 (a slot drafts only while drafting is faster than plain decoding, measured per slot); =0 drafts at every step, as before
 ARC_MTP_VOCAB	drafting	no	user,test	stays: a user option
 ARC_NO_BATCH	command submission	no	userdoc	stays: a user option
 ARC_NO_GU_FLT	the prompt GEMMs	yes	docs	retire

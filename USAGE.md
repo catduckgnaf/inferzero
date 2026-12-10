@@ -807,7 +807,10 @@ tokens ~4 % slower, from ~34K on no difference).
 `ARC_KV_V4R=1` (opt-in, since 2026-12-09) stores the KV cache's values in 4 bits after a rotation, so the cache is 25 %
 smaller and more context fits: the Qwen 3.5 / 3.6 / 3.8 models and Qwen4's fast mode. It costs some accuracy (KL
 against f32 on the 35B-A3B 0.004 -> 0.009; the same top token 98.3 -> 97.6 %), so it is off by default. Saved
-sessions remember it and refuse to load with the other setting.
+sessions remember it and refuse to load with the other setting. With it, `ARC_KV_V4R_WIN=N` (opt-in, since
+2026-12-10) also keeps the last N keys' values in 8 bits (N in steps of 64, e.g. 256): generation reads those from
+the 8-bit copy and the older ones in 4 bits, for about 66 KB a layer and kv head at 256 keys. Saved sessions do not keep this copy:
+the keys a loaded session holds are read in 4 bits, and the new tokens' keys go to the 8-bit copy.
 
 inferzero uses the whole GPU share you set except 0.5 GiB for the driver, so the share decides how much RAM is left
 for Windows: if the laptop becomes slow or stops responding while a model runs, lower the GPU memory setting.

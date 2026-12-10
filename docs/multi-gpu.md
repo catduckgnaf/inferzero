@@ -70,8 +70,18 @@ between two GPUs per chunk or token.
 - **What it is not:** faster than one card for a single request. A token visits the GPUs in turn, so generation runs
   at about one card's speed, a little less for the hand-offs.
 - **Choosing the cut:** `--tensor-split a,b,...` gives each GPU's share of the layers, in GPU order (e.g. `1,3`: a
-  quarter on GPU 0, the last layers). The default is equal shares. The launchers' option "Multi-GPU by layers" sets
-  `--split layer`.
+  quarter on GPU 0, the last layers). When omitted, `--split layer` queries each GPU's cross-process free local VRAM
+  via Level Zero Sysman (`zesMemoryGetState`), splits layers proportionally, and logs `(auto VRAM x/y GiB)`. Where
+  Sysman is unavailable (or under `ARC_TP_SIM=1`), it falls back to equal shares. The launchers' option "Multi-GPU by
+  layers" sets `--split layer`. `ZES_ENABLE_SYSMAN=1` is set for that alone, before the process's first `zeInit` (a
+  user's own setting is never touched), and a stage's memory plans then count its GPU's free VRAM, not the card's
+  whole memory, so another server's share is respected; `--ctx auto` computes each stage without its `ctx-auto.txt`
+  row, which the free VRAM would move.
+- **At load:** a dry probe of every stage, each on its own GPU with the plan the load gives it, refuses one that
+  cannot hold its layers -- under the auto VRAM shares always, with `--tensor-split` given only where no context
+  fits at all -- saying the GPU and its layers, what they need and what the GPU has less the driver's part, and the
+  ways out (`--ctx <fit>`, `--tensor-split`, fewer GPUs). After a load, a stage that would page says so, as the
+  tensor split's shards do (`runz --must-fit`: exit code 6).
 - **Accuracy:** the same kernels on the same rows in the same order as one GPU, so the logits are the same bit for bit.
   Checked under `ARC_TP_SIM=1` (every stage on GPU 0) against one GPU, byte for byte over the prompt and every
   generated token: the 4B and the 27B, 2 and 3 stages, prompts of 40 and 2,290 tokens, chunk by chunk and layer-major

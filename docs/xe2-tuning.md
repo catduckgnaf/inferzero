@@ -1421,6 +1421,21 @@ What it shows:
   IQ3_S's grid words instead of bytes (798 -> 835).
 - Next: the Q5_K Q2F spill on 8-lane GPUs (its own branch), then IQ1_M's loop.
 
+**Why 256 registers lose generation on an A770 (lact-lab, #125, 2026-12-10).** The 27B, A B C C B A:
+
+| Setting | tok/s | Change |
+|---|---|---|
+| defaults (128 registers for the GEMVs) | 22.93 | |
+| `ARC_GEMV_GRF=256` | 21.33 | -7.0 % |
+| `ARC_GRF=all=256` | 21.79 | -5.0 % |
+
+- The plain step is shorter than the profiled kernels' sum: by 10.5 ms a token at 128, by 6.0 at 256. Consecutive
+  short kernels overlap on the GPU, and fewer of them do with 256 registers (half the threads a core).
+- The switches between 128- and 256-register kernels cost only ~1 ms a token. So the loss comes mostly from less
+  overlap, not from mixing the two register files.
+- Prompt kernels can take 256 (+6 %); they are long enough for overlap not to matter.
+- `ARC_GEMV_GRF` stays opt-in on Xe-HPG.
+
 ## 16c. Instructions a byte in the one-token GEMVs on a Pro B70 (the 99 % row's B70 tg step, 2026-12-07)
 
 The same count as 16b, for bmg-g31 (ocloc 26.24), the forms as a B70 builds them for the 27B: `-DNO_SG8`, the dense

@@ -274,6 +274,10 @@ inline bool opt_prefix(const std::string& o, const std::string& t) {
 //    thread, Q5_K (-DQT=13) 288. ocloc 26.40 dg2-g10 builds both forms of QT 12 / 13 / 21 / 23 with -DXCACHE at 256
 //    without a spill, so only a driver whose compiler spills the whole tile takes it. Not the XMX form (-DRG_XMX, its
 //    8-lane -DRG_SG8, its 32 / 64-slot tiles), nor a form that sets RG_TH already (2026-12-10)
+//  - attn_fa at 8 q heads a sub-group (the Linux B-series' default): its heads in two passes of 4 (-DFA_HP=2,
+//    ops_attn.cl; the same grid, each head's sums in the same order). cbetti's B580 (#123, Linux, compute runtime
+//    26.05) spilled the QSA forms 3,392 / 4,288 bytes a thread at 256 with FA_U1; the laptop driver's compiler for
+//    bmg-g21 192 / 207 scratch messages -> 0 with it; ocloc 26.40 builds GQ 8 without a spill (2026-12-10)
 // The defines to add to kernel `name` built with o, or nullptr; an empty name: any kernel (build() keeps the source)
 inline const char* narrow_form(const std::string& name, const std::string& o) {
   if ((name.empty() || name == "gemm") && opt_has(o, "-DQTYPE=101") && !opt_has(o, "-DACT32") &&
@@ -282,6 +286,8 @@ inline const char* narrow_form(const std::string& name, const std::string& o) {
   if ((name.empty() || name == "moe_rg") && opt_has(o, "-DMOE_RG") && !opt_prefix(o, "-DRG_TH=") &&
       !opt_prefix(o, "-DRG_TM=") && !opt_has(o, "-DRG_XMX") && !opt_has(o, "-DRG_SG8"))
     return "-DRG_TH=8";
+  if ((name.empty() || name == "attn_fa") && opt_has(o, "-DGQ=8") && !opt_prefix(o, "-DFA_HP="))
+    return "-DFA_HP=2";
   return nullptr;
 }
 // (runz --spill-scan --spill-dry: the passes' kernels are made, which records their forms, but not run: a form's spill
@@ -2124,6 +2130,18 @@ struct ClRt {
     static int n = 1;
     return n;
   }
+  // Whether this run wants Level Zero Sysman (ZES_ENABLE_SYSMAN): only a layer split's auto VRAM shares read it (the
+  // cross-process free VRAM through zesMemoryGetState, issue #163), so runz and the server ask for it there alone;
+  // a user's own ZES_ENABLE_SYSMAN is never touched
+  static bool& use_sysman() {
+    static bool on = false;
+    return on;
+  }
+  // the env var before the process's first zeInit (Sysman cannot be turned on after it): ze_start's, or the server's
+  // earlier NPU zeInit(0)
+  static void enable_sysman() {
+    if (use_sysman() && !getenv("ZES_ENABLE_SYSMAN")) plat::set_env("ZES_ENABLE_SYSMAN", "1");
+  }
   // A split's GPU order from the GPUs' host links (issue #113; the ranking and its cache: src/gpu_order.h). Only the
   // first n GPUs of the driver's list (the ones the split takes, or those ZE_AFFINITY_MASK leaves) are ordered, never
   // others chosen: GPU 0 becomes the best-linked of them, a link within 15 % of the best a tie in the driver's order.
@@ -2222,6 +2240,7 @@ struct ClRt {
     //  on the card that hung included: a call that blocks there ends the process with code 3, as the marker would have)
     if (!gpufail::pending_probe.empty()) probe_watchdog(true);
     if (!ze_load()) { zlog::eprintf("cannot load ze_loader.dll (Level Zero)\n"); return false; }
+    enable_sysman();  // (Sysman on before zeInit, only where it is wanted: enable_sysman)
     ZE_CHECK(zeInit(1));
     // the first driver whose device is a GPU (zeInit(1) lists GPU drivers only; after a zeInit(0) of the NPU
     // experiment, ARC_NPU=1, the NPU's driver is listed too and could come first)

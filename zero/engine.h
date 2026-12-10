@@ -1075,7 +1075,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       if (m && seen.insert(m).second) fill(m, m->size / 4 * 4);  // (fill's pattern is 4 bytes)
     };
     auto zl = [&](Layer& L) {
-      for (cl_mem m : {L.kq, L.vq, L.ksc, L.vsc, L.kc, L.vc, L.pk}) z(m);
+      for (cl_mem m : {L.kq, L.vq, L.ksc, L.vsc, L.kc, L.vc, L.pk, L.vwin}) z(m);
     };
     for (Layer& L : layers_) zl(L);
     if (mtp_block_) zl(mtp_);
@@ -1485,6 +1485,15 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
         forward(w.data(), nmid);
       }
     };
+    // (the expert cache: a token whose layer has both cached and missed experts runs them in two launches with the
+    //  kind's plain row forms (layer_moe ex_for, #123), which a whole layer's launch does not build. One token with
+    //  every layer on those forms (the same results) builds them here, every start as the prompt above)
+    auto warm_split = [&] {
+      if (!xc_ || pos + 2 >= ctx) return;
+      struct Off { bool& f; ~Off() { f = false; } } off{xs_warm_};
+      xs_warm_ = true;
+      forward(&tok, 1);
+    };
     if (!marker.empty() && std::filesystem::exists(marker)) {
       if (prompt) {
         std::vector<int> w(nwarm, tok);
@@ -1492,6 +1501,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       }
       warm_mid();
       forward(&tok, 1);
+      warm_split();
       reset();
       warm_batch();
       dsp_stats_reset();
@@ -1506,6 +1516,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     //  (26 more) against 8.6; issue #54)
     for (int n = 2; n <= 8 && pos + n + 1 < ctx; ++n) forward(t.data(), n);
     forward(&tok, 1);
+    warm_split();
     // (Gemma 4's drafter too, through the same calls, its code unchanged: an E4B first request after an update
     //  generated at 3.7 tok/s, its drafter and verification kernels compiling, the next ones at 26)
     if (has_mtp) {
@@ -2353,9 +2364,9 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     // (ARC_ATTN_DEC_KW8=1, 2026-11-23, opt-in: attn_decode's K tile in 8-word block reads, ops_attn.cl -DDEC_KW8, bit
     //  for bit; the Qwen shapes with one scale a row and up to 3 q heads a sub-group)
     const bool dec_kw8 = ap.dec_kw8;
-    auto opts = [&](int tpw) {
+    auto opts = [&](int tpw, int hs_ = 0) {
       return dec_grf + (dec_kw8 ? "-DDEC_KW8 " : "") + "-DHD=" + std::to_string(hd) + " -DHPG=" + std::to_string(hpg) +
-             " -DHS=" + std::to_string(hs) + " -DTPW=" + std::to_string(tpw) + sb_opt(hd) +
+             " -DHS=" + std::to_string(hs_ ? hs_ : hs) + " -DTPW=" + std::to_string(tpw) + sb_opt(hd) +
              (drafter ? std::string() : v4r_opt());  // (ARC_KV_V4R: the model's own cache only)
     };
     // split length: the longest (fewest partials to combine, up to smax) that still gives `target` sub-groups
@@ -2395,6 +2406,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
         set_args(k, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cp, nn, p0, nv, apart_, w, ks, SS, nss, q0);
         size_t gws[2] = {(size_t)ns * lsz, (size_t)nkv}, lws[2] = {(size_t)lsz, 1};
         launch_bytes(attn_bytes(nkv, hd, plast - lo + 1, n, nn, ns), attn_ops(nn, hd, pos0 + r0, n, win));
+        v4w_arg(k, L);
         run(name, k, 2, gws, lws);
         for (int m = 0; m < n; ++m) {
           int orow = r0 + m, prow = m;
@@ -2426,6 +2438,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
         set_args(k, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cp, nn, p0, nv, apart_, w, kstart, S, ns, q0);
         size_t gws[2] = {(size_t)ns * lsz, (size_t)nkv}, lws[2] = {(size_t)lsz, 1};
         launch_bytes(attn_bytes(nkv, hd, plast - lo + 1, n, nn, ns), attn_ops(nn, hd, pos0 + r0, n, win));
+        if (!drafter) v4w_arg(k, L);
         run(name, k, 2, gws, lws);
         for (int m = 0; m < n; ++m) {
           int orow = r0 + m, prow = m;
@@ -2435,14 +2448,20 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
           run("attn_combine", k_attn_comb_, 1, &g1, &l1);
         }
       } else {
-        cl_kernel kd = kernel("ops", opts(1), "attn_decode");
+        // (ARC_KV_V4R_WIN's form at 3 q heads a sub-group spilled: the laptop's driver (32.0.101.9175) 5,664 bytes a
+        //  thread at HPG 6, the 27B. With the window it takes 2 heads a sub-group there (1 where 2 does not divide
+        //  hpg): 0 scratch, each head's sums as before. 2026-12-10)
+        const int hs_d = !drafter && kv_v4w() && hs > 2 ? (hpg % 2 == 0 ? 2 : 1) : hs, nsp_d = hpg / hs_d;
+        cl_kernel kd = kernel("ops", opts(1, hs_d), "attn_decode");
         for (int t = r0; t < r0 + n; ++t) {
           const int p = pos0 + t, lo = win ? std::max(0, p - win + 1) : 0;
           int S, kstart, ns, pp = p, row = t, prow = 0;
+          const int nsp = nsp_d;  // (the launch's sub-groups a kv head, for this form)
           pick_split(lo, p, nsp, dec_smax, dec_sg, S, kstart, ns);
           set_args(kd, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cp, nn, pp, apart_, row, w, kstart, S);
           size_t gws[2] = {(size_t)ns * 16, (size_t)(nkv * nsp)}, lws[2] = {16, (size_t)nsp};
           launch_bytes(attn_bytes(nkv, hd, p - lo + 1, 1, nn, ns), attn_ops(nn, hd, p, 1, win));
+          if (!drafter) v4w_arg(kd, L);
           run(name, kd, 2, gws, lws);
           set_args(k_attn_comb_, 0, apart_, ns, nn, o_, row, hdd, prow);
           size_t g1 = (size_t)nn * hd, l1 = 64;

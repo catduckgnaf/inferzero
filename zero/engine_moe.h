@@ -82,6 +82,11 @@
     //  kernels' options, by today's rules (moved from here unchanged, 2026-12-05); the routes below only read it)
     const gemm::Plan ep = plan_experts(L, T);
     const gemm::ExpertParams& ex = ep.ex;
+    // (a launch over `ne` of the token's NU experts, the expert cache's split below: fewer than NU take the plain row
+    //  forms, ExpertParams::gu_rows_part; the whole layer keeps the plan's)
+    gemm::ExpertParams ex_part = ex;
+    ex_part.gu_rows = ex.gu_rows_part, ex_part.gu_rl = ex.gu_rl_part, ex_part.dn_rl = ex.dn_rl_part;
+    auto ex_for = [&](int ne) -> const gemm::ExpertParams& { return ne < NU || xs_warm_ ? ex_part : ex; };
     const bool q2f = ex.q2f, q2g = ex.q2g;
     const int tm = ex.tm, n = ex.n;
     const std::string defs = "-cl-intel-256-GRF-per-thread -DNE=" + std::to_string(hp.n_expert) +
@@ -312,9 +317,9 @@
       if (nh > 0 && ng > 0) {
         write_lists();
         gap_end(0);  // (the hits' kernels before the misses' reads)
-        experts("moe_gateup", ep, gemm::Route::ExpertSmall, [&] { mm_expert_small_gu(L, ex, T, Mp, xt_hit_, xtab_l); });
+        experts("moe_gateup", ep, gemm::Route::ExpertSmall, [&] { mm_expert_small_gu(L, ex_for(nh), T, Mp, xt_hit_, xtab_l); });
         quant_h();
-        experts("moe_down", ep, gemm::Route::ExpertSmall, [&] { mm_expert_small_dn(L, ex, T, xt_hit_, xtab_l); });
+        experts("moe_down", ep, gemm::Route::ExpertSmall, [&] { mm_expert_small_dn(L, ex_for(nh), T, xt_hit_, xtab_l); });
         tiles = xt_miss_;
       } else if (!xmiss.empty() && nh + ng > 0) {  // (the GPU's experts are the hits alone, or the copied misses alone)
         write_lists();
@@ -396,6 +401,8 @@
     }
     // (a split layer's first expert kernel: all hits (1), or misses read first, on the GPU or the CPU (2))
     if (gap_on_) gap_end(xt_miss_h_[0] == 0 && xmiss.empty() ? 1 : 2);
+    // (the experts the launches below cover: the split's misses or hits alone, else the whole layer)
+    const gemm::ExpertParams& exs = ex_for(tiles == xt_miss_ ? xt_miss_h_[0] : tiles == xt_hit_ ? xt_hit_h_[0] : NU);
     // (the experts' gate / up and down through the shared layer, on the plan's routes: zero/gemm/strategies/expert.h)
     experts("moe_gateup", ep, ex.gu, [&] {
       if (ex.gu == gemm::Route::ExpertRg) {
@@ -403,7 +410,7 @@
       } else if (ex.gu == gemm::Route::ExpertGemm) {
         moe_gemm(L, 0, Mp, ex);
       } else if (ex.gu == gemm::Route::ExpertSmall) {
-        if (xgpu) mm_expert_small_gu(L, ex, T, Mp, tiles, xtab_l);  // (ARC_XCPU: none when the CPU takes all of the layer's experts)
+        if (xgpu) mm_expert_small_gu(L, exs, T, Mp, tiles, xtab_l);  // (ARC_XCPU: none when the CPU takes all of the layer's experts)
       } else {
         mm_expert_tile_gu(L, ex, Mp, defs);
       }
@@ -424,7 +431,7 @@
       } else if (ex.dn == gemm::Route::ExpertGemm) {
         moe_gemm(L, 2, Mp, ex);
       } else if (ex.dn == gemm::Route::ExpertSmall) {
-        if (xgpu) mm_expert_small_dn(L, ex, T, tiles, xtab_l);
+        if (xgpu) mm_expert_small_dn(L, exs, T, tiles, xtab_l);
       } else {
         mm_expert_tile_dn(L, ex, defs);
       }

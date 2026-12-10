@@ -1,5 +1,47 @@
 # Changelog
 
+## 2026-12-10 (unreleased)
+
+- **New, opt-in: the 4-bit V cache as accurate as the 8-bit one (`ARC_KV_V4R_WIN=256` with `ARC_KV_V4R=1`).** The
+  last N keys' values are also kept in 8 bits, and generation reads those from the 8-bit copy, older ones in 4 bits.
+  On the laptop the 4-bit cache's KL against an f32 reference went back to the 8-bit cache's level: the 4B 0.0052 ->
+  0.0010 (8-bit: 0.0010), the 27B 0.0031 -> 0.0009 (0.0007), Qwen3.6 35B-A3B 0.0092 -> 0.0045 (0.0048), with the same
+  generation speed at 8K and 32K on the 27B. It costs ~66 KB a layer and kv head at 256 keys (the 27B: 4 MB). Saved
+  sessions keep the 4-bit layout only; their loaded keys are read in 4 bits.
+
+- **Qwen4 with the 4-bit V cache (`ARC_KV_V4R=1`): generation's attention no longer spills.** Its sparse-attention
+  kernel for one token spilled 384 bytes a thread with the laptop's driver; it now takes one q head a sub-group instead
+  of two and builds without a spill. The output is bit for bit the same; on the laptop, Qwen4 35B-A3B fast mode after
+  an 8K prompt, generation 18.0 -> 18.2 tok/s. Without `ARC_KV_V4R` nothing changes.
+
+- **B-series cards: MoE generation with experts streamed from the SSD / RAM is no longer held back by the split
+  launches (#123).** When a token's layer has some experts in the GPU's cache and some not, it runs them in two
+  launches. Those launches used the rows tuned for a whole layer's experts, which on a B580 left most of the GPU idle
+  for a handful of experts: Qwen4's precise mode ran at 37.1 tok/s with the split and 57.2 without it. The two
+  launches now take the plain rows, and the warm-up builds them. The output is bit for bit the same; other GPUs are
+  unchanged (they have no separate whole-layer rows).
+
+- **B-series on Linux with older drivers: Qwen4's prompt attention no longer spills (#123).** On the B-series under
+  Linux the prompt attention handles 8 query heads at a time. Newer compilers build that without a spill, but a B580
+  with compute runtime 26.05 spilled it 3-4 KB a thread. Where a driver's build still spills, the kernel is now built
+  to handle the 8 heads in two halves, which needs fewer registers; other drivers keep the usual build. The output is
+  bit for bit the same.
+
+- **Multi-GPU by layers (`--split layer`): automatic layer split by cross-process free VRAM (#163).** When
+  `--tensor-split` is omitted, `PpEngine` now queries each GPU's cross-process free local VRAM via Level Zero Sysman
+  (`zesMemoryGetState`) and divides layers in proportion to free VRAM, logging `(auto VRAM x/y GiB)`. Where Sysman
+  is unavailable on any GPU (or under `ARC_TP_SIM=1`), the split falls back to equal shares. On 2× Arc A770 with a
+  second server occupying ~9.3 GiB on one card (`auto VRAM 15.9/6.6 GiB`), equal 20/20 splitting overcommitted the
+  occupied card (`10.00 GiB`) and triggered a GPU TDR (`0x70000001`), whereas Sysman auto VRAM split `12/28` layers
+  (`6.32 / 14.29 GiB`) and ran cleanly at up to 62.8 tok/s (`--n 64`, bit-identical logits). Review fixes:
+  `ZES_ENABLE_SYSMAN=1` is set before the process's first `zeInit` (a user's own setting untouched) only for that
+  auto split, the stages' memory plans count their GPU's free VRAM instead of the card's whole memory, and
+  `--ctx auto` keeps no `ctx-auto.txt` row for it, as the figure moves with other processes. Before any stage
+  loads, a dry probe of each on its own GPU refuses a stage that cannot hold its layers -- under the auto shares
+  always, with a hand-given `--tensor-split` only where no context fits at all -- saying what it needs, what the
+  GPU has less the driver's part, and the ways out (`--ctx <fit>`, `--tensor-split`, fewer GPUs). After a load,
+  each stage that would page says so, as the tensor split's shards do (`runz --must-fit`: exit code 6).
+
 ## 2026-12-07 to 2026-12-10: released up to 2026.12.10.05
 
 - **The server: `--mtp` drafts only while drafting is faster (#127).** On some cards and texts MTP drafting is slower

@@ -1450,6 +1450,10 @@ static int server_main(int argc, char** argv) {
     }
   }
   ClRt::split_gpus() = so.gpus;  // (a split's GPUs ordered by their host links when the runtime starts, issue #113)
+  // (a layer split without --tensor-split sizes its stages by the GPUs' free VRAM through Sysman: asked for here,
+  //  before the runtime starts, and only there)
+  ClRt::use_sysman() = so.gpus > 1 && so.split_layer && so.shares.empty() &&
+                       !(getenv("ARC_TP_SIM") && atoi(getenv("ARC_TP_SIM")) != 0);
   if (!help) {
     // (--fast: Flash Next's fast mode, as ARC_FN_PRECISE=0, read by the engine when it first loads such a model; for
     //  the whole process, so a model switch keeps it. Precise mode is the default since 2026-11-22: --precise, as
@@ -1741,7 +1745,10 @@ static int server_main(int argc, char** argv) {
   // runtime (it initializes for GPUs only, which hides the NPU driver for the rest of the process). It was done only
   // in the speech service's start, after its early return without Whisper / ASR, and --ctx auto starts the GPU
   // runtime before the engine's own npu_preinit: "--npu on" with Gemma 4 12B said "no NPU device" (2026-10-31)
-  if ((so.eo.npu > 0 || (so.eo.npu < 0 && getenv("ARC_NPU") && atoi(getenv("ARC_NPU")) != 0)) && ze_load()) zeInit(0);
+  if ((so.eo.npu > 0 || (so.eo.npu < 0 && getenv("ARC_NPU") && atoi(getenv("ARC_NPU")) != 0)) && ze_load()) {
+    ClRt::enable_sysman();  // (before this, the process's first zeInit: after it Sysman cannot be turned on)
+    zeInit(0);
+  }
   // (--trust-local-proxy with remote access on: refused before anything loads. A tunnel then points at this port, and
   //  it connects from 127.0.0.1, so its requests would pass as a local proxy's; #109)
   if (trust_proxy) {

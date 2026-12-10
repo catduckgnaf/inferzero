@@ -79,7 +79,7 @@
     } else {
       int nl = mtp_block_ ? 1 : 0;
       for (const Layer& L : layers_) nl += !hp.recurrent(L.il);
-      n += (size_t)nl * hp.n_head_kv * c * kv_pos_bytes();
+      n += (size_t)nl * ((size_t)hp.n_head_kv * c * kv_pos_bytes() + v4w_bytes());  // (+ ARC_KV_V4R_WIN's window)
       n += (size_t)stage_qsa_count() * qsa_blocks(c) * hp.qsa_dim * 4;  // QSA pooled keys
     }
     return n;
@@ -102,6 +102,17 @@
     static const double cap = getenv("ARC_GPU_MEM_GB") ? atof(getenv("ARC_GPU_MEM_GB")) : 0;
     if (cap > 0) v = std::min<cl_ulong>(v, (cl_ulong)(cap * 1073741824.0));
     if (zrt::integrated()) return igpu_share(v, cap > 0);
+    // (a layer split's stage: its GPU's cross-process free VRAM through Sysman, read once a load (the auto VRAM
+    //  shares' own figure, issue #163), not the card's whole memory, which counts what another server holds there.
+    //  Not under ARC_TP_SIM (every stage on GPU 0); where Sysman says nothing the card's memory stands)
+    if (opt.pp_size > 1 && !(getenv("ARC_TP_SIM") && atoi(getenv("ARC_TP_SIM")) != 0)) {
+      if (!sysman_read_) {
+        sysman_read_ = true;
+        uint64_t fb = 0, tb = 0;
+        if (ze_sysman_mem(plan_dev_ ? plan_dev_->dev : zrt::D().dev, fb, tb)) sysman_cap_ = fb;
+      }
+      return std::min<uint64_t>(v, sysman_cap_);
+    }
     // (a discrete card on Windows: at most what WDDM lets this process keep on it, read once a load; see wddm_room)
     if (wddm_cap_ == 0) {
       uint64_t b = 0, u = 0;
@@ -129,6 +140,10 @@
   //  one for each model, server_load.h); 0 not read yet, UINT64_MAX none. wddm_name_: the adapter it was read from)
   mutable uint64_t wddm_cap_ = 0;
   mutable std::string wddm_name_;
+  // (device_mem's Sysman cap, a layer split's stage: its GPU's free VRAM, read once at its first call, as the WDDM
+  //  budget's; UINT64_MAX when Sysman says nothing)
+  mutable uint64_t sysman_cap_ = UINT64_MAX;
+  mutable bool sysman_read_ = false;
   // An integrated GPU's share is system RAM, and on Linux the driver reports nearly all of it: every plan that fills
   // the share left the system almost nothing. tof06's Arc 140T (31 GB of RAM, a 28.51-GiB share) got Inkling at
   // 487,424 tokens with 0.00 GiB left and lost the GPU at its first prompt (ENOMEM, #127). So an iGPU's share counts
@@ -420,7 +435,7 @@
     // (with the verification pass's state, so that a slot's drafts can wait for verify_done while other slots run:
     //  S_next and the inputs verify_done replays, the pass's hidden states, its DFlash2 rows)
     auto add_layer = [&](Layer& L) {
-      for (cl_mem* f : {&L.kq, &L.vq, &L.ksc, &L.vsc, &L.conv_state, &L.S, &L.pk, &L.S_next, &L.conv_pre, &L.ixsv,
+      for (cl_mem* f : {&L.kq, &L.vq, &L.ksc, &L.vsc, &L.vwin, &L.conv_state, &L.S, &L.pk, &L.S_next, &L.conv_pre, &L.ixsv,
                         &L.xin, &L.qkvin, &L.abin})
         add(*f);
       if (!opt.attn_int8 || frows_) { add(L.kc); add(L.vc); }
