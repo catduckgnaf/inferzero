@@ -924,6 +924,7 @@
     // a crash at the first request, issue #127, 2026-12-10): no drafts, the caller decodes the token alone. Not on a
     // split: GPUs 1.. have no MTP layer (has_mtp false) and must reach mtp_draft_split with GPU 0 (its collectives)
     if (!has_mtp && !tp_on()) return {};
+    max_drafts = std::min(max_drafts, std::max(1, opt.mtp_drafts));  // (a copy miss: the MTP drafts keep --mtp-drafts)
     dfl_used_ = dfl_ && (!mtp_block_ || dfl_pick());
     if (dfl_used_) {
       if (mtp_block_) mtp_sync_rows(tok);

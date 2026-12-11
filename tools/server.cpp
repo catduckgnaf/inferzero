@@ -1361,7 +1361,11 @@ static int server_main(int argc, char** argv) {
     }
     else if (a == "--mtp") so.eo.mtp = true;
     else if (a == "--copy-draft") so.eo.copy_draft = true;  // (R1, opt-in)
-    else if (a == "--copy-drafts") so.eo.copy_drafts = to_int(a, next());  // (the cap on copy drafts a step)
+    else if (a == "--copy-drafts") {  // (the cap on copy drafts a step)
+      so.eo.copy_drafts = to_int(a, next());
+      if (so.eo.copy_drafts < 0 || so.eo.copy_drafts > 7)
+        throw std::runtime_error("--copy-drafts: expected 0 (as many as --mtp-drafts) to 7");
+    }
     // (an MTP head in a file of its own, as runz --mtp-model: Flash Next's from SC117's repository; without it the
     //  server only looks for an mtp-*.gguf in the model's folder. gee456, issue #31, 2026-11-17)
     else if (a == "--mtp-model") { so.eo.mtp_model = next(); so.eo.mtp = true; }
@@ -1474,8 +1478,6 @@ static int server_main(int argc, char** argv) {
     if (so.eo.mtp_drafts < 0) throw std::runtime_error("--mtp-drafts: expected 0 or more");
     if (!(so.eo.mtp_min_p >= 0.0f && so.eo.mtp_min_p <= 1.0f))  // (NaN too)
       throw std::runtime_error("--mtp-min-p: expected a probability from 0 to 1");
-    if (so.eo.copy_drafts < 0 || so.eo.copy_drafts > 7)
-      throw std::runtime_error("--copy-drafts: expected 0 (as many as --mtp-drafts) to 7");
     // the files and folders given, checked now: what each must be, said here instead of a later, vaguer error
     namespace fs = std::filesystem;
     auto check = [](const std::string& opt, const std::string& p, bool folder, const std::string& holds) {

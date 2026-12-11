@@ -27,12 +27,14 @@ int main() {
   check(cap_from_env("7") == 7, "7");
   check(cap_from_env("12") == 7, "above the most: the most");
   check(cap_from_env("99999999999999999999") == 7, "a huge number: the most");
-  check(cap(0, 0) == 0, "neither set: 0 (the MTP's count, as before)");
-  check(cap(0, 4) == 4, "the variable alone");
+  check(cap(-1, 0) == 0, "neither set: 0 (the MTP's count, as before)");
+  check(cap(-1, 4) == 4, "the variable alone");
+  check(cap(0, 4) == 0, "an explicit 0 wins over the variable");
+  check(cap(0, 0) == 0, "0 and 0");
   check(cap(2, 0) == 2, "the option alone");
   check(cap(2, 4) == 2, "the option wins over the variable");
   check(cap(9, 0) == 7, "an option above the most: the most");
-  check(cap(-1, 5) == 5, "a negative option is not set: the variable");
+  check(cap(-1, 5) == 5, "not given: the variable");
   if (fails) {
     printf("%d failed\n", fails);
     return 1;

@@ -15,7 +15,8 @@ inline int cap_from_env(const char* s, int hi = 7) {
   return v < 1 ? 0 : (int)std::min<long>(v, hi);
 }
 
-// the option when it is set, else the variable's; 0 = not set
-inline int cap(int opt, int env, int hi = 7) { return std::clamp(opt > 0 ? opt : env, 0, hi); }
+// the option when it is given (0 too: as many as the MTP's, whatever the variable says; -1 = not given), else the
+// variable's
+inline int cap(int opt, int env, int hi = 7) { return std::clamp(opt >= 0 ? opt : env, 0, hi); }
 
 }  // namespace copydraft
