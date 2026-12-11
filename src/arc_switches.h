@@ -376,6 +376,7 @@ inline constexpr std::string_view kArcSwitches[] = {
     "ARC_TP_OVERLAP",
     "ARC_TP_P2P",
     "ARC_TP_PARALLEL_LOAD",
+    "ARC_TP_PARTS",
     "ARC_TP_PIPE",
     "ARC_TP_PIPE_PIECES",
     "ARC_TP_RG_GU",

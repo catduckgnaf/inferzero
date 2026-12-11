@@ -2,6 +2,20 @@
 
 ## 2026-12-11 (unreleased)
 
+- **New, opt-in: 8-bit parts for the split's prompt sums (`ARC_TP_PARTS=q8`, #131 by catduckgnaf).** On a split whose
+  slowest link is a PCIe x4 slot, as on 3 Arc Pro B50 (Linux), the prompt waits on the bytes of its sums. With the
+  switch, the pipelined reduce-scatter sends each part and each sum as blocks of 32 signed bytes with an f32 scale a block,
+  36 bytes where the f16 form takes 64. The scale is the block's largest value / 127, so a block of small values keeps its
+  own step. It applies to prompt chunks of 64 rows and up, over host memory and the direct path; generated tokens,
+  short prompts, `ARC_TP_PIPE=0`, `ARC_TP_OVERLAP` and `--split layer` keep their sums, and the log says so at load.
+  Every GPU adds the same value, so the GPUs' residual streams stay identical. Not bit for bit with f16, so it stays
+  opt-in until the KL against one GPU (0.015 or less on the 27B and on a MoE model, the same top token 98 % of the
+  time) and an A B B A on 3 cards are in. Without the switch nothing changes: the f16 branch of every changed line is
+  the old one, and no new kernel is built. Checked offline: `tests/test_tp_q8.cpp` (the block format and scale round
+  trip, the range failsafe, and `tp_q8.cl` built and run on an OpenCL CPU device: reduce-scatters of 2, 3 and 4 GPUs
+  in pieces, equal on every GPU and equal to the host's arithmetic). Not yet measured on a GPU: speed, KL and the
+  logits hashes without the switch. (#131, catduckgnaf)
+
 - **Core Ultra 100H iGPUs (Meteor Lake, Xe-LPG): Qwen4 generates ~1 % faster in the precise mode.** One
   launch fewer a MoE layer (`qin` below, now on by default there): on the laptop's 125H, Qwen4 35B-A3B 1.4 % faster
   after a 4K prompt and 0.9 % after 512, the MoE kernels 4 % shorter; the fast mode about the same speed. The same

@@ -185,6 +185,7 @@ class VisionQwen3VL;
 struct TpComm;
 class TpEngine;
 #include "mgpu/tp_mirror.h"  // (serverz --gpus: shard 0's calls run on every shard)
+#include "mgpu/tp_q8.h"  // (ARC_TP_PARTS=q8: the 8-bit parts' sizes and the switch)
 
 class Engine {
   friend class VisionQwen3VL;

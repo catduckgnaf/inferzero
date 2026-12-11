@@ -451,6 +451,19 @@ inline bool tp_pipe_on() {
   static const bool on = !getenv("ARC_TP_PIPE") || atoi(getenv("ARC_TP_PIPE")) != 0;
   return on;
 }
+// ARC_TP_PARTS=q8 (2026-12-11, opt-in, #131): the pipelined reduce-scatter's parts and sums as 8-bit blocks of 32 values
+// with an f32 scale each (zero/kernels/tp_q8.cl, zero/mgpu/tp_q8.h): 36 bytes where f16 takes 64. Unset or f16: the f16
+// parts, bit for bit as before. Taken only where every GPU takes it alike: the pipelined sums (not ARC_TP_PIPE=0), not
+// the sum thread's (ARC_TP_OVERLAP), and n_embd a multiple of 32; anything else keeps f16 (said at load, tp_parts_log).
+inline bool tp_parts_q8() {
+  static const bool on = [] {
+    const TpParts p = tp_parts_parse(getenv("ARC_TP_PARTS"));
+    if (p == TpParts::bad) zlog::eprintf("inferzero: ARC_TP_PARTS=%s: not f16 or q8, the f16 parts\n", getenv("ARC_TP_PARTS"));
+    return p == TpParts::q8;
+  }();
+  return on;
+}
+inline bool tp_parts_q8_at(bool bg, int E) { return tp_parts_q8() && !bg && E % (int)kTpQ8Block == 0; }
 inline int tp_pipe_pieces(int rows, int n, int E) {
   static const int forced = getenv("ARC_TP_PIPE_PIECES") ? atoi(getenv("ARC_TP_PIPE_PIECES")) : 0;
   const int min_rows = rows / n;  // (the smallest block: rows * b / n .. rows * (b + 1) / n)
@@ -542,6 +555,10 @@ inline void Engine::tp_reduce_rs_pipe(int rows, const TpSum& a) {
   const int r = opt.tp_rank, E = hp.n_embd, N = c.n;
   const size_t n = (size_t)rows * E, i0 = (size_t)rows * r / N * E, i1 = (size_t)rows * (r + 1) / N * E;
   const int P = tp_pipe_pieces(rows, N, E);
+  // (ARC_TP_PARTS=q8: the same data flow and offsets, the parts and sums as 8-bit blocks; nothing below changes for f16)
+  const bool q8 = tp_parts_q8_at(a.bg, E);
+  if (q8) tp_build_q8();
+  auto wire = [&](size_t v) { return q8 ? tp_q8_off(v) : v * 2; };  // (bytes before value v on the wire)
   auto piece = [&](int b, int p, size_t& p0, size_t& p1) {  // (values [p0, p1) of block b's piece p)
     const size_t R0 = (size_t)rows * b / N, R1 = (size_t)rows * (b + 1) / N;
     p0 = (R0 + (R1 - R0) * p / P) * E;
@@ -586,9 +603,16 @@ inline void Engine::tp_reduce_rs_pipe(int rows, const TpSum& a) {
   const cl_ulong fo = (cl_ulong)r * sizeof(int);
   float lim_n = lim * (1.0f - 1.0f / 1024) / N;
   int nn = (int)n, ia = (int)i0, ib = (int)i1;
-  set_args(ks.half, 0, a.part, tp_h_, nn, a.bg ? tpo_->flag_r : from(tp_flag_, fo), lim_n, ia, ib);
   size_t g1 = (n + 255) / 256 * 256, l1 = 256;
-  tp_run(a, "tp_sum", ks.half, g1, l1);
+  if (q8) {  // (blocks of 32 values: one work-item each; the range check and the flag as tp_half's)
+    int nb = (int)(n / kTpQ8Block), ba = (int)(i0 / kTpQ8Block), bb = (int)(i1 / kTpQ8Block);
+    set_args(k_tp_q8_pack_, 0, a.part, tp_h_, nb, from(tp_flag_, fo), lim_n, ba, bb);
+    size_t gq = ((size_t)nb + 63) / 64 * 64, lq = 64;
+    run("tp_q8_pack", k_tp_q8_pack_, 1, &gq, &lq);
+  } else {
+    set_args(ks.half, 0, a.part, tp_h_, nn, a.bg ? tpo_->flag_r : from(tp_flag_, fo), lim_n, ia, ib);
+    tp_run(a, "tp_sum", ks.half, g1, l1);
+  }
   ZE_CHECK(zeCommandListAppendBarrier(zrt::imm(), evH, 0, nullptr));
   ZE_CHECK(zeCommandListAppendBarrier(cp, nullptr, 1, &evH));
   for (int p = 0; p < P; ++p) {
@@ -596,7 +620,7 @@ inline void Engine::tp_reduce_rs_pipe(int rows, const TpSum& a) {
       if (k == r) continue;
       size_t p0, p1;
       piece(k, p, p0, p1);
-      if (p1 > p0) ZE_CHECK(zeCommandListAppendMemoryCopy(cp, put_to(k) + p0 * 2, dev + p0 * 2, (p1 - p0) * 2, nullptr, 0, nullptr));
+      if (p1 > p0) ZE_CHECK(zeCommandListAppendMemoryCopy(cp, put_to(k) + wire(p0), dev + wire(p0), wire(p1) - wire(p0), nullptr, 0, nullptr));
     }
     ZE_CHECK(zeCommandListAppendBarrier(cp, ev_put(p), 0, nullptr));
   }
@@ -637,7 +661,13 @@ inline void Engine::tp_reduce_rs_pipe(int rows, const TpSum& a) {
     size_t p0, p1;
     piece(r, p, p0, p1);
     if (p2p) tp_inbox_fence(c, r, h);
-    if (p1 > p0) {
+    if (p1 > p0 && q8) {  // (offsets and strides in bytes: the f16 ones are in halves; blocks, not values)
+      int pa = (int)(p0 / kTpQ8Block), pb = (int)(p1 / kTpQ8Block);
+      cl_ulong qo = put_off * 2, qs = str * 2;
+      set_args(k_tp_q8_rs_sum_, 0, a.x, a.part, shared, qo, qs, N, r, pa, pb, tp_h_);
+      size_t gq = ((size_t)(pb - pa) + 63) / 64 * 64, lq = 64;
+      run("tp_q8_rs_sum", k_tp_q8_rs_sum_, 1, &gq, &lq);
+    } else if (p1 > p0) {
       int pa = (int)p0, pb = (int)p1;
       set_args(ks.rs_sum, 0, a.x, a.part, shared, put_off, str, N, r, pa, pb, tp_h_);
       tp_run(a, "tp_sum", ks.rs_sum, (p1 - p0 + 255) / 256 * 256, l1);
@@ -646,10 +676,10 @@ inline void Engine::tp_reduce_rs_pipe(int rows, const TpSum& a) {
     ZE_CHECK(zeCommandListAppendBarrier(zrt::imm(), es, 0, nullptr));
     ZE_CHECK(zeCommandListAppendBarrier(cp, nullptr, 1, &es));
     if (p1 > p0) {
-      if (!p2p) ZE_CHECK(zeCommandListAppendMemoryCopy(cp, res + p0 * 2, dev + p0 * 2, (p1 - p0) * 2, nullptr, 0, nullptr));
+      if (!p2p) ZE_CHECK(zeCommandListAppendMemoryCopy(cp, res + wire(p0), dev + wire(p0), wire(p1) - wire(p0), nullptr, 0, nullptr));
       else
         for (int k = 0; k < N; ++k)
-          if (k != r) ZE_CHECK(zeCommandListAppendMemoryCopy(cp, res_to(k) + p0 * 2, dev + p0 * 2, (p1 - p0) * 2, nullptr, 0, nullptr));
+          if (k != r) ZE_CHECK(zeCommandListAppendMemoryCopy(cp, res_to(k) + wire(p0), dev + wire(p0), wire(p1) - wire(p0), nullptr, 0, nullptr));
     }
     ZE_CHECK(zeCommandListAppendBarrier(cp, ev_res(p), 0, nullptr));
   }
@@ -664,6 +694,14 @@ inline void Engine::tp_reduce_rs_pipe(int rows, const TpSum& a) {
       size_t p0, p1;
       piece(k, p, p0, p1);
       if (p1 <= p0) continue;
+      if (q8) {
+        int ja = (int)(p0 / kTpQ8Block), jb = (int)(p1 / kTpQ8Block);
+        cl_ulong qr = res_off * 2;
+        set_args(k_tp_q8_rs_add_r_, 0, a.x, shared, qr, ja, jb);
+        size_t gq = ((size_t)(jb - ja) + 63) / 64 * 64, lq = 64;
+        run("tp_q8_rs_add_r", k_tp_q8_rs_add_r_, 1, &gq, &lq);
+        continue;
+      }
       int ja = (int)p0, jb = (int)p1;
       set_args(ks.rs_add_r, 0, a.x, shared, res_off, ja, jb);
       tp_run(a, "tp_sum", ks.rs_add_r, (p1 - p0 + 255) / 256 * 256, l1);
@@ -1338,9 +1376,25 @@ class TpEngine {
           zrt::oom_throws = false;
         });
     choose_sums(sim);
+    tp_parts_log();
     size_t vocab = 0;
     for (int r = 0; r < n; ++r) vocab += (size_t)shards_[r]->n_logits();
     logits_.assign(vocab, 0.0f);
+  }
+  // ARC_TP_PARTS=q8: said at load, with what keeps f16 (nothing is said when the switch is not set: the default's log
+  // is as before)
+  void tp_parts_log() const {
+    const char* e = getenv("ARC_TP_PARTS");
+    if (!e || !*e || !tp_parts_q8()) return;
+    const int E = shards_[0]->hp.n_embd;
+    const char* keep = !tp_pipe_on() ? "ARC_TP_PIPE=0 keeps f16"
+                       : tpo_wanted() ? "ARC_TP_OVERLAP keeps f16"
+                       : E % (int)kTpQ8Block ? "n_embd is not a multiple of 32: f16" : nullptr;
+    if (keep) zlog::eprintf("inferzero: ARC_TP_PARTS=q8: not used (%s)\n", keep);
+    else
+      zlog::eprintf("inferzero: ARC_TP_PARTS=q8: the prompt sums' parts and sums as 8-bit blocks of 32 values with an f32 scale "
+                    "(36 bytes where f16 takes 64); generated tokens' and short prompts' sums as before; not bit-identical "
+                    "to f16, KL-checked\n");
   }
   // (ARC_TP_EVSUM's events: removed 2026-11-24, #89; nothing makes them now, the release and free calls are no-ops)
   void free_events() {

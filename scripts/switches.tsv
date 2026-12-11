@@ -372,6 +372,7 @@ ARC_TP_OOM	tests	no	docs	stays hidden: test / log / profile
 ARC_TP_OVERLAP	multi-GPU	no	kind	registry row
 ARC_TP_P2P	multi-GPU	no	user,kind,userdoc,test	stays: a user option
 ARC_TP_PARALLEL_LOAD	multi-GPU	no	docs	registry row
+ARC_TP_PARTS	multi-GPU	no	docs	registry row
 ARC_TP_PIPE	multi-GPU	no	kind	registry row
 ARC_TP_PIPE_PIECES	multi-GPU	no	docs	registry row
 ARC_TP_RG_GU	the experts	yes	kind	catalog + tuner

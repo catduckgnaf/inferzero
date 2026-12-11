@@ -157,6 +157,7 @@
   cl_kernel k_tp_add_ = nullptr, k_tp_pack_ = nullptr;
   cl_kernel k_tp_half_ = nullptr, k_tp_rs_sum_ = nullptr, k_tp_rs_add_ = nullptr;  // (the f16 reduce-scatter)
   cl_kernel k_tp_rs_add_r_ = nullptr;  // (its pipelined form, ARC_TP_PIPE)
+  cl_kernel k_tp_q8_pack_ = nullptr, k_tp_q8_rs_sum_ = nullptr, k_tp_q8_rs_add_r_ = nullptr;  // (ARC_TP_PARTS=q8, tp_q8.cl)
   cl_mem tp_h_ = nullptr;  // (f16 [max_chunk][E]: this GPU's part to send, then its rows' sums)
   cl_mem tp_flag_ = nullptr;  // (the shared out-of-f16-range flags as this GPU's kernel argument)
   cl_mem tp_ab_ = nullptr;  // (a split model's padded alpha / beta rows, see gdn_ab)
@@ -637,6 +638,16 @@
     k_tp_moe_scatter_ = cl_.kernel(p, "tp_moe_scatter");
     k_tp_moe_tiles1_ = cl_.kernel(p, "tp_moe_tiles1");
     k_tp_moe_combine_ = cl_.kernel(p, "tp_moe_combine");
+  }
+  // ARC_TP_PARTS=q8: the 8-bit parts' kernels, zero/kernels/tp_q8.cl, built on first use and only then
+  void tp_build_q8() {
+    if (k_tp_q8_pack_) return;
+    const std::string src = read_file(opt.kernel_dir + "/tp_q8.cl");
+    cl_program p = cl_.build(src, "-cl-std=CL3.0");
+    progs_.push_back(p);
+    k_tp_q8_pack_ = cl_.kernel(p, "tp_q8_pack");
+    k_tp_q8_rs_sum_ = cl_.kernel(p, "tp_q8_rs_sum");
+    k_tp_q8_rs_add_r_ = cl_.kernel(p, "tp_q8_rs_add_r");
   }
   // after load_weights: the cut tensors are on the GPU; their host copies go (27B over 2 GPUs: ~7.5 GB of RAM each)
   void tp_loaded() {

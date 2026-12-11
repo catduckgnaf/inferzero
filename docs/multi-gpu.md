@@ -28,6 +28,7 @@ Environment variables, read once per process (the one-GPU switches: [xe2-tuning.
 | `ARC_TP_SUM=f32`, `ARC_TP_RS_MIN=N` | the f16 reduce-scatter from 64 rows | the one-step f32 sum for prompts too; the rows from which the reduce-scatter runs |
 | `ARC_TP_P2P=0` / `1` | by the links timed at load, where the driver reports peer access | the sums through host memory always / directly whenever there is peer access ("Sums straight between GPUs") |
 | `ARC_TP_PIPE=0`, `ARC_TP_PIPE_PIECES=N` | on, 2-8 pieces of ~2 MB | the prompt sums in pieces that overlap their copies ("The sums in pieces") |
+| `ARC_TP_PARTS=q8` | f16 | the pipelined prompt sums send each part and sum as 8-bit blocks of 32 values with an f32 scale a block (36 bytes where f16 takes 64), for a split on a slow link (#131). Opt-in, not bit for bit ("8-bit parts" below); unset or `f16`: unchanged |
 | `ARC_TP_STAGE_PRE=0` | on | each GPU's host staging buffer grown at the first long prompt, as before 2026-11-19, instead of sized at load (4 Data Center GPU Max 1550 stacks: the growth on every shard at once failed 7 runs in 56; PR #48). On main a7ad141 there: 0 of 30 runs failed; the 27B's decode step 19.7-20.0 ms with the sums through host memory, 20.4-20.9 with `ARC_TP_P2P=1` |
 | `ARC_TP_DEVSYNC=1` | off (2026-11-24, hibagus #90) | a generated token's direct sums meet on the GPUs: each GPU writes the sum's number into a slot in every receiver's memory after its copies, and waits on its GPU for every sender's (Intel's memory-semaphore calls; 32-bit numbers, zeroed by all GPUs together before they reach 2^31). Set, generated tokens' sums take the direct path; the start line names the form or why it is not used. 2 x Pro B70 with `ARC_TP_P2P=1`: 27B +10.4 %, 35B-A3B +7.2 %, the logits the same; four Max 1550 stacks over Xe Link slower (not there). Linux drivers 25.18 / 26.40 only so far |
 | `ARC_TP_EVSUM=1` | removed 2026-11-24 (#89) | the same idea on GPU events: it hung or failed on several drivers (two and four Pro B60s on Windows: the driver's abort at the first generated token; 2 x B70 on 26.40: a hang). Set, it says it was removed |
@@ -320,6 +321,45 @@ part-times on 2 GPUs and 2.5 on 4; overlapped, 1 and 1.5: the sums up to ~2x fas
 the links and the host memory carry both directions at once (manoreken2's 1.85x says they can on B60s). Measured on
 2026-11-12 and on by default since (27B 4K prompt over 2 / 4 B60s +5 / +6 %): see "The sums in pieces by default"
 under the server below.
+
+### 8-bit parts (`ARC_TP_PARTS=q8`, 2026-12-11, opt-in, #131)
+
+On a split whose slowest link is a PCIe x4 slot the prompt waits on the sums' bytes, not on their arithmetic: on 3 Arc
+Pro B50, Linux, the x4 card's sum kernels read 1.33 parts a sum at ~1.9 GB/s (catduck's profile in #131), and the two ways
+tried to read fewer bytes per card (wider loads, smaller blocks on that card) did not move the time. This sends fewer
+bytes instead: the f16 reduce-scatter's parts and sums as 8-bit blocks, as rizagp accepted it in #131 (opt-in, a scale a
+block).
+
+- **The block:** 32 consecutive values of a row as 32 signed bytes and an f32 scale, 36 bytes where f16 takes 64
+  (0.5625x). The scale is the block's largest magnitude / 127 (0 for a block of zeros); a value goes out as
+  round(v / scale) in [-127, 127] and is read back as that byte times the scale: within half a step, 0.4 % of the
+  block's largest value. Every block has its own scale, so a block of small values next to a block of large ones keeps
+  its own step. `n_embd` is a multiple of 32 (checked; the switch keeps f16 otherwise), so every piece of rows is a whole
+  number of blocks and still one contiguous copy.
+- **The arithmetic:** as in `tp.cl`: each GPU sums its own block of rows over the parts in rank order in f32 (its own
+  part from its memory in f32, the others' as the bytes read), makes the sum into bytes once, and every GPU, the owner
+  too, adds the value those bytes stand for. So every GPU's residual stream stays identical (`FP_CONTRACT` is off in the
+  kernels, so the product is rounded before it is added, the same everywhere). Not bit-identical to f16: the sums carry
+  the two roundings (each part's and the sum's). The kernels are `zero/kernels/tp_q8.cl` (`tp_q8_pack`, `tp_q8_rs_sum`,
+  `tp_q8_rs_add_r`), built only when the switch is on; `tp.cl` is untouched.
+- **Where it applies:** the pipelined prompt sums (64 rows and up, `ARC_TP_PIPE` on, the default), through host memory
+  and the direct path alike, the pieces and their order as before. Everything else stays as it is, and the log says so at
+  load (`ARC_TP_PARTS=q8: not used (...)`): `ARC_TP_PIPE=0`, `ARC_TP_OVERLAP`, a prompt under 64 rows, the one-step f32
+  sums of generated tokens and drafts, `--split layer`, one GPU.
+- **The failsafe:** as for f16: a value beyond the limit (the same `ARC_TP_F16_LIMIT`, 65504 / GPUs) or not a number
+  sets the flag, its block is not written, and every GPU sums that projection in f32. (An 8-bit block cannot overflow by
+  itself; the limit keeps the sums' f32 and the f16 mode's behavior alike.)
+- **Default:** unset or `ARC_TP_PARTS=f16` takes the f16 branch of every changed line (the offsets are `v * 2` as before,
+  the f16 kernels get the same arguments) and builds no new kernel; the logits should be the same bit for bit. That is by
+  reading the change, and a `runz --dump-logits` before and after under `ARC_TP_SIM=1` on 1-4 shards is still to run on a
+  machine with a GPU runtime. Another value is said at load and means f16.
+- **Checked:** `tests/test_tp_q8.cpp` (the format, the scale per block, the round trip within half a step, the failsafe,
+  and the three kernels built and run on an OpenCL CPU device: a reduce-scatter of 2, 3 and 4 GPUs in pieces, every GPU's
+  stream equal bit for bit and equal to the host's arithmetic).
+- **Not yet measured:** the KL against one GPU (the bound: 0.015 or less over a few hundred positions, on the 27B and on
+  a MoE model, the same top token at least 98 % outside near-ties, the largest single value reported), and an A B B A
+  against the f16 parts on 3 Pro B50. Until both are in, it stays opt-in, and rizagp keeps it opt-in unless other
+  boxes show the same gain with the KL inside the bound.
 
 ### Sums beside the next chunk's work (`ARC_TP_OVERLAP=1`, 2026-11-12, opt-in, stage 1)
 

@@ -58,6 +58,7 @@ $rules = @(
   @('^ops_inkling\.cl$', '.', 'item 7 (Inkling)', 'Inkling''s chain: mixes, norms, convs as prologue / epilogue, attention and controller as their own kernels or GEMMs', 'golden Inkling'),
   @('^ops_ds41\.cl$', '.', 'Phase 3: DeepSeek-V4.1', 'its attention, compressor, indexer and Engram stay its own kernels; the mix as prologue', 'tiny DeepSeek model (make_tiny_deepseek41), contributor'),
   @('^tp\.cl$', '.', 'with each model''s split (3.15)', 'the device sum post-op (generation and prompt forms)', 'golden tp2 / tp3 / layer under ARC_TP_SIM; contributors with several GPUs'),
+  @('^tp_q8\.cl$', '.', 'opt-in, with the split (3.15)', 'the prompt sums'' 8-bit parts (ARC_TP_PARTS=q8): an opt-in form of tp.cl''s reduce-scatter', 'tests/test_tp_q8.cpp (the kernels on an OpenCL CPU device); KL against one GPU and A B B A on 3 Pro B50 (#131)'),
   @('^engine\.h \(inline\)$', '^probe$', '-', 'stays: the int8 peak probe (`Engine::int8_tops`, DP4a and XMX forms)', '-'),
   @('^engine\.h \(inline\)$', '.', '-', 'stays: the bandwidth probe', '-'),
   @('^engine_npu\.h \(inline\)$', '.', 'Phase 2 (the 27B''s `mtl-npu` setup)', 'the `npu` strategy''s helpers; follow the W8 layout if the loaders change it', 'laptop (Meteor Lake NPU), golden with the NPU on')
