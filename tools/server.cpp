@@ -1587,7 +1587,7 @@ static int server_main(int argc, char** argv) {
             "                        them there (copy drafting; the same text, verified as any drafts); with --mtp the\n"
             "                        MTP block drafts where nothing repeats, without it such a token decodes alone\n"
             "  --copy-drafts N       the most tokens copy drafting drafts a step, 1..7 (default 0: as many as --mtp-drafts;\n"
-            "                        ARC_COPY_DRAFTS=N too); the MTP drafts keep --mtp-drafts\n"
+            "                        ARC_COPY_DRAFTS=N too; Gemma 4: at most 3); the MTP drafts keep --mtp-drafts\n"
             "  --npu on|off|force    the NPU (Intel AI Boost) computes part of each prompt chunk next to the GPU\n"
             "                        (Qwen3.8 27B +15 %%, Gemma 4 12B +10 %%; others off, force: on anyway);\n"
             "                        kept when a request switches models; default off (or ARC_NPU=1)\n"

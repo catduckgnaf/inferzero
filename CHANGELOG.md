@@ -6,7 +6,7 @@
   a step that repeats earlier text drafted as many tokens as `--mtp-drafts`. The two drafters cost differently: on a
   split MoE model (Ornith 1.5 35B-A3B over 3x Arc Pro B50, Linux) one MTP draft paid (+18 % on a code edit) and three
   cost 14.5 %, while copy drafting wants its own length. `--copy-drafts N` (1 to 7) sets the most copy drafts a step,
-  below or above `--mtp-drafts`, which the MTP block keeps; the option wins over the variable. The default is 0: as
+  below or above `--mtp-drafts`, which the MTP block keeps (Gemma 4: at most 3); the option wins over the variable. The default is 0: as
   many as `--mtp-drafts`, exactly as before, so every default run is unchanged (the code path without the new flag
   or variable is the same). The text is the same at any value, as any drafts are verified. Not measured with the new
   flag yet; a card's numbers are welcome. `tests/test_copy_cap.cpp` checks the values.

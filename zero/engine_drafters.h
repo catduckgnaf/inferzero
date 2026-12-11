@@ -801,9 +801,12 @@
   }
   // The most copy drafts a step: --copy-drafts N (1..7) or ARC_COPY_DRAFTS=N, the option first; 0 = not set, as many as
   // the MTP drafts (--mtp-drafts), which is how it was before the cap
+  // (Inkling 2 with its DSpark drafter does not copy-draft, so the cap is 0 there; Gemma 4's buffers hold 3 drafts a
+  //  step, so its cap is at most 3)
   int copy_cap() const {
     static const int e = copydraft::cap_from_env(getenv("ARC_COPY_DRAFTS"), kMaxDrafts);
-    return copydraft::cap(opt.copy_drafts, e, kMaxDrafts);
+    if (dsp_) return 0;
+    return std::min(copydraft::cap(opt.copy_drafts, e, kMaxDrafts), gemma_mtp_ ? 3 : kMaxDrafts);
   }
   // What a caller asks mtp_draft for: the MTP drafts, or the copy cap where that is larger (every MTP path below keeps
   // to opt.mtp_drafts, so the MTP block never drafts more than it did)
@@ -904,8 +907,7 @@
   std::vector<int> mtp_draft(int tok, int max_drafts, const std::vector<int>* hist = nullptr) {
     TP_MIRROR(mtp_draft(tok, max_drafts, hist), TpMirror::kNone, 0);
     copy_used_ = false;
-    // (Inkling 2's DSpark drafter, zero/engine_dspark.h; a copy cap above its drafts is not its to use)
-    if (dsp_) return dsp_draft(tok, copy_cap() ? std::min(max_drafts, std::max(1, opt.mtp_drafts)) : max_drafts);
+    if (dsp_) return dsp_draft(tok, max_drafts);  // (Inkling 2's DSpark drafter, zero/engine_dspark.h)
     if (hist && copy_on()) {
       const int ask = copy_cap() > 0 ? std::min(max_drafts, copy_cap()) : max_drafts;  // (--copy-drafts)
       const int md = std::clamp(ask, 1, std::min(this->max_drafts(), std::max(1, ctx - pos - 1)));

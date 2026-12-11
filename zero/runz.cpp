@@ -994,7 +994,7 @@ static int run_main(int argc, char** argv) {
             "                        there (copy drafting; the same output, verified as any drafts); with --mtp the MTP\n"
             "                        block drafts where nothing repeats\n"
             "  --copy-drafts N       the most tokens copy drafting drafts a step, 1..7 (default 0: as many as --mtp-drafts;\n"
-            "                        ARC_COPY_DRAFTS=N too); the MTP drafts keep --mtp-drafts\n"
+            "                        ARC_COPY_DRAFTS=N too; Gemma 4: at most 3); the MTP drafts keep --mtp-drafts\n"
             "engine:\n"
             "  --ctx N               context (default: what the prompt needs)     --chunk N   prompt tokens per step\n"
             "  --feed-step N         feed the prompt in calls of N tokens (tests resuming mid-prompt)\n"
@@ -1162,8 +1162,11 @@ static int run_main(int argc, char** argv) {
     else if (a == "--mtp-min-p") eo.mtp_min_p = (float)atof(next());
     else if (a == "--copy-draft") eo.copy_draft = true;  // (R1: drafts copied from the context where it repeats)
     else if (a == "--copy-drafts") {  // (the cap on copy drafts a step, apart from --mtp-drafts)
-      eo.copy_drafts = atoi(next());
-      if (eo.copy_drafts < 0 || eo.copy_drafts > 7) { zlog::eprintf("--copy-drafts: expected 0 to 7\n"); return 1; }
+      const std::string v = next();
+      char* end = nullptr;
+      const long n = strtol(v.c_str(), &end, 10);
+      eo.copy_drafts = (int)std::clamp(n, -1L, 99L);
+      if (v.empty() || *end || eo.copy_drafts < 0 || eo.copy_drafts > 7) { zlog::eprintf("--copy-drafts: expected 0 to 7\n"); return 1; }
     }
     else if (a == "--kl-ref") kl_ref = next();
     else if (a == "--slots-check") slots_check = true;
