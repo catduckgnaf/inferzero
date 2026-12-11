@@ -2,6 +2,15 @@
 
 ## 2026-12-11 (unreleased)
 
+- **A cap on copy drafts of its own: `--copy-drafts N` (runz and serverz), `ARC_COPY_DRAFTS=N`.** With `--copy-draft`,
+  a step that repeats earlier text drafted as many tokens as `--mtp-drafts`. The two drafters cost differently: on a
+  split MoE model (Ornith 1.5 35B-A3B over 3x Arc Pro B50, Linux) one MTP draft paid (+18 % on a code edit) and three
+  cost 14.5 %, while copy drafting wants its own length. `--copy-drafts N` (1 to 7) sets the most copy drafts a step,
+  below or above `--mtp-drafts`, which the MTP block keeps; the option wins over the variable. The default is 0: as
+  many as `--mtp-drafts`, exactly as before, so every default run is unchanged (the code path without the new flag
+  or variable is the same). The text is the same at any value, as any drafts are verified. Not measured with the new
+  flag yet; a card's numbers are welcome. `tests/test_copy_cap.cpp` checks the values.
+
 - **Core Ultra 100H iGPUs (Meteor Lake, Xe-LPG): Qwen4 generates ~1 % faster in the precise mode.** One
   launch fewer a MoE layer (`qin` below, now on by default there): on the laptop's 125H, Qwen4 35B-A3B 1.4 % faster
   after a 4K prompt and 0.9 % after 512, the MoE kernels 4 % shorter; the fast mode about the same speed. The same

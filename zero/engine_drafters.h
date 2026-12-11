@@ -774,7 +774,10 @@
   int mtp_block_drafts() const {
     return hp.gemma ? (hp.moe ? 3 : 2) : hp.hc ? 3 : hp.moe ? 5 : hp.n_embd >= 5120 ? 7 : hp.n_embd <= 2560 ? 3 : 2;
   }
-  int max_drafts() const { return gemma_mtp_ ? 3 : std::clamp(opt.mtp_drafts, 2, kMaxDrafts); }
+  // (the buffers hold the larger of the MTP drafts and the copy cap: --copy-drafts above --mtp-drafts)
+  int max_drafts() const {
+    return gemma_mtp_ ? 3 : std::clamp(std::max(opt.mtp_drafts, copy_on() ? copy_cap() : 0), 2, kMaxDrafts);
+  }
   // The MTP block's KV rows of the pending accepted drafts and of `tok`, as its own drafts would write them, when
   // another drafter (DFlash2, copy drafting) drafts this step: the block attends to every position once it drafts again
   // (without the rows: stale memory)
@@ -796,6 +799,15 @@
     static const bool e = getenv("ARC_COPY_DRAFT") && atoi(getenv("ARC_COPY_DRAFT")) != 0;
     return opt.copy_draft || e;
   }
+  // The most copy drafts a step: --copy-drafts N (1..7) or ARC_COPY_DRAFTS=N, the option first; 0 = not set, as many as
+  // the MTP drafts (--mtp-drafts), which is how it was before the cap
+  int copy_cap() const {
+    static const int e = copydraft::cap_from_env(getenv("ARC_COPY_DRAFTS"), kMaxDrafts);
+    return copydraft::cap(opt.copy_drafts, e, kMaxDrafts);
+  }
+  // What a caller asks mtp_draft for: the MTP drafts, or the copy cap where that is larger (every MTP path below keeps
+  // to opt.mtp_drafts, so the MTP block never drafts more than it did)
+  int draft_ask() const { return std::max(opt.mtp_drafts, copy_on() ? copy_cap() : 0); }
   static std::vector<int> copy_lookup(const std::vector<int>& h, int tok, int max_drafts) {
     // (the 4B, 256 tokens, MTP 42.0 tok/s on a code edit, 29.4 on a summary: longest first from 8 down to 4 58.5 /
     //  30.2, from 4 to 2 56.8 / 28.7 (the summary's 2-token matches 27 % right); 3 to 2 51.6 / 28.1)
@@ -892,9 +904,11 @@
   std::vector<int> mtp_draft(int tok, int max_drafts, const std::vector<int>* hist = nullptr) {
     TP_MIRROR(mtp_draft(tok, max_drafts, hist), TpMirror::kNone, 0);
     copy_used_ = false;
-    if (dsp_) return dsp_draft(tok, max_drafts);  // (Inkling 2's DSpark drafter, zero/engine_dspark.h)
+    // (Inkling 2's DSpark drafter, zero/engine_dspark.h; a copy cap above its drafts is not its to use)
+    if (dsp_) return dsp_draft(tok, copy_cap() ? std::min(max_drafts, std::max(1, opt.mtp_drafts)) : max_drafts);
     if (hist && copy_on()) {
-      const int md = std::clamp(max_drafts, 1, std::min(this->max_drafts(), std::max(1, ctx - pos - 1)));
+      const int ask = copy_cap() > 0 ? std::min(max_drafts, copy_cap()) : max_drafts;  // (--copy-drafts)
+      const int md = std::clamp(ask, 1, std::min(this->max_drafts(), std::max(1, ctx - pos - 1)));
       std::vector<int> cd = copy_lookup(*hist, tok, md);
       if (!cd.empty()) {
         dfl_used_ = false;

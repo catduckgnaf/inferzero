@@ -13,6 +13,7 @@
 #include "../src/gguf.h"
 #include "../src/quants.h"
 #include "../src/igpu_share.h"  // (an integrated GPU's share of the RAM, the arithmetic: Engine::igpu_share)
+#include "../src/copy_cap.h"  // (the cap on copy drafts, --copy-drafts: tests/test_copy_cap.cpp)
 #include "cpu/cpu_experts.h"  // (CPU dot products for expert rows in their GGUF blocks, ARC_XCPU: zero/cpu/engine_xcpu.h)
 #include "gemm/catalog.h"  // (the shared GEMM layer's types and per-GPU-kind catalogs, zero/gemm/: Phase 1)
 #include "xram_plan.h"  // (the RAM tier's room and its runtime guard, pure functions: engine_stream.h, tests/test_xram_plan.cpp)
@@ -128,6 +129,8 @@ struct EngineOptions {
   // drafts the tokens that followed them there instead of asking the drafter (mtp_draft's hist); verified as any drafts,
   // so the output stays the same. ARC_COPY_DRAFT=1 sets it too
   bool copy_draft = false;
+  int copy_drafts = 0;        // the most copy drafts a step, 1..7; 0 = as many as the MTP drafts (--mtp-drafts, as before).
+                              // --copy-drafts N or ARC_COPY_DRAFTS=N (the option wins); apart from mtp_drafts
   std::string mtp_model;      // Gemma 4: assistant drafter GGUF (empty: an mtp-*.gguf next to the model, if any)
   // (a mtp_model that is not this model's head or drafter: false (runz) an error, true (the server, which may switch to
   //  another model) a line saying so, and the head or drafter next to the model as without it. Audit 2026-11-17)
@@ -1443,6 +1446,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
                                              "|" + std::to_string(opt.mtp_drafts) +
                                              "|" + std::to_string(max_chunk) + "|" + cl_.device_id + "|w4" +
                                              (copy_on() && !has_mtp ? "|copy" : "") +
+                                             (copy_on() && copy_cap() ? "|cd" + std::to_string(copy_cap()) : std::string()) +
                                              (batch_ok() ? "|s" + std::to_string(slot_count()) : std::string())));
     const std::string marker = dir.empty() || force ? std::string() : dir + PLAT_SEP "warm-" + hex;
     // (every start (prompt = true): a prompt long enough for the large-chunk kernels (moe_rg from 320 rows), then a token: their first

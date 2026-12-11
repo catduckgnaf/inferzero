@@ -22,7 +22,7 @@ jobs:
             tests\test_json.cpp tests\test_sampler.cpp tests\test_gguf_pack.cpp tests\test_quant_rows.cpp `
             tests\test_hc.cpp tests\test_fa.cpp tests\test_route.cpp tests\test_chat_store.cpp tests\test_doc_read.cpp `
             tests\test_office.cpp tests\test_pdf_scan.cpp tests\test_audio.cpp tests\test_pbkdf2.cpp `
-            tests\test_expert_layout.cpp tools\convert_gsq.cpp
+            tests\test_expert_layout.cpp tools\convert_gsq.cpp tests\test_copy_cap.cpp
       - name: Unit tests
         shell: powershell
         run: |
@@ -42,6 +42,7 @@ jobs:
             'test_audio'        = 'test_audio: all passed'
             'test_pbkdf2'       = 'test_pbkdf2: all passed'
             'test_expert_layout' = 'expert-file fields checked'
+            'test_copy_cap'     = 'ALL OK'
           }
           $failed = 0
           foreach ($t in $tests.Keys) {

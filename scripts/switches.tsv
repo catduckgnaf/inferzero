@@ -34,6 +34,7 @@ ARC_BENCH_RUNS	logs, profiles and the KL tools	no	sweep,test	stays hidden: test 
 ARC_CHECK_ROUTES	tests	no	docs	stays: the failsafe
 ARC_CONV_GRF	DeltaNet	yes	docs	retire
 ARC_COPY_DRAFT	drafting	no	kind	alias of a user option (--copy-draft)
+ARC_COPY_DRAFTS	drafting	no	kind	registry row
 ARC_COPY_MIN	drafting	no	kind	registry row
 ARC_COPY_NGRAM	drafting	no	kind	registry row
 ARC_CT	the prompt GEMMs	yes	docs	retire

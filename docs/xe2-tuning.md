@@ -1721,6 +1721,7 @@ user's log could not show whether it ran).
 | Switch | What it does |
 |---|---|
 | `ARC_COPY_DRAFT=1` | copy drafting without `--copy-draft`: drafts copied from an earlier place in the context where the last tokens appear (`zero/engine_drafters.h`) |
+| `ARC_COPY_DRAFTS=n` | the most copy drafts a step (`--copy-drafts n`, 1 to 7), apart from `--mtp-drafts`; default: as many as the MTP drafts |
 | `ARC_COPY_NGRAM=n` / `ARC_COPY_MIN=m` | copy drafting's match length: the last n tokens (default 8) down to m (default 4) |
 | `ARC_QSA_ALWAYS=1` | QSA's sparse attention even where every row sees all its blocks (a test of the sparse path) |
 | `ARC_DBG_PLE=file` | Flash Next: the last row's key, value, streams and gated values written to a file, to compare with `tools/ref_forward REF_DBG_PLE` |
