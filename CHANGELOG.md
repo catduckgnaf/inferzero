@@ -1,6 +1,11 @@
 # Changelog
 
 ## 2026-12-11 (unreleased)
+- **Linux: what to do when the server hangs at startup on a card without a monitor (#148).** On an Arc Pro B50 in a
+  Proxmox VM, the `xe` driver's search for a monitor blocked the server. The Linux part of
+  [docs/install.md](docs/install.md) has the signs and the two kernel settings that fixed it there (reported by
+  sheetsg77).
+
 
 - **A cap on copy drafts of its own: `--copy-drafts N` (runz and serverz), `ARC_COPY_DRAFTS=N`.** With `--copy-draft`,
   a step that repeats earlier text drafted as many tokens as `--mtp-drafts`. The two drafters cost differently: on a

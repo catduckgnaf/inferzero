@@ -7,7 +7,8 @@ request reads like the rest of the engine. When a file does something differentl
 ## C++ (the engine, `zero/`, `src/`, `tools/`)
 
 - **C++20.** Built with MSVC on Windows (`build.ps1`) and g++ on Linux (`build.sh`). Both must build every change.
-- **2 spaces, no tabs, lines up to 120 characters,** comments included.
+- **2 spaces, no tabs, lines up to 120 characters,** comments included. `tests\test_style.ps1` checks the lines a
+  branch adds (not the ones it only moves); what cannot be wrapped is listed in `tests/style_exceptions.txt`.
 - **The Engine class is split into parts:** `zero/engine_*.h` files included inside the class body (`engine.h`'s map
   in AGENTS.md). A new model or feature gets a part of its own, not more lines in `engine.h`.
 - **Where code goes:**

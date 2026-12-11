@@ -1,0 +1,3 @@
+# Files tests/test_style.ps1 leaves out of one of its checks: the check (long, tab, stderr), the path, then why.
+# For what cannot be written otherwise, e.g. test data in a raw string longer than 120 characters.
+stderr src/log.h    the log itself: where LOG_* and zlog::raw write

@@ -88,6 +88,18 @@ The headless server and a terminal launcher (no window), on Ubuntu 24.04 or newe
    notes](https://github.com/catduckgnaf/catduck-unraid-templates#inferzero), with an image built from release
    2026.11.21.18 (issue #46). Its maintainer has started it on an Intel GPU host but not run a model with it yet.
 
+**The server hangs at startup on a card with no monitor, often one passed through to a VM** (#148, an Arc Pro B50 in a
+Proxmox VM). The log stops after the `options:` line, no port opens, and the process can't be killed:
+`ps -o stat= -C serverz` shows `D`. `sudo dmesg` then has "task serverz ... blocked" next to `output_poll_execute`:
+the `xe` driver is looking for a monitor and holds up the server. To stop it from looking, in the system that runs
+the server (the VM):
+
+1. In `/etc/default/grub`, add `xe.probe_display=0 drm_kms_helper.poll=0` to `GRUB_CMDLINE_LINUX_DEFAULT`.
+2. Run `sudo update-grub`, then restart.
+
+Monitors connected to Intel cards that use `xe` then stay dark, so only do this where none is needed. The two settings
+were tested together, not one by one.
+
 From the sources instead: `./build.sh` (g++ 13 or newer) builds `runz`, `serverz`, `mgpu_probe`, `ref_forward` (the f32
 reference for KL checks) and `gpu_bench` into `bin/`. The benchmarks have Linux versions in bash: `bench/website_bench.sh`,
 `bench/gpu_sweep.sh` (the `.ps1` files on Windows). Nothing on Linux needs Python.

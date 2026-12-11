@@ -87,6 +87,8 @@ the engine or the kernels.
 
 **Audit your change before each commit.** We review every pull request against this list. Running it yourself first
 saves a round trip; most items take a minute on a small change.
+- **Style:** `tests\test_style.ps1` passes on the lines you add (length, tabs, messages outside the log). In a fork,
+  fetch this repository and pass its main: `-Base upstream/main`.
 - **Correctness:**
   - real bugs: wrong conditions, off-by-one, out-of-bounds reads or writes, integer or size overflow (`int` against
     `size_t`, 32-bit counters on a server that runs for weeks), races between threads or between GPU command lists;
