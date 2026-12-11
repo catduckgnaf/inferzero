@@ -129,8 +129,8 @@ struct EngineOptions {
   // drafts the tokens that followed them there instead of asking the drafter (mtp_draft's hist); verified as any drafts,
   // so the output stays the same. ARC_COPY_DRAFT=1 sets it too
   bool copy_draft = false;
-  int copy_drafts = -1;       // the most copy drafts a step, 1..7; 0 = as many as the MTP drafts (--mtp-drafts, as before).
-                              // --copy-drafts N or ARC_COPY_DRAFTS=N (the option wins, 0 too); -1 = not given
+  int copy_drafts = -1;       // the most copy drafts a step, 1..7; 0 = as many as the MTP drafts (--mtp-drafts, as
+                              // before). --copy-drafts N or ARC_COPY_DRAFTS=N (the option wins, 0 too); -1 = not given
   std::string mtp_model;      // Gemma 4: assistant drafter GGUF (empty: an mtp-*.gguf next to the model, if any)
   // (a mtp_model that is not this model's head or drafter: false (runz) an error, true (the server, which may switch to
   //  another model) a line saying so, and the head or drafter next to the model as without it. Audit 2026-11-17)
@@ -1446,7 +1446,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
                                              "|" + std::to_string(opt.mtp_drafts) +
                                              "|" + std::to_string(max_chunk) + "|" + cl_.device_id + "|w4" +
                                              (copy_on() && !has_mtp ? "|copy" : "") +
-                                             (copy_on() && copy_cap() ? "|cd" + std::to_string(copy_cap()) : std::string()) +
+                                             (copy_on() && copy_cap() ? "|cd" + std::to_string(copy_cap()) : "") +
                                              (batch_ok() ? "|s" + std::to_string(slot_count()) : std::string())));
     const std::string marker = dir.empty() || force ? std::string() : dir + PLAT_SEP "warm-" + hex;
     // (every start (prompt = true): a prompt long enough for the large-chunk kernels (moe_rg from 320 rows), then a token: their first

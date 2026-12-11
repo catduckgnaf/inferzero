@@ -1060,7 +1060,9 @@
       GenStep st;
       st.slot = my_slot;
       st.tok = t;
-      st.max_drafts = spec && (int)cached_.size() + 4 < eng_.ctx && i + 1 < max_tokens ? std::min(eng_.draft_ask(), max_tokens - i - 1) : 0;
+      st.max_drafts = spec && (int)cached_.size() + 4 < eng_.ctx && i + 1 < max_tokens
+                          ? std::min(eng_.draft_ask(), max_tokens - i - 1)
+                          : 0;
       DraftGuard& dg = slots_[my_slot].dg;
       if (spec) {  // (the last step measured to now; drafting off for this step while it loses: DraftGuard)
         if (dg_have) {

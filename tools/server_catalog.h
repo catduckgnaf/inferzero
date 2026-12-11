@@ -727,6 +727,9 @@ static std::string ctx_key(const std::string& model, const EngineOptions& eo) {
          // (a model-list variant's options, only when set: the keys of before stay as they were)
          (eo.qsa >= -1 ? "qsa" + std::to_string(eo.qsa) + "|" : std::string()) +
          (eo.mtp_vocab >= 0 ? "mv" + std::to_string(eo.mtp_vocab) + "|" : std::string()) +
+         // (the copy drafts' cap, only when one applies: it raises max_drafts(), which sizes the draft buffers)
+         copydraft::key_part(eo.copy_draft || (getenv("ARC_COPY_DRAFT") && atoi(getenv("ARC_COPY_DRAFT")) != 0),
+                             eo.copy_drafts, getenv("ARC_COPY_DRAFTS")) +
          (eo.h8_q2 >= 0 ? "q2" + std::to_string(eo.h8_q2) + "|" : std::string()) +
          // (--mtp-model: its head's experts are pinned on the GPU, a Q8_0 head about twice a Q4_0 one; audit 2026-11-17)
          (eo.mtp_model.empty() ? std::string() : "mm" + std::filesystem::path(eo.mtp_model).filename().string() + "|") +

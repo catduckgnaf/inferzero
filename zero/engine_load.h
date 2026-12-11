@@ -1191,6 +1191,19 @@
                 "GGUF with the block drafts (for Qwen, an \"-MTP-GGUF\" repository's file), or --mtp-model a head\n");
       });
     }
+    say_copy_cap();
+  }
+
+  // (copy drafting's cap, --copy-drafts: said once at the start, with what is ignored or wrong; src/copy_cap.h)
+  void say_copy_cap() {
+    if (opt.dry || !pp_last()) return;
+    static std::once_flag said;
+    std::call_once(said, [&] {
+      for (const std::string& w : copydraft::warnings(copy_on(), opt.copy_drafts, getenv("ARC_COPY_DRAFTS")))
+        LOG_WRN("%s\n", w.c_str());
+      const std::string l = copydraft::start_line(copy_on() ? copy_cap() : 0);
+      if (!l.empty()) LOG_INF("%s\n", l.c_str());
+    });
   }
 
   // MoE FFN: the router and the shared-expert gate requantized together to Q8_0 (one GEMM gives both), the shared

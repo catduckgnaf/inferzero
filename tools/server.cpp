@@ -1246,7 +1246,8 @@ static int server_main(int argc, char** argv) {
       {"--mtp", ""}, {"--mtp-model", "an MTP head .gguf"}, {"--dflash", "a DFlash2 drafter folder (with model.safetensors)"}, {"--dspark", "a DSpark drafter .gguf"}, {"--no-dflash", ""},
       {"--draft", "auto, mtp or dflash"}, {"--mmproj", "an mmproj .gguf file"}, {"--no-mmproj", ""},
       {"--image-min-tokens", "a number of tokens"}, {"--image-max-tokens", "a number of tokens"},
-      {"--mtp-drafts", "a number, e.g. 3"}, {"--mtp-min-p", "a probability, e.g. 0.5"}, {"--copy-draft", ""}, {"--copy-drafts", "0 to 7"}, {"--think-budget", "a number of tokens"}, {"--preserve-thinking", ""},
+      {"--mtp-drafts", "a number, e.g. 3"}, {"--mtp-min-p", "a probability, e.g. 0.5"}, {"--copy-draft", ""},
+      {"--copy-drafts", "0 to 7"}, {"--think-budget", "a number of tokens"}, {"--preserve-thinking", ""},
       {"--kernels", "a folder"}, {"--session-cache-gb", "GiB, 0 = off"}, {"--session-dir", "a folder"},
       {"--slots", "1..8"}, {"--gpus", "1..64"}, {"--split", "tensor or layer"}, {"--tensor-split", "shares a GPU, e.g. 3,1"},
       {"--no-swap", ""}, {"--no-web-tools", ""},
@@ -1588,8 +1589,8 @@ static int server_main(int argc, char** argv) {
             "  --copy-draft          where the last tokens appeared earlier in the conversation, draft what followed\n"
             "                        them there (copy drafting; the same text, verified as any drafts); with --mtp the\n"
             "                        MTP block drafts where nothing repeats, without it such a token decodes alone\n"
-            "  --copy-drafts N       the most tokens copy drafting drafts a step, 1..7 (default 0: as many as --mtp-drafts;\n"
-            "                        ARC_COPY_DRAFTS=N too; Gemma 4: at most 3); the MTP drafts keep --mtp-drafts\n"
+            "  --copy-drafts N       the most copy drafts a step, 1..7 (default 0: as many as --mtp-drafts; also\n"
+            "                        ARC_COPY_DRAFTS=N; Gemma 4: at most 3); the MTP drafts keep --mtp-drafts\n"
             "  --npu on|off|force    the NPU (Intel AI Boost) computes part of each prompt chunk next to the GPU\n"
             "                        (Qwen3.8 27B +15 %%, Gemma 4 12B +10 %%; others off, force: on anyway);\n"
             "                        kept when a request switches models; default off (or ARC_NPU=1)\n"

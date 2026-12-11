@@ -837,7 +837,7 @@ static int run_tp(const std::string& model, const EngineOptions& eo, int gpus, c
       std::vector<int> drafts;
       bool copied = false;
       const auto c0 = std::chrono::steady_clock::now();
-      const std::vector<float>& lv = tp.draft_verify(tok, std::max(eo.mtp_drafts, e0.copy_on() ? e0.copy_cap() : 0), &hist, drafts, copied);
+      const std::vector<float>& lv = tp.draft_verify(tok, e0.draft_ask(), &hist, drafts, copied);
       draft_ms += ms_since(c0);
       int acc = 0, next = argmax_row(lv, 0);
       if (dl) fwrite(lv.data(), sizeof(float), V, dl);
@@ -993,8 +993,8 @@ static int run_main(int argc, char** argv) {
             "  --copy-draft          where the last tokens appeared earlier in the context, draft what followed them\n"
             "                        there (copy drafting; the same output, verified as any drafts); with --mtp the MTP\n"
             "                        block drafts where nothing repeats\n"
-            "  --copy-drafts N       the most tokens copy drafting drafts a step, 1..7 (default 0: as many as --mtp-drafts;\n"
-            "                        ARC_COPY_DRAFTS=N too; Gemma 4: at most 3); the MTP drafts keep --mtp-drafts\n"
+            "  --copy-drafts N       the most copy drafts a step, 1..7 (default 0: as many as --mtp-drafts; also\n"
+            "                        ARC_COPY_DRAFTS=N; Gemma 4: at most 3); the MTP drafts keep --mtp-drafts\n"
             "engine:\n"
             "  --ctx N               context (default: what the prompt needs)     --chunk N   prompt tokens per step\n"
             "  --feed-step N         feed the prompt in calls of N tokens (tests resuming mid-prompt)\n"
@@ -1166,7 +1166,10 @@ static int run_main(int argc, char** argv) {
       char* end = nullptr;
       const long n = strtol(v.c_str(), &end, 10);
       eo.copy_drafts = (int)std::clamp(n, -1L, 99L);
-      if (v.empty() || *end || eo.copy_drafts < 0 || eo.copy_drafts > 7) { zlog::eprintf("--copy-drafts: expected 0 to 7\n"); return 1; }
+      if (v.empty() || *end || eo.copy_drafts < 0 || eo.copy_drafts > 7) {
+        zlog::eprintf("--copy-drafts: expected 0 to 7\n");
+        return 1;
+      }
     }
     else if (a == "--kl-ref") kl_ref = next();
     else if (a == "--slots-check") slots_check = true;
