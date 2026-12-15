@@ -244,7 +244,7 @@ static std::unique_ptr<Loaded> load_model(const std::string& model, const std::s
         EngineOptions s = o;
         s.tp_size = so.gpus, s.tp_rank = 0;
         try {
-          return auto_ctx(model, s, so.budget_given, enc);
+          return auto_ctx_tp(model, s, so.budget_given, enc, true);
         } catch (const std::exception& e) {
           LOG_WRN("--ctx auto: the split over %d GPUs could not be sized (%s): sized as on one GPU\n", so.gpus, e.what());
         }

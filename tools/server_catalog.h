@@ -780,6 +780,10 @@ static std::string ctx_key(const std::string& model, const EngineOptions& eo) {
          (eo.mtp_model.empty() ? std::string() : "mm" + std::filesystem::path(eo.mtp_model).filename().string() + "|") +
          (eo.min_chunk ? "/" + std::to_string(eo.min_chunk) : std::string()) + "|" + (eo.mtp ? "mtp" : "-") + "|" + (!eo.attn_int8 ? "f32" : precise_model(model, eo.fn_precise) ? "p16" : "i8") + "|" + std::to_string(device_global_mem()) +
          (eo.tp_size > 1 ? "|tp" + std::to_string(eo.tp_size) + sim : std::string()) +  // (a split: shard 0's memory)
+         // (only when set, so the keys of before stay: ARC_TP_WEIGHTS changes every shard's share; a shard past 0 is
+         //  probed on its own GPU, whose memory device_global_mem (GPU 0's) does not show, #200)
+         (eo.tp_size > 1 && getenv("ARC_TP_WEIGHTS") ? "|tw" + std::string(getenv("ARC_TP_WEIGHTS")) : std::string()) +
+         (eo.tp_size > 1 && eo.tp_rank > 0 ? "|r" + std::to_string(eo.tp_rank) : std::string()) +
          (eo.pp_size > 1 ? "|pp" + std::to_string(eo.pp_begin) + "-" + std::to_string(eo.pp_end) + "/" +
                                std::to_string(eo.pp_size) + sim : std::string()) +  // (a layer split: a stage's)
          "|kf" + std::string(getenv("ARC_G4_KF16") ? getenv("ARC_G4_KF16") : "") + "/" +
@@ -924,7 +928,8 @@ static AutoCtx auto_ctx(const std::string& model, EngineOptions eo, bool budget_
   AutoCtx r;
   // (a layer split's auto VRAM shares: a stage's device_mem is its GPU's free VRAM, which other processes move, so a
   //  row remembered would come back wrong; ctx-auto.txt is neither read nor written)
-  const bool dyn_pp = eo.pp_size > 1 && ClRt::use_sysman();
+  // (a tensor split shard past 0, probed on its own GPU (#200): not remembered, ctx-auto.txt keys GPU 0's memory)
+  const bool dyn_pp = (eo.pp_size > 1 && ClRt::use_sysman()) || (eo.tp_size > 1 && eo.tp_rank > 0);
   if (!dyn_pp && cached_ctx(key, r)) return r;
   // (the model list's figures kept for the process too, the ones ctx-auto.txt does not remember included (a model
   //  that nearly fills the card): a rescan, run by a request naming a model the list does not have, repeated their dry
@@ -1291,6 +1296,71 @@ static AutoCtx moe_grow_chunk(const std::string& model, EngineOptions& eo, AutoC
   return a;
 }
 
+// --ctx auto on a tensor split (o.tp_size GPUs, o.tp_rank 0), for the server's load and the model list alike.
+// Identical cards without ARC_TP_WEIGHTS: the one probe of shard 0 on GPU 0, the largest part, as before. Cards whose
+// memory differs (a Pro B60 with Pro B50s) or ARC_TP_WEIGHTS: shard 0 is no longer the tightest, so every shard is
+// probed on its own GPU with its own share, as the layer split probes its stages, and the context is the smallest
+// that every shard fits. Before, shard 0's probe on GPU 0 sized the context for a 24 GB card that a 16 GB one then
+// paged (#200 review, 2026-12-15). ARC_TP_SIM keeps shard 0's probe: every shard is on GPU 0 there and counted
+// against 1 / N of it, with weights too (a simulated weighted split's context is shard 0's, not the smallest).
+static bool tp_probe_every_shard(int n) {
+  if (getenv("ARC_TP_SIM") && atoi(getenv("ARC_TP_SIM")) != 0) return false;
+  static std::mutex mu;
+  static std::map<int, bool> known;  // (the GPUs do not change while the process runs)
+  std::lock_guard<std::mutex> g(mu);
+  if (auto it = known.find(n); it != known.end()) return it->second;
+  bool every = false;
+  {
+    ClRt rt;
+    std::string err;
+    if (!rt.init() || ClRt::open_devices(n, false, err) != n) return false;  // (not remembered: the load says why)
+  }
+  if (getenv("ARC_TP_WEIGHTS")) {
+    every = true;
+  } else {
+    uint64_t m0 = 0;
+    for (int r = 0; r < n && !every; ++r) {
+      uint32_t c = 0;
+      uint64_t mem = 0;
+      zeDeviceGetMemoryProperties(zrt::devs[r]->dev, &c, nullptr);
+      std::vector<ze_device_memory_properties_t> mp(c);
+      for (auto& x : mp) x.stype = ZE_STYPE_DEVICE_MEMORY_PROPERTIES;
+      if (c && zeDeviceGetMemoryProperties(zrt::devs[r]->dev, &c, mp.data()) == 0)
+        for (auto& x : mp) mem += x.totalSize;
+      if (r == 0) m0 = mem;
+      else if (mem != m0) every = true;
+    }
+  }
+  return known[n] = every;
+}
+static AutoCtx auto_ctx_tp(const std::string& model, EngineOptions o, bool budget_given, size_t enc, bool say) {
+  if (!tp_probe_every_shard(o.tp_size)) return auto_ctx(model, o, budget_given, enc);
+  zrt::Dev* const saved = zrt::cur;
+  struct Back { zrt::Dev* s; ~Back() { zrt::cur = s; } } back{saved};
+  AutoCtx m;
+  double min_budget = -1, host_gb = 0;
+  for (int r = 0; r < o.tp_size; ++r) {
+    zrt::cur = zrt::devs[r];
+    o.tp_rank = r;
+    const AutoCtx s = auto_ctx(model, o, budget_given, r == 0 ? enc : 0);  // (the encoders load on GPU 0)
+    if (say) zlog::eprintf("--ctx auto: shard %d (GPU %d, %.2f GiB): %d tokens\n", r, r, s.dev / 1073741824.0, s.ctx);
+    host_gb = std::max(host_gb, s.host_gb);
+    if (s.budget_gb >= 0) min_budget = min_budget < 0 ? s.budget_gb : std::min(min_budget, s.budget_gb);
+    if (r == 0 || s.ctx < m.ctx) {
+      const bool res = r == 0 ? s.resident : m.resident && s.resident;
+      m = s;
+      m.resident = res;
+    } else {
+      m.resident = m.resident && s.resident;
+    }
+  }
+  m.budget_gb = min_budget;
+  // (the load builds every shard from one set of options, eo.host_weights_gb from this (server_load.h): the largest
+  //  share any shard's probe needed)
+  m.host_gb = host_gb;
+  return m;
+}
+
 static int auto_ctx_tokens(const std::string& model, bool mtp, bool vision) {
   EngineOptions eo;
   eo.mtp = mtp;
@@ -1315,7 +1385,7 @@ static AutoCtx list_ctx(const std::string& path, const EngineOptions& eo, size_t
     s.tp_size = gpus, s.tp_rank = 0;
     s.mtp = false, s.dflash.clear(), s.mtp_block = EngineOptions().mtp_block;
     try {
-      AutoCtx a = auto_ctx(path, s, false, enc);
+      AutoCtx a = auto_ctx_tp(path, s, false, enc, false);  // (every shard where the load probes every shard, #200)
       if (a.ctx <= 0) a.ctx = 4096;  // (as server_load.h: the floor, the split's own load decides)
       return a;
     } catch (const std::exception&) {}

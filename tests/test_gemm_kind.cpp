@@ -83,6 +83,17 @@ int main() {
       d(K::XeHPG, 4096).gemv_pf == 1 && gemm::defaults_for(K::XeHPG, true, 4096, true).gemv_pf == 0 &&
           d(K::Xe2HPG, 2048).gemv_pf == 1 && gemm::defaults_for(K::Xe2HPG, true, 2048, true).gemv_pf == 2 &&
           d(K::XeLPG, 896).gemv_pf == 0 && d(K::XeLPGPlus, 1024).gemv_pf == 0);
+  def("same_tp_die accepts identical PCI device IDs",
+      gemm::same_tp_die(0xE212, 0xE212) && gemm::same_tp_die(0x56A0, 0x56A0) && gemm::same_tp_die(0, 0));
+  def("same_tp_die accepts mixed BMG-G21 cards (B60/B50/B580/B570)",
+      gemm::same_tp_die(0xE211, 0xE212) && gemm::same_tp_die(0xE20B, 0xE212) &&
+          gemm::same_tp_die(0xE212, 0xE20C));
+  def("same_tp_die accepts mixed BMG-G31 cards (B65/B70)", gemm::same_tp_die(0xE222, 0xE223));
+  def("same_tp_die rejects cross-die Battlemage cards (G21 vs G31)",
+      !gemm::same_tp_die(0xE211, 0xE223) && !gemm::same_tp_die(0xE212, 0xE223));
+  def("same_tp_die rejects cross-architecture and zero/non-matching pairs",
+      !gemm::same_tp_die(0xE211, 0x56A0) && !gemm::same_tp_die(0xE212, 0x7D55) &&
+          !gemm::same_tp_die(0xE211, 0));
   printf(fails ? "%d FAILED\n" : "ALL OK\n", fails);
   return fails ? 1 : 0;
 }

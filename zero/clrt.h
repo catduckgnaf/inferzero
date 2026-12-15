@@ -2671,7 +2671,8 @@ struct ClRt {
       p0.stype = ZE_STYPE_DEVICE_PROPERTIES;
       ZE_CHECK(zeDeviceGetProperties(zrt::dev0.dev, &p0));
       int other = 0;  // (GPUs of another kind: the kernels are compiled for GPU 0's, a module of them would not load)
-      std::vector<std::pair<ze_device_handle_t, ze_driver_handle_t>> same_other, others[2];  // (discrete, integrated)
+      std::vector<std::pair<ze_device_handle_t, ze_driver_handle_t>> same_die, same_other,
+          others[2];  // (discrete, integrated)
       for (ze_driver_handle_t dh : drvs) {
         uint32_t c = 0;
         if (zeDeviceGet(dh, &c, nullptr) != 0 || !c) continue;
@@ -2684,6 +2685,9 @@ struct ClRt {
           if (p.deviceId == p0.deviceId && dh == zrt::driver) {
             gpus.push_back(x);
             gpu_drv.push_back(dh);
+          } else if (!mixed && gemm::same_tp_die(p.deviceId, p0.deviceId) && dh == zrt::driver) {
+            // (the tensor split only: --split layer (mixed) keeps its order of before, these among the others)
+            same_die.push_back({x, dh});
           } else if (p.deviceId == p0.deviceId) {
             same_other.push_back({x, dh});
           } else {
@@ -2692,6 +2696,7 @@ struct ClRt {
           }
         }
       }
+      for (auto& g : same_die) gpus.push_back(g.first), gpu_drv.push_back(g.second);
       if (mixed)
         for (auto* o : {&same_other, &others[0], &others[1]})
           for (auto& g : *o) gpus.push_back(g.first), gpu_drv.push_back(g.second);
@@ -2724,6 +2729,17 @@ struct ClRt {
               std::to_string(gpus.size()) + (mixed ? "" : " of GPU 0's kind") +
               (other && !mixed ? " (and " + std::to_string(other) + " of another kind: --split layer can use them)" : "");
         return 0;
+      }
+      if (!mixed) {
+        bool mix_die = false;
+        for (int k = 1; k < n; ++k) {
+          ze_device_properties_t pk{};
+          pk.stype = ZE_STYPE_DEVICE_PROPERTIES;
+          if (zeDeviceGetProperties(gpus[k], &pk) == 0 && pk.deviceId != p0.deviceId) mix_die = true;
+        }
+        if (mix_die)
+          zlog::eprintf("inferzero: tensor split mixes same-die GPUs on one driver: "
+                        "ARC_TP_WEIGHTS gives each its share by memory or bandwidth\n");
       }
     }
     // (ARC_TP_SIM: the shards on the GPU's compute queues in turn, group 0 queue 0 first as device 0's own list, so a
