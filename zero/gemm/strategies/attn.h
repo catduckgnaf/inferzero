@@ -22,11 +22,12 @@ const gemm::AttnPlan& attn_plan() const {
     gemm::AttnIn in;
     in.kind = gemm_kind(), in.dpas = cl_.xmx, in.integrated = zrt::integrated();
     in.hpg = hpg;
-    in.hd = hp.head_dim, in.fx_hd = hp.qwen3 ? hp.head_dim : 256, in.gemma = hp.gemma, in.inkling = hp.inkling;
+    in.hd = hp.head_dim, in.fx_hd = (hp.qwen3 || hp.nanbeige) ? hp.head_dim : 256;
+    in.gemma = hp.gemma, in.inkling = hp.inkling;
     in.xmx16 = (cl_.xmx && !cl_.sg8) || (attn_xemu() && !attn_xemu8());
     in.xmx8 = (cl_.xmx && cl_.sg8) || attn_xemu8();
     in.qwen4 = hp.qwen4;
-    in.qwen3 = hp.qwen3, in.rope_norm = hp.rope_norm, in.gate_sep = hp.attn_gate_sep;
+    in.qwen3 = hp.qwen3 || hp.nanbeige, in.rope_norm = hp.rope_norm, in.gate_sep = hp.attn_gate_sep;
     for (const gemm::AttnLayer& a : hp.attn_layers)
       in.nope = in.nope || !a.rope, in.window = in.window || a.window > 0, in.ring = in.ring || a.ring;
     const gemm::AttnEnv env = gemm::attn_env_read();
@@ -118,7 +119,7 @@ std::string attn_q8_opts(int tpw) const {
   const bool sized = attn_plan().prep == gemm::AttnPrep::Sized;
   return "-cl-intel-256-GRF-per-thread -DHPG=" + std::to_string(hp.n_head / hp.n_head_kv) + " -DHS=" +
          std::to_string(attn_hs()) + " -DTPW=" + std::to_string(tpw) + sb_opt(256) +
-         (hp.qwen3 || sized ? " -DHD=" + std::to_string(hp.head_dim) : std::string()) + v4r_opt();
+         (hp.qwen3 || hp.nanbeige || sized ? " -DHD=" + std::to_string(hp.head_dim) : std::string()) + v4r_opt();
 }
 // The q heads a KV head that k_attn_q8_ and k_attn_fx_ were built for, at the load (0 before). A split's MTP layer on
 // GPU 0 runs with the model's whole head counts (MtpDims, zero/mgpu/engine_tp_shard.h: Qwen4 35B 16 q / 2 KV heads

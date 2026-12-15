@@ -3,6 +3,7 @@
 #include "../src/chat_deepseek.h"
 #include "../src/chat_glimmer.h"
 #include "../src/chat_inkling.h"
+#include "../src/chat_nanbeige.h"
 #include "../src/chat_jinja.h"
 #include "../src/tokenizer.h"
 
@@ -86,7 +87,7 @@ namespace chatinput {
 
   struct ModelTemplate {
     const JinjaChat* gemma = nullptr;
-    bool inkling = false, ds41 = false;
+    bool inkling = false, ds41 = false, nanbeige = false;
     bool glimmer = false;  // (Muse Glimmer, src/chat_glimmer.h)
     std::string bos;       // (Muse Glimmer: its BOS token's text, which its template writes first)
     bool qwen38 = false, qwen4 = false;
@@ -158,6 +159,7 @@ namespace chatinput {
         if (kw["cutoff_date"].is_string()) go.cutoff_date = kw["cutoff_date"].as_string();
         return glimmer::render(msgs, rendered_tools, body["response_format"], go);
       }
+      if (model.nanbeige) return nanbeige::render(msgs, rendered_tools, co);
       if (model.gemma) return model.gemma->render(gemma_msgs, rendered_tools, true, co.enable_thinking);
       if (model.qwen4) return chat::render_qwen4(msgs, rendered_tools, co);
       return chat::render(msgs, rendered_tools, co, model.qwen38);
