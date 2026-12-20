@@ -632,6 +632,7 @@
     hc_mix(L.hc_norm[1], L.hc_down[1], L.hc_up[1], n, Mp, 1, 0);
     layer_moe(L, n, Mp);
     hc_combine(L.hc_down[1].N, n);
+    if (tp_pend_.on) tp_settle();  // (ARC_TP_ADD_NORM: a held sum into x_ added first)
     if (hout) CL_CHECK(clEnqueueCopyBuffer(cl_.queue, x_, hout, (size_t)(n - 1) * W4, 0, W4, 0, nullptr, nullptr));
     if (logits) {
       cur_T_ = 1;
@@ -649,6 +650,7 @@
     if (hp.hc) {  // (Flash Next: the rows' residual streams as they are, hc * E floats a row)
       const size_t W4 = mtp_hw() * 4;
       CL_CHECK(clEnqueueCopyBuffer(cl_.queue, hlast_, hfin_, 0, 0, W4, 0, nullptr, nullptr));
+      if (tp_pend_.on) tp_settle();  // (ARC_TP_ADD_NORM: a held sum into x_ added first)
       CL_CHECK(clEnqueueCopyBuffer(cl_.queue, x_, hfin_, 0, W4, (size_t)T * W4, 0, nullptr, nullptr));
       CL_CHECK(clEnqueueCopyBuffer(cl_.queue, hfin_, hlast_, (size_t)T * W4, 0, W4, 0, nullptr, nullptr));
       mtp_rows(toks, hfin_, T, p0, false);

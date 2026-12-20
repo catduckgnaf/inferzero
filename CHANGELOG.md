@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **`ARC_TP_ADD_NORM=1` (opt-in, #131): a split model's generated tokens take one launch fewer per sum.** The sum of
+  the GPUs' parts into the residual stream is added by the next norm's launch instead of a `tp_add` of its own, the
+  same floats in the same order: the logits are the same bit for bit (checked with `ARC_TP_SIM=1` on one GPU). Off by
+  default until owners of 2-4 cards measure it.
+
 - **Muse Glimmer keeps its weights on a discrete card at long contexts.** The memory plan for a model that nearly
   fills the card counted the keys of Glimmer's sliding-window layers at the whole context, not at their rings (the
   window and a chunk). On one 24 GiB B60 at `--ctx auto`'s 1,048,576 tokens it put 7.92 GiB of the weights in RAM

@@ -1496,6 +1496,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     if (hp.ds41) ds_lm_end(nch - 1, chunk_Mp(nch - 1));  // (the head reads the last chunk's FFN mix)
     head(cur_T_);
     // leave the last chunk in x_ as the chunk-by-chunk path does (logits_at() reads its rows)
+    if (tp_pend_.on) tp_settle();  // (ARC_TP_ADD_NORM: a held sum into x_ added first)
     CL_CHECK(clEnqueueCopyBuffer(cl_.queue, x_, x_saved, 0, 0, (size_t)chunk_Mp(nch - 1) * hp.hce() * 4, 0, nullptr,
                                  nullptr));
     x_ = x_saved;
@@ -1557,6 +1558,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       for (int t = 0; t < n; ++t)
         for (int c = 0; c < hp.hc_n; ++c)
           std::copy(embd + (size_t)t * E, embd + (size_t)(t + 1) * E, x_host_.begin() + (size_t)t * W + (size_t)c * E);
+      if (tp_pend_.on) tp_settle();  // (ARC_TP_ADD_NORM: a held sum into x_ added first)
       CL_CHECK(clEnqueueWriteBuffer(cl_.queue, x_, CL_TRUE, 0, (size_t)Mp * W * 4, x_host_.data(), 0, nullptr, nullptr));
       if (has_ple()) {
         const std::vector<int> ids(n, hp.ple_img >= 0 ? hp.ple_img : (int)hp.ple_eos);
@@ -1566,6 +1568,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       if (hp.inkling) raw_rows_.assign(n, 1);
       std::fill(x_host_.begin(), x_host_.begin() + (size_t)Mp * hp.n_embd, 0.0f);
       std::copy(embd, embd + (size_t)n * hp.n_embd, x_host_.begin());
+      if (tp_pend_.on) tp_settle();  // (ARC_TP_ADD_NORM: a held sum into x_ added first)
       CL_CHECK(clEnqueueWriteBuffer(cl_.queue, x_, CL_TRUE, 0, (size_t)Mp * hp.n_embd * 4, x_host_.data(), 0, nullptr,
                                     nullptr));
     }
@@ -2003,6 +2006,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   // (loc: the launch's own line, for ARC_GEMM_PLAN=1's log, zero/gemm_plan.h; nothing a launch does depends on it)
   void run(const char* name, cl_kernel k, int dims, const size_t* gws, const size_t* lws,
            const std::source_location loc = std::source_location::current()) {
+    if (tp_pend_.on) tp_settle();  // (ARC_TP_ADD_NORM: a held sum added before any launch but its norm's)
     if (kit_rec_) kit_launch(name, k, dims, gws, lws);  // (runz --kernel-kit: its forms timed first, zero/kernel_kit.h)
     cl_event e = nullptr;
     CL_CHECK(clEnqueueNDRangeKernel(cl_.queue, k, dims, nullptr, gws, lws, 0, nullptr, profile ? &e : nullptr));
@@ -2352,6 +2356,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
                      const std::source_location plan_loc = std::source_location::current()) {
     const PlanFrom plan_from(this, plan_loc);  // (ARC_GEMM_PLAN=1: the model file's line, zero/gemm_plan.h)
     h8_pre_live_ = false;  // (aq_ gets new rows: rmsnorm_h8's rotation is no longer theirs; audit 2026-11-14 I3)
+    // (ARC_TP_ADD_NORM: a held sum added in this launch, zero/mgpu/engine_tp.h)
+    if (tp_pend_.on && tp_norm_take(x, row_off, w, K, Mp, T, act32)) return;
     float eps = hp.eps;
     int wh = 0;
     set_args(k_rmsnorm_, 0, x, row_off, w, K, Mp, T, eps, aq_, asc_, absum_, big_, wh, act32);
@@ -2389,6 +2395,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
             for (int c = 0; c < hp.hc_n; ++c) std::copy(med[t], med[t] + E, &x_host_[(size_t)t * W + (size_t)c * E]);
       // (Flash Next's one-token step: from staging, no round trip, as below (design-step-waits.md step 2). Not
       //  DeepSeek-V4.1's yet: its ds_prepare writes wait anyway, and it is not on the laptop to check bit for bit)
+      if (tp_pend_.on) tp_settle();  // (ARC_TP_ADD_NORM: a held sum into x_ added first)
       if (T == 1 && !hp.ds41)
         write_nowait(nw_x_, x_, 0, x_host_.data(), (size_t)Mp * W * 4);
       else
@@ -2432,6 +2439,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     }
     // blocking: x_host_ is refilled by the next chunk while this write may still be queued behind earlier work. A
     // one-token step: from staging of its own, no round trip (write_nowait, design-step-waits.md step 2)
+    if (tp_pend_.on) tp_settle();  // (ARC_TP_ADD_NORM: a held sum into x_ added first)
     if (T == 1) {
       write_nowait(nw_x_, x_, 0, x_host_.data(), (size_t)Mp * hp.n_embd * 4);
     } else {
@@ -2536,6 +2544,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
  private:
   void dbg_row(int r) {
     std::vector<float> v(hp.hce());
+    if (tp_pend_.on) tp_settle();  // (ARC_TP_ADD_NORM: a held sum into x_ added first)
     CL_CHECK(clEnqueueReadBuffer(cl_.queue, x_, CL_TRUE, (size_t)r * hp.hce() * 4, v.size() * 4, v.data(), 0, nullptr,
                                  nullptr));
     dbg_.push_back(std::move(v));
@@ -2808,6 +2817,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       // (the MTP head reads the rows' residual streams before the mixer, hc * E floats each: QUEUE F34)
       if (hout && mtp_block_) {
         const size_t W4 = (size_t)hp.hce() * 4;
+        if (tp_pend_.on) tp_settle();  // (ARC_TP_ADD_NORM: a held sum into x_ added first)
         CL_CHECK(clEnqueueCopyBuffer(cl_.queue, x_, hout, (size_t)r0 * W4, 0, (size_t)n * W4, 0, nullptr, nullptr));
       }
       hc_mix(out_hc_norm_, out_hc_down_, out_hc_up_, n, 16, 1, r0, 2 * hp.n_layer - 1);  // (after the last FFN combine)

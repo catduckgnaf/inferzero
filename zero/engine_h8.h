@@ -438,6 +438,7 @@
     };
     const std::vector<float> xa = rows(), xb = rows();
     auto pass = [&](const std::vector<float>& x) {
+      if (tp_pend_.on) tp_settle();  // (ARC_TP_ADD_NORM: a held sum into x_ added first)
       CL_CHECK(clEnqueueWriteBuffer(cl_.queue, x_, CL_TRUE, 0, x.size() * 4, x.data(), 0, nullptr, nullptr));
       rmsnorm_quant(x_, 0, L.attn_norm, E, Mp, Mp, a_in);
       linear("h8_e2e", *w, Mp, C, N, 0, 0, a_in);

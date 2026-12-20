@@ -47,8 +47,8 @@
     const bool rq256 = !h8f_defs_.empty() && zrt::integrated() && zrt::xe_lpg() && !cl_.xmx;
     if (outch_ < 0) outch_find();  // (ARC_OUTCH=1, zero/engine_outch.h)
     const std::string oc = outch_ < 0 ? std::string() : " -DOUTCH=" + std::to_string(outch_);
-    k_rmsnorm_ = kernel("ops", (rq256 ? std::string("-cl-intel-256-GRF-per-thread ") : std::string()) + h8f_defs_ + oc,
-                        "rmsnorm_quant");
+    rmsnorm_defs_ = (rq256 ? std::string("-cl-intel-256-GRF-per-thread ") : std::string()) + h8f_defs_ + oc;
+    k_rmsnorm_ = kernel("ops", rmsnorm_defs_, "rmsnorm_quant");
     if (hp.inkling) {  // (Inkling 2: its own kernels, built as used, zero/engine_inkling.h; quant_rows' k_swiglu_)
       k_swiglu_ = kernel("ops", h8f_defs_, "swiglu_quant");
       auto tabs = build_iq_tables();

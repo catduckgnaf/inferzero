@@ -104,20 +104,45 @@ inline void quant_store16(const float* v, int s, int m, int M, int K, __global c
 // y = rmsnorm(x[row_off + m]) * w, quantized for the next GEMM. Optionally also stores y as f32.
 // Work-group: 256 items per row; grid (256, M), or (256 * G, T) for a 1-8 token pass: each of the G work-groups
 // sums the whole row's squares the same way (bit-identical r) and quantizes its share of the superblocks.
+// -DTP_ADD_NORM (ARC_TP_ADD_NORM=1, zero/mgpu/engine_tp.h tp_settle): a split's sum added first, tp_add's work in the
+// same launch: x[m] += part 0 + part 1 + ... in rank order, written back, and its squares summed as they are made (the
+// same floats and order as tp_add then the norm: bit for bit). One work-group per row only (row_off 0, K <= 4096 in a
+// 1-8 token pass): the rows' other items read x after the barrier
+#ifdef TP_ADD_NORM
+#define RMS_X __global float*
+#else
+#define RMS_X __global const float*
+#endif
 __attribute__((intel_reqd_sub_group_size(SG)))
-__kernel void rmsnorm_quant(__global const float* x, int row_off, __global const float* w, int K, int M, int M_valid,
+__kernel void rmsnorm_quant(RMS_X x, int row_off, __global const float* w, int K, int M, int M_valid,
                             float eps, __global char* aq, __global float* asc, __global ushort* absum,
                             __global float* hout, int write_h, int act32
 #ifdef OUTCH
                             , __global float* kept
 #endif
+#ifdef TP_ADD_NORM
+                            , __global const float* tp_p, ulong tp_off, int tp_np, ulong tp_stride
+#endif
 ) {
   const int m = get_group_id(1);
   const bool valid = m < M_valid;
-  __global const float* xr = x + (size_t)(m + row_off) * K;
+  RMS_X xr = x + (size_t)(m + row_off) * K;
   float ss = 0.0f;
+#ifdef TP_ADD_NORM
+  if (valid) {
+    __global const float* pr = tp_p + tp_off + (size_t)m * K;
+    for (int i = get_local_id(0); i < K; i += get_local_size(0)) {
+      float s = xr[i];
+      for (int k = 0; k < tp_np; ++k) s += pr[k * tp_stride + i];
+      xr[i] = s;
+      ss += s * s;
+    }
+  }
+  barrier(CLK_GLOBAL_MEM_FENCE);  // (the row's sums written before its superblocks are read below)
+#else
   if (valid)
     for (int i = get_local_id(0); i < K; i += get_local_size(0)) ss += xr[i] * xr[i];
+#endif
   ss = work_group_reduce_add(ss);
   const float r = rsqrt(ss / K + eps);
   const int lane = get_sub_group_local_id();
@@ -149,6 +174,7 @@ __kernel void rmsnorm_quant(__global const float* x, int row_off, __global const
     quant_store16(v, s, m, M, K, aq, asc, absum, act32);
   }
 }
+#undef RMS_X
 
 // x[m] += rmsnorm(t[m]) * w at eps: an attention's or FFN's output norm added to the residual stream
 // (Hparams::post_norms, Muse Glimmer: at its own eps, 1e-8, not the pre-norms'; zero/engine_qwen.h block_out).

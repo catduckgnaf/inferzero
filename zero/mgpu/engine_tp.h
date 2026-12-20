@@ -356,6 +356,7 @@ inline void Engine::tp_run(const TpSum& a, const char* name, cl_kernel k, size_t
 }
 
 inline void Engine::tp_reduce_at(int rows, const TpSum& a) {
+  if (tp_pend_.on) tp_settle();  // (ARC_TP_ADD_NORM: the last sum's add queued before this one's copies)
   TpComm& c = *tp_;
   const int r = opt.tp_rank, E = hp.n_embd;
   {  // (tests of the failsafe: ARC_TP_HANG=r:k, shard r stops for good at its k-th sum, as a GPU that hangs;
@@ -431,9 +432,48 @@ inline void Engine::tp_reduce_at(int rows, const TpSum& a) {
   ++c.reduces[r];
   int nn = (int)n, np = c.n;
   if (p2p) tp_inbox_fence(c, r, h);
+  c.half[r] = h ^ 1;
+  // (ARC_TP_ADD_NORM: a 1-8 token sum into the residual stream held for the next norm, tp_norm_take; added by
+  //  tp_settle before anything else. The parts stay in this half: the next sum uses the other one, and this half is
+  //  written again only after the next sum's barrier, which comes after the held add is queued)
+  if (tp_add_norm() && !a.bg && a.x == x_ && rows <= 8 && rows == cur_T_ && outch_ < 0) {
+    tp_pend_ = TpPend{true, a, p2p ? tp_in_ : tp_host_, off, stride, nn, np, rows};
+    return;
+  }
   set_args(ks.add, 0, a.x, p2p ? tp_in_ : tp_host_, off, nn, np, stride);
   tp_run(a, "tp_add", ks.add, (n + 255) / 256 * 256, 256);
-  c.half[r] = h ^ 1;
+}
+
+// ARC_TP_ADD_NORM: the held sum added as tp_reduce_at would have, tp_add (any launch or copy of x_ but its norm's)
+inline void Engine::tp_settle() {
+  if (!tp_pend_.on) return;
+  const TpPend p = tp_pend_;
+  tp_pend_.on = false;  // (before tp_run: run settles a held sum first)
+  const TpKs ks = tp_ks(p.a);
+  int nn = p.n, np = p.np;
+  set_args(ks.add, 0, p.a.x, p.src, p.off, nn, np, p.stride);
+  tp_run(p.a, "tp_add", ks.add, ((size_t)p.n + 255) / 256 * 256, 256);
+}
+
+// ARC_TP_ADD_NORM: the norm of x_ right after a held sum, the sum added in its launch (rmsnorm_quant -DTP_ADD_NORM).
+// Only where one work-group holds a row, as tp_add's order needs (row_off 0, K <= 4096 with wide rows), and only the
+// rows the sum covered; false: the caller launches the plain norm, run settles the sum first
+inline bool Engine::tp_norm_take(cl_mem x, int row_off, cl_mem w, int K, int Mp, int T, int act32) {
+  const TpPend& p = tp_pend_;
+  if (x != x_ || x != p.a.x || row_off != 0 || K != hp.n_embd || T != p.rows || (wide_rows(T) && K / 256 > 16))
+    return false;
+  if (!k_rmsnorm_tp_) k_rmsnorm_tp_ = kernel("ops", rmsnorm_defs_ + " -DTP_ADD_NORM", "rmsnorm_quant");
+  float eps = hp.eps;
+  int wh = 0, np = p.np;
+  set_args(k_rmsnorm_tp_, 0, x, row_off, w, K, Mp, T, eps, aq_, asc_, absum_, big_, wh, act32, p.src, p.off, np,
+           p.stride);
+  size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
+  if (wide_rows(T)) gws[1] = (size_t)T;  // (one work-group a row: K / 256 <= 16 superblocks)
+  launch_bytes((uint64_t)T * K * 4 * (2 + np) + (uint64_t)K * 4 +
+               (uint64_t)T * (K + K / (act32 ? 32 : 256) * 4 + K / 16 * 2 + (h8f_off_ ? (uint64_t)K * 4 : 0)));
+  tp_pend_.on = false;
+  run("rmsnorm_quant+tp_add", k_rmsnorm_tp_, 2, gws, lws);
+  return true;
 }
 
 // The f16 reduce-scatter (prompt chunks). GPU r owns rows [rows * r / N, rows * (r + 1) / N). In the half of the

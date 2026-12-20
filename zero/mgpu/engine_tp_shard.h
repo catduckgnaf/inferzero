@@ -664,6 +664,25 @@
     bool bg = false;
   };
   struct TpKs { cl_kernel add, half, rs_sum, rs_add, rs_add_r; };
+  // ARC_TP_ADD_NORM=1 (opt-in, #131): a 1-8 token sum into the residual stream held back, tp_add's work done by the
+  // next norm of x_ in its own launch (rmsnorm_quant -DTP_ADD_NORM, bit for bit), one launch fewer a sum. Any other
+  // launch (run) or copy of x_ first adds it as before (tp_settle): only the norm right after a sum takes it
+  struct TpPend {
+    bool on = false;
+    TpSum a;
+    cl_mem src = nullptr;  // (the parts: the inbox or the host buffer, as tp_add would read them)
+    cl_ulong off = 0, stride = 0;
+    int n = 0, np = 0, rows = 0;
+  };
+  TpPend tp_pend_;
+  std::string rmsnorm_defs_;            // (k_rmsnorm_'s build options, zero/engine_load.h)
+  cl_kernel k_rmsnorm_tp_ = nullptr;    // (the same with -DTP_ADD_NORM, built at its first use)
+  static bool tp_add_norm() {
+    static const bool on = getenv("ARC_TP_ADD_NORM") && atoi(getenv("ARC_TP_ADD_NORM")) != 0;
+    return on;
+  }
+  void tp_settle();  // (zero/engine_tp.h: a held sum added, tp_add, before anything else reads x_)
+  bool tp_norm_take(cl_mem x, int row_off, cl_mem w, int K, int Mp, int T, int act32);
   void tp_reduce(int rows) { tp_sum_into(x_, rows, false); }  // (zero/engine_tp.h)
   void tp_reduce_at(int rows, const TpSum& a);
   void tp_reduce_rs(int rows, const TpSum& a);

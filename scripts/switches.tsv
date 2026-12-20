@@ -388,6 +388,7 @@ ARC_TEST_DRIVER	tests	no	kind	stays hidden: test / log / profile
 ARC_TIGHT_SMALL	the prompt GEMMs	yes	kind	registry row
 ARC_TOOL_CONSTRAINT	the server and its files	no	userdoc	stays: a user option
 ARC_TOOL_PREFIX	the server and its files	no	docs	stays: a user option
+ARC_TP_ADD_NORM	multi-GPU	no	docs	registry row
 ARC_TP_ATT_KVSPLIT	multi-GPU	no	user	stays: a user option
 ARC_TP_ATT_QSPLIT	multi-GPU	no	kind	registry row
 ARC_TP_DEVSYNC	multi-GPU	no	kind	stays: a user option (docs/multi-gpu.md describes it)

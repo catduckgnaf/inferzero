@@ -1679,6 +1679,7 @@
       const bool raw = !raw_rows_.empty() && raw_rows_[t];
       int n = 1;
       while (t + n < T && (!raw_rows_.empty() && raw_rows_[t + n]) == raw) ++n;
+      if (tp_pend_.on) tp_settle();  // (ARC_TP_ADD_NORM: a held sum into x_ added first)
       if (raw) ink_copy(x_, t * rowE, ink_cur_, t * rowE, n * rowE);
       else ink_rmsnorm(from(x_, t * rowE), E, ink_tok_norm_, from(ink_cur_, t * rowE), n);
       t += n;

@@ -44,6 +44,7 @@
           linear("lm_head", lm_head_, 16, logits_, n_logits(), 0, 0, true);
           cur_T_ = saved_T;
         } else {
+          if (tp_pend_.on) tp_settle();  // (ARC_TP_ADD_NORM: a held sum into x_ added first)
           CL_CHECK(clEnqueueWriteBuffer(cl_.queue, x_, CL_TRUE, 0, W4, mtp_row_scratch_.data(), 0, nullptr, nullptr));
           head_rows(0, 1, shnorm_, nullptr);
         }
