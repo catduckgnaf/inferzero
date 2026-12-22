@@ -1480,8 +1480,6 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       tpo_chunk(c);
       return chunk_Mp(c);
     };
-    // (ARC_MOE_SEG: a MoE layer's experts' gate / up decoded once for the segment's chunks, zero/engine_moe_seg.h)
-    const bool seg_moe = moe_seg_try(nch);
     for (size_t li = 0; li < layers_.size(); ++li) {
       Layer& L = layers_[li];
       if (seg_moe && moe_seg_cache_ok()) {
