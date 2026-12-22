@@ -218,6 +218,12 @@
     double weights = 0, kv = 0, scratch = 0;
     double total() const { return weights + kv + scratch; }
   };
+  int mtp_split_chunk() const {
+    if (max_chunk > 0) return max_chunk;
+    const int chunk = opt.chunk > 0 ? opt.chunk : hp.ds41 ? 1024 : hp.inkling ? ink_chunk_default()
+                      : hp.gemma ? 2048 : 4096;
+    return (std::max(chunk, opt.min_chunk) + 127) / 128 * 128;
+  }
   MtpSplitBytes mtp_split_bytes(const std::string& mp) const {
     const double GiB = 1073741824.0;
     MtpSplitBytes b;
@@ -230,7 +236,7 @@
                           ? (double)qsa_blocks(ctx) * hp.qsa_dim * 4.0 + 64.0
                           : 0.0;
     b.kv = (double)tpg_.nkv * (double)((ctx + 15) / 16 * 16) * (double)kv_pos_bytes() + pk;
-    b.scratch = (double)max_chunk * ((double)mtp_hw() * 48 + (double)tpg_.ff * 24) + 0.12 * GiB;
+    b.scratch = (double)mtp_split_chunk() * ((double)mtp_hw() * 48 + (double)tpg_.ff * 24) + 0.12 * GiB;
     return b;
   }
   // --gpus N --mtp, at the MTP layer's load: true when this shard loads it. Only GPU 0 does, and only when its memory
