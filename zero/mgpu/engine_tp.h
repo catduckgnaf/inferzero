@@ -1287,6 +1287,10 @@ class TpEngine {
       EngineOptions so = o;
       so.tp_rank = r;
       so.tp_size = n;
+      // ARC_TP_ENC_RESERVE=1: only rank 0 (the server engine that owns the image/audio encoders) keeps their reserve.
+      // Rank 0 is the first device after ARC_GPU_ORDER, not necessarily physical GPU 0. Unset preserves old behavior.
+      static const bool enc_reserve_local = getenv("ARC_TP_ENC_RESERVE") && atoi(getenv("ARC_TP_ENC_RESERVE")) != 0;
+      if (enc_reserve_local && r != 0) so.stream_reserve = 0;
       so.sysman_cap_override = tp_sysman_cap;
       zrt::oom_throws = true;  // (failsafe: a shard short of memory throws, the server loads on one GPU instead)
       zrt::oom_test = r == oom_rank;

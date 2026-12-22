@@ -309,6 +309,7 @@ $overrides["MOE_SEG"] = "opt-in everywhere (bit for bit: a layer-major segment's
 $overrides["MOE_W8I_WY"] = $hid
 # (feat/b60-gemv-forms: the B60's one-token GEMV forms, opt-in until its gemv_probe --shapes table and an A B decide)
 # (2026-12-15: the residual's outlier channel kept exact, zero/engine_outch.h; accuracy only, at a cost)
+$overrides["TP_ENC_RESERVE"] = "opt-in: reserve image / audio encoder memory on tensor rank 0 only; unset preserves the previous per-rank reserve"
 $overrides["OUTCH"] = "opt-in (accuracy only, at a cost; the 27B's KL): the owners' coding task tests decide"
 $overrides["GV_DEEP"] = "opt-in everywhere (bit for bit): the B60 to measure (gemv_probe's gvdeep rows), then the default where it wins"
 $overrides["GEMV_WIDE"] = "opt-in everywhere (bit for bit): the B60 to measure (gemv_probe's wide rows), then the default where it wins"
