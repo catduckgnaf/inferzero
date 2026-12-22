@@ -242,6 +242,7 @@
   // inside them, the addresses the buffer objects were created with, the host state of the slots not bound
   struct SlotHost {
     int pos = 0, rope_shift = 0, written_hi = 0, swa_lo = 0, att_hi = 0, att_lo = 0, ple_prev[2] = {-1, -1};
+    int spec_prev[2] = {-1, -1}, spec_tok = -1;
     std::vector<int> pend;
     std::vector<Snap> snaps;
     HostSnap hsnap;
