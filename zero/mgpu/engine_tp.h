@@ -891,8 +891,8 @@ inline void Engine::tpo_join() {
     std::rethrow_exception(e);
   }
   tpo_gpu_done();
-  for (int c = 0; c < (int)tpo_->hc_done.size(); ++c) tpo_hc_drain(c);
   if (e) std::rethrow_exception(e);
+  for (int c = 0; c < (int)tpo_->hc_done.size(); ++c) tpo_hc_drain(c);
 }
 // (the main list waits for the last two sums on the GPU: after them the sum list is done with every buffer, so what
 //  the main list runs next (a cancel's state restore, a sum of its own, the next generation step) cannot overlap them)
@@ -926,11 +926,16 @@ inline void Engine::tpo_end() {
       p = nullptr;
     }
   tpo_gpu_done();
+  if (e) {
+    o.live = false;
+    hco_ = o.base_hc;
+    hc_lo_ = o.base_hc_lo;
+    std::rethrow_exception(e);
+  }
   for (int c = 0; c < (int)o.hc_done.size(); ++c) tpo_hc_drain(c);
   o.live = false;
   hco_ = o.base_hc;
   hc_lo_ = o.base_hc_lo;
-  if (e) std::rethrow_exception(e);
 }
 inline void Engine::tpo_abandon() {
   if (!tpo_ || !tpo_->live) return;

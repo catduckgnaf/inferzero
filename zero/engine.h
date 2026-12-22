@@ -1455,7 +1455,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     }
     const bool seg_moe = moe_seg_try(nch);
     const bool hc_requested = tp_on() && tpo_wanted() && hp.qwen4 && hp.hc;
-    const bool hc_blocked = seg_moe || dfl_ || dbg_rows || has_ple();
+    const bool hc_debug = dbg_rows || (getenv("ARC_DBG_MOE") && atoi(getenv("ARC_DBG_MOE")) >= 0);
+    const bool hc_blocked = seg_moe || dfl_ || hc_debug || has_ple();
     if (hc_requested && hc_blocked)
       zlog::eprintf("inferzero: ARC_TP_OVERLAP: Qwen4 HC pass disabled by segmented MoE, DFlash2, debug rows, or PLE\n");
     TpoPass tpo_pass{*this, nch, !hc_requested || !hc_blocked};
