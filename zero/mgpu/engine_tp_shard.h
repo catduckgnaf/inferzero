@@ -214,6 +214,25 @@
     MtpDims(const MtpDims&) = delete;
     MtpDims& operator=(const MtpDims&) = delete;
   };
+  struct MtpSplitBytes {
+    double weights = 0, kv = 0, scratch = 0;
+    double total() const { return weights + kv + scratch; }
+  };
+  MtpSplitBytes mtp_split_bytes(const std::string& mp) const {
+    const double GiB = 1073741824.0;
+    MtpSplitBytes b;
+    for (const GgufTensor& t : f_.tensors)
+      if (t.name.compare(0, mp.size(), mp) == 0 && t.name.find("_exps.") == std::string::npos)
+        b.weights += (double)stored_bytes(t);
+    if (hp.moe && opt.mtp && (f_.find(mp + "ffn_gate_exps.weight") || f_.find(mp + "ffn_gate_up_exps.weight")))
+      b.weights += (double)pin_bytes(hp.n_layer);
+    const double pk = hp.hc && hp.n_layer < (int)hp.qsa_ratio.size() && hp.qsa_ratio[hp.n_layer] > 0
+                          ? (double)qsa_blocks(ctx) * hp.qsa_dim * 4.0 + 64.0
+                          : 0.0;
+    b.kv = (double)tpg_.nkv * (double)((ctx + 15) / 16 * 16) * (double)kv_pos_bytes() + pk;
+    b.scratch = (double)max_chunk * ((double)mtp_hw() * 48 + (double)tpg_.ff * 24) + 0.12 * GiB;
+    return b;
+  }
   // --gpus N --mtp, at the MTP layer's load: true when this shard loads it. Only GPU 0 does, and only when its memory
   // plan holds the layer's weights, its KV cache and the working buffers; a miss turns MTP off with one warning
   // (copy drafting is unaffected). The other shards load the output-norm weight only (a few KB): they apply their
@@ -226,30 +245,60 @@
       if (!opt.dry && mtp_trace_on()) zlog::eprintf("MTP_PLACEMENT rank=%d bytes=0 (not loaded here: the MTP layer is on rank 0)\n", opt.tp_rank);
       return false;
     }
-    double w = 0;
-    for (const GgufTensor& t : f_.tensors)
-      if (t.name.compare(0, mp.size(), mp) == 0 && t.name.find("_exps.") == std::string::npos) w += (double)stored_bytes(t);
-    if (mtp_pin_ && (f_.find(mp + "ffn_gate_exps.weight") || f_.find(mp + "ffn_gate_up_exps.weight")))
-      w += (double)pin_bytes(hp.n_layer);
-    const double pk = hp.hc && hp.n_layer < (int)hp.qsa_ratio.size() && hp.qsa_ratio[hp.n_layer] > 0
-                          ? (double)qsa_blocks(ctx) * hp.qsa_dim * 4.0 + 64.0
-                          : 0.0;
-    const double kv = (double)tpg_.nkv * (double)((ctx + 15) / 16 * 16) * (double)kv_pos_bytes() + pk;
-    const double scratch = (double)max_chunk * ((double)mtp_hw() * 48 + (double)tpg_.ff * 24) + 0.12 * GiB;
+    const MtpSplitBytes b = mtp_split_bytes(mp);
+    const double w = b.weights, kv = b.kv, scratch = b.scratch;
     const double sim = getenv("ARC_TP_SIM") && atoi(getenv("ARC_TP_SIM")) != 0 ? (double)opt.tp_size : 1.0;
     const double left = (double)device_mem() / sim - driver_slack() - (double)gpu_bytes;
-    const bool fit = w + kv + scratch <= left;
+    const bool fit = b.total() <= left;
     if (!opt.dry && mtp_trace_on())
-      zlog::eprintf("MTP_PLACEMENT rank=0 bytes=%.0f (weights %.0f, kv %.0f, scratch %.0f) left=%.0f fit=%d\n", w + kv + scratch, w,
+      zlog::eprintf("MTP_PLACEMENT rank=0 bytes=%.0f (weights %.0f, kv %.0f, scratch %.0f) left=%.0f fit=%d\n", b.total(), w,
                     kv, scratch, left, fit ? 1 : 0);
     if (fit) return true;
     if (!opt.dry)
       LOG_WRN("--mtp with --gpus %d: the MTP head needs %.2f GiB on GPU 0 (weights %.2f, KV cache %.2f, buffers %.2f) but %.2f GiB are left there: "
-              "MTP is off for this run (copy drafting still works)\n", opt.tp_size, (w + kv + scratch) / GiB, w / GiB, kv / GiB, scratch / GiB,
+              "MTP is off for this run (copy drafting still works)\n", opt.tp_size, b.total() / GiB, w / GiB, kv / GiB, scratch / GiB,
               std::max(0.0, left) / GiB);
     opt.mtp = false;
     mtp_g_nh_ = mtp_g_nkv_ = mtp_g_ff_ = 0;
     return false;
+  }
+  // Average raw GPU bytes for one routed expert, using the same padded superblock arithmetic as stream_bytes_.
+  double tp_expert_bytes() const {
+    if (!hp.moe || hp.n_expert <= 0 || hp.n_layer <= 0) return 0;
+    double bytes = 0;
+    int layers = 0;
+    for (int il = 0; il < hp.n_layer; ++il) {
+      const std::string p = "blk." + std::to_string(il) + ".ffn_";
+      const GgufTensor* t[3] = {f_.find(p + "gate_exps.weight"), f_.find(p + "up_exps.weight"),
+                                f_.find(p + "down_exps.weight")};
+      if (!t[0] && !t[1] && !t[2]) continue;
+      if (!t[0] || !t[1] || !t[2]) return 0;
+      ++layers;
+      for (const GgufTensor* x : t) {
+        if (x->dims.size() != 3 || x->dims[2] != (uint64_t)hp.n_expert) return 0;
+        const uint64_t rows = x->dims[1] * x->dims[2];
+        bytes += (double)rows * (double)(padded_k((int)x->dims[0]) / 256) * (double)raw_padded_sb_bytes(x->type);
+      }
+    }
+    return layers ? bytes / ((double)hp.n_expert * layers) : 0;
+  }
+  // ARC_TP_EXP_RESERVE: opt-in; rank 0 gives up the share implied by its encoder/MTP footprint. Explicit weights win.
+  TpRange tp_expert_range(int N, int r, bool moe) const {
+    const TpRange even = tp_range(hp.n_expert, 1, N, r);
+    static const bool reserve = getenv("ARC_TP_EXP_RESERVE") && atoi(getenv("ARC_TP_EXP_RESERVE")) != 0;
+    if (!reserve || !moe || N < 2 || (!opt.mtp && opt.stream_reserve == 0) || !tp_weights(N).empty()) return even;
+    const double expert_bytes = tp_expert_bytes();
+    if (expert_bytes <= 0) return even;
+    double reserved = (double)opt.stream_reserve;
+    if (opt.mtp) reserved += mtp_split_bytes("blk." + std::to_string(hp.n_layer) + ".").total();
+    const int64_t first_share = tp_even_range(hp.n_expert, 1, N, 0).second;
+    const int64_t keep = std::max<int64_t>(1, (first_share + 1) / 2);
+    const int64_t give = std::min<int64_t>(first_share - keep,
+        (int64_t)std::ceil(reserved / expert_bytes * (N - 1) / N));
+    if (give <= 0) return even;
+    if (r == 0) return {0, first_share - give};
+    const TpRange rest = tp_even_range(hp.n_expert - first_share + give, 1, N - 1, r - 1);
+    return {first_share - give + rest.first, first_share - give + rest.second};
   }
 
   // This shard's dimensions in hp (the global ones in tpg_); everything sized from hp is then this shard's.
@@ -376,7 +425,7 @@
             : tp_att_qsplit_ ? tpkv_  // (set with tpq_ above)
                              : tp_range(hp.n_head_kv, 1, N, r);
     tpf_ = moe ? TpRange{0, 0} : tp_range(hp.n_ff, 256, N, r);
-    if (moe) tpe_ = tp_range(hp.n_expert, 1, N, r);
+    if (moe) tpe_ = tp_expert_range(N, r, moe);
     tpv_ = tp_range(hp.n_vocab, 16, N, r);
     const int hpg = hp.n_head / hp.n_head_kv;
     hp.ssm_nk = (int)(tpk_.second - tpk_.first);
@@ -627,8 +676,10 @@
     // (a rank's routed experts, tpe_'s range: runz's report only. plan_weights sizes a MoE model's experts by its own
     //  rules, so the plan's share, rank -1, stays 1 for them as before)
     if (rank >= 0 && hp.moe && (s == "ffn_gate_exps.weight" || s == "ffn_up_exps.weight" || s == "ffn_down_exps.weight" ||
-                                s == "ffn_gate_up_exps.weight"))
-      return part(hp.n_expert, 1);
+                                s == "ffn_gate_up_exps.weight")) {
+      const TpRange e = tp_expert_range(N, rank, true);
+      return (double)(e.second - e.first) / (double)hp.n_expert;
+    }
     return 1.0;
   }
   // the output head's vocabulary rows of this shard
