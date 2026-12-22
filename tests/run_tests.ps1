@@ -196,6 +196,7 @@ Unit "Inkling 2's DSpark drafter: found next to the model, passed by zero-server
 Unit "The list of ARC_* switches the programs read is current (src/arc_switches.h)" (Get-Command powershell).Source @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tests\test_switch_list.ps1") "is current"
 Unit "Every kernel has a route in docs/routes.md (the migration leaves none behind)" (Get-Command powershell).Source @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tests\test_route_table.ps1") " 0 problem\(s\)"
 Unit "Every switch has a kind and a fate in scripts/switches.tsv (the registry's first step)" (Get-Command powershell).Source @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tests\test_switch_registry.ps1") "is current"
+Unit "inert Qwen4 host KV mirror sizing, refusal and lifetime" (Get-Command powershell).Source @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tests\test_kv_host_mirror.ps1") "test_kv_host_mirror: all passed"
 if (Test-Path .\bin\serverz.exe) {
   $o = Run-Exe .\bin\serverz.exe @("--faster-precise", "--help")
   Check "serverz accepts --faster-precise, --help lists it" ($script:exitCode -eq 0 -and
