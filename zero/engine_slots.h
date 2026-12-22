@@ -528,7 +528,7 @@
   }
   void add_slots(int n) {
     if (n > kMaxSlots) throw std::out_of_range("add_slots: at most " + std::to_string(kMaxSlots) + " slots");
-    if (n <= 1 || !slot_ptrs_.empty() || opt.dry) return;
+    if (n <= 1 || !slot_ptrs_.empty() || opt.dry) { kv_host_mirror_report(); return; }
     // (Inkling 2: its 48 cache slots' K / V and the conv arena are not among the state buffers below, so two slots
     //  would share one conversation's state. The engine's load keeps it at one slot (engine.h); this keeps every other
     //  caller (runz --slots-check) there too, 2026-12-03)
@@ -586,6 +586,9 @@
     }
     slot_ptrs_.assign(n, {});
     slot_host_.assign(n, SlotHost());
+    for (int s = 1; s < n && kv_host_mirror_; ++s)
+      for (auto& L : layers_)
+        if (!L.host_kv.empty() && !kv_host_mirror_slot(L, (size_t)s)) break;
     for (cl_mem* r : roles_) slot_ptrs_[0].push_back((*r)->ptr);
     for (int s = 1; s < n; ++s)
       for (cl_mem* r : roles_) {
@@ -594,6 +597,7 @@
         slot_ptrs_[s].push_back(b->ptr);
       }
     clFinish(cl_.queue);
+    kv_host_mirror_report();
   }
   void bind(int s) {
     TP_MIRROR(bind(s), TpMirror::kNone, 0);

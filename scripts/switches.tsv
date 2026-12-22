@@ -273,6 +273,7 @@ ARC_KLIST	logs, profiles and the KL tools	no	userdoc	stays: a documented diagnos
 ARC_KV_V4R	attention	yes	userdoc	opt-in (KL-checked: the int8 cache's V rotated per head and stored in 4 bits): the laptop's KL and A B B A at depth, then the owners
 ARC_KV_V4R_WIN	attention	yes	userdoc	opt-in (KL-checked: with ARC_KV_V4R, the last N keys' V as int8 for the decode attention; the laptop's V4R KL back to the int8 cache's, tg flat at 8K / 32K): the owners' runs at depth, then a default with ARC_KV_V4R
 ARC_KV8_PRECISE	attention	yes	kind	opt-in (changes the logits; Qwen4 precise mode keeps the int8 KV cache, SB=4 and a f16 recent window): IQ4_XS KL prompt 0.01107/98.0 %, decode 0.00738/98.3 %; A750 33.8-35.0 tok/s vs 25.2-27.3 off
+ARC_KV_HOST_MIRROR	attention	yes	userdoc	opt-in (inert: allocate each Qwen4 fast-mode QSA layer's K/V and scale mirrors in host USM; no gather or VRAM change)
 ARC_LAUNCH_STATS	logs, profiles and the KL tools	no	sweep,kind,test	stays hidden: test / log / profile
 ARC_LOG_DIR	logs, profiles and the KL tools	no	userdoc	stays: a user option
 ARC_LOG_LEVEL	logs, profiles and the KL tools	no	userdoc	stays: a user option

@@ -1609,7 +1609,62 @@
     if (L.ex_type[0] != L.ex_type[1]) throw std::runtime_error("MoE: gate and up experts of different types");
   }
 
+  bool kv_host_mirror_ = false, kv_host_mirror_checked_ = false;  // (ARC_KV_HOST_MIRROR: inert host allocation, default off)
+  size_t kv_host_mirror_bytes_ = 0;
+  void kv_host_mirror_check() {
+    if (kv_host_mirror_checked_) return;
+    kv_host_mirror_checked_ = true;
+    const char* value = getenv("ARC_KV_HOST_MIRROR");
+    if (!value || !*value || !strcmp(value, "0")) return;
+    if (!hp.qwen4 || !hp.hc || !hp.n_qsa || hp.qsa_off || !opt.attn_int8) {
+      LOG_WRN("ARC_KV_HOST_MIRROR refused: only Qwen4 fast mode with QSA and int8 KV is supported\n");
+      return;
+    }
+    kv_host_mirror_ = true;
+  }
+  void kv_host_mirror_refuse(const char* why) {
+    for (auto& L : layers_) {
+      for (auto& slot : L.host_kv)
+        for (void* p : slot) if (p) {
+          zrt::mem_free(zrt::C(), p);
+          auto it = std::find(host_ptrs_.begin(), host_ptrs_.end(), p);
+          if (it != host_ptrs_.end()) host_ptrs_.erase(it);
+        }
+      L.host_kv.clear();
+    }
+    kv_host_mirror_bytes_ = 0;
+    kv_host_mirror_ = false;
+    LOG_WRN("ARC_KV_HOST_MIRROR refused: %s; using the unchanged GPU KV cache\n", why);
+  }
+  bool kv_host_mirror_slot(Layer& L, size_t slot) {
+    if (!kv_host_mirror_) return false;
+    try {
+      if (L.host_kv.size() <= slot) L.host_kv.resize(slot + 1);
+      auto& dst = L.host_kv[slot];
+      const size_t sizes[] = {L.kq->size, L.ksc->size, L.vq->size, L.vsc->size};
+      for (size_t i = 0; i < 4; ++i) {
+        dst[i] = zrt::host_alloc(sizes[i]);
+        host_ptrs_.push_back(dst[i]);
+        if (!zrt::host_usm(dst[i], sizes[i])) {
+          kv_host_mirror_refuse("host_usm validation failed");
+          return false;
+        }
+        kv_host_mirror_bytes_ += sizes[i];
+      }
+    } catch (const std::exception& ex) {
+      kv_host_mirror_refuse(ex.what());
+      return false;
+    }
+    return true;
+  }
+  void kv_host_mirror_report() const {
+    if (!kv_host_mirror_ || opt.dry) return;
+    zlog::eprintf("inferzero: ARC_KV_HOST_MIRROR=1: %zu QSA layers, %.2f MiB host mirror (inert; no KV gathered)\n",
+                    std::count_if(layers_.begin(), layers_.end(), [](const Layer& L) { return !L.host_kv.empty(); }),
+                    kv_host_mirror_bytes_ / 1048576.0);
+  }
   void load_attn(Layer& L, const std::string& p) {
+    kv_host_mirror_check();
     {
       // (Qwen3 dense: q, k, v as one stack, its output rows [q | k | v] as layer_qwen3_attn lays them out; L.wk / L.wv
       //  stay empty. Qwen3-ASR, one token at 2048 of context: q + k + v 0.166 -> 0.139 ms a layer, gate + up (load_weights)
@@ -1701,6 +1756,7 @@
       const size_t tail_bytes = (size_t)(L.qr - 1) * hp.qsa_dim * 4 + 16;
       if (tail_bytes > 4096) throw std::runtime_error("QSA: a compress ratio of " + std::to_string(L.qr) + " does not fit its tail page");
     }
+    if (kv_host_mirror_ && L.qr > 0 && opt.attn_int8 && !opt.dry) kv_host_mirror_slot(L, 0);
   }
   // Binds every loaded QSA layer's tail sub-buffer after all recurrent layers in this stage have allocated conv_state
   // (a stage starting at an attention layer allocates conv_state later; one with no recurrent layer uses qsa_tail_buf_)

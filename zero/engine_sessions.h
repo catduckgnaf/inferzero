@@ -161,6 +161,7 @@
     GpuWeight wq, wk, wv, wo;
     cl_mem q_norm = nullptr, k_norm = nullptr, kc = nullptr, vc = nullptr, kq = nullptr, ksc = nullptr,
            vq = nullptr, vsc = nullptr;
+    std::vector<std::array<void*, 4>> host_kv;  // (ARC_KV_HOST_MIRROR: each slot's K, K scale, V, V scale; inert)
     cl_mem vwin = nullptr;  // (ARC_KV_V4R_WIN: the recent keys' int8 V, engine_setup.h kv_v4w)
     // FFN
     GpuWeight gate, up, down;
