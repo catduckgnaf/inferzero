@@ -439,9 +439,8 @@
   // the combine: this shard's experts (+ the shared expert on rank 0) into tp_part_, summed over the shards
   void tp_moe_combine(int T) {
     const int E = hp.n_embd;
-    const bool hc_overlap = hp.qwen4 && hp.hc && tpo_ && tpo_->live;
-    const int slot = hc_overlap ? (tpo_->chunk & 1) : 0;
-    cl_mem part = hc_overlap ? tpo_->parts[slot] : tp_part_;
+    const bool hc_overlap = hp.qwen4 && hp.hc && tpo_active();
+    cl_mem part = hc_overlap ? tpo_hc_part() : tp_part_;
     if (!part) part = tp_part_ = buf((size_t)max_chunk * E * 4);
     // (Inkling 2: no shared expert; the experts' sum alone into ink_mo_, which its FFN conv then reads whole)
     int N = E, nu = hp.n_expert_used,
@@ -647,7 +646,7 @@
     // (attention kept whole on every shard: its output is the same everywhere, added as in one piece)
     if (!tp_on() || (tp_att_whole_ && !strcmp(name, "gemm_o")))
       return linear(name, w, Mp, dst, hp.n_embd, 0, add ? 1 : 0, act32);
-    if (dst != x_ && tpo_ && tpo_->live && hp.qwen4 && hp.hc) tpo_join();
+    if (dst != x_ && tpo_active() && hp.qwen4 && hp.hc) tpo_join();
     if (dst == x_ && add && tpo_ && tpo_out(name, w, Mp, act32)) return;  // (ARC_TP_OVERLAP: the sum on the sum thread)
     if (!tp_part_) tp_part_ = buf((size_t)max_chunk * hp.n_embd * 4);
     linear(name, w, Mp, tp_part_, hp.n_embd, 0, 0, act32);
@@ -700,6 +699,10 @@
   // model is not split or the switch is off
   struct TpOverlap;
   TpOverlap* tpo_ = nullptr;
+  bool tpo_active() const;
+  int tpo_hc_slot() const;
+  cl_mem tpo_hc_part() const;
+  void tpo_hc_enter(int c);
   void tpo_begin(int nch, bool allow_hc = true);
   void tpo_chunk(int c);   // (before chunk c goes through a layer)
   void tpo_hc_record(int ld, int rows, int tag);

@@ -301,6 +301,13 @@ struct Engine::TpOverlap {
     return e;
   }
 };
+inline bool Engine::tpo_active() const { return tpo_ && tpo_->live; }
+inline int Engine::tpo_hc_slot() const { return tpo_->chunk & 1; }
+inline cl_mem Engine::tpo_hc_part() const { return tpo_->parts[tpo_hc_slot()]; }
+inline void Engine::tpo_hc_enter(int c) {
+  hco_ = tpo_->hc[c & 1];
+  hc_lo_ = tpo_->hc_lo[c & 1];
+}
 
 inline bool Engine::tp_served() const { return tp_->served; }
 

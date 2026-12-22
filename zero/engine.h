@@ -1454,7 +1454,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       rp_seg = rpos_all_;
     }
     const bool seg_moe = moe_seg_try(nch);
-    const bool hc_requested = tp_on() && tpo_wanted() && hp.qwen4 && hp.hc;
+    const char* tpo_env = getenv("ARC_TP_OVERLAP");
+    const bool hc_requested = tp_on() && tpo_env && atoi(tpo_env) != 0 && hp.qwen4 && hp.hc;
     const bool hc_debug = dbg_rows || (getenv("ARC_DBG_MOE") && atoi(getenv("ARC_DBG_MOE")) >= 0);
     const bool hc_blocked = seg_moe || dfl_ || hc_debug || has_ple();
     if (hc_requested && hc_blocked)
@@ -1467,10 +1468,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     // (chunk c's rows, positions and views in place for its part of a layer; its Mp)
     auto enter = [&](int c) {
       x_ = x_views_[c];
-      if (tpo_ && tpo_->live && hp.qwen4 && hp.hc) {
-        hco_ = tpo_->hc[c & 1];
-        hc_lo_ = tpo_->hc_lo[c & 1];
-      }
+      if (tpo_active() && hp.qwen4 && hp.hc) tpo_hc_enter(c);
       if (!ple_views_.empty()) ple_emb_ = ple_views_[c];
       cur_T_ = chunk_T(c);
       pos = pos0 + c * max_chunk;
@@ -2555,7 +2553,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       }
       layer_moe(L, T, Mp);
       if (moe_seg_part_ == 1) return;  // (ARC_MOE_SEG's first step ends at the experts)
-      if (tpo_ && tpo_->live && hp.qwen4 && hp.hc) {
+      if (tpo_active() && hp.qwen4 && hp.hc) {
         tpo_hc_record(L.hc_down[1].N, T, 2 * L.il + 1);
         return;
       }
