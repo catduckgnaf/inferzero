@@ -625,7 +625,8 @@
   //  layer, 1 / 2 / 4 slots 44.6 / 42.5 / 44.9 tok/s in all, #151, 2026-12-10. Checked as every batched model is: runz
   //  --bench-batch, the batched steps' logits against each slot's alone, bit for bit)
   bool batch_ok() const {
-    return (!hp.hc || !has_mtp) && (opt.attn_int8 || (hp.hc && fn_precise())) && slot_ptrs_.size() > 1;
+    // (Qwen4 HC MTP: pending MTP rows flush per slot above; forward_batch captures each row's streams for mtp_rows)
+    return (opt.attn_int8 || (hp.hc && (fn_precise() || has_mtp))) && slot_ptrs_.size() > 1;
   }
   // (streamed experts: the host reads each token's routing from the GPU to pick the cache's hits; runz --spill-scan's
   //  passes without kernels (launch_dry) need the routing real, so not with these)
