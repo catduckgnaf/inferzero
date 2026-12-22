@@ -378,8 +378,15 @@ before each sum, but most of it is the GPU idle while its shard's thread waits f
 the next chunk during the FFN sums.
 
 **Where it applies:** prompts that run layer by layer (`forward_layer_major`: just-in-time weights and a prompt longer
-than a chunk, the tester's case), dense split models (not the 35B MoE). Generation, chunk-by-chunk prompts (resident
-weights) and MoE sum as before.
+than a chunk, the tester's case), dense split models, and opt-in Qwen4 HC MoE prompts with two or more chunks. Generation,
+chunk-by-chunk prompts (resident weights) and other MoE models keep today's behavior.
+
+**Qwen4 HC Stage 1:** the final MoE output sum and its `hc_combine` are deferred, not the attention / DeltaNet sum (that
+sum is consumed immediately). Two parity-selected HC state sets keep each chunk's `hco_`, `hc_lo_`, and partial alive;
+the combine is drained before the chunk's next layer, the state set is reused, or a join/end. Segmented MoE, DFlash2,
+debug rows and PLE disable this pass. Prompt checkpoints copy recurrent state and QSA tails, not HC streams, so they do
+not observe the deferred combine. This is a separate schedule from dense Stage 1. It uses the same kernels and per-chunk
+input bytes; the output is intended to remain bit for bit identical. No speedup is claimed before GPU measurement.
 
 **Why the FFN sum can wait:** at layer L, chunk c's FFN sum is read first when layer L+1 reaches chunk c. Before that,
 layer L computes chunk c+1, whose attention reads chunk c's KV cache and DeltaNet state; both were written before that

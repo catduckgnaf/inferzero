@@ -1453,15 +1453,23 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
                                     media_rpos_->data() + (size_t)(tokens - media_base_) * 3, 0, nullptr, nullptr));
       rp_seg = rpos_all_;
     }
-    // (a split model with ARC_TP_OVERLAP: its sums on a thread of their own; nothing otherwise, zero/mgpu/engine_tp.h)
-    TpoPass tpo_pass{*this, nch};
+    const bool seg_moe = moe_seg_try(nch);
+    const bool hc_requested = tp_on() && tpo_wanted() && hp.qwen4 && hp.hc;
+    const bool hc_blocked = seg_moe || dfl_ || dbg_rows || has_ple();
+    if (hc_requested && hc_blocked)
+      zlog::eprintf("inferzero: ARC_TP_OVERLAP: Qwen4 HC pass disabled by segmented MoE, DFlash2, debug rows, or PLE\n");
+    TpoPass tpo_pass{*this, nch, !hc_requested || !hc_blocked};
     // (ARC_HC_LFUSE: no combine left to the next layer here, where the other chunks' rows run between)
     struct NoLfuse { bool& s; int& p; ~NoLfuse() { s = true; p = -1; } } no_lfuse{hc_lfuse_seq_, hc_pend_ld_};
     hc_lfuse_seq_ = nch <= 1;
-    CkptGather ck(*this, pos0, n);  // (the prompt checkpoints inside this segment, zero/engine_prompt.h)
+    CkptGather ck(*this, pos0, n);  // (prompt checkpoints copy recurrent state and QSA tails, not HC streams)
     // (chunk c's rows, positions and views in place for its part of a layer; its Mp)
     auto enter = [&](int c) {
       x_ = x_views_[c];
+      if (tpo_ && tpo_->live && hp.qwen4 && hp.hc) {
+        hco_ = tpo_->hc[c & 1];
+        hc_lo_ = tpo_->hc_lo[c & 1];
+      }
       if (!ple_views_.empty()) ple_emb_ = ple_views_[c];
       cur_T_ = chunk_T(c);
       pos = pos0 + c * max_chunk;
@@ -2546,6 +2554,10 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       }
       layer_moe(L, T, Mp);
       if (moe_seg_part_ == 1) return;  // (ARC_MOE_SEG's first step ends at the experts)
+      if (tpo_ && tpo_->live && hp.qwen4 && hp.hc) {
+        tpo_hc_record(L.hc_down[1].N, T, 2 * L.il + 1);
+        return;
+      }
       // (ARC_HC_LFUSE, 2026-12-09: one row's FFN combine done inside the next layer's attention mixer, as ARC_HC_CFUSE
       //  does the attention combine inside the FFN mixer: one launch fewer a layer, bit for bit. Only where the next
       //  run_layer is the next layer on the same row: not the last layer (the head, a layer split's stage end and the

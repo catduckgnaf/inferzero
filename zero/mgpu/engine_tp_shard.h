@@ -439,14 +439,18 @@
   // the combine: this shard's experts (+ the shared expert on rank 0) into tp_part_, summed over the shards
   void tp_moe_combine(int T) {
     const int E = hp.n_embd;
-    if (!tp_part_) tp_part_ = buf((size_t)max_chunk * E * 4);
+    const bool hc_overlap = hp.qwen4 && hp.hc && tpo_ && tpo_->live;
+    const int slot = hc_overlap ? (tpo_->chunk & 1) : 0;
+    cl_mem part = hc_overlap ? tpo_->parts[slot] : tp_part_;
+    if (!part) part = tp_part_ = buf((size_t)max_chunk * E * 4);
     // (Inkling 2: no shared expert; the experts' sum alone into ink_mo_, which its FFN conv then reads whole)
     int N = E, nu = hp.n_expert_used,
         shared = hp.inkling ? 0 : tp_sh_split_ ? (hp.n_ff_shexp > 0 ? 1 : 0) : opt.tp_rank == 0 ? 1 : 0;
-    set_args(k_tp_moe_combine_, 0, tp_part_, hp.inkling ? ink_mo_ : msh_, sgate_, my_, minv_, N, nu, shared);
+    set_args(k_tp_moe_combine_, 0, part, hp.inkling ? ink_mo_ : msh_, sgate_, my_, minv_, N, nu, shared);
     size_t gws[2] = {((size_t)E + 255) / 256 * 256, (size_t)T}, lws[2] = {256, 1};
     run("moe_combine", k_tp_moe_combine_, 2, gws, lws);
     if (hp.inkling) tp_sum_into(ink_mo_, T, true);
+    else if (hc_overlap) tpo_hc_queue(T, part);
     else if (hp.hc || hp.ds41) tp_reduce_hc(T);
     else tp_reduce(T);
   }
@@ -643,6 +647,7 @@
     // (attention kept whole on every shard: its output is the same everywhere, added as in one piece)
     if (!tp_on() || (tp_att_whole_ && !strcmp(name, "gemm_o")))
       return linear(name, w, Mp, dst, hp.n_embd, 0, add ? 1 : 0, act32);
+    if (dst != x_ && tpo_ && tpo_->live && hp.qwen4 && hp.hc) tpo_join();
     if (dst == x_ && add && tpo_ && tpo_out(name, w, Mp, act32)) return;  // (ARC_TP_OVERLAP: the sum on the sum thread)
     if (!tp_part_) tp_part_ = buf((size_t)max_chunk * hp.n_embd * 4);
     linear(name, w, Mp, tp_part_, hp.n_embd, 0, 0, act32);
@@ -695,8 +700,11 @@
   // model is not split or the switch is off
   struct TpOverlap;
   TpOverlap* tpo_ = nullptr;
-  void tpo_begin(int nch);
+  void tpo_begin(int nch, bool allow_hc = true);
   void tpo_chunk(int c);   // (before chunk c goes through a layer)
+  void tpo_hc_record(int ld, int rows, int tag);
+  void tpo_hc_drain(int c);
+  void tpo_hc_queue(int rows, cl_mem part);
   void tpo_gave_up();
   void tpo_join();         // (every sum queued so far done: before a barrier of the main thread, tp_cancelled)
   void tpo_end();          // (after the last layer)
@@ -708,7 +716,7 @@
   void tpo_loop();
   struct TpoPass {
     Engine& e;
-    TpoPass(Engine& en, int nch) : e(en) { e.tpo_begin(nch); }
+    TpoPass(Engine& en, int nch, bool allow_hc = true) : e(en) { e.tpo_begin(nch, allow_hc); }
     ~TpoPass() { e.tpo_abandon(); }
     TpoPass(const TpoPass&) = delete;
     TpoPass& operator=(const TpoPass&) = delete;

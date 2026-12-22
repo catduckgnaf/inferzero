@@ -228,8 +228,9 @@ struct TpComm {
 //    main list never waits for good) and thrown on the main thread at its next submit or join; a pass that ends early
 //    with sums queued marks the split model failed (the others leave their barriers) and waits for its sum thread;
 //    a sum thread stuck in a hang keeps its shard's thread waiting, which TpEngine::wait_done gives up on as before
-// Not with MoE (tp_moe_combine's sum stays where it is). Chunk-by-chunk passes have nothing to overlap with, so a dense
-// split with resident weights runs its long prompts layer by layer when this is on (Engine::lm_resident_tp, 2026-11-14).
+// Not with MoE except Qwen4 HC's final MoE combine, which has per-chunk state and a deferred hc_combine. Chunk-by-chunk
+// passes have nothing to overlap with, so a dense split with resident weights runs its long prompts layer by layer when
+// this is on (Engine::lm_resident_tp, 2026-11-14).
 inline bool tpo_wanted() {
   static const bool on = getenv("ARC_TP_OVERLAP") && atoi(getenv("ARC_TP_OVERLAP")) != 0;
   return on;
@@ -244,6 +245,11 @@ struct Engine::TpOverlap {
   TpKs ks{};     // (the sum thread's own kernels: arguments are set per kernel object)
   cl_mem flag_r = nullptr;  // (this GPU's f16 flag as a kernel argument, made on the main thread)
   cl_mem parts[2] = {};
+  cl_mem hc[2] = {}, hc_lo[2] = {};
+  cl_mem base_hc = nullptr, base_hc_lo = nullptr;
+  std::vector<ze_event_handle_t> hc_done;
+  std::vector<cl_mem> hc_x;
+  std::vector<int> hc_ld, hc_rows, hc_tag;
   ze_event_handle_t part_done[2] = {};  // (the job that last read each partial buffer)
   int next_part = 0;
   std::vector<ze_event_pool_handle_t> pools;
@@ -679,8 +685,9 @@ inline void Engine::tp_reduce_rs_pipe(int rows, const TpSum& a) {
 }
 
 // ---- ARC_TP_OVERLAP (see TpOverlap above)
-inline void Engine::tpo_begin(int nch) {
-  if (!tp_on() || !tpo_wanted() || (tp_moe() && !(hp.qwen4 && hp.hc)) || opt.dry) return;
+inline void Engine::tpo_begin(int nch, bool allow_hc) {
+  if (!allow_hc || !tp_on() || !tpo_wanted() || (hp.qwen4 && hp.hc && nch < 2) ||
+      (tp_moe() && !(hp.qwen4 && hp.hc)) || opt.dry) return;
   TpComm& c = *tp_;
   const int r = opt.tp_rank, E = hp.n_embd;
   if (!tpo_) {
@@ -698,6 +705,14 @@ inline void Engine::tpo_begin(int nch) {
     TpOverlap& o = *tpo_;
     o.parts[0] = tp_part_;
     o.parts[1] = buf((size_t)max_chunk * E * 4);
+    if (hp.qwen4 && hp.hc) {
+      o.base_hc = hco_;
+      o.base_hc_lo = hc_lo_;
+      o.hc[0] = hco_;
+      o.hc_lo[0] = hc_lo_;
+      if (!o.hc[1]) o.hc[1] = buf((size_t)max_chunk * E * 4);
+      if (!o.hc_lo[1]) o.hc_lo[1] = buf((size_t)max_chunk * std::max(layers_[0].hc_down[0].N, out_hc_down_.N) * 4);
+    }
     o.flag_r = from(tp_flag_, (size_t)r * sizeof(int));
     o.ks = TpKs{cl_.kernel(tp_prog_, "tp_add"), cl_.kernel(tp_prog_, "tp_half"), cl_.kernel(tp_prog_, "tp_rs_sum"),
                 cl_.kernel(tp_prog_, "tp_rs_add"), cl_.kernel(tp_prog_, "tp_rs_add_r")};
@@ -706,7 +721,8 @@ inline void Engine::tpo_begin(int nch) {
     o.dev.index = d.index;
     o.dev.guard = &d;
     for (cl_mem m : x_views_) o.dev.mems.insert(m);
-    for (cl_mem m : {o.parts[0], o.parts[1], tp_h_, tp_host_, tp_flag_, o.flag_r}) o.dev.mems.insert(m);
+    for (cl_mem m : {o.parts[0], o.parts[1], tp_h_, tp_host_, tp_flag_, o.flag_r, o.hc[0], o.hc[1], o.hc_lo[0], o.hc_lo[1]})
+      if (m) o.dev.mems.insert(m);
     // (an immediate list on the compute group: its second queue when it has one, so the sums' kernels run beside the
     //  main list's GEMMs; else the same queue, still correct)
     uint32_t ng = 0;
@@ -734,6 +750,11 @@ inline void Engine::tpo_begin(int nch) {
     o.used = 0;
   }
   o.pend.assign(nch, nullptr);
+  o.hc_done.assign(nch, nullptr);
+  o.hc_x.assign(nch, nullptr);
+  o.hc_ld.assign(nch, 0);
+  o.hc_rows.assign(nch, 0);
+  o.hc_tag.assign(nch, -1);
   o.part_done[0] = o.part_done[1] = nullptr;
   o.next_part = 0;
   o.chunk = 0;
@@ -782,9 +803,64 @@ inline bool Engine::tpo_out(const char* name, const GpuWeight& w, int Mp, int ac
   }
   return true;
 }
+inline void Engine::tpo_hc_queue(int rows, cl_mem part) {
+  TpOverlap& o = *tpo_;
+  const int c = o.chunk, s = c & 1;
+  cl_mem dst = o.hc[s];
+  fill(dst, (size_t)rows * hp.n_embd * 4);
+  TpOverlap::Job j;
+  j.rows = rows;
+  j.x = dst;
+  j.part = part;
+  j.ready = o.event();
+  j.done = o.event();
+  ZE_CHECK(zeCommandListAppendBarrier(zrt::imm(), j.ready, 0, nullptr));
+  o.part_done[s] = j.done;
+  o.hc_done[c] = j.done;
+  {
+    std::lock_guard<std::mutex> lk(o.mu);
+    o.q.push_back(j);
+    ++o.queued;
+  }
+  o.cv.notify_one();
+}
+inline void Engine::tpo_hc_record(int ld, int rows, int tag) {
+  if (!tpo_ || !tpo_->live || !hp.qwen4 || !hp.hc) return;
+  TpOverlap& o = *tpo_;
+  const int c = o.chunk;
+  if (c < 0 || c >= (int)o.hc_done.size() || !o.hc_done[c]) return;
+  o.hc_x[c] = x_;
+  o.hc_ld[c] = ld;
+  o.hc_rows[c] = rows;
+  o.hc_tag[c] = tag;
+}
+inline void Engine::tpo_hc_drain(int c) {
+  if (!tpo_ || !tpo_->live || c < 0 || c >= (int)tpo_->hc_done.size()) return;
+  TpOverlap& o = *tpo_;
+  ze_event_handle_t done = o.hc_done[c];
+  if (!done) return;
+  tpo_wait(done);
+  cl_mem sx = x_, sh = hco_, sl = hc_lo_;
+  const int st = cur_T_;
+  const int s = c & 1;
+  x_ = o.hc_x[c];
+  hco_ = o.hc[s];
+  hc_lo_ = o.hc_lo[s];
+  cur_T_ = o.hc_rows[c];
+  try {
+    hc_combine(o.hc_ld[c], o.hc_rows[c], o.hc_tag[c]);
+  } catch (...) {
+    x_ = sx; hco_ = sh; hc_lo_ = sl; cur_T_ = st;
+    throw;
+  }
+  x_ = sx; hco_ = sh; hc_lo_ = sl; cur_T_ = st;
+  o.hc_done[c] = nullptr;
+}
 inline void Engine::tpo_chunk(int c) {
   if (!tpo_ || !tpo_->live) return;
   TpOverlap& o = *tpo_;
+  tpo_hc_drain(c - 2);
+  tpo_hc_drain(c);
   o.chunk = c;
   if (c >= 0 && c < (int)o.pend.size() && o.pend[c]) {
     tpo_wait(o.pend[c]);
@@ -807,6 +883,7 @@ inline void Engine::tpo_join() {
     std::rethrow_exception(e);
   }
   tpo_gpu_done();
+  for (int c = 0; c < (int)tpo_->hc_done.size(); ++c) tpo_hc_drain(c);
   if (e) std::rethrow_exception(e);
 }
 // (the main list waits for the last two sums on the GPU: after them the sum list is done with every buffer, so what
@@ -830,6 +907,8 @@ inline void Engine::tpo_end() {
   std::exception_ptr e = o.wait_idle(tp_->timeout_s + 30, &gave_up);
   if (gave_up) {
     o.live = false;
+    hco_ = o.base_hc;
+    hc_lo_ = o.base_hc_lo;
     tpo_gave_up();
     std::rethrow_exception(e);
   }
@@ -839,7 +918,10 @@ inline void Engine::tpo_end() {
       p = nullptr;
     }
   tpo_gpu_done();
+  for (int c = 0; c < (int)o.hc_done.size(); ++c) tpo_hc_drain(c);
   o.live = false;
+  hco_ = o.base_hc;
+  hc_lo_ = o.base_hc_lo;
   if (e) std::rethrow_exception(e);
 }
 inline void Engine::tpo_abandon() {
@@ -861,12 +943,16 @@ inline void Engine::tpo_abandon() {
   o.wait_idle(tp_->timeout_s + 30, &gave_up);  // (its error, if any, is the second one: the pass's own goes on)
   if (gave_up) {
     tpo_gave_up();
+    hco_ = o.base_hc;
+    hc_lo_ = o.base_hc_lo;
     return;
   }
   try {  // (signalled by now, by its list or from the host after a failure; a GPU that hangs: the wait's limit)
     tpo_gpu_done();
   } catch (...) {  // (a destructor's caller: the pass's own error goes on)
   }
+  hco_ = o.base_hc;
+  hc_lo_ = o.base_hc_lo;
 }
 // The MTP row GPU 0 made, in mtp_row_scratch_ (n_embd floats), to every shard's scratch through TpComm's host memory.
 inline void Engine::mtp_row_exchange(bool publish) {
