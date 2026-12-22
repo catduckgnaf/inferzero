@@ -680,7 +680,7 @@ inline void Engine::tp_reduce_rs_pipe(int rows, const TpSum& a) {
 
 // ---- ARC_TP_OVERLAP (see TpOverlap above)
 inline void Engine::tpo_begin(int nch) {
-  if (!tp_on() || !tpo_wanted() || tp_moe() || opt.dry) return;
+  if (!tp_on() || !tpo_wanted() || (tp_moe() && !(hp.qwen4 && hp.hc)) || opt.dry) return;
   TpComm& c = *tp_;
   const int r = opt.tp_rank, E = hp.n_embd;
   if (!tpo_) {
