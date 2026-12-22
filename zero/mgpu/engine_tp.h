@@ -840,6 +840,14 @@ inline void Engine::tpo_hc_drain(int c) {
   ze_event_handle_t done = o.hc_done[c];
   if (!done) return;
   tpo_wait(done);
+  {
+    std::lock_guard<std::mutex> lk(o.mu);
+    if (o.err) {
+      std::exception_ptr e = o.err;
+      o.err = nullptr;
+      std::rethrow_exception(e);
+    }
+  }
   cl_mem sx = x_, sh = hco_, sl = hc_lo_;
   const int st = cur_T_;
   const int s = c & 1;
