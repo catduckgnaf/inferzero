@@ -26,8 +26,7 @@ $ArcModels = @(
     plain = "A mixture of experts for text (it reads no pictures here). 32 GB laptops, ~31 GB of disk."
     files = @("Inkling-2-Mini-UD-IQ4_XS.gguf", "dspark-Inkling-2-Mini-Q8_0.gguf") },
   # (its DFlash2 drafter and image projector from the same repository, beside the model: the server finds both itself)
-  [pscustomobject]@{ key = "glimmer"; name = "Muse Glimmer 1.5 30B (new; drafter, reads images)"
-    repo = "unsloth/Muse-Glimmer-1.5-30B-GGUF"; gb = 20.7; ram = 32
+  [pscustomobject]@{ key = "glimmer"; name = "Muse Glimmer 1.5 30B (new; drafter, reads images)"; repo = "unsloth/Muse-Glimmer-1.5-30B-GGUF"; gb = 20.7; ram = 32
     plain = "A dense 28B model: careful answers, pictures, a drafter for speed. New here: checked on the laptop, " +
       "not yet on every card. 32 GB laptops."
     files = @("Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf", "dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf",
