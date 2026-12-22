@@ -405,6 +405,7 @@ ARC_TP_ATT_KVSPLIT	multi-GPU	no	user	stays: a user option
 ARC_TP_ATT_QSPLIT	multi-GPU	no	kind	registry row
 ARC_TP_DEVSYNC	multi-GPU	no	kind	stays: a user option (docs/multi-gpu.md describes it)
 ARC_TP_DEVSYNC_WRAP	multi-GPU	no	none	stays hidden: test / log / profile
+ARC_TP_ENC_RESERVE	multi-GPU	no	none	opt-in: reserve image / audio encoder memory on tensor rank 0 only; unset preserves the previous per-rank reserve
 ARC_TP_EVSUM	multi-GPU	no	kind	registry row
 ARC_TP_F16_LIMIT	multi-GPU	no	docs	stays hidden: test / log / profile
 ARC_TP_HANG	the failsafe	no	docs	stays: the failsafe

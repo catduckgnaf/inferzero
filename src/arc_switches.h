@@ -409,6 +409,7 @@ inline constexpr std::string_view kArcSwitches[] = {
     "ARC_TP_ATT_QSPLIT",
     "ARC_TP_DEVSYNC",
     "ARC_TP_DEVSYNC_WRAP",
+    "ARC_TP_ENC_RESERVE",
     "ARC_TP_EVSUM",
     "ARC_TP_F16_LIMIT",
     "ARC_TP_HANG",
