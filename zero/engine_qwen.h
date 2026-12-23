@@ -839,6 +839,11 @@
         size_t gws[2] = {(size_t)(nh + nkv) * 16, (size_t)Tq}, lws[2] = {16, 1};
         v4w_arg(k_attn_prep_, L);
         run("attn_prep", k_attn_prep_, 2, gws, lws);
+        if (spec_ && L.qr > 0 && !hp.qsa_off) {  // (this slot's rows, for its own verify_done: qsa_tails_from_pass)
+          const size_t rb = (size_t)(1 + hp.qsa_heads) * hp.qsa_dim * 4;
+          CL_CHECK(clEnqueueCopyBuffer(cl_.queue, qsa_ixo_, L.ixsv, (size_t)q.row * rb, 0, (size_t)Tq * rb, 0, nullptr,
+                                       nullptr));
+        }
         const bool sparse = L.qr > 0 && qsa_seq(L, q.row, Tq, q.pos, q.rs, 0);
         if (!opt.attn_int8 && L.qr > 0) qsa_float_attention(L, Tq, q.pos, sparse);
         else if (sparse) qsa_attention(L, Tq, q.pos);  // (Flash Next: its blocks)

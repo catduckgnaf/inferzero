@@ -574,6 +574,8 @@
     add(hver_);
     add(qsa_tail_buf_);
     add(qsa_bak_);  // (the QSA 27B: a slot's tails before its verification pass, settled later)
+    add(hc_bak_);   // (Flash Next / Qwen4: the PLE history before a slot's verification pass, and the pass's gated
+    add(ple_sv_);   //  values of the slot's rows, both read by its hc_rollback)
     for (auto& D : dfl_l_) { add(D.rk); add(D.rv); }
     if (dfl_) {
       dfl_vrows_rows_ = batch_rows_;
@@ -640,13 +642,14 @@
   //  layer, 1 / 2 / 4 slots 44.6 / 42.5 / 44.9 tok/s in all, #151, 2026-12-10. Checked as every batched model is: runz
   //  --bench-batch, the batched steps' logits against each slot's alone, bit for bit)
   bool batch_ok() const {
-    return (!hp.hc || !has_mtp) && (opt.attn_int8 || (hp.hc && fn_precise())) && slot_ptrs_.size() > 1;
+    return (opt.attn_int8 || (hp.hc && fn_precise())) && slot_ptrs_.size() > 1;
   }
   // (streamed experts: the host reads each token's routing from the GPU to pick the cache's hits; runz --spill-scan's
   //  passes without kernels (launch_dry) need the routing real, so not with these)
   bool expert_cache() const { return xc_ != nullptr; }
-  // (not the QSA 27B yet: its tails would need the roll-back per row of the batched pass)
-  bool batch_verify_ok() const { return batch_ok() && has_mtp && !gemma_mtp_ && !hp.hc && !hp.qsa_own && !pp_front_; }
+  // (not the QSA 27B yet: its tails would need the roll-back per row of the batched pass. Flash Next and Qwen4: each
+  //  slot's PLE history and pass rows are roles, so its verify_done rolls back its own)
+  bool batch_verify_ok() const { return batch_ok() && has_mtp && !gemma_mtp_ && !hp.qsa_own && !pp_front_; }
   const std::vector<float>& forward_batch(const std::vector<int>& slots, const std::vector<int>& toks) {
     TP_MIRROR_ROWS(forward_batch(slots, toks), TpMirror::kBatch, (int)slots.size());
     const int B = (int)slots.size();
@@ -807,6 +810,7 @@
     for (int b = 0; b < B; ++b) {
       bind(slots[b]);
       flush_mtp_pending();
+      if (hp.hc && hp.ple_layer >= 0) hc_spec_save(rows[b][0]);
       ring_guard(n[b]);
     }
     bind(guard.bound);
@@ -840,9 +844,11 @@
     for (int b = 0; b < B; ++b) {  // each slot's hidden states (verify_done) and DFlash2 rows of the pass
       const BatchSeq& q = seqs[b];
       point_to(q.slot);
-      if (mtp_block_ && hp.hc) {  // (Flash Next's MTP head reads the rows' residual streams, QUEUE F34)
+      if (hp.hc) {  // (Flash Next's MTP head reads the rows' residual streams, QUEUE F34; a split's other GPUs: none)
         const size_t W4 = mtp_hw() * 4;
-        CL_CHECK(clEnqueueCopyBuffer(cl_.queue, x_, hver_, (size_t)q.row * W4, 0, (size_t)q.n * W4, 0, nullptr, nullptr));
+        if (mtp_block_)
+          CL_CHECK(clEnqueueCopyBuffer(cl_.queue, x_, hver_, (size_t)q.row * W4, 0, (size_t)q.n * W4, 0, nullptr,
+                                       nullptr));
       } else if (hver_) {  // (a tensor split's other shards hold no MTP block: none kept)
         float eps = hp.eps;
         int E = hp.n_embd, M = Mp, nn = q.n, r0 = q.row, wh = 1, a32 = 1;
@@ -972,7 +978,11 @@
                (size_t)(1 + kMaxDrafts) * 2 * hp.ssm_nv * 4;
       }
     n += qsa_tail_bytes();
+    for (const Layer& L : layers_)
+      if (L.qr > 0) n += (size_t)(1 + kMaxDrafts) * L.ix.N * 4;  // (a verification pass's indexer rows)
+    if (mtp_block_ && mtp_.qr > 0) n += (size_t)(1 + kMaxDrafts) * mtp_.ix.N * 4;
     if (hp.hc && !has_ple() && spec && stage_qsa_count() > 0) n += qsa_bak_bytes();
+    if (hp.hc && has_ple()) n += conv_bytes() - ple_hist_off() + (size_t)(1 + kMaxDrafts) * hp.hce() * 4;
     if (has_mtp) n += mtp_hw() * 4 * (1 + max_drafts() + 1 + max_drafts());  // (hlast_, hpend_, hver_)
     n += dfl_l_.size() * 2 * (size_t)dfl_R_ * dfl_nkv_ * 128 * 4;
     if (dfl_) n += (size_t)batch_rows_ * hp.n_embd * 4;

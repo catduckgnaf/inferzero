@@ -121,7 +121,9 @@
     apart_ = hp.ds41 ? buf(64) : buf((size_t)4 * std::max(ctx / 256 + 1, 512) * nh_a * (hp.head_dim + 2) * 4);
     // rows of a speculative verification pass or a batched pass over the slots
     // (DFlash2's head writes block - 1 draft rows whatever the drafts kept)
-    batch_rows_ = std::min(16, std::max({1 + max_drafts(), opt.slots, 1, dfl_ ? dfl_B_ : 1}));
+    // (Qwen4 with slots: the 8 rows of batch_verify_rows, so two slots' tokens and 3 drafts each fit one pass)
+    batch_rows_ = std::min(16, std::max({1 + max_drafts(), opt.slots, hp.hc && opt.mtp && opt.slots > 1 ? 8 : 1,
+                                         dfl_ ? dfl_B_ : 1}));
     logits_ = buf(std::max<size_t>(64, (size_t)n_logits() * 4 * batch_rows_));  // (a layer split's earlier stage: no head)
     if (logits_) logits_->dry_read_ok = true;  // (runz --spill-dry reads them, not looking: no line, zero/clrt.h)
     if (hp.moe) {
