@@ -771,6 +771,12 @@
     spec_prev_[0] = ple_prev_[0];
     spec_prev_[1] = ple_prev_[1];
     spec_tok_ = tok;
+    if (slot_count() > 1) {
+      SlotHost& sh = slot_host_[slot_];
+      sh.spec_prev[0] = ple_prev_[0];
+      sh.spec_prev[1] = ple_prev_[1];
+      sh.spec_tok = tok;
+    }
     CL_CHECK(clEnqueueCopyBuffer(cl_.queue, layers_[ple_local()].conv_state, hc_bak_, ple_hist_off(), 0,
                                  conv_bytes() - ple_hist_off(), 0, nullptr, nullptr));
   }
@@ -784,6 +790,9 @@
       return;
     }
     const int p0 = pos - 1 - (int)last_drafts_.size(), pl = ple_local();
+    const SlotHost* sh = slot_count() > 1 ? &slot_host_[slot_] : nullptr;
+    const int prev0 = sh ? sh->spec_prev[0] : spec_prev_[0];
+    const int saved_tok = sh ? sh->spec_tok : spec_tok_;
     CL_CHECK(clEnqueueCopyBuffer(cl_.queue, hc_bak_, layers_[pl].conv_state, 0, ple_hist_off(),
                                  conv_bytes() - ple_hist_off(), 0, nullptr, nullptr));
     {
@@ -794,9 +803,9 @@
       run("ple", k, 1, &g1, nullptr);
     }
     qsa_tails_from_pass(p0, rows);  // (engine_qwen.h: the build options and arguments qsa_seq's tail kernel takes)
-    auto tk = [&](int i) { return i == 0 ? spec_tok_ : last_drafts_[i - 1]; };
+    auto tk = [&](int i) { return i == 0 ? saved_tok : last_drafts_[i - 1]; };
     ple_prev_[0] = tk(rows - 1);
-    ple_prev_[1] = rows >= 2 ? tk(rows - 2) : spec_prev_[0];
+    ple_prev_[1] = rows >= 2 ? tk(rows - 2) : prev0;
     const int32_t v[2] = {ple_prev_[0] + 1, ple_prev_[1] + 1};
     CL_CHECK(clEnqueueWriteBuffer(cl_.queue, layers_[pl].conv_state, CL_TRUE, ple_tok_off(), 8, v, 0, nullptr,
                                   nullptr));

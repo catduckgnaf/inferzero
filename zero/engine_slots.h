@@ -572,6 +572,7 @@
     add(hver_);
     add(qsa_tail_buf_);
     add(qsa_bak_);  // (the QSA 27B: a slot's tails before its verification pass, settled later)
+    add(hc_bak_);   // (Flash Next / Qwen4 PLE history before a slot's verification pass)
     for (auto& D : dfl_l_) { add(D.rk); add(D.rv); }
     if (dfl_) {
       dfl_vrows_rows_ = batch_rows_;
@@ -648,8 +649,8 @@
   // (streamed experts: the host reads each token's routing from the GPU to pick the cache's hits; runz --spill-scan's
   //  passes without kernels (launch_dry) need the routing real, so not with these)
   bool expert_cache() const { return xc_ != nullptr; }
-  // (not the QSA 27B yet: its tails would need the roll-back per row of the batched pass)
-  bool batch_verify_ok() const { return batch_ok() && has_mtp && !gemma_mtp_ && !hp.hc && !hp.qsa_own && !pp_front_; }
+  // (QSA 27B / Qwen4: qsa_bak_ and hc_bak_ are slot roles; verify_done rolls back each slot's own tails / PLE history)
+  bool batch_verify_ok() const { return batch_ok() && has_mtp && !gemma_mtp_ && !pp_front_; }
   const std::vector<float>& forward_batch(const std::vector<int>& slots, const std::vector<int>& toks) {
     TP_MIRROR_ROWS(forward_batch(slots, toks), TpMirror::kBatch, (int)slots.size());
     const int B = (int)slots.size();
@@ -807,6 +808,8 @@
     for (int b = 0; b < B; ++b) {
       bind(slots[b]);
       flush_mtp_pending();
+      if (hp.hc && hp.ple_layer >= 0) hc_spec_save(rows[b][0]);
+      else if (hp.qsa_own) qsa_spec_save();
       ring_guard(n[b]);
     }
     bind(guard.bound);
