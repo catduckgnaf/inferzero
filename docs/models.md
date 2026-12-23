@@ -46,8 +46,10 @@ types stops the load with a message naming the type. AutoRound's INT4 experts (A
 
 Its router has near-ties in every layer, so f16's rounding of the attention's keys and values sends tokens to other
 experts. They are kept in f32: over seven texts of 400 to 4,096 tokens on an Arc Pro B50 the KL against f32 averages
-0.0060 instead of 0.0197. That doubles the KV memory, so `--ctx auto` gives less context. `ARC_G4_KF16=1` (keys) and
-`ARC_G4_VF16=1` (values) put them back in f16. The other Gemma 4 models keep f16.
+0.0060 instead of 0.0197. It depends on the text: over 2,048 positions a prose text went from 0.0105 to 0.0161 and a
+code text from 0.0315 to 0.0272, both still over the 0.015 limit. That doubles the KV memory, so `--ctx auto` gives
+less context. `ARC_G4_KF16=1` (keys) and `ARC_G4_VF16=1` (values) put them back in f16. The other Gemma 4 models keep
+f16.
 
 ## Gemma 4 31B on a 32 GB laptop (2026-11-02)
 
