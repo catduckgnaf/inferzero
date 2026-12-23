@@ -116,6 +116,9 @@
       for (const Layer& L : layers_)
         if (!hp.recurrent(L.il) && !tp_att_idle_) ++nl, rows += (size_t)att_cap(L.att, c);
       n += rows * hp.n_head_kv * kv_pos_bytes() + nl * v4w_bytes();  // (+ ARC_KV_V4R_WIN's window)
+      // (a tensor split's MTP block keeps the whole model's kv-heads where the layers hold this shard's: GPU 0 of a
+      //  4-way q-head split, 1 of 2 counted until 2026-12-23, ~98 MiB a slot at a 188K context)
+      if (mtp_block_ && mtp_g_nkv_ > hp.n_head_kv) n += (size_t)c * (mtp_g_nkv_ - hp.n_head_kv) * kv_pos_bytes();
       n += (size_t)stage_qsa_count() * qsa_blocks(c) * hp.qsa_dim * 4;  // QSA pooled keys
     }
     return n;
@@ -572,7 +575,8 @@
     add(hver_);
     add(qsa_tail_buf_);
     add(qsa_bak_);  // (the QSA 27B: a slot's tails before its verification pass, settled later)
-    add(hc_bak_);   // (Flash Next / Qwen4 PLE history before a slot's verification pass)
+    add(hc_bak_);   // (Flash Next / Qwen4: the PLE history before a slot's verification pass, and the pass's gated
+    add(ple_sv_);   //  values of the slot's rows, both read by its hc_rollback)
     for (auto& D : dfl_l_) { add(D.rk); add(D.rv); }
     if (dfl_) {
       dfl_vrows_rows_ = batch_rows_;
@@ -795,7 +799,10 @@
     const int B = (int)slots.size();
     int R = 0;
     for (const auto& r : rows) R += (int)r.size();
-    if (!batch_verify_ok() || B < 1 || B != (int)rows.size() || R > batch_verify_rows() ||
+    // (a tensor split: every shard's pass at once, as verify(). Not mirrored until 2026-12-23: GPU 0 waited alone at the
+    //  first sum. The other shards hold no drafter, so only shard 0 asks batch_verify_ok)
+    TP_MIRROR_ROWS(verify_batch(slots, rows), TpMirror::kBatch, R);
+    if ((opt.tp_rank > 0 ? !batch_ok() : !batch_verify_ok()) || B < 1 || B != (int)rows.size() || R > batch_verify_rows() ||
         (dfl_ && R > dfl_vrows_rows_))
       throw std::runtime_error("verify_batch: not for this model or too many rows");
     std::vector<int> n(B);
@@ -843,10 +850,11 @@
     for (int b = 0; b < B; ++b) {  // each slot's hidden states (verify_done) and DFlash2 rows of the pass
       const BatchSeq& q = seqs[b];
       point_to(q.slot);
-      if (mtp_block_ && hp.hc) {  // (Flash Next's MTP head reads the rows' residual streams, QUEUE F34)
+      if (hp.hc) {  // (Flash Next's MTP head reads the rows' residual streams, QUEUE F34; a split's other GPUs: none)
         const size_t W4 = mtp_hw() * 4;
-        CL_CHECK(clEnqueueCopyBuffer(cl_.queue, x_, hver_, (size_t)q.row * W4, 0, (size_t)q.n * W4, 0, nullptr, nullptr));
-      } else {
+        if (mtp_block_)
+          CL_CHECK(clEnqueueCopyBuffer(cl_.queue, x_, hver_, (size_t)q.row * W4, 0, (size_t)q.n * W4, 0, nullptr, nullptr));
+      } else if (hver_) {  // (a tensor split's other shards: no drafter, none kept)
         float eps = hp.eps;
         int E = hp.n_embd, M = Mp, nn = q.n, r0 = q.row, wh = 1, a32 = 1;
         set_args(k_rmsnorm_, 0, x_, r0, out_norm_, E, M, nn, eps, aq_, asc_, absum_, hver_, wh, a32);
@@ -975,7 +983,11 @@
                (size_t)(1 + kMaxDrafts) * 2 * hp.ssm_nv * 4;
       }
     n += qsa_tail_bytes();
+    for (const Layer& L : layers_)
+      if (L.qr > 0) n += (size_t)(1 + kMaxDrafts) * L.ix.N * 4;  // (a verification pass's indexer rows)
+    if (mtp_block_ && mtp_.qr > 0) n += (size_t)(1 + kMaxDrafts) * mtp_.ix.N * 4;
     if (hp.hc && !has_ple() && spec && stage_qsa_count() > 0) n += qsa_bak_bytes();
+    if (hp.hc && has_ple()) n += conv_bytes() - ple_hist_off() + (size_t)(1 + kMaxDrafts) * hp.hce() * 4;
     if (has_mtp) n += mtp_hw() * 4 * (1 + max_drafts() + 1 + max_drafts());  // (hlast_, hpend_, hver_)
     n += dfl_l_.size() * 2 * (size_t)dfl_R_ * dfl_nkv_ * 128 * 4;
     if (dfl_) n += (size_t)batch_rows_ * hp.n_embd * 4;

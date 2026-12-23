@@ -748,18 +748,24 @@
         run("ple", k, 1, &g1, nullptr);
       }
     };
-    if (batch_.empty()) seq(0, T);
+    // (a verification pass: each sequence's gated values kept for its verify_done, in its slot: ple_sv_ is a role)
+    auto keep = [&](int r0, int Tq) {
+      const size_t rb = (size_t)W * 4;
+      if (spec_)
+        CL_CHECK(clEnqueueCopyBuffer(cl_.queue, hc_gate_, ple_sv_, (size_t)r0 * rb, 0, (size_t)Tq * rb, 0, nullptr,
+                                     nullptr));
+    };
+    if (batch_.empty()) seq(0, T), keep(0, T);
     else
       for (const BatchSeq& q : batch_) {
         point_to(q.slot);
         seq(q.row, q.n);
+        keep(q.row, q.n);
       }
     if (fdbg) {
       dbg_rd(fdbg, x_, W, W);
       fclose(fdbg);
     }
-    if (spec_)
-      CL_CHECK(clEnqueueCopyBuffer(cl_.queue, hc_gate_, ple_sv_, 0, 0, (size_t)T * W * 4, 0, nullptr, nullptr));
   }
   // before a verification pass: the PLE / QSA state and the token ids before it (see hc_rollback)
   void hc_spec_save(int tok) {
