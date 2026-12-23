@@ -12,7 +12,7 @@
 #endif
 // Gemma 4's float attention: the K rows in f32 (-DK_F16: in f16, Qwen3 dense: its float attention reads half the K
 // bytes. Qwen3-ASR, 72-token prompt against f32: KL < 0.00001 either way (max 0.00004); attention -10 %, one token
-// at 2048 of context 26.8 -> 27.9 tok/s; Gemma 4 too since 2026-11-11, ARC_G4_KF16=0: f32)
+// at 2048 of context 26.8 -> 27.9 tok/s; the dense Gemma 4 too; its 26B in f32, zero/engine_setup.h)
 #ifdef K_F16
 #define KC_T half
 #define KLD16(p) vload_half16(0, p)
@@ -22,13 +22,22 @@
 #define KLD16(p) vload16(0, p)
 #define KST1(x, p) (*(p) = (x))
 #endif
-// and the V rows in f16
+// and the V rows in f16 (-DV_F32: f32, Gemma 4's 26B)
+#ifdef V_F32
+#define VC_T float
+#define VC_RAW uint
+#define VLD4(p) vload4(0, p)
+#define VLD8(p) vload8(0, p)
+#define VLD16(p) vload16(0, p)
+#define VST1(x, p) (*(p) = (x))
+#else
 #define VC_T half
 #define VC_RAW ushort
 #define VLD4(p) vload_half4(0, p)
 #define VLD8(p) vload_half8(0, p)
 #define VLD16(p) vload_half16(0, p)
 #define VST1(x, p) vstore_half(x, 0, p)
+#endif
 
 // ---- swq begin (the text up to "swq end" is also put in front of decode.cl for moe_gateup_q's -DGU_SWQ form, the
 // shared expert's swiglu_quant in the routed experts' gate / up launch: the same functions, so the same bytes;

@@ -2190,9 +2190,11 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   // two-pass attention). The offsets come from alloc_buffers' sizes (max_chunk rows of the widest input).
   bool q2_ = false;
   bool frows_ = false;  // (the float K / V rows (f16 K, f16 V) and f32 queries of attn_fa_g: Gemma 4's two-pass mode)
-  // (the K rows in f16 (ops.cl -DK_F16): Qwen3 dense (ARC_Q3_KF32=1: f32) and Gemma 4 since 2026-11-11 (ARC_G4_KF16=0: f32))
+  // (the K rows in f16 (ops.cl -DK_F16): Qwen3 dense (ARC_Q3_KF32=1: f32) and the dense Gemma 4 (ARC_G4_KF16))
   bool kf16_ = false;
   size_t kc_bytes() const { return kf16_ ? 2 : 4; }
+  bool vf32_ = false;  // (the V rows in f32 instead of f16: Gemma 4's 26B, ARC_G4_VF16)
+  size_t vc_bytes() const { return vf32_ ? 4 : 2; }
   // (two-pass matmul inputs: Gemma 4's mode, and Flash Next's dense matmuls with ARC_FN_Q2=1, an F21.13 experiment:
   //  363-token KL against f32 0.0483 -> 0.0384, 4K prompt 191 -> 160 tok/s; its experts stay one pass)
   bool q2mm_ = false;
@@ -2380,7 +2382,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   // (float attention's bytes: each kv head's positions' K (kc_bytes a value) and f16 V once, the f32 query rows read
   //  and the output rows written)
   uint64_t attn_f_bytes(int nkv, int hd, int npos, int rows, int nq) const {
-    return (uint64_t)nkv * std::max(0, npos) * hd * (kc_bytes() + 2) + 2ull * rows * nq * hd * 4;
+    return (uint64_t)nkv * std::max(0, npos) * hd * (kc_bytes() + vc_bytes()) + 2ull * rows * nq * hd * 4;
   }
   uint64_t attn_bytes(int nkv, int hd, int npos, int rows, int nq, int splits) const {
     const uint64_t out = splits > 0 ? (uint64_t)rows * splits * nq * (hd + 2) * 4 : (uint64_t)rows * nq * hd * 4;

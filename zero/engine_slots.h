@@ -94,7 +94,7 @@
   //  71d3fa0): the bytes a head and position, the int8 rows with their scales (one f32 per 64 values, for K and V)
   //  and attn_fa_g's float rows (f32 or f16 K, f16 V); and a sliding layer's ring length for a chunk and margin)
   size_t ring_pos_bytes(bool i8, bool frows, int hd) const {
-    return (i8 ? 2 * (size_t)hd + 2 * (size_t)(hd / 64) * 4 : 0) + (frows ? (size_t)(kc_bytes() + 2) * hd : 0);
+    return (i8 ? 2 * (size_t)hd + 2 * (size_t)(hd / 64) * 4 : 0) + (frows ? (size_t)(kc_bytes() + vc_bytes()) * hd : 0);
   }
   int swa_ring_cap(int c, int chunk, int margin) const { return std::min(c, (hp.n_swa + chunk + margin + 255) / 256 * 256); }
   size_t ctx_bytes(int c) const {

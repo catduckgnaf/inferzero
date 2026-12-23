@@ -17,8 +17,14 @@ struct FloatAttn {
   int nh = 0, nkv = 0, hd = 0, cap = 0;
   int window = 0;
   bool kf16 = false;
+  bool vf32 = false;  // (f32 V rows, else f16)
   int hpg() const { return nh / nkv; }  // (q heads a kv head)
 };
+
+// the build options of the K / V rows' types (the prep writes them, the attention reads them)
+inline std::string float_kv_defs(const FloatAttn& a) {
+  return std::string(a.kf16 ? " -DK_F16" : "") + (a.vf32 ? " -DV_F32" : "");
+}
 
 // Positions processed without the causal mask in this pass (an image's rows see each other); lo < 0: none
 struct FloatSpan {
@@ -78,7 +84,7 @@ inline int float_gq(int hpg, int most) {
 
 inline FloatLaunch plan_float_attn(const FloatAttn& a, int n, int p0, FloatSpan s, const FloatAttnEnv& env) {
   auto opt = [](const char* k, int v) { return " -D" + std::string(k) + "=" + std::to_string(v); };
-  const std::string big = "-cl-intel-256-GRF-per-thread", kdef = a.kf16 ? " -DK_F16" : "";
+  const std::string big = "-cl-intel-256-GRF-per-thread", kdef = float_kv_defs(a);
   const int hd = a.hd, hpg = a.hpg();
   // (head 512: 2 q heads a sub-group instead of 4, 11.4 KB spill -> less)
   const int gq = float_gq(hpg, env.gq ? env.gq : hd >= 512 ? 2 : 4);

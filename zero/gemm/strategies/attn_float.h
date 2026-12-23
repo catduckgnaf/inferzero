@@ -43,7 +43,7 @@ void float_prep(const Layer& L, const FloatAttnLayer& d, int r0, int n, int p0) 
   int hv = d.v_mode, uff = d.rope_ff ? 1 : 0, rows = d.i8 ? 1 : 3;  // (rows: bit 0 the float rows, bit 1 no int8 copy)
   float eps = hp.eps, base = d.rope_base, qs = d.q_scale;
   cl_kernel k = kernel("ops", (small ? std::string() : std::string("-cl-intel-256-GRF-per-thread ")) + "-DHD=" +
-                                  std::to_string(hd) + sb_opt(hd) + " -DRT_TABLE" + (d.a.kf16 ? " -DK_F16" : ""),
+                                  std::to_string(hd) + sb_opt(hd) + " -DRT_TABLE" + gemm::float_kv_defs(d.a),
                        "attn_prep_g");
   cl_mem rt = base > 0.0f ? rope_table(d.rope_tab, hd, base, d.rope_ff, p0, n) : rope_tab_[d.rope_tab];
   set_args(k, 0, from(big_, (size_t)r0 * ld * 4), ld, nn, nk, hv, L.q_norm, L.k_norm, TT, pp, eps, base,

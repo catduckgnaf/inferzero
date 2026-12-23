@@ -42,6 +42,13 @@ read exactly per 16 values since 2026-11-24. A file holding `Q8_K`, `TQ1_0` or `
 types stops the load with a message naming the type. AutoRound's INT4 experts (AR4_128) were removed on 2026-12-10.
 
 
+## Gemma 4 26B-A4B: keys and values in f32
+
+Its router has near-ties in every layer, so f16's rounding of the attention's keys and values sends tokens to other
+experts. They are kept in f32: over seven texts of 400 to 4,096 tokens on an Arc Pro B50 the KL against f32 averages
+0.0060 instead of 0.0197. That doubles the KV memory, so `--ctx auto` gives less context. `ARC_G4_KF16=1` (keys) and
+`ARC_G4_VF16=1` (values) put them back in f16. The other Gemma 4 models keep f16.
+
 ## Gemma 4 31B on a 32 GB laptop (2026-11-02)
 
 The QAT Q4_0 file is 17.7 GB of weights:

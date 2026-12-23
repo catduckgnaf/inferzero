@@ -7,7 +7,7 @@
   // global ones: frequency factors, and E2B / E4B's prompt chunks on the int8 copy (g4_att8_)
   FloatAttnLayer gemma_attn(const Layer& L) const {
     FloatAttnLayer d;
-    d.a = {hp.n_head, L.nkv, L.hd, L.cap, L.swa ? hp.n_swa : 0, kf16_};
+    d.a = {hp.n_head, L.nkv, L.hd, L.cap, L.swa ? hp.n_swa : 0, kf16_, vf32_};
     d.prof = L.swa ? "attn_swa" : "attn_global";
     d.v_mode = L.has_v ? 1 : 0;
     d.rope_base = L.swa ? hp.rope_base_swa : hp.rope_base;

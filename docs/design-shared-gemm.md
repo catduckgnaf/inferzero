@@ -296,7 +296,7 @@ It is an ops part in front of `ops_attn.cl` (`KernelParts::kOps`) and is put in 
 - `ARC_ATTN_PLAN="route,key=value,..."` sets it by hand (the sweep tool's knob); `ARC_QWEN_PS`, `ARC_ATTN_FX_WG` and `ARC_ATTN_FA_GQ` are its aliases for a release.
 - Inkling's attention (`ink_attn`) does not read it yet: its family comes onto the layer later.
 - **The float attention (Gemma 4, Qwen3 dense).** Models whose KL needs more than the int8 attention's one rounding
-  share one float attention, `zero/gemm/strategies/attn_float.h` (f32 q, f16 or f32 K, f16 V, no int8). The model file
+  share one float attention, `zero/gemm/strategies/attn_float.h` (f32 q, f16 or f32 K and V, no int8). The model file
   describes a layer (`FloatAttnLayer`: heads, the cache's rows, window, RoPE, how V is made, q's scale, whether it
   writes K / V) and calls `float_attention` between its products. `gemm::plan_float_attn`
   (`zero/gemm/float_attn.h`, a plain header) picks the form, build options and grid; `tests/test_float_attn.cpp`

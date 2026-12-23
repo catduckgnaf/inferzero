@@ -67,11 +67,13 @@
         L.vsc = buf(is);
         for (cl_mem m : {L.kq, L.vq}) fill(m, ib);
         for (cl_mem m : {L.ksc, L.vsc}) fill(m, is);
-        if (q2_) {  // (two-pass mode: f16 K (f32 with ARC_G4_KF16=0) / f16 V rows for attn_fa_g; the int8 cache stays for the drafter)
-          L.kc = buf(kvb * kc_bytes());  // (f32, or f16 with ARC_G4_KF16)
-          L.vc = buf(kvb * 2);
+        // (two-pass mode: the f16 or f32 K / V rows of attn_fa_g, load_hparams_gemma4; the int8 cache stays for the
+        //  drafter)
+        if (q2_) {
+          L.kc = buf(kvb * kc_bytes());
+          L.vc = buf(kvb * vc_bytes());
           fill(L.kc, kvb * kc_bytes());
-          fill(L.vc, kvb * 2);
+          fill(L.vc, kvb * vc_bytes());
         }
       }
       if (hp.n_ple) {

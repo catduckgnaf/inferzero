@@ -148,6 +148,22 @@ int main() {
           same("Qwen3", a, n, p0, qwen3(a, n, p0), gemm::plan_float_attn(a, n, p0, {}, {}));
         }
   }
+  // (the K / V rows' types: the prep and every form of a layer built with the same ones)
+  for (int kv = 0; kv < 4; ++kv) {
+    gemm::FloatAttn a{16, 8, 256, 4096, 1024, (kv & 1) != 0};
+    a.vf32 = (kv & 2) != 0;
+    const std::string want = std::string(kv & 1 ? " -DK_F16" : "") + (kv & 2 ? " -DV_F32" : "");
+    gemm::FloatAttnEnv plain;
+    plain.gh = false;
+    for (const auto& l : {gemm::plan_float_attn(a, 1, 0, {}, {}), gemm::plan_float_attn(a, 512, 0, {}, {}),
+                          gemm::plan_float_attn(a, 512, 0, {}, plain)}) {
+      ++cases;
+      const std::string& d = l.defs;
+      const bool ends = d.size() >= want.size() && d.compare(d.size() - want.size(), want.size(), want) == 0;
+      if (gemm::float_kv_defs(a) != want || !ends || (d.find("V_F32") != std::string::npos) != a.vf32)
+        ++fails, printf("FAIL K / V types %d: [%s]\n", kv, d.c_str());
+    }
+  }
   printf("%d cases, %d failed: %s\n", cases, fails, fails ? "FAILED" : "ALL OK");
   return fails ? 1 : 0;
 }

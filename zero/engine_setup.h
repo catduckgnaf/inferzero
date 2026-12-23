@@ -279,11 +279,6 @@
     hp.swa_rings = true;
     hp.post_norms = true;  // (at the file's eps)
     hp.geglu = true;
-    // the float attention's K rows in f16 instead of f32 (as Qwen3 dense has them; ARC_G4_KF16=0: f32 as before
-    // 2026-11-11): half the K memory, so more context. The same speed on the laptop (its prompt attention is bound by
-    // instructions, not bytes); KL against f32 as before: 20 tokens 12B 0.00000, E4B 0.00395 (0.00389), 26B 0.01013
-    // (0.01014); after an 8,839-token prompt the 12B's next 33 tokens KL 0.00007 against f32 K, every top token equal
-    kf16_ = !(getenv("ARC_G4_KF16") && atoi(getenv("ARC_G4_KF16")) == 0);
     hp.n_layer = I("block_count");
     if (hp.n_layer <= 0 || hp.n_layer > 4096) throw std::runtime_error("invalid block_count in the GGUF");
     hp.n_embd = I("embedding_length");
@@ -339,6 +334,14 @@
       if (hp.n_expert % 16 || hp.n_expert_used < 1 || hp.n_expert_used > std::min(16, hp.n_expert) || hp.n_ff_exp % 32 || hp.n_ple)
         throw std::runtime_error("unsupported Gemma 4 expert shape");
     }
+    // the float attention's K and V rows: f16 on the dense models (half the memory, the same speed; 12B after an
+    // 8,839-token prompt KL 0.00007 against f32 K), f32 on the 26B. Its router has near-ties everywhere (a logit
+    // margin under 1e-3 in 1.5 % of the choices), so f16's rounding sends tokens to other experts: KL over seven texts
+    // of 400-4,096 tokens 0.0197 with f16, 0.0123 with f32 K alone, 0.0060 with both. ARC_G4_KF16 / ARC_G4_VF16 = 1:
+    // f16, 0: f32
+    auto f16 = [&](const char* e) { return e ? atoi(e) != 0 : !hp.moe; };
+    kf16_ = f16(getenv("ARC_G4_KF16"));
+    vf32_ = !f16(getenv("ARC_G4_VF16"));
   }
 
   // q heads per attention sub-group: the largest of 4,3,2,1 dividing the GQA ratio.

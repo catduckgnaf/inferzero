@@ -406,7 +406,7 @@
       if (frows_)  // (the float K / V rows attn_fa_g reads, [kv head][cap][hd], the same 16-row blocks)
         for (int g = 0; g < k.nkv; ++g)
           for (int t = 0; t < 2; ++t) {
-            const size_t unit = (size_t)16 * k.hd * (t == 0 ? kc_bytes() : 2), base = (size_t)g * nbc;
+            const size_t unit = (size_t)16 * k.hd * (t == 0 ? kc_bytes() : vc_bytes()), base = (size_t)g * nbc;
             cl_mem b = t == 0 ? k.L->kc : k.L->vc;
             if (first > 0) put({b, (base + s0) * unit, (size_t)first * unit});
             if (n > first) put({b, base * unit, (size_t)(n - first) * unit});
@@ -448,8 +448,12 @@
     return v;
   }
   // (a saved state loads only into the same layout: ring caches (swa_rings), the 4-bit V copy, the two-pass mode's float K / V rows)
-  int state_flags() const { return (hp.swa_rings ? 1 : 0) | (frows_ ? 4 | 8 : 0) | (q2_ && !q2mm_ ? 16 : 0) | (g4_att8_ ? 32 : 0) | (hp.gemma && kf16_ ? 64 : 0) | (kv_v4r() ? 128 : 0); }  // (2: the removed
-  //  --v4; 8: int8 copies of the drafter's layers only; 16: Gemma's matmuls in one pass, E2B / E4B; 128: ARC_KV_V4R's
+  int state_flags() const {
+    return (hp.swa_rings ? 1 : 0) | (frows_ ? 4 | 8 : 0) | (q2_ && !q2mm_ ? 16 : 0) | (g4_att8_ ? 32 : 0) |
+           (hp.gemma && kf16_ ? 64 : 0) | (kv_v4r() ? 128 : 0) | (vf32_ ? 256 : 0);
+  }
+  // (2: the removed --v4; 8: int8 copies of the drafter's layers only; 16: Gemma's matmuls in one pass, E2B / E4B;
+  //  64: Gemma's K rows in f16; 256: its V rows in f32; 128: ARC_KV_V4R's
   //  rotated 4-bit V, which a state saved without it, or loaded without it, must not be mixed with)
   // header and device ranges of save_state()
   void save_layout(int keep_from, std::vector<int32_t>& hdr, std::vector<Seg>& segs, bool host_snapshot = true) {
