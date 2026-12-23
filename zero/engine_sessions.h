@@ -182,7 +182,7 @@
     bool swa = false, has_v = true;
     int nkv = 0, hd = 0, cap = 0;  // kv heads, head size, KV-cache capacity (positions; ring for sliding window)
     float out_scale = 1.0f;
-    cl_mem post_attn = nullptr, ffn_norm = nullptr, post_ffw = nullptr, rope_ff = nullptr;
+    cl_mem rope_ff = nullptr;
     int kv_src = -1;            // shared KV: the layer whose cache this layer reads (no K/V of its own)
     bool i8 = true;             // Gemma 4: keeps the int8 K / V copy (only the layers the drafter reads)
     cl_mem router_bf16 = nullptr;  // Flash Next precise: the router rows in BF16 (read by gemv_bf16 with f32 inputs)
@@ -1052,7 +1052,7 @@
   }
   // MoE: router logits, routing, slots (token, expert pairs grouped by expert), expert activations and outputs
   std::string moe_src_;
-  cl_mem gmlp_ = nullptr, gmoe_ = nullptr;  // (Gemma 4 experts, see layer_gemma_ffn)
+  cl_mem gmlp_ = nullptr, gmoe_ = nullptr;  // (Gemma 4 experts, see gemma_experts)
   cl_mem rl_ = nullptr, mids_ = nullptr, mwts_ = nullptr, sgate_ = nullptr, mcount_ = nullptr, moffs_ = nullptr,
          mcursor_ = nullptr, mtiles_ = nullptr, stok_ = nullptr, swt_ = nullptr, minv_ = nullptr, mh_ = nullptr,
          mhq_ = nullptr, mhsc_ = nullptr, my_ = nullptr, msh_ = nullptr, mtstart_ = nullptr;

@@ -350,6 +350,80 @@ __kernel void hc_gemm_q8s(__global const char* aq, __global const float* asc, in
     }
 }
 
+// ARC_HC_W8 for the mixers' Q4S rows (2026-12-22, #125: Q4_K up projections; zero/hc_rows.h q4s_sb): hc_gemm_q8s's
+// work, with per 32 values a scale s and a min m: s x (the int32 DP4a sum of q x a) - m x (the sum of the activations'
+// int8 values a), times the activation scale. The 4-bit steps spread to bytes in the registers; the activations' sums
+// made once a work-group in local memory. Same grid, rows and arguments as hc_gemm_q8s
+__kernel void hc_gemm_q4s(__global const char* aq, __global const float* asc, int K, __global const uchar* wq, int N,
+                          __global float* C, int ldc, int M, int acc) {
+  __local int xs[HCF_ROWS * 64];
+  __local int xsum[HCF_ROWS * 8];
+  __local float xsc[HCF_ROWS];
+  const int li = get_local_id(0), ls = get_local_size(0), n = get_global_id(0), m0 = get_group_id(1) * HCF_ROWS,
+            nsb = K / 256;
+  float out[HCF_ROWS];
+#pragma unroll
+  for (int t = 0; t < HCF_ROWS; ++t) out[t] = 0.0f;
+#ifdef Q2_AQ
+  const int npass = 2;  // (a two-pass model: the residual's rows Q2_AQ bytes / Q2_SC floats further on)
+#else
+  const int npass = 1;
+#endif
+  for (int it = 0; it < nsb * npass; ++it) {
+    const int sb = it / npass, ps = it % npass;
+    __global const char* a = aq;
+    __global const float* as = asc;
+#ifdef Q2_AQ
+    if (ps) a += Q2_AQ, as += Q2_SC;
+#endif
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int i = li; i < HCF_ROWS * 64; i += ls) {
+      const int t = i / 64, m = m0 + t;
+      xs[i] = m < M ? ((__global const int*)(a + (size_t)m * K + sb * 256))[i % 64] : 0;
+    }
+    if (li < HCF_ROWS) xsc[li] = m0 + li < M ? as[(size_t)sb * M + m0 + li] : 0.0f;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int i = li; i < HCF_ROWS * 8; i += ls) {  // (row t's sum over the 32 values of group g, i = 8 t + g)
+      int s = 0;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) s = dot_4x8packed_ss_int(xs[i * 8 + j], 0x01010101) + s;
+      xsum[i] = s;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (n < N) {
+      __global const uchar* p = wq + ((size_t)n * nsb + sb) * 192;
+      const float8 s8 = vload8(0, (__global const float*)p), m8 = vload8(1, (__global const float*)p);
+      const float sg[8] = {s8.s0, s8.s1, s8.s2, s8.s3, s8.s4, s8.s5, s8.s6, s8.s7};
+      const float mg[8] = {m8.s0, m8.s1, m8.s2, m8.s3, m8.s4, m8.s5, m8.s6, m8.s7};
+      __global const uint* q = (__global const uint*)(p + 64);
+      for (int g = 0; g < 8; ++g) {
+        const uint4 w4 = vload4(g, q);  // (the group's 32 steps, two to a byte)
+        const uint ww[4] = {w4.x, w4.y, w4.z, w4.w};
+        int wb[8];  // (the steps as bytes in order: a 16-bit half's four steps spread to four bytes)
+#pragma unroll
+        for (int h = 0; h < 8; ++h) {
+          uint t = (ww[h / 2] >> (16 * (h % 2))) & 0xFFFFu;
+          t = (t | (t << 8)) & 0x00FF00FFu;
+          wb[h] = (int)((t | (t << 4)) & 0x0F0F0F0Fu);
+        }
+#pragma unroll
+        for (int t = 0; t < HCF_ROWS; ++t) {
+          int d = 0;
+#pragma unroll
+          for (int h = 0; h < 8; ++h) d = dot_4x8packed_ss_int(xs[t * 64 + 8 * g + h], wb[h]) + d;
+          out[t] = fma(sg[g] * (float)d - mg[g] * (float)xsum[t * 8 + g], xsc[t], out[t]);
+        }
+      }
+    }
+  }
+  if (n < N)
+#pragma unroll
+    for (int t = 0; t < HCF_ROWS; ++t) {
+      const int m = m0 + t;
+      if (m < M) C[(size_t)m * ldc + n] = acc ? C[(size_t)m * ldc + n] + out[t] : out[t];
+    }
+}
+
 // The block input: mixed = mean over the streams of xn * sigmoid(gate) ([M][E], f32 and quantized for the block's
 // projections, K = E). grid (256, M), local (256, 1).
 // -DHC_MEAN: mixed holds the mean already (hc_x.cl hc_upmix), only its int8 rows are made, from the sum over the
@@ -397,10 +471,18 @@ __kernel void hc_gate_mean_quant(__global const float* xn, __global const float*
 // values: the Q6_K sub-block's d x sc) then the 256 int8 values (q - 32) in order. s x q is the file's value exactly,
 // so with each product taken as (s x q) x x the sums are the f32 rows' bit for bit, at 0.31 of their bytes. The Q8_0
 // form otherwise: 8 f16 scales (one per 32 values), then the values, 272 bytes
+// -DHC_Q4S (2026-12-22, #125: Q4_K up projections): 192 bytes a superblock, 8 f32 scales s and 8 f32 mins m (one
+// each per 32 values: Q4_K's d x sc, dmin x m) then the 256 values' 4-bit steps q in order, value 2 i in byte i's low
+// half. s x q - m is the file's value exactly (zero/hc_rows.h q4s_sb), so the products (s x q - m) x x give the f32
+// rows' sums bit for bit, at 0.19 of their bytes. Only the up projection's kernels take it (hc_up1, hc_gemm_f32)
 #ifdef HC_Q8S
 #define HC_SBB 320
 #define HC_SBQ 64
 #define HC_SBD(p, l) (((__global const float*)(p))[l])
+#elif defined(HC_Q4S)
+#define HC_SBB 192
+#define HC_SBQ 64
+#define HC_SBD(p, l) (((__global const float*)(p))[(l) / 2])
 #else
 #define HC_SBB 272
 #define HC_SBQ 16
@@ -515,6 +597,15 @@ __kernel void hc_gemm_f32(__global const float* x, int ld_in, int K, int lo_in, 
           w8[c][0] = q.s0, w8[c][1] = q.s1, w8[c][2] = q.s2, w8[c][3] = q.s3;
           w8[c][4] = q.s4, w8[c][5] = q.s5, w8[c][6] = q.s6, w8[c][7] = q.s7;
         }
+#elif defined(HC_Q4S)
+        float d[HCF_NB], mn[HCF_NB];
+        uint w2[HCF_NB][2];
+#pragma unroll
+        for (int c = 0; c < HCF_NB; ++c) {
+          d[c] = HC_SBD(p[c], l), mn[c] = ((__global const float*)p[c])[8 + l / 2];
+          const uint2 q = vload2(0, (__global const uint*)(p[c] + HC_SBQ + 8 * l));
+          w2[c][0] = q.x, w2[c][1] = q.y;
+        }
 #else
         float d[HCF_NB];
         uint w4[HCF_NB][4];
@@ -537,6 +628,8 @@ __kernel void hc_gemm_f32(__global const float* x, int ld_in, int K, int lo_in, 
             const float w = wf[c][j];
 #elif defined(HC_BF16)
             const float w = bf16_at(w8[c][j / 2], j % 2);
+#elif defined(HC_Q4S)
+            const float w = d[c] * (float)((w2[c][j / 8] >> (4 * (j % 8))) & 0xF) - mn[c];
 #else
             const float w = d[c] * (float)(char)((w4[c][j / 4] >> (8 * (j % 4))) & 0xFF);
 #endif
@@ -1116,6 +1209,20 @@ inline float q8ssb_dot_v(__global const uchar* p, __local const float* x, int nv
   for (int j = 0; j < 16; ++j) acc += (s * (float)(char)((w[j / 4] >> (8 * (j % 4))) & 0xFF)) * x[16 * j + lane];
   return acc;
 }
+// -DHC_Q4S's superblock (HC_SBB above): lane l's scale, min and its 16 values (the 32-value group l / 2), each product
+// (s x q - m) x x in the f32 form's order (f32sb_dot), so bit for bit the f32 rows' sum; nv as q8sb_dot_v
+inline float q4ssb_dot_v(__global const uchar* p, __local const float* x, int nv) {
+  const int lane = get_sub_group_local_id();
+  const bool on = 16 * lane < nv;
+  const float s = on ? ((__global const float*)p)[lane / 2] : 0.0f;
+  const float m = on ? ((__global const float*)p)[8 + lane / 2] : 0.0f;
+  const uint2 q = on ? vload2(0, (__global const uint*)(p + 64 + 8 * lane)) : (uint2)0;
+  const uint w[2] = {q.x, q.y};
+  float acc = 0.0f;
+#pragma unroll
+  for (int j = 0; j < 16; ++j) acc += (s * (float)((w[j / 8] >> (4 * (j % 8))) & 0xF) - m) * x[16 * j + lane];
+  return acc;
+}
 // (-DHC_WAHEAD: q8sb_dot / q8ssb_dot_v on a superblock's words already in registers: the same operations in the same
 //  order)
 inline float q8sb_dot_r(float d, uint4 q, __local const float* x) {
@@ -1154,6 +1261,25 @@ inline float q8ssb_dot_r(float s, uint4 q, __local const float* x) {
 #endif
 #ifndef HC_RT
 #define HC_RT 1  // rows (single tokens: 1; the 2-8 rows of a verification pass, each computed as a single token is)
+#endif
+// The staged activations' local arrays, a row each (2026-12-22): sized to the shape where the build knows it, else to
+// the largest model's (HCK / HC_KS, 1,024). At 8 rows the largest sizes took 40 KB (hc_down1) / 32 KB (hc_up1) a
+// work-group, so on the laptop's Xe-LPG (64 KB a Xe-core) 1 / 2 groups ran where one token runs 7: 8 rows 4.8x one
+// token's time (`pp_kit hc`). Qwen4's at 8 rows: 32 / 8 KB. hc_up1's verification builds have no HC_SHAPE (it spilled
+// there), so they pass the low rank's padded width alone, -DHC_SKPC (KP rounded up to 256; verification rows only).
+// Every index stays below the shape's size (HC_XT keeps an element in its superblock): the same values, bit for bit
+#ifdef HC_SHAPE
+#define HC_DXS (HC_SHC * HC_SE / HC_KS)
+#define HC_UXS HC_SKP
+#elif defined(HC_SKPC)
+#if HC_RT == 1
+#error "HC_SKPC: a verification pass's rows only (one token builds hc_up1 with HC_SHAPE)"
+#endif
+#define HC_DXS (HCK / HC_KS)
+#define HC_UXS HC_SKPC
+#else
+#define HC_DXS (HCK / HC_KS)
+#define HC_UXS 1024
 #endif
 // -DHC_SHAPE (ARC_HC_FLAT=1, 2026-12-07, opt-in): the mixer's shape as build constants (HC_SE = E, HC_SHC = HC,
 // HC_SN = N, and for hc_up1 HC_SKP = KP, HC_SLR = LR; work-groups of 256), so every loop's trip count is known and
@@ -1203,7 +1329,7 @@ __kernel void hc_down1(__global const float* res, int r0, __global const float* 
 #else
   const int ls = get_local_size(0);
 #endif
-  __local float xs[HC_RT][HCK / HC_KS];
+  __local float xs[HC_RT][HC_DXS];
   __local float rs[HC_RT];
   const int li = get_local_id(0), ks = get_group_id(1), SL = HC * E / HC_KS;
   const int k0 = ks * SL, c = k0 / E;  // (a slice lies in one stream: E is a multiple of SL)
@@ -1402,7 +1528,7 @@ __kernel void hc_up1(HC_RES_T res, int r0, __global const float* w, __global con
 #ifdef HC_SHAPE
   E = HC_SE, HC = HC_SHC, N = HC_SN, KP = HC_SKP, LR = HC_SLR;
 #endif
-  __local float xs[HC_RT][1024];
+  __local float xs[HC_RT][HC_UXS];
   const int li = get_local_id(0);
   // (k up to N too: Qwen4's inject logits, rows 256..259, lie past its padded low rank KP = 256; Flash Next's N 336 is
   //  within its KP 512, so its loop is the same as before)
@@ -1437,6 +1563,8 @@ __kernel void hc_up1(HC_RES_T res, int r0, __global const float* w, __global con
 #define HC_UP_DOT(n, sb, r) bf16sb_dot_v((__global const ushort*)wu + ((size_t)(n) * nsb + (sb)) * 256, xs[r] + (sb) * 256, LR - (sb) * 256)
 #elif defined(HC_Q8S)
 #define HC_UP_DOT(n, sb, r) q8ssb_dot_v(wu + ((size_t)(n) * nsb + (sb)) * 320, xs[r] + (sb) * 256, LR - (sb) * 256)
+#elif defined(HC_Q4S)
+#define HC_UP_DOT(n, sb, r) q4ssb_dot_v(wu + ((size_t)(n) * nsb + (sb)) * 192, xs[r] + (sb) * 256, LR - (sb) * 256)
 #else
 #define HC_UP_DOT(n, sb, r) q8sb_dot_v(wu + ((size_t)(n) * nsb + (sb)) * 272, xs[r] + (sb) * 256, LR - (sb) * 256)
 #endif

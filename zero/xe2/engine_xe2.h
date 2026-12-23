@@ -37,6 +37,21 @@
   bool p140_take(const GpuWeight& w, int Mp) const {
     return p140_ && (!w.wq || p140_res_) && w.gemm_qtype >= 100 && w.gemm_qtype <= 103 && Mp >= p140_min(p140_res_) && Mp % 32 == 0 && w.N % 32 == 0;
   }
+  // ARC_140T_Q8 (2026-12-22; =0 off, =1 on, unset: the GPU kind's, gemm::GpuDefaults::p140_q8, Alchemist on): in the
+  // preset's chunks (from 512 tokens), the products p140_take leaves out that H8 takes too (h8_ok: the Q8_0-type
+  // weights, a GGUF's Q8_0 and Q6_K, and columns not a multiple of 32) in H8, as ARC_H8=1 runs them; shorter chunks
+  // as before. Owners' A770s, pp4096, ARC_H8=1 against the defaults: the Qwen3.5 9B UD-Q4_K_XL 5,105.7 -> 5,489.2
+  // tok/s (+7.5 %), the 4B +6.1 % (hansong80, #125 c7757953114); the 4B 7,283.7 -> 7,985.1 (+9.6 %), 32K 4,947 ->
+  // 5,296 (skipzx-lab, Linux, c7675058880); the 9B 30.5 -> 26.4 s for 4 x 4,096 tokens (lact-lab, c7675608818).
+  // Other logits, and closer: the preset's mix of H8 and these weights on DP4a gave the 4B a KL against f32 of
+  // 0.01444 (max 6.10), with them in H8 0.00166 (max 0.023), as the laptop's all-H8 path (the laptop, the preset
+  // emulated, 480 tokens; docs/before-after.md). Not resident weights (h8_prepare would rotate a resident copy in
+  // place); the 27B GSQ-RCO unchanged (no Q8_0-type weights in its layers)
+  bool p140_q8_take(const GpuWeight& w, int Mp) const {
+    static const int e = getenv("ARC_140T_Q8") ? atoi(getenv("ARC_140T_Q8")) : -1;
+    const bool on = e >= 0 ? e != 0 : gemm_defaults().p140_q8;
+    return on && p140_ && !w.wq && Mp >= p140_min(p140_res_);
+  }
   // ---- Inkling 2 on Alchemist (discrete, 8-lane XMX: A770 / A750 / A580), 2026-12-02: ARC_INK_ATTN_PP, ARC_INK_ATTN_DEC,
   // ARC_INK_DOWN_TILE, ARC_INK_CTRL_TILE, ARC_MOE_GU2 and ARC_INK_MOE_GEMM on by default, each as its =1 (#117: two A770s,
   // pp4096 / tg128, defaults against the six on: lact-lab, Windows, UD-IQ4_XS 252 / 10.7 -> 836 / 18.5; casteng, Linux,
@@ -110,10 +125,11 @@
   // Xe-LPG only (zrt::xe_lpg: Meteor Lake, Arrow Lake-S), not Xe-LP (Iris Xe, UHD: #76, #77), unmeasured there and its
   // compiler spills H8's rotation (ocloc 26.40 tgllp: h8r_act at HB=1024 350 scratch messages, none on mtl; the
   // Researcher's audit, 2026-11-26). ARC_H8=0: off; ARC_H8=1 still forces H8 anywhere
+  bool h8_model_ok() const { return gemm::h8_model_ok(accuracy_model()); }  // (no Gemma 4, no Qwen3 dense)
   bool h8_dp4a_ = false;
   bool h8_dp4a_wanted() const {
     if (getenv("ARC_H8")) return false;  // (=0 off; =1 H8 as before, which is the same path)
-    if (cl_.xmx || !zrt::integrated() || !zrt::xe_lpg() || hp.moe || hp.gemma || hp.hc || hp.qwen3 || hp.ds41 ||
+    if (cl_.xmx || !zrt::integrated() || !zrt::xe_lpg() || hp.moe || !h8_model_ok() || hp.hc || hp.ds41 ||
         hp.inkling || !h8_row())
       return false;
     if (w8_resident) return true;
@@ -122,7 +138,7 @@
   }
   bool h8_auto_wanted() const {
     if (getenv("ARC_H8") && atoi(getenv("ARC_H8")) == 0) return false;
-    return cl_.xmx && !cl_.sg8 && !hp.moe && !hp.gemma && !hp.hc && !hp.qwen3;
+    return cl_.xmx && !cl_.sg8 && !hp.moe && !hp.hc && h8_model_ok();
   }
   // the H8 GEMM's column groups: 4 with h8_auto_ on a discrete card (unless ARC_GEMM_CG is set), else tile_cg_for (the
   // B390's measured H8 run had 1: iGPUs keep it; audit 2026-11-17)
@@ -142,13 +158,14 @@
     //  The start-time checks still turn it off if its kernels differ or do not build)
     // (the models it was measured on: Qwen dense, as h8_auto_; not MoE, Gemma, Flash Next or Qwen3 dense, and not with
     //  ARC_H8_SB=1, whose staged form it does not track. Self audit 2026-11-08)
-    return (cl_.xmx || test) && cl_.sg8 && (!w8_resident || p140_res_) && !hp.moe && !hp.gemma && !hp.hc && !hp.qwen3 && h8_row();
+    return (cl_.xmx || test) && cl_.sg8 && (!w8_resident || p140_res_) && !hp.moe && !hp.hc && h8_model_ok() &&
+           h8_row();
   }
   // (the preset would apply but for the resident weights: the reason the log gives, hansong80's A770, issue #35)
   bool p140_off_resident() const {
     const char* e = getenv("ARC_140T");
-    return !(e && atoi(e) == 0) && cl_.xmx && cl_.sg8 && w8_resident && !p140_res_ && !hp.moe && !hp.gemma && !hp.hc && !hp.qwen3 &&
-           h8_row();
+    return !(e && atoi(e) == 0) && cl_.xmx && cl_.sg8 && w8_resident && !p140_res_ && !hp.moe && !hp.hc &&
+           h8_model_ok() && h8_row();
   }
   // ---- ARC_H8_DENSE=1 (2026-12-16; QUEUE, Qwen4 and Inkling 2 on the A770 and the B390, A1): the larger dense
   // products of a Qwen4 / Flash Next fast-mode or an Inkling 2 prompt in H8 on the 8-lane wide tile (gemm_xw8), on
@@ -432,6 +449,15 @@
   void attnx_init() {
     attn_q8x_on_ = false;
     if (!attnx_wanted()) return;
+    // (an int8 cache with several scales a row, Qwen4's precise mode: attn_x takes one scale a row, so attn_q8 by
+    //  design. Before 2026-12-23 the check was built anyway and its #error printed as "does not build here", which
+    //  read as a fault (#124, #128). Said only when the XMX form was asked for by hand)
+    if (kv8_sb(hp.head_dim) > 1) {
+      if (attn_plan().q8x == 1)
+        zlog::eprintf("inferzero: prompt attention on XMX takes one scale a row; this cache has %d (Qwen4's precise "
+                      "mode): attn_q8\n", kv8_sb(hp.head_dim));
+      return;
+    }
     static std::mutex mu;
     static std::map<std::string, bool> known;
     const std::string key = cl_.device_id + "|" + attnx_defs();
@@ -565,6 +591,9 @@
   const char* attnfx_name() const { return "attn_fx"; }
   void attnfx_init() {
     if (!attnfx_wanted()) return;
+    // (per-block scales, Qwen4's precise mode: the route never takes attn_fx there (engine_qwen.h), and its check
+    //  sized the K / V scales one a row, which that mode's attn_q8 read four a row from: past the buffers)
+    if (kv8_sb(hp.head_dim) > 1) return;
     // (32 sub-groups, every thread slot of an Xe-core with 256 registers; two q heads where the GQA ratio is even: a
     //  B70's 27B 16K prompt, attention 965 ms at 4 x 6, 772 at 5 x 6, 707 at 16 x 2, 710 at 32 x 1. The attention
     //  plan's nt / nh since 2026-12-05 (zero/gemm/attn_plan.h: the kind's entry, ARC_ATTN_PLAN's nt= / nh=, or their
@@ -1032,11 +1061,12 @@
     x16_act(aq, asc, Mp, K, act32);
     const int cg = cl_.sg8 ? 1 : x16_cg_for(N);
     cl_kernel k = x16_kernel(qtype, cg, tm);
-    static const int rg_env = getenv("ARC_GEMM_RG") ? std::max(1, atoi(getenv("ARC_GEMM_RG"))) : 4;
+    static const int rg_env = getenv("ARC_GEMM_RG") ? std::max(1, atoi(getenv("ARC_GEMM_RG"))) : 0;
     static const int wgy_max = getenv("ARC_GEMM_WGY") ? atoi(getenv("ARC_GEMM_WGY")) : 8;
     static const int sk_sb = getenv("ARC_GEMM_SPLIT") ? std::clamp(atoi(getenv("ARC_GEMM_SPLIT")), 0, 4096) : 17;  // (clamped: no overflow of the piece count)
     // (the fused SwiGLU needs the whole sum in one piece: silu(gate) * (u1 + u2), not silu(gate) * u1 + u2)
-    const int nsb = K / 256, splits = a != 2 && K > 8192 && sk_sb > 0 ? (nsb + sk_sb - 1) / sk_sb : 1, rgroup = rg_env;
+    const int nsb = K / 256, splits = a != 2 && K > 8192 && sk_sb > 0 ? (nsb + sk_sb - 1) / sk_sb : 1,
+              rgroup = rg_env > 0 ? rg_env : prompt_rg();
     int wgy = 1;
     while (wgy < wgy_max && (Mp / tm) % (wgy * 2) == 0) wgy *= 2;
     size_t gws[2] = {(size_t)N / cg * (Mp / tm / wgy), (size_t)wgy}, lws[2] = {16, (size_t)wgy};

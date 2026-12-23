@@ -13,8 +13,9 @@
 // work-group is one KV head: its 3 query heads x 10 groups of 8 rows, and 2 sub-groups that lay the next 32 keys out
 // in local memory (two buffers of 16 KB by turns) from the cache's plain rows; no 2D block reads there, no extra VRAM.
 // 256 registers (it spills at 128). skipzx-lab's A770 in pp_kit iattn on 2026.12.18.05: 6.22 against ink_attn_pt's
-// 9.17 ms a layer of 4,096 rows with the 1,024-key window, 106.3 against 135.8 with every key at 16K. By hand until
-// the A770 has timed whole prompts (ARC_ATTN_PLAN=tile=3); ARC_ATTN_XEMU=8 emulates it on any GPU (tests). Its
+// 9.17 ms a layer of 4,096 rows with the 1,024-key window, 106.3 against 135.8 with every key at 16K. Alchemist's
+// default since 2026-12-22, when the A770 timed whole prompts (+5.1 % / +7.2 % at 4K / 16K, #125); the 140T by hand
+// (ARC_ATTN_PLAN=tile=3); ARC_ATTN_XEMU=8 emulates it on any GPU (tests). Its
 // fallback is ink_attn_pt at tile 1. Its 64-key form hung an A770 and is not offered.
 
   static constexpr int kInkXGroups = 4;  // (groups of 8 rows a work-group, the kernel's IAX_NT)

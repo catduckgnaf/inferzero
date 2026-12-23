@@ -13,8 +13,12 @@
 # pages, and CPU time: about 30 minutes for 480 tokens of the 27B on a laptop's 4 + 8 cores, less on a desktop. Each
 # reference is made once and kept (-Fresh makes them again). Windows PowerShell 5.1 or 7; no Python.
 #   powershell -ExecutionPolicy Bypass -File bench\kl_options.ps1 -Model <model.gguf> [-Tokens 480]
+#       [-Rows "A=1 B=0;C=1"]
+# -Rows: rows of your own, a ';' between rows, the switches of a row (NAME=VALUE) apart by spaces, each against the
+# full reference, after the default's (a bisect: which switch brings a high KL back down). Each such run's log, with
+# its GEMM and attention plan lines (ARC_GEMM_PLAN=1), is kept in the work folder as row-N.log, to compare the routes.
 # Then paste the table it prints into the GitHub issue.
-param([Parameter(Mandatory = $true)][string]$Model, [int]$Tokens = 480, [switch]$Fresh)
+param([Parameter(Mandatory = $true)][string]$Model, [int]$Tokens = 480, [switch]$Fresh, [string]$Rows = "")
 $ErrorActionPreference = "Continue"
 $root = Split-Path $PSScriptRoot -Parent
 Set-Location $root
@@ -75,8 +79,10 @@ $refFull = Get-Ref "ref_full" @{ REF_DENSE = "1" }
 $refSparse = if ($qsa) { Get-Ref "ref_sparse64" @{ REF_TOPK = "64" } } else { $null }
 # --- the rows
 $rows = New-Object System.Collections.ArrayList
+$rowLog = ""  # (where Add-Row keeps its run's output: -Rows' rows only)
 function Add-Row([string]$opt, [string]$against, [string]$refFile, [hashtable]$envs) {
   $o = Invoke-Exe $runz @($Model, "--tokens-file", $ids, "--kl-ref", $refFile, "--n", "1") $envs
+  if ($script:rowLog) { [IO.File]::WriteAllText($script:rowLog, [string]$o, (New-Object Text.UTF8Encoding $false)) }
   $m = [regex]::Match($o, 'KL\(ref \|\| inferzero\) = ([0-9.]+) \(mean over (\d+) positions, max ([0-9.]+)\), top token agrees (\d+) / (\d+)')
   # (the share without the reference's near-ties, the rule of 2026-11-24: runz prints it after the strict one)
   $nt = [regex]::Match($o, 'without near-ties \(ref top-2 margin < [0-9.]+\): (\d+) / (\d+)')
@@ -100,6 +106,26 @@ if ($fn) {
   Add-Row "ARC_QSA=1 (sparse attention)" "full reference (how far from the default)" $refFull @{ ARC_QSA = "1"; ARC_QSA_TOPK = "64" }
 } else {
   Add-Row "default" "reference" $refFull @{}
+}
+# --- -Rows: the user's rows, each with its plan lines kept (the default's run first, kept the same way, row-0.log)
+if ($Rows) {
+  $script:rowLog = Join-Path $work "row-0.log"
+  Add-Row "default, ARC_GEMM_PLAN=1 (row-0.log)" "full reference" $refFull @{ ARC_GEMM_PLAN = "1" }
+  $n = 0
+  foreach ($r in ($Rows -split ";")) {
+    $kv = @($r.Trim() -split "\s+" | Where-Object { $_ })
+    if (-not $kv.Count) { continue }
+    if (@($kv | Where-Object { $_ -notmatch '^[A-Z][A-Z0-9_]*=[^=]*$' }).Count) {
+      Write-Host "kl_options: -Rows: '$r' left out (NAME=VALUE, apart by spaces)"
+      continue
+    }
+    $n++
+    $envs = @{ ARC_GEMM_PLAN = "1" }
+    foreach ($x in $kv) { $p = $x.Split("=", 2); $envs[$p[0]] = $p[1] }
+    $script:rowLog = Join-Path $work "row-$n.log"
+    Add-Row "$($kv -join ' ') (row-$n.log)" "full reference" $refFull $envs
+  }
+  $script:rowLog = ""
 }
 if ($h8) { Add-Row "ARC_H8_Q2=1 (more precise prompt reading)" "the default's reference" $(if ($fn) { $refSparse } else { $refFull }) $(if ($fn) { @{ ARC_H8_Q2 = "1"; ARC_QSA_TOPK = "64" } } else { @{ ARC_H8_Q2 = "1" } }) }
 # --- Faster drafting: the same text as plain drafting (a code question, 128 tokens)
@@ -128,4 +154,5 @@ Write-Output "(without near-ties: positions whose reference top two are within 0
 Write-Output ""
 Write-Output "Faster drafting (ARC_MTP_VOCAB=32768): $draft"
 if ($qsa) { Write-Output "(the sparse rows with the selection cut to 64 keys on both sides, ARC_QSA_TOPK / REF_TOPK, so that these tokens are sparse)" }
+if ($Rows) { Write-Output "(the -Rows runs' logs, with their plan lines: $(Join-Path $work 'row-*.log'))" }
 Write-Output "paste everything from 'kl_options:' into the GitHub issue"

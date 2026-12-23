@@ -2,7 +2,9 @@
 # "make all tools compatible with ps5.1 and ps7"):
 #   1. each tracked .ps1 parses in both (powershell.exe and pwsh, each that is installed);
 #   2. no Get-Content without -Encoding: 5.1 reads a UTF-8 file without a BOM as the ANSI code page, 7 as UTF-8, so a
-#      prompt, a path or a JSON value with a non-ASCII character came out different in the two.
+#      prompt, a path or a JSON value with a non-ASCII character came out different in the two;
+#   3. bench\gpu_guard.ps1 hands the command the same arguments in both: a bare "-" and one with a space from -ArgFile
+#      (5.1's -File refuses a bare "-" on the command line, 2026-12-22), "/c" and "-x" from the command line.
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\test_ps_compat.ps1
 # Prints "test_ps_compat: all passed" or each problem, and exits 1 then.
 $ErrorActionPreference = "Stop"
@@ -32,6 +34,22 @@ foreach ($f in $files) {
     if ($l -match 'Get-Content' -and $l -notmatch '-Encoding' -and $l -notmatch '^\s*#') { $bad += "$f line ${n}: Get-Content without -Encoding UTF8" }
   }
 }
+# (3) gpu_guard's arguments, -PrintCommand (no GPU run)
+$argN = "inferzero-guardargs-" + [Guid]::NewGuid().ToString("N").Substring(0, 8) + ".txt"
+$argF = Join-Path ([IO.Path]::GetTempPath()) $argN
+[IO.File]::WriteAllText($argF, "--mmproj`n-`na b`n", (New-Object Text.UTF8Encoding $false))
+$want = "prog|/c|-x|--mmproj|-|a b"
+try {
+  foreach ($h in $hosts) {
+    $old = $ErrorActionPreference; $ErrorActionPreference = "Continue"
+    try {
+      $guard = Join-Path $root "bench\gpu_guard.ps1"
+      $out = @(& $h -NoProfile -ExecutionPolicy Bypass -File $guard -ArgFile $argF -PrintCommand -- prog /c -x 2>&1 |
+        ForEach-Object { "$_" })
+    } finally { $ErrorActionPreference = $old }
+    if (($out -join "|") -ne $want) { $bad += "[$h] gpu_guard -ArgFile: got '$($out -join '|')', want '$want'" }
+  }
+} finally { Remove-Item $argF -ErrorAction SilentlyContinue }
 Write-Host ("{0} scripts, hosts: {1}" -f $files.Count, ($hosts -join ", "))
 if ($bad.Count) { $bad | ForEach-Object { Write-Host "  $_" }; Write-Host "test_ps_compat: $($bad.Count) problem(s)"; exit 1 }
 Write-Host "test_ps_compat: all passed"

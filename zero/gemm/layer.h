@@ -343,3 +343,4 @@ std::set<std::string> gemm_outside_;
 #include "strategies/mixer.h"  // (the HC mixers' up projection and gated mean in one launch: hc_upmix)
 #include "strategies/expert.h"  // (the expert strategy: a MoE layer's routes, tiles and kernels; ExpertTiles)
 #include "strategies/attn.h"  // (the attention strategy: the Qwen models' attention plan, ARC_ATTN_PLAN)
+#include "strategies/attn_float.h"  // (the float attention: Gemma 4, Qwen3 dense)

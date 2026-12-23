@@ -15,9 +15,14 @@
 # Windows PowerShell 5.1 and PowerShell 7.
 # (the options read from $args by hand, no param block: with -File, 5.1's binder took "--" for a parameter with an
 #  empty name, and the command's own options (/c, -x) must reach it untouched)
+# -ArgFile F: more of the command's arguments, one a line (UTF-8), after those given. For an argument that 5.1's -File
+#  binder refuses before this script runs: a bare "-" (serverz --mmproj -) stops it with 'the value of argument "name"
+#  is not valid' (7 passes it). -PrintCommand: the command and its arguments, one a line, then exit 0 (no run; a test)
 $TimeoutS = 60
 $WaitS = 0.0  # ARC_GPU_WAIT_S for the command (0: -TimeoutS - 10, at least 5)
 $Log = ""
+$ArgFile = ""
+$PrintCmd = $false
 $Command = @()
 for ($i = 0; $i -lt $args.Count; $i++) {
   $a = [string]$args[$i]
@@ -25,13 +30,22 @@ for ($i = 0; $i -lt $args.Count; $i++) {
   elseif ($a -eq "-TimeoutS" -and $i + 1 -lt $args.Count) { $TimeoutS = [int]$args[++$i] }
   elseif ($a -eq "-WaitS" -and $i + 1 -lt $args.Count) { $WaitS = [double]$args[++$i] }
   elseif ($a -eq "-Log" -and $i + 1 -lt $args.Count) { $Log = [string]$args[++$i] }
+  elseif ($a -eq "-ArgFile" -and $i + 1 -lt $args.Count) { $ArgFile = [string]$args[++$i] }
+  elseif ($a -eq "-PrintCommand") { $PrintCmd = $true }
   else { $Command = @($args | Select-Object -Skip $i | ForEach-Object { [string]$_ }); break }
 }
 $ErrorActionPreference = "Stop"
+if ($ArgFile) {
+  $al = @([IO.File]::ReadAllLines($ArgFile, (New-Object Text.UTF8Encoding $false)))
+  if ($al.Count -and $al[$al.Count - 1] -eq "") { $al = @($al | Select-Object -First ($al.Count - 1)) }
+  $Command = @($Command) + $al
+}
 if (-not $Command -or $Command.Count -eq 0) {
-  Write-Host "usage: gpu_guard.ps1 [-TimeoutS 60] [-WaitS S] [-Log file] -- program [arguments]"
+  Write-Host ("usage: gpu_guard.ps1 [-TimeoutS 60] [-WaitS S] [-Log file] [-ArgFile F] [-PrintCommand] -- program " +
+              "[arguments]")
   exit 1
 }
+if ($PrintCmd) { foreach ($c in $Command) { Write-Output $c }; exit 0 }
 
 Add-Type -Namespace GpuGuard -Name Native -MemberDefinition @'
 [DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint esFlags);

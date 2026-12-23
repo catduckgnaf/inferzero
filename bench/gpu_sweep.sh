@@ -891,7 +891,11 @@ mdec_keys() {  # ("MoE plan: qin 0 ...", ARC_GEMM_PLAN=1's line, in $OUT) -> MK_
   local l; local -a t; MK_KEYS=(); MK_VALS=()
   l="$(grep -aoE 'MoE plan: .*' "$OUT" | grep -v '(not on ' | head -n 1 | sed -E 's/^MoE plan: //')"
   read -r -a t <<< "$l"
-  local k; for ((k = 0; k + 1 < ${#t[@]}; k += 2)); do [[ "${t[$((k + 1))]}" =~ ^[0-9]+$ ]] && { MK_KEYS+=("${t[$k]}"); MK_VALS+=("${t[$((k + 1))]}"); }; done
+  # (the one-token keys only, 0 / 1: the prompt's slab keys are not this sweep's)
+  local k; for ((k = 0; k + 1 < ${#t[@]}; k += 2)); do
+    [[ "${t[$((k + 1))]}" =~ ^[01]$ && "${t[$k]}" != slab* ]] &&
+      { MK_KEYS+=("${t[$k]}"); MK_VALS+=("${t[$((k + 1))]}"); }
+  done
   return 0
 }
 mdec_cands() {  # (after mdec_keys) -> M_CANDS

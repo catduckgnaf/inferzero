@@ -35,8 +35,9 @@ runs on a 32 GB laptop; Gemma 4 26B-A4B, Qwen4 35B-A3B (experimental) and Inklin
   goes to the next one's experts (2026-12-18).
 - **Experts read in place from RAM** (bit for bit): `ARC_XHOST=2` (2026.12.21.03; lact-lab, #237 / #247; the default
   since 2026-12-21 on discrete cards whose RAM tier holds every expert the card's cache lacks: a B70 +34 % with one
-  conversation, #122) reads a RAM-tier expert over PCIe on its first use in a one-token step instead of copying it
-  onto the card, and copies it on its second use. On two A770s: Qwen4 35B-A3B +10 % with 8 conversations, Flash
+  conversation, #122; not on Alchemist under Windows since 2026-12-22, where an A770 lost the GPU, #125) reads a
+  RAM-tier expert over PCIe on its first use in a one-token step instead of copying it onto the card, and copies it on
+  its second use. On two A770s: Qwen4 35B-A3B +10 % with 8 conversations, Flash
   Next over two GPUs +7 % with 4 and +39 % with 8; one conversation from a cold start -3.9 % (Flash Next) to +1.8 %
   (Qwen4). `ARC_XHOST=1` reads every expert the card lacks from RAM, for PCs whose RAM tier holds them all (an A770
   with Inkling 2 Mini 34.4 -> 38.9 tok/s, #182). Discrete cards only.
@@ -92,10 +93,11 @@ DFlash2, and the text is identical to plain decoding.
 - Every model is compared with an independent f32 CPU implementation: KL of the next-token distributions under
   0.015 (speech models under 0.01); perplexity at or below llama.cpp's on the same files (Qwen3.5 4B 6.056 against
   6.141). Flash Next runs its precise mode by default since 2026-11-22 (KL 0.0033 on 480 tokens of markdown); its
-  fast mode (`--fast`) reads prompts about 1.7x as fast at 0.0415. Qwen4 35B-A3B has three modes: precise by default
-  (KL 0.0133 with its sparse attention); `--faster-precise`, opt-in (PR #233): the precise mode with an int8 KV cache,
-  about 0.6 GiB less at 64K, KL 0.01107 on the prompt and 0.00738 token by token (480 tokens of USAGE.md), up to
-  ~35 % faster generation on an 8 GB A750 at 64K; and `--fast`, opt-in (0.032; on an Arc 130T 0.02377 against
+  fast mode (`--fast`) reads prompts about 1.7x as fast at 0.0415. Qwen4 35B-A3B has three modes: precise by default,
+  with an int8 KV cache since 2026-12-22 (PR #233's faster precise mode, `--faster-precise`): about 0.6 GiB less at
+  64K than f16, KL 0.00908 on the prompt and 0.00651 token by token on the laptop (480 tokens of USAGE.md), up to
+  ~35 % faster generation on an 8 GB A750 at 64K; `--precise-f16`, the f16 KV cache of before (0.00560 / 0.00293);
+  and `--fast`, opt-in (0.032; on an Arc 130T 0.02377 against
   precise 0.01400, PR #256).
 - The same prompt gives the same logits bit for bit, run after run, whatever the expert cache size; every speed
   change is held to that (56 of 56 regression runs bit-identical).

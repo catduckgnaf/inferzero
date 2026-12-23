@@ -439,7 +439,7 @@
     const int nh = hp.n_head, nkv = hp.n_head_kv, hd = hp.head_dim, hpg = nh / nkv, QR = L.qr;
     const std::string q = qsa_att_opt(QR);
     int qmw = qsa_mask_words(ctx);
-    if (T > 8 && kfx) {
+    if (T > dec_rows_max() && kfx) {
       set_args(kfx, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, ctx, nh, pos0, T, o_, qsa_mask_, qmw);
       size_t gws[2], lws[2];
       attnfx_grid(T, nkv, gws, lws);
@@ -447,7 +447,7 @@
       run("attention", kfx, 2, gws, lws);
       return;
     }
-    if (T > 8) {
+    if (T > dec_rows_max()) {
       cl_kernel k = qsa_q8_kernel(QR);
       int p0 = pos0, cx = ctx, nn = nh, TT = T, win = 0, nlo = -1, nhi = -1;
       set_args(k, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cx, nn, p0, TT, o_, win, nlo, nhi, qsa_mask_, qmw);
@@ -508,89 +508,41 @@
     }
   }
 
-  // Qwen3 dense attention (qwen3 / qwen3vl), in float: q / k RMS norms, NEOX RoPE over the whole 128-dim head, the f32
-  // query and the f16 K (kf16_; else f32) / f16 V rows through Gemma 4's attn_prep_g (V as projected, has_v = 2; q scaled by 1/sqrt(d);
-  // no int8 copy), then attn_fa_gh for prompt chunks and the split attn_fa_g for up to 8 rows; no output gate.
-  void layer_qwen3_attn(Layer& L, int T, int Mp) {
-    const int E = hp.n_embd, nh = hp.n_head, nkv = hp.n_head_kv, hd = hp.head_dim, hpg = nh / nkv;
-    const int ldq = (nh + 2 * nkv) * hd;
+  // Qwen3 dense's (qwen3 / qwen3vl): NEOX RoPE over the whole 128-dim head, V as projected, q scaled by 1/sqrt(d)
+  FloatAttnLayer qwen3_attn() const {
+    FloatAttnLayer d;
+    d.a = {hp.n_head, hp.n_head_kv, hp.head_dim, ctx, 0, kf16_};
+    d.v_mode = 2;
+    d.rope_base = hp.rope_base;
+    d.q_scale = 1.0f / std::sqrt((float)hp.head_dim);
+    return d;
+  }
+  // An attention layer in float (Gemma 4, Qwen3 dense): the input's norm, q, k and v into big_'s rows [q | k | v], the
+  // attention (zero/gemm/strategies/attn_float.h), its output product; no output gate
+  void layer_float_attn(Layer& L, int T, int Mp) {
+    const FloatAttnLayer d = hp.gemma ? gemma_attn(L) : qwen3_attn();
+    const int E = hp.n_embd, nq = d.a.nh * d.a.hd, nk = d.a.nkv * d.a.hd, ldq = nq + 2 * nk;
     const int a_in = act32_for(false);
-    if (!L.wk.N) {  // (q, k, v stacked: one matmul, see load_attn)
-      rmsnorm_quant(x_, 0, L.attn_norm, E, Mp, T, a_in);
+    const bool ready = attn_in_ready_;  // (the layer before made this input with its residual add: post_norm_add)
+    attn_in_ready_ = false;
+    if (d.writes_kv && !L.wk.N) {  // (q, k, v stacked: one matmul, see load_attn)
+      if (!ready) rmsnorm_quant(x_, 0, L.attn_norm, E, Mp, T, a_in);
       linear("gemm_qkv", L.wq, Mp, big_, ldq, 0, false, a_in);
     } else {
       H8Share sh(this);  // (one rotation of the input for the three, engine_h8.h; with ARC_H8_NORM made by the norm)
-      rmsnorm_h8(x_, 0, L.attn_norm, E, Mp, T, a_in, L.wq);
+      if (!ready) rmsnorm_h8(x_, 0, L.attn_norm, E, Mp, T, a_in, L.wq);
       std::optional<zrt::LaunchGroup> lg;  // (#135: q, k and v, their columns of big_'s rows, dense_group_ok)
-      if (dense_group_ok(T, {&L.wq, &L.wk, &L.wv})) dense_group(lg);
+      if (d.writes_kv && d.v_mode && dense_group_ok(T, {&L.wq, &L.wk, &L.wv})) dense_group(lg);
       linear("gemm_q", L.wq, Mp, big_, ldq, 0, false, a_in);
-      linear("gemm_k", L.wk, Mp, big_, ldq, nh * hd, false, a_in);
-      linear("gemm_v", L.wv, Mp, big_, ldq, (nh + nkv) * hd, false, a_in);
+      if (d.writes_kv) linear("gemm_k", L.wk, Mp, big_, ldq, nq, false, a_in);
+      if (d.writes_kv && d.v_mode) linear("gemm_v", L.wv, Mp, big_, ldq, nq + nk, false, a_in);
     }
-    const std::string kdef = kf16_ ? " -DK_F16" : "";  // (f16 K rows, see kf16_)
-    cl_kernel kp = kernel("ops", "-cl-intel-256-GRF-per-thread -DHD=" + std::to_string(hd) + sb_opt(hd) + " -DRT_TABLE" + kdef,
-                          "attn_prep_g");
-    // rows r0 .. r0 + Tq of the pass at position p0 (a batched pass: per sequence, in its slot)
-    auto prep = [&](int r0, int Tq, int p0) {
-      float eps = hp.eps, base = hp.rope_base, qscale = 1.0f / std::sqrt((float)hd);
-      int pp = p0, hv = 2, uff = 0, cap = ctx, nn = nh, nk = nkv, ld = ldq, TT = Tq, f16 = 3;  // (float rows only)
-      const int saved = pos;
-      pos = p0;  // (rope_table: the rows of this sequence)
-      cl_mem rt = rope_table(1, hd, base, nullptr, Tq);
-      pos = saved;
-      set_args(kp, 0, from(big_, (size_t)r0 * ldq * 4), ld, nn, nk, hv, L.q_norm, L.k_norm, TT, pp, eps, base, L.q_norm,
-               uff, qscale, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cap, rt);
-      set_args(kp, 22, f16, from(qf_, (size_t)r0 * nh * hd * 4), L.kc, L.vc);
-      size_t gws[2] = {(size_t)(nh + nkv) * 16, (size_t)Tq}, lws[2] = {16, 1};
-      run("attn_prep", kp, 2, gws, lws);
-    };
-    // float attention of rows r0 .. r0 + n at position p0 (as layer_gemma_attn's fa_g, full causal)
-    auto fa = [&](int r0, int n, int p0) {
-      int cp = ctx, nn = nh, nk = nkv, pp = p0, MM = n, w = 0, nlo = -1, nhi = -1;
-      if (n <= 8) {  // (flash-decoding: the keys in splits, then combined)
-        const int gq = gq_div(hpg, 4);
-        const std::string fd = "-cl-intel-256-GRF-per-thread -DFA_G -DFA_SPLIT -DHD=" + std::to_string(hd) + " -DGQ=" + std::to_string(gq) + kdef;
-        cl_kernel k = kernel("ops", fd, "attn_fa_g");
-        const int nb = (p0 + n - 1) / 16 + 1;
-        int ns = std::min(64, (nb + 7) / 8);
-        if (!fa_part_) fa_part_ = buf((size_t)8 * hp.n_head * 64 * (hp.head_dim + 2) * 4);
-        set_args(k, 0, from(qf_, (size_t)r0 * nh * hd * 4), L.kc, L.vc, cp, nn, nk, pp, MM, from(o_, (size_t)r0 * nh * hd * 4),
-                 w, nlo, nhi, ns, fa_part_);
-        size_t gws[3] = {16, (size_t)(nh / gq), (size_t)n * ns}, lws[3] = {16, 1, 1};
-        launch_flops(attn_f_bytes(nkv, hd, p0 + n, n, nh), attn_ops(nh, hd, p0, n, 0));
-        run("attention", k, 3, gws, lws);
-        cl_kernel kc2 = kernel("ops", fd, "attn_fa_gc");
-        set_args(kc2, 0, fa_part_, nn, pp, MM, from(o_, (size_t)r0 * nh * hd * 4), w, nlo, nhi);
-        size_t g2[3] = {(size_t)hd, (size_t)nh, (size_t)n};
-        run("attention", kc2, 3, g2, nullptr);
-        return;
-      }
-      // (attn_fa_gh: each key row read once for the q heads of its kv head; 2 sub-groups of 4 dims per lane, up to 4
-      //  query rows per work-group, 2 key blocks per step, as layer_gemma_attn picks them for head 128)
-      const int fs = 2, gr = std::clamp(64 / (hpg * (hd / fs / 16)), 1, 4), kb = hpg * gr <= 8 ? 2 : 1;
-      cl_kernel k = kernel("ops", "-cl-intel-256-GRF-per-thread -DFA_GH" + kdef + " -DHD=" + std::to_string(hd) + " -DHPG=" +
-                                      std::to_string(hpg) + " -DFS=" + std::to_string(fs) + " -DGR=" + std::to_string(gr) +
-                                      " -DKB=" + std::to_string(kb), "attn_fa_gh");
-      set_args(k, 0, from(qf_, (size_t)r0 * nh * hd * 4), L.kc, L.vc, cp, nn, nk, pp, MM, from(o_, (size_t)r0 * nh * hd * 4),
-               w, nlo, nhi);
-      size_t gws[3] = {(size_t)16 * fs, (size_t)nkv, (size_t)(n + gr - 1) / gr}, lws[3] = {(size_t)16 * fs, 1, 1};
-      launch_flops(attn_f_bytes(nkv, hd, p0 + n, n, nh), attn_ops(nh, hd, p0, n, 0));
-      run("attention", k, 3, gws, lws);
-    };
-    if (!batch_.empty()) {  // a batched pass: each sequence's rows with its slot's caches and position (T <= 8)
-      for (const BatchSeq& q : batch_) {
-        point_to(q.slot);
-        prep(q.row, q.n, q.pos);
-        fa(q.row, q.n, q.pos);
-      }
-      rt_pos_[1] = -1;  // (the table holds the last sequence's rows)
-    } else {
-      prep(0, T, pos);
-      fa(0, T, pos);
-    }
-    const int a_out = act32_for(true);
-    quant_rows(o_, nh * hd, Mp, T, a_out);
-    linear("gemm_o", L.wo, Mp, x_, E, 0, 1, a_out);
+    float_attention(L, d, T);
+    const int a_out = act32_for(true), fused = 1, gelu = 0;  // (o_'s rows quantized as they are)
+    set_args(k_swiglu_, 0, o_, nq, Mp, T, aq_, asc_, absum_, a_out, fused, gelu);
+    run_rows_quant("attn_gate_quant", nq, T, Mp);
+    h8_last_K_ = -1;  // (new rows in aq_: an H8Share scope's rotation is no longer theirs)
+    block_out("gemm_o", L.wo, Mp, a_out, L.attn_out_norm, T, L.post_norm, &ffn_in_ready_);
   }
 
   // precise QSA's prompt attention in f16 on XMX (kernels/attn_fx16.cl, 2026-12-08, opt-in while the B-series measure
@@ -607,6 +559,18 @@
     nt = 4, nhw = 1;
     if (const char* w = getenv("ARC_QSA_FX16_WG")) sscanf(w, "%d,%d", &nt, &nhw);
     if (nt < 1 || nhw < 1 || hpg % nhw || nt * nhw > 32) nt = 4, nhw = 1;
+    // (its q rows in local memory, 4 KB a sub-group: a shape past the GPU's goes back to 4 x 1, and to attn_fa where
+    //  even that does not fit; 2026-12-23, the shape was not checked)
+    if (const long slm = plan_dev_ ? (long)zrt::slm_bytes(plan_dev_->dev) : 0) {
+      if (gemm::attn_fx16_slm(256, nt, nhw) > slm) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true))
+          zlog::eprintf("inferzero: ARC_QSA_FX16_WG=%d,%d left out: its local memory %ld bytes is past the GPU's %ld\n",
+                        nt, nhw, gemm::attn_fx16_slm(256, nt, nhw), slm);
+        nt = 4, nhw = 1;
+      }
+      if (gemm::attn_fx16_slm(256, nt, nhw) > slm) return nullptr;
+    }
     const std::string defs = "-cl-intel-256-GRF-per-thread -DHD=256 -DHPG=" + std::to_string(hpg) + " -DNT=" +
                              std::to_string(nt) + " -DNH=" + std::to_string(nhw) + (mode == 2 ? " -DATTN_XMX_EMU" : "");
     static std::mutex mu;
@@ -820,7 +784,7 @@
   }
   void layer_attn(Layer& L, int T, int Mp) {
     qsa_ix_for_ = nullptr;  // (no indexer rows carried in from another layer, qsa_prepare)
-    if (hp.qwen3) return layer_qwen3_attn(L, T, Mp);
+    if (hp.qwen3 || hp.gemma) return layer_float_attn(L, T, Mp);
     // (the attention plan's sized prep, AttnPrep::Sized: attn_prep built at the model's head size, zero/engine_load.h;
     //  a layer's window, ring and RoPE from Layer::att: lwin keys a query sees (0: all), K / V in lcap rows (a ring,
     //  att_cap, or the context's), n_rot 0 without RoPE. Every model but Muse Glimmer: 0, ctx and its n_rot, as before)
@@ -993,21 +957,41 @@
   }
 
   // An attention or FFN output into the residual stream: x_ += act * W^T (tp_out). With the output norms
-  // (Hparams::post_norms, Muse Glimmer) the product goes to big_ first, a split's sum whole there, then x_ +=
-  // rmsnorm(big_) * w at post_eps (ops.cl post_norm_add)
-  void block_out(const char* name, const GpuWeight& wt, int Mp, int act32, cl_mem w, int T) {
+  // (Hparams::post_norms, Muse Glimmer, Gemma 4) the product goes to big_ first, a split's sum whole there, then
+  // post_norm_add
+  void block_out(const char* name, const GpuWeight& wt, int Mp, int act32, cl_mem w, int T, cl_mem next = nullptr,
+                 bool* ready = nullptr) {
     if (!hp.post_norms) return tp_out(name, wt, Mp, act32);
     tp_out_to(name, wt, Mp, act32, big_, false);
-    post_norm_add(w, T);
+    post_norm_add(w, T, Mp, 1.0f, next, ready);
   }
-  // x_ += rmsnorm(big_) * w at post_eps, T rows (block_out, and a split's shard without attention heads)
-  void post_norm_add(cl_mem w, int T) {
+  // x_ = (x_ + rmsnorm(big_) * w) * s at post_eps, T rows (block_out, and a split's shard without attention heads).
+  // Gemma 4, up to 8 rows: the next block's input (x_ normed with next, quantized) from the same launch, *ready set.
+  // (Gemma's kernels stay add_rmsnorm / add_norm_quant: the same sum in post_norm_add's sub-group size gives other
+  //  last bits, and the 26B's KL moves with those: #125)
+  void post_norm_add(cl_mem w, int T, int Mp = 0, float s = 1.0f, cl_mem next = nullptr, bool* ready = nullptr) {
+    if (hp.gemma) {
+      if (T > 8 || !next) return add_rmsnorm(w, T, s);
+      add_norm_quant(w, T, Mp, s, next, true, act32_for(false));
+      *ready = true;
+      return;
+    }
     if (!k_post_norm_) k_post_norm_ = kernel("ops", "", "post_norm_add");
     int E = hp.n_embd;
     float eps = hp.post_eps;
     set_args(k_post_norm_, 0, x_, big_, w, E, eps);
     size_t gws[2] = {256, (size_t)T}, lws[2] = {256, 1};
     run("post_norm_add", k_post_norm_, 2, gws, lws);
+  }
+  // the next layer's attention norm (the last layer: none)
+  cl_mem next_attn_norm(const Layer& L) const {
+    return L.il + 1 < (int)layers_.size() ? layers_[L.il + 1].attn_norm : nullptr;
+  }
+  // The FFN's product into the residual stream, with what a model has between the two
+  void ffn_out(Layer& L, int T, int Mp) {
+    if (hp.moe) gemma_experts(L, T, Mp);  // (the only experts beside a dense FFN: run_layer)
+    if (hp.n_ple) return gemma_ple_out(L, T, Mp);
+    post_norm_add(L.ffn_out_norm, T, Mp, L.out_scale, next_attn_norm(L), &attn_in_ready_);
   }
 
   void layer_ffn(Layer& L, int T, int Mp) {
@@ -1017,9 +1001,11 @@
     const int E = hp.n_embd, F = hp.n_ff;
     const int a_in = act32_for(false);
     // prompt chunks: the up GEMM applies silu(gate) * up in its epilogue (no split-K for K = n_embd <= 8192)
-    // (two passes, or ARC_OUTCH's column: no fused epilogue)
-    const int fused = cur_T_ > 8 && E <= 8192 && !q2mm_ && !h8_q2() && outch_ < 0 && L.up.N ? 1 : 0;
-    if (!fused) rmsnorm_quant(x_, 0, L.post_norm, E, Mp, T, a_in);
+    // (two passes, ARC_OUTCH's column, or gelu: no fused epilogue)
+    const int fused = cur_T_ > 8 && E <= 8192 && !q2mm_ && !h8_q2() && outch_ < 0 && L.up.N && !hp.geglu ? 1 : 0;
+    if (!fused && !ffn_in_ready_) rmsnorm_quant(x_, 0, L.post_norm, E, Mp, T, a_in);
+    ffn_in_ready_ = false;  // (the attention's residual add made it: post_norm_add)
+    if (npu_gemma_ffn(L, T, Mp, a_in)) return ffn_out(L, T, Mp);  // (--npu: Gemma's matmuls shared with the NPU)
     if (!L.up.N) {  // (gate and up stacked, rows [gate | up] as below: one matmul; Qwen3 dense, see load_weights)
       linear("gemm_gateup", L.gate, Mp, big_, 2 * F, 0, 0, a_in);
     } else if (fused) {
@@ -1047,11 +1033,13 @@
       return;
     }
     {
-      int gelu = 0;
+      int gelu = hp.geglu ? 1 : 0;
       set_args(k_swiglu_, 0, big_, F, Mp, T, aq_, asc_, absum_, a_dn, fused, gelu);
       size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
       if (wide_rows(T)) run_rows_wide("swiglu_quant", k_swiglu_, F, T);
       else run("swiglu_quant", k_swiglu_, 2, gws, lws);
     }
-    block_out("gemm_down", L.down, Mp, a_dn, L.ffn_out_norm, T);
+    if (!hp.post_norms) return tp_out("gemm_down", L.down, Mp, a_dn);
+    tp_out_to("gemm_down", L.down, Mp, a_dn, big_, false);
+    ffn_out(L, T, Mp);
   }

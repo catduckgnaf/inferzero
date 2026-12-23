@@ -17,8 +17,9 @@ for e in "${CATALOG[@]}"; do
   key=${f[0]} n=$((n + 1))
   line=$(printf '%s\n' "$ps" | grep "key *= *\"$key\"" | head -1)
   if [ -z "$line" ]; then echo "$key: not in model-catalog.ps1"; bad=$((bad + 1)); continue; fi
-  # (the entry's own repo: the one right after its key and name; a drafter's or extra file's repo comes later)
-  repo=$(printf '%s' "$line" | sed -n "s/.*key *= *\"$key\"; *name *= *\"[^\"]*\"; *repo *= *\"\([^\"]*\)\".*/\1/p")
+  # (the entry's own repo: the one right after its key and name, on their line or the next; a drafter's or extra
+  #  file's repo comes later)
+  repo=$(printf '%s' "$line" | sed -n "s/.*key *= *\"$key\"; *name *= *\"[^\"]*\"[; ]*repo *= *\"\([^\"]*\)\".*/\1/p")
   files=$(printf '%s' "$line" | sed -n 's/.*files *= *@(\([^)]*\)).*/\1/p' | grep -o '"[^"]*"' | tr -d '"' | tr '\n' ' ')
   files=${files% }
   dr=""; df=""; xr=""; xf=""; xi=""

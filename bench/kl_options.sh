@@ -11,17 +11,21 @@
 #   - with an MTP block: ARC_MTP_VOCAB=32768 (Faster drafting) must give the same text as plain --mtp.
 # The reference reads the weights row by row from the file: a few GB of RAM besides the file's pages, and CPU time
 # (about 30 minutes for 480 tokens of the 27B on a laptop). Each reference is made once and kept (--fresh: again).
-#   bash bench/kl_options.sh --model <model.gguf> [--tokens 480] [--fresh]
+#   bash bench/kl_options.sh --model <model.gguf> [--tokens 480] [--fresh] [--rows "A=1 B=0;C=1"]
+# --rows: rows of your own, a ';' between rows, the switches of a row (NAME=VALUE) apart by spaces, each against the
+# full reference, after the default's (a bisect: which switch brings a high KL back down). Each such run's log, with
+# its GEMM and attention plan lines (ARC_GEMM_PLAN=1), is kept in the work folder as row-N.log, to compare the routes.
 set -u
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$ROOT" || exit 1
-MODEL="" TOKENS=480 FRESH=0
+MODEL="" TOKENS=480 FRESH=0 USER_ROWS=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --model) MODEL=$2; shift 2;;
     --tokens) TOKENS=$2; shift 2;;
     --fresh) FRESH=1; shift;;
-    *) echo "kl_options: unknown option $1 (--model F, --tokens N, --fresh)" >&2; exit 2;;
+    --rows) USER_ROWS=$2; shift 2;;
+    *) echo "kl_options: unknown option $1 (--model F, --tokens N, --fresh, --rows \"A=1 B=0;C=1\")" >&2; exit 2;;
   esac
 done
 [ -n "$MODEL" ] && [ -f "$MODEL" ] || { echo "kl_options: --model <model.gguf> (a file)" >&2; exit 2; }
@@ -68,10 +72,12 @@ REF_FULL=$(get_ref ref_full REF_DENSE=1) || exit 1
 REF_SPARSE=""
 if [ $FN = 1 ] || [ $Q27 = 1 ]; then REF_SPARSE=$(get_ref ref_sparse64 REF_TOPK=64) || exit 1; fi
 ROWS=()
+LOG=""  # (where add_row keeps its run's output: --rows' rows only)
 add_row() {  # option against ref env...
   local opt=$1 against=$2 ref=$3; shift 3
   local o m
   o=$(env "$@" "$RUNZ" "$MODEL" --tokens-file "$IDS" --kl-ref "$ref" --n 1 2>&1)
+  [ -n "$LOG" ] && printf '%s\n' "$o" > "$LOG"
   m=$(grep -oE 'KL\(ref \|\| inferzero\) = [0-9.]+ \(mean over [0-9]+ positions, max [0-9.]+\), top token agrees [0-9]+ / [0-9]+' <<<"$o" | tail -n 1)
   # (the share without the reference's near-ties, the rule of 2026-11-24: runz prints it after the strict one)
   local nt
@@ -96,6 +102,24 @@ elif [ $Q27 = 1 ]; then
   add_row "ARC_QSA=1 (sparse attention)" "full reference (how far from the default)" "$REF_FULL" ARC_QSA=1 ARC_QSA_TOPK=64
 else
   add_row "default" "reference" "$REF_FULL"
+fi
+# --- --rows: the user's rows, each with its plan lines kept (the default's run first, kept the same way, row-0.log)
+if [ -n "$USER_ROWS" ]; then
+  LOG="$WORK/row-0.log"
+  add_row "default, ARC_GEMM_PLAN=1 (row-0.log)" "full reference" "$REF_FULL" ARC_GEMM_PLAN=1
+  n=0
+  IFS=';' read -r -a urows <<< "$USER_ROWS"
+  for r in "${urows[@]}"; do
+    read -r -a kv <<< "$r"
+    [ ${#kv[@]} -gt 0 ] || continue
+    bad=0
+    for x in "${kv[@]}"; do [[ "$x" =~ ^[A-Z][A-Z0-9_]*=[^=]*$ ]] || bad=1; done
+    if [ $bad = 1 ]; then echo "kl_options: --rows: '$r' left out (NAME=VALUE, apart by spaces)" >&2; continue; fi
+    n=$((n + 1))
+    LOG="$WORK/row-$n.log"
+    add_row "${kv[*]} (row-$n.log)" "full reference" "$REF_FULL" ARC_GEMM_PLAN=1 "${kv[@]}"
+  done
+  LOG=""
 fi
 if [ $H8 = 1 ]; then
   if [ $FN = 1 ]; then add_row "ARC_H8_Q2=1 (more precise prompt reading)" "the default's reference" "$REF_SPARSE" ARC_H8_Q2=1 ARC_QSA_TOPK=64
@@ -123,4 +147,5 @@ echo "(without near-ties: positions whose reference top two are within 0.08 nats
 echo
 echo "Faster drafting (ARC_MTP_VOCAB=32768): $DRAFT"
 [ $FN = 1 ] || [ $Q27 = 1 ] && echo "(the sparse rows with the selection cut to 64 keys on both sides, ARC_QSA_TOPK / REF_TOPK, so that these tokens are sparse)"
+[ -n "$USER_ROWS" ] && echo "(the --rows runs' logs, with their plan lines: $WORK/row-*.log)"
 echo "paste everything from 'kl_options:' into the GitHub issue"

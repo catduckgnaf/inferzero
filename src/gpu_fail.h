@@ -17,6 +17,7 @@
 #include <thread>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <fstream>
 #include <map>
@@ -113,6 +114,33 @@ inline char gpu_name[256] = "";
 //  set by the runtime (zero/clrt.h), which reads what it kept of the last launch: no GPU call)
 inline std::atomic<int> last_layer{-1}, last_rows{0};
 inline std::atomic<uint64_t> last_bytes{0};
+// (the marker's queued= lines, 2026-12-22: the kernels appended to a GPU's list since its last host sync that
+//  finished, the newest kQueued of them with the layer and rows queued then (zero/clrt.h Dev::qk, one note a launch).
+//  kernel= names only the last, and a fault shows at a later wait. A copy of each name: a released kernel leaves no
+//  dangling pointer)
+constexpr int kQueued = 64;
+struct Queued {
+  char name[40];
+  int layer, rows;
+};
+inline void queued_note(Queued& q, const std::string& name) {
+  const size_t n = name.size() < sizeof q.name - 1 ? name.size() : sizeof q.name - 1;
+  memcpy(q.name, name.data(), n);
+  q.name[n] = 0;
+  q.layer = last_layer.load(std::memory_order_relaxed), q.rows = last_rows.load(std::memory_order_relaxed);
+}
+// "queued=N\nqueued_kernels=a@layer/rows,b@...": n notes in all (since the sync), the ring's newest, oldest first
+inline std::string queued_lines(const Queued* qk, uint32_t n) {
+  const uint32_t m = n < (uint32_t)kQueued ? n : (uint32_t)kQueued;
+  std::string r = "queued=" + std::to_string(n) + "\nqueued_kernels=";
+  for (uint32_t i = n - m; i < n; ++i) {
+    const Queued& q = qk[i % kQueued];
+    char e[96];
+    snprintf(e, sizeof e, "%s%.39s@%d/%d", i > n - m ? "," : "", q.name, q.layer, q.rows);
+    r += e;
+  }
+  return r;
+}
 inline std::string (*launch_detail)() = nullptr;  // ("grid=...\nlocal=...\npci=...\nintegrated=0|1" lines, or "")
 inline const std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
 

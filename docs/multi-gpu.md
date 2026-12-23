@@ -211,6 +211,38 @@ All GPUs compute the same float sum, so their residual streams stay identical. H
 Windows have no peer access to each other: `mgpu_probe` on 4× B60 showed every direct copy failing, and copies through
 host memory taking ~16 µs for 20 KB.
 
+### GPUs of different kinds: a dma-buf (`mgpu_probe`, 2026-12-23)
+
+On Linux each GPU kind has a Level Zero driver of its own (a B580, an A770 and an iGPU are three), and peer access
+exists only within one driver. Two cards of different kinds can still share memory as a dma-buf: one exports a
+buffer, the other's driver imports it and copies to and from it. The kernel then either maps the first card's VRAM
+for the second (P2PDMA) or moves the buffer to system memory, where both reach it over their links (bounced).
+`mgpu_probe` measures this for every ordered pair of GPUs on different drivers: whether the import works, the
+256 MiB read and write through it, the same copy through host memory, and which of the two paths the kernel took.
+It tells the paths apart by the exporting card's own read of the buffer after the other used it: VRAM speed means
+the buffer stayed (P2PDMA); the link's speed means it moved. P2PDMA needs `CONFIG_PCI_P2PDMA=y` (next section) and
+usually `iommu=pt` on the kernel's command line. The engine does not use this path: the tensor split takes GPUs of
+one kind (one driver), and the layer split passes its activations through host memory.
+
+```
+./mgpu_probe        # the last table: "GPUs of different drivers, through a dma-buf"
+```
+
+Measured on a B580, an A770 and a Core Ultra 5 245K's iGPU (kernel 7.3.8, all three on the `xe` driver,
+`iommu=pt`, compute runtime 26.44, 2026-12-23):
+
+| A imports B's buffer | import | A reads | A writes | via host | B's own read after |
+|---|---|---|---|---|---|
+| B580 from the A770, A770 from the B580 | refused by A's driver | | | | |
+| B580 from the iGPU | works | 12.9 GB/s | 11.3 | 10.1 | 47.9 (system memory) |
+| A770 from the iGPU | works | 5.5 | 5.7 | 4.9 | 48.0 (system memory) |
+| the iGPU from the B580 or the A770 | refused by the iGPU's driver | | | | |
+
+So on that stack two discrete cards of different kinds share no memory at all, P2PDMA or bounced: a buffer in a
+card's VRAM is not imported by another driver. Only the iGPU's buffers, which are system memory, can be shared, at
+the discrete card's link speed, no faster than copying through host memory. The layer split's host path stays the
+way for mixed cards. The probe ran with no GPU timeouts or resets in the kernel log.
+
 ### Sums straight between GPUs (`ARC_TP_P2P`, 2026-11-14)
 
 On Linux the driver can report peer access between B60s (scenic6942's two cards, issue #17: direct copies at ~13 GB/s,

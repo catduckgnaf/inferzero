@@ -144,6 +144,15 @@ int main(int argc, char** argv) {
                              "following json schema: {\"type\": \"object\"}\n\nReasoning strength: 512.";
     check(glimmer::render(m, none, rf, opts()).find(line) != std::string::npos, "json_schema");
   }
+  // every level the server's /props offers for Glimmer (the web UI's thinking row, #239), and "max", as the template's
+  // map gives them
+  for (const auto& [e, n] : std::vector<std::pair<std::string, int>>{
+           {"low", 8}, {"medium", 32}, {"high", 256}, {"xhigh", 512}, {"max", 512}, {"", 512}}) {
+    const std::string line = "Reasoning strength: " + std::to_string(n) + ".";
+    check(glimmer::render(Json::parse(R"([{"role":"user","content":"Hi"}])"), none, none, opts(true, e)).find(line) !=
+              std::string::npos,
+          "effort " + (e.empty() ? std::string("(default)") : e));
+  }
   // an unknown effort word: refused, as the template does
   {
     bool threw = false;

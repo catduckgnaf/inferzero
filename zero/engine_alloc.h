@@ -161,7 +161,10 @@
         // (the per-16 sums of ARC_MOE_Q2_DOWN, S x F / 8 bytes: 4 MiB at 4,096-token chunks of 8 experts and F 512;
         //  only where that path can run, the switch or the kind's default on: no VRAM for it otherwise)
         const char* q2dn_e = getenv("ARC_MOE_Q2_DOWN");
-        if (q2dn_e ? atoi(q2dn_e) != 0 : gemm_defaults().moe_q2_down) msum_ = buf(S * (F / 16) * 2 * 2);
+        // (the mins' form only: ARC_MOE_Q2_DOWN's bit 1, =1 or =3; a value out of 1-3 as =1, as expert.h reads it)
+        const int q2dn_m = q2dn_e ? (atoi(q2dn_e) >= 1 && atoi(q2dn_e) <= 3 ? atoi(q2dn_e) : atoi(q2dn_e) != 0)
+                                  : gemm_defaults().moe_q2_down;
+        if (q2dn_m & 1) msum_ = buf(S * (F / 16) * 2 * 2);
       }
       // (the shared expert's output; Inkling 2 has none and sums its experts into ink_mo_ (engine_moe.h): 64 bytes,
       //  not ~9 KB a chunk token, 2026-12-02)

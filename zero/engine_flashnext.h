@@ -30,8 +30,12 @@
   }
   bool hc_flat_on() const {
     const int env = hc_flat_env();
-    return (env >= 0 ? env == 1 : hc_cfuse_on()) && hc_shape_ok();
+    return (env >= 0 ? env == 1 : hc_cfuse_on()) && hc_shape_ok() && !hc_flat_failed_;
   }
+  // (a single-token or verification mixer with the shape as constants that failed to build: the B60's driver on
+  //  Qwen4 UD-IQ4_XS, 3 rows, "IGC: Internal Compiler Error" (#270). The flat layout off from then on, for every
+  //  mixer: the forms without the shape, the same sums)
+  bool hc_flat_failed_ = false;
   static bool hc_cfuse_on() {
     static const bool on = !getenv("ARC_HC_CFUSE") || atoi(getenv("ARC_HC_CFUSE")) != 0;
     return on;
@@ -39,8 +43,8 @@
   // (whether hc_mix may take the combine before it: one row, the fused path's shape, and nothing reading the streams
   //  between (the debug rows off))
   bool hc_cfuse_ok(int T) const {
-    return hc_cfuse_on() && hc_flat_env() != 0 && T == 1 && hc_shape_ok() && hp.hce() <= 10240 &&
-           hc_lr_pad() <= 1024;
+    return hc_cfuse_on() && hc_flat_env() != 0 && !hc_flat_failed_ && T == 1 && hc_shape_ok() &&
+           hp.hce() <= 10240 && hc_lr_pad() <= 1024;
   }
   // ARC_HC_CNORM=1 / 0, else the kind's on Qwen4 (gemm::GpuDefaults::hc_cnorm; Flash Next only with =1: not run
   // there yet, and the fused norm has no check at run time; 2026-12-15): a prompt chunk's combine done inside the next
@@ -123,7 +127,8 @@
   }
   bool hc_w8_ok(const GpuWeight& down, const GpuWeight& up) const {
     return (hc_w8_env() >= 0 ? hc_w8_env() == 1 : gemm_defaults().hc_w8) && hc_bf16() && down.type == GGML_Q8_0 &&
-           (up.type == kHcQ8S || up.type == GGML_Q8_0) && hp.hce() % 256 == 0 && hc_lr_pad() % 256 == 0;
+           (up.type == kHcQ8S || up.type == kHcQ4S || up.type == GGML_Q8_0) && hp.hce() % 256 == 0 &&
+           hc_lr_pad() % 256 == 0;
   }
   // cmb_ld >= 0: the combine before this mixer (hc_combine(cmb_ld, T)) is still to do; done inside the mixer where it
   // can be (ARC_HC_CFUSE), else first, as hc_combine
@@ -167,21 +172,6 @@
       static const int wa_env = getenv("ARC_HC_DOWN_AHEAD") ? (atoi(getenv("ARC_HC_DOWN_AHEAD")) != 0 ? 1 : 0) : -1;
       const bool wahead = (wa_env >= 0 ? wa_env == 1 : gemm_defaults().hc_down_ahead) && !shp.empty() &&
                           down.type != GGML_F32 && down.type != GGML_BF16;
-      cl_kernel k1 = kernel("ops", rt + hc_weight_defs(down) + (rinv_pre ? " -DHC_RINV" : "") + shp + cmbd +
-                                       (tail ? " -DHC_TAIL=" + std::to_string(n - 16) : std::string()) +
-                                       (wahead ? " -DHC_WAHEAD" : ""), "hc_down1");
-      set_args(k1, 0, x_, rr, normw, e, hc, eps, down.raw, n, hc_xn_, hc_rinv_);
-      if (cmb) {  // (the combine's operands, after hc_down1's 10 arguments: hc_combine's but its ld, one row)
-        int off = hp.hc_lr;
-        set_args(k1, 10, hco_, hc_lo_, off, hc_cw_);
-      }
-      size_t g1[2] = {(size_t)256 * ((n + 15) / 16 - (tail ? 1 : 0)), 8}, l1[2] = {256, 1};  // (8 K slices: HC_KS)
-      // (each launch's bytes for --prof-gen's rate, every array counted once: the weights, the residual rows and the
-      //  norm's weights read, the partial sums written / read, the mixed rows and the block input's int8 rows written;
-      //  with the combine inside, the block output read too and the streams written by hc_up1)
-      const uint64_t res_b = (uint64_t)4 * W * T, nw_b = (uint64_t)4 * W, part_b = (uint64_t)4 * 8 * n * T;
-      launch_bytes(raw_bytes(down) + res_b + nw_b + part_b + (cmb ? (uint64_t)4 * E : 0));
-      run("hc_down1", k1, 2, g1, l1);
       // (ARC_HC_UPN, 2026-12-07: hc_up1 with every stream's row loaded before the reductions, -DHC_UPN; bit for bit.
       //  Single tokens only: with 8 rows and Q8S its HC x 8 sums spill on mtl / dg2-g10 (60 scratch messages, ocloc
       //  26.24); the verification passes keep the other form, the same sums. On by default since 2026-12-07 with
@@ -195,9 +185,36 @@
       // (ARC_HC_UP1_QUANT, one token: hc_up1 quantizes the mixed row itself, -DHC_UPQ, quant_rows' launch saved; the
       //  same int8 rows, scales and sums. Per-32 scales only (one token's), and not with H8's float copy)
       const bool upq = T == 1 && act32 == 1 && h8f_defs_.empty() && E % 32 == 0 && hc_up1_quant();
-      cl_kernel k2 = kernel("ops", rt + hc_weight_defs(up) + upn + (T == 1 || urt == 2 ? shp : std::string()) + cmbd +
-                                       (upq ? " -DHC_UPQ" : ""),
-                            "hc_up1");
+      // (a verification pass's hc_up1 without the shape: its local array sized to KP anyway, -DHC_SKPC; bit for bit)
+      const bool ushp = T == 1 || urt == 2;
+      const std::string skpc = !ushp ? " -DHC_SKPC=" + std::to_string((KP + 255) / 256 * 256) : std::string();
+      const std::string udefs = rt + hc_weight_defs(up) + upn + (ushp ? shp : skpc) + cmbd + (upq ? " -DHC_UPQ" : "");
+      const std::string d1 = rt + hc_weight_defs(down) + (rinv_pre ? " -DHC_RINV" : "") + shp + cmbd +
+                             (tail ? " -DHC_TAIL=" + std::to_string(n - 16) : std::string()) +
+                             (wahead ? " -DHC_WAHEAD" : "");
+      cl_kernel k1 = shp.empty() ? kernel("ops", d1, "hc_down1") : kernel_soft("ops", d1, "hc_down1");
+      cl_kernel k2 = shp.empty() || !k1 ? nullptr : kernel_soft("ops", udefs, "hc_up1");
+      if (!shp.empty() && (!k1 || !k2)) {  // (the forms without the shape, this mixer again: nothing launched yet)
+        hc_flat_failed_ = true;
+        LOG_WRN("inferzero: a mixer with its shape as build constants failed to build (%s, %d rows): the forms "
+                "without it from now on, the same results (ARC_HC_FLAT=0 does so from the start)\n",
+                k1 ? "hc_up1" : "hc_down1", T);
+        hc_mix(normw, down, up, T, Mp, act32, r0, -1, cmb_ld);
+        return;
+      }
+      set_args(k1, 0, x_, rr, normw, e, hc, eps, down.raw, n, hc_xn_, hc_rinv_);
+      if (cmb) {  // (the combine's operands, after hc_down1's 10 arguments: hc_combine's but its ld, one row)
+        int off = hp.hc_lr;
+        set_args(k1, 10, hco_, hc_lo_, off, hc_cw_);
+      }
+      size_t g1[2] = {(size_t)256 * ((n + 15) / 16 - (tail ? 1 : 0)), 8}, l1[2] = {256, 1};  // (8 K slices: HC_KS)
+      // (each launch's bytes for --prof-gen's rate, every array counted once: the weights, the residual rows and the
+      //  norm's weights read, the partial sums written / read, the mixed rows and the block input's int8 rows written;
+      //  with the combine inside, the block output read too and the streams written by hc_up1)
+      const uint64_t res_b = (uint64_t)4 * W * T, nw_b = (uint64_t)4 * W, part_b = (uint64_t)4 * 8 * n * T;
+      launch_bytes(raw_bytes(down) + res_b + nw_b + part_b + (cmb ? (uint64_t)4 * E : 0));
+      run("hc_down1", k1, 2, g1, l1);
+      if (!k2) k2 = kernel("ops", udefs, "hc_up1");
       set_args(k2, 0, x_, rr, normw, hc_rinv_, hc_xn_, n, hc_lo_, lr, kp, e, hc, up.raw, hco_);
       if (cmb) set_args(k2, 13, hc_cw_);  // (the streams' combine weights, hc_down1 wrote them)
       if (upq) {
@@ -358,7 +375,7 @@
           if (up.type == GGML_Q8_0) {
             linear("hc_up", up, Mp, hc_gate_, W, 0, pass, false);
           } else {
-            cl_kernel kq = kernel("ops", "-DHCF_ROWS=16", "hc_gemm_q8s");
+            cl_kernel kq = kernel("ops", "-DHCF_ROWS=16", up.type == kHcQ4S ? "hc_gemm_q4s" : "hc_gemm_q8s");
             int kk = KP, nn = W, lc = W, mm2 = Mp, ac = pass;
             set_args(kq, 0, aq_, asc_, kk, up.raw, nn, hc_gate_, lc, mm2, ac);
             size_t g2[2] = {(size_t)256 * ((W + 255) / 256), (size_t)(Mp + 15) / 16}, l2[2] = {256, 1};
@@ -633,6 +650,20 @@
     ple_warm_stop_ = true;
     if (ple_warm_.joinable()) ple_warm_.join();
   }
+  // (runz --bench-pp, 2026-12-22: the warm-up waited for, not stopped, before the timed runs. Running, its reads of
+  //  the table from the SSD overlapped them and a token's own cold rows queued behind them: the box's B580, Qwen4
+  //  UD-IQ2_XXS precise tg128, one step 387 ms against a 15 ms median, 54.3 tok/s against 64.2 in the run before.
+  //  Linux's idle I/O class does not hold it back on NVMe, whose scheduler has none. The server keeps it in the
+  //  background. Returns the ms waited, 0 with no warm-up running)
+ public:
+  double ple_warm_wait() {
+    if (!ple_warm_.joinable()) return 0;
+    const auto t0 = hclk::now();
+    ple_warm_.join();
+    return hms(t0);
+  }
+
+ private:
   void ple_read_ahead(const int* tokens, int T) {
     if (!has_ple() || T <= 0) return;
     try {

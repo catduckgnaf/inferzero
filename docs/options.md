@@ -59,9 +59,9 @@ On Windows: `zero-server start -Opt <id>` turns one on (kept for later starts), 
 - **In the model list:** as a variant of the models it fits, `-precise-prompt`.
 - **More:** [docs/xe2-tuning.md](xe2-tuning.md), experimental.
 
-## Precise mode (`ARC_FN_PRECISE=1`)
+## Precise mode (`ARC_FN_PRECISE=2`)
 
-- **What it does:** The precise mode of Qwen4 35B-A3B and Qwen3.8 Flash Next, their default (Flash Next's since 2026-11-22): two int8 passes, f16 keys and values, the routers, hyper-connection and PLE rows in BF16 and the Q4_K / Q5_K prompt rows with their mins. Off (--fast, the variant -fast) is the fast mode: prompts about 1.7x as fast and a little faster generation, less exact on markdown and code. It combines with either attention mode. Qwen4 has a third mode between the two, --faster-precise (below).
+- **What it does:** The precise mode of Qwen4 35B-A3B and Qwen3.8 Flash Next, their default (Flash Next's since 2026-11-22): two int8 passes, the routers, hyper-connection and PLE rows in BF16 and the Q4_K / Q5_K prompt rows with their mins; Qwen4 keeps its keys and values in int8 (since 2026-12-22, ARC_FN_PRECISE=2, the faster precise mode below), Flash Next in f16. Off (--fast, the variant -fast) is the fast mode: prompts about 1.7x as fast and a little faster generation, less exact on markdown and code. It combines with either attention mode. Qwen4's precise mode with f16 keys and values, the default before 2026-12-22: --precise-f16 (ARC_FN_PRECISE=1).
 - **Default:** on (Qwen4 and Flash Next; serverz --fast: off).
 - **Best for:** moe.
 - **Cost:** off: prompts ~1.7x as fast, less exact.
@@ -73,15 +73,15 @@ On Windows: `zero-server start -Opt <id>` turns one on (kept for later starts), 
 
 ## Faster precise mode (`--faster-precise`)
 
-- **What it does:** Qwen4's precise mode with an int8 KV cache instead of f16: four 64-dim scale blocks a row, and the last 128 tokens' keys and values also kept in f16 for generation (one conversation slot). The experts keep both int8 passes. The memory it frees leaves more room for the expert cache. Ignored in fast mode and on other models (one line in the log). The same as ARC_KV8_PRECISE=1; zero-server start -FasterPrecise, ./zero-launcher.sh --faster-precise.
-- **Default:** off.
+- **What it does:** Qwen4's precise mode as it is by default since 2026-12-22: an int8 KV cache instead of f16, four 64-dim scale blocks a row, and the last 128 tokens' keys and values also kept in f16 for generation (one conversation slot; with more, every key int8). The experts keep both int8 passes. The memory it frees leaves more room for the expert cache. The flag asks for it by name (ARC_FN_PRECISE=2); --precise-f16 (zero-server start -PreciseF16, ./zero-launcher.sh --precise-f16; ARC_FN_PRECISE=1) is the f16 cache of before. Ignored in fast mode and on other models.
+- **Default:** on (Qwen4, since 2026-12-22).
 - **Best for:** moe.
-- **Cost:** none (about 0.6 GiB less memory at 64K tokens: the KV cache 1.25 -> 0.64 GiB).
+- **Cost:** none (about 0.6 GiB less memory at 64K tokens than f16: the KV cache 1.25 -> 0.64 GiB).
 - **Output:** slightly different, checked against f32 (KL).
 - **Measured:** KL against f32, Qwen4 UD-IQ4_XS, 480 tokens of USAGE.md: prompt 0.01107 (the same top token 98.0 %), token by token 0.00738 (98.3 %). An 8 GB A750, Qwen4 IQ3 at 64K: generation after a 698-token prompt 25.2-27.3 -> 33.8-35.0 tok/s, after 2,350 tokens 32.0-32.7 -> 35.7-36.1 (Antiquete, PR #233).
 - **Note:** the plain precise mode keeps no saved conversations or system prompts (float attention); this mode keeps them, in a layout of their own (-kv8) that the other modes never load. The f16 copy of the last tokens is not saved: a restored conversation reads its keys in int8 until new tokens fill it.
 - **Works with:** needs Precise mode.
-- **More:** [docs/xe2-tuning.md](xe2-tuning.md), experimental.
+- **More:** [docs/xe2-tuning.md](xe2-tuning.md), stable.
 
 ## Resident weights (`--budget <GiB>`)
 
@@ -129,8 +129,8 @@ On Windows: `zero-server start -Opt <id>` turns one on (kept for later starts), 
 
 ## Drafts from the common tokens (English and code) (`ARC_MTP_VOCAB=32768`)
 
-- **What it does:** With --mtp: each draft reads only the 32,768 most common tokens' rows of the output head, not all 248,320; the model still checks every draft against the full vocabulary, so the text stays the same.
-- **Default:** 65536 on the B-series and Xe-LPG iGPUs (2026-12-19, --mtp on Qwen4: a B70 +9-10 %, the laptop +11-17 %); off elsewhere.
+- **What it does:** With --mtp or --dflash: each draft reads only the 32,768 most common tokens' rows of the output head, not all of them (Qwen's 248,320; Muse Glimmer's 202,048 since 2026-12-22); the model still checks every draft against the full vocabulary, so the text stays the same.
+- **Default:** 65536 on the B-series and Xe-LPG iGPUs (2026-12-19, --mtp on Qwen4: a B70 +9-10 %, the laptop +11-17 %), Lunar Lake since 2026-12-22 (a 140V +13-22 %); off elsewhere.
 - **Best for:** dense, moe.
 - **Cost:** 69 MB of GPU memory (the 4B; more with a wider model); Chinese text drafts less well (the laptop's 4B 31.6 -> 26.7 tok/s), Indonesian about even.
 - **Output:** the same, bit for bit.
@@ -143,11 +143,11 @@ On Windows: `zero-server start -Opt <id>` turns one on (kept for later starts), 
 ## Kernels sent in lists (`ARC_BATCH=64`)
 
 - **What it does:** A token's kernels sent to the GPU in recorded lists instead of one by one.
-- **Default:** 64 on Alchemist (not for MoE models under Linux's xe driver) and on the Arc 140T / 130T, off elsewhere.
+- **Default:** 64 on every GPU under Linux's i915 driver, on Alchemist (not for MoE models under Linux's xe driver) and on the Arc 140T / 130T; off elsewhere.
 - **Best for:** alchemist.
 - **Cost:** none.
 - **Output:** the same, bit for bit.
-- **Measured:** an A750 on Linux (i915): the 4B 46.0 -> 66.6 tok/s, with MTP 68.4 -> 88.5 (hakangit, #72); an A770 on Linux (xe): no change (skipzx-lab, #45); two A770s on Windows 12.7 -> 21.6.
+- **Measured:** an A750 on Linux (i915): the 4B 46.0 -> 66.6 tok/s, with MTP 68.4 -> 88.5 (hakangit, #72); an A770 on Linux (xe): no change (skipzx-lab, #45); two A770s on Windows 12.7 -> 21.6; a 125H on Linux (i915, in a VM): Qwen3.6 35B 10.7 -> 20.7 tok/s (pyjabox, #129).
 - **More:** [docs/xe2-tuning.md](xe2-tuning.md), stable.
 
 ## Gate and up in one launch (`ARC_GEMV_GU=1`)

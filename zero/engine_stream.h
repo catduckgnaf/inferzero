@@ -412,7 +412,7 @@
                     "(%.1f GiB) and room to pack them: the rest are read from the SSD\n", st.ram_cap() / GiB,
                     tp_on() ? " a GPU" : "", (need - st.ram_cap()) / GiB, comp / GiB);
     }
-    x.xh_auto_ = !zrt::integrated() && st.ram_cap() >= need;
+    x.xh_auto_ = !zrt::integrated() && st.ram_cap() >= need && !gemm_defaults().xhost_auto_off;
   }
   // ARC_XBUF not set (2026-11-27, the user: "only when needed then, like in manoreken2's DeepSeek"): the expert file is
   // read through the OS file cache when the GPU's expert cache and the RAM tier cannot hold every expert, and the RAM
@@ -845,6 +845,7 @@
   cl_mem xh_tiles_ = nullptr;
   int xh_stride_ = 0;
   std::vector<int> xh_il_;
+  uint64_t xh_sync_gen_ = 0;
   void xhost_record(int il, int NU) {
     if ((int)xh_il_.size() >= kXhVisits) return;
     if (!xh_tiles_) {
@@ -856,11 +857,14 @@
     }
     CL_CHECK(clEnqueueCopyBuffer(cl_.queue, mtiles_, xh_tiles_, 0, xh_il_.size() * xh_stride_ * 4, xh_stride_ * 4, 0,
                                  nullptr, nullptr));
+    xh_sync_gen_ = zrt::D().sync_gen.load(std::memory_order_relaxed);
     xh_il_.push_back(il);
   }
   void xhost_token_start() {
     if (!xh_il_.empty()) {
-      zrt::sync();  // (the token before finished: its lists are in xh_host_; nearly always idle here already)
+      // (skip redundant host sync when a sync already completed after the last xhost_record copy, e.g. logits read;
+      //  same Dev::sync_gen guard as Engine::write_nowait)
+      if (zrt::D().sync_gen.load(std::memory_order_relaxed) == xh_sync_gen_) zrt::sync();
       std::vector<int> ids;
       for (size_t v = 0; v < xh_il_.size(); ++v) {
         const int* tl = xh_host_ + v * xh_stride_;
@@ -1546,7 +1550,7 @@
             ggml_type_name(li.type[0]));
   }
 
-  // Gemma 4 26B-A4B experts of layer L (see layer_gemma_ffn): router rows padded to router_rows() (zeros past the
+  // Gemma 4 26B-A4B experts of layer L (see gemma_experts): router rows padded to router_rows() (zeros past the
   // experts), the norms and scales, the experts (streamed: the expert file; else gate / up taken apart from
   // ffn_gate_up_exps, the down rows padded to whole superblocks)
   void load_moe_gemma(Layer& L, const std::string& p) {
@@ -1666,7 +1670,7 @@
   void load_attn(Layer& L, const std::string& p) {
     kv_host_mirror_check();
     {
-      // (Qwen3 dense: q, k, v as one stack, its output rows [q | k | v] as layer_qwen3_attn lays them out; L.wk / L.wv
+      // (Qwen3 dense: q, k, v as one stack, its output rows [q | k | v] as layer_float_attn lays them out; L.wk / L.wv
       //  stay empty. Qwen3-ASR, one token at 2048 of context: q + k + v 0.166 -> 0.139 ms a layer, gate + up (load_weights)
       //  0.437 -> 0.414; generation 23.8 -> 25.1 tok/s, the 2:34 recording's 507 tokens 19.97 -> 19.56 s (mean of 3); logits
       //  bit-identical)

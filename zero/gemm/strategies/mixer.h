@@ -5,7 +5,7 @@
 // them, the second read and wrote them and the mean read them. Bit for bit the separate launches', checked at each
 // form's first use.
 // ARC_HC_UPMIX=1 / 0, else the kind's default (gemm::GpuDefaults::hc_upmix); =8 / 16 / 32: on, with so many tokens a
-// sub-group.
+// sub-group (else gemm::GpuDefaults::hc_upmix_tm when > 0).
 static int hc_upmix_env() {
   static const int e = [] {
     const char* s = getenv("ARC_HC_UPMIX");
@@ -37,11 +37,12 @@ HcUpmixPlan plan_hc_upmix(const GpuWeight& up, int KP, int Mp) const {
   // (Q8_0 rows in gemm.cl's layout, so only where the planner sends the product to that tile)
   if (up.type == GGML_Q8_0) {
     if (x16_ || up.gemm_qtype != GGML_Q8_0 || plan_dense(up, Mp, 0, false).route != gemm::Route::Tile) return p;
-  } else if (up.type != kHcQ8S || !up.raw)
+  } else if ((up.type != kHcQ8S && up.type != kHcQ4S) || !up.raw)  // (Q4S: 2026-12-23, the Q4_K rows' exact form)
     return p;
   p.xmx = gemm_on_xmx(GGML_Q8_0);
   const bool xelp = zrt::grf_xe_lp();
-  int tm = env > 1 ? env : p.xmx ? 32 : xelp ? 8 : 16;
+  const int def_tm = gemm_defaults().hc_upmix_tm;
+  int tm = env > 1 ? env : p.xmx ? 32 : def_tm > 0 ? def_tm : xelp ? 8 : 16;
   while (tm > 8 && Mp % tm) tm /= 2;
   p.tm = tm;
   p.g256 = !xelp && tm > 8;
@@ -55,14 +56,16 @@ HcUpmixPlan plan_hc_upmix(const GpuWeight& up, int KP, int Mp) const {
 // each form's first-use check: 1 the same bits, -1 it differed or did not build (the separate launches kept)
 std::unordered_map<int, int> hc_upmix_state_;
 int hc_upmix_key(const GpuWeight& up, const HcUpmixPlan& p, bool res) const {
-  return (p.ahead ? 512 : 0) + (res ? 256 : 0) + p.tm * 4 + (up.type == kHcQ8S ? 2 : 0) + (p.xmx ? 1 : 0);
+  return (up.type == kHcQ4S ? 1024 : 0) + (p.ahead ? 512 : 0) + (res ? 256 : 0) + p.tm * 4 +
+         (up.type == kHcQ8S ? 2 : 0) + (p.xmx ? 1 : 0);
 }
 
 cl_kernel hc_upmix_kernel(const GpuWeight& up, const HcUpmixPlan& p) {
-  const bool q8s = up.type == kHcQ8S;
+  const bool q8s = up.type == kHcQ8S, q4s = up.type == kHcQ4S;
   const std::string grf = p.g256 ? "-cl-intel-256-GRF-per-thread " : "";
   const std::string defs = grf + "-DHX_TM=" + std::to_string(p.tm) +
-                           (p.xmx ? " -DHX_XMX" : "") + (q8s ? " -DHX_Q8S" : "") + (q8s && q2mm_ ? " -DHX_CHAIN" : "") +
+                           (p.xmx ? " -DHX_XMX" : "") + (q8s ? " -DHX_Q8S" : "") + (q4s ? " -DHX_Q4S" : "") +
+                           ((q8s || q4s) && q2mm_ ? " -DHX_CHAIN" : "") +
                            (p.res ? " -DHX_RES" : "") + (p.ahead ? " -DHX_AHEAD" : "");
   struct Soft { bool& f; bool was; ~Soft() { f = was; } } soft{cl_.soft_fail, cl_.soft_fail};
   cl_.soft_fail = true;
@@ -93,7 +96,8 @@ void hc_upmix(cl_kernel k, const GpuWeight& up, const HcUpmixPlan& p, int Mp, cl
   const uint64_t act = 2ull * Mp * (256 + 4) + 4ull * Mp * W + 4ull * Mp * E;
   // (the activation-bytes budget counts the planned products: Q8_0 rows' up was one, hc_gemm_q8s never was)
   if (zrt::launch_stats && up.type == GGML_Q8_0) gemm::act_bytes_n.fetch_add(act, std::memory_order_relaxed);
-  launch_bytes((uint64_t)W * (up.type == kHcQ8S ? 320 : 288) + act, 4ull * Mp * W * 256, p.xmx);
+  launch_bytes((uint64_t)W * (up.type == kHcQ8S ? 320 : up.type == kHcQ4S ? 192 : 288) + act, 4ull * Mp * W * 256,
+               p.xmx);
   run("hc_upmix", k, 2, gws, lws);
 }
 
@@ -124,8 +128,8 @@ void hc_upmix_first_use(int key, int Mp, int act32, const Old& run_old) {
   hc_upmix_state_[key] = same ? 1 : -1;
   zlog::eprintf("inferzero: HC mixers' up projection and mean in one launch (ARC_HC_UPMIX, %d tokens, %s, %s rows"
                 "%s%s): %s\n",
-                key % 256 / 4, key & 1 ? "XMX" : "DP4a", key & 2 ? "Q8S" : "Q8_0",
-                key % 512 >= 256 ? ", from the streams" : "", key >= 512 ? ", rows read ahead" : "",
+                key % 256 / 4, key & 1 ? "XMX" : "DP4a", key & 1024 ? "Q4S" : key & 2 ? "Q8S" : "Q8_0",
+                key % 512 >= 256 ? ", from the streams" : "", key % 1024 >= 512 ? ", rows read ahead" : "",
                 same ? "the separate launches' results bit for bit"
                      : "DIFFERS: the separate launches kept (please report)");
 }

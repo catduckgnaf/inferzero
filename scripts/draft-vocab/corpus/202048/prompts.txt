@@ -1,0 +1,9 @@
+id-1	Jelaskan cara kerja mesin kopi espresso untuk pemula, langkah demi langkah.
+id-2	Tulis surat lamaran kerja singkat untuk posisi staf administrasi di sebuah kantor di Jakarta.
+id-3	Apa perbedaan antara inflasi dan deflasi? Berikan contoh dalam kehidupan sehari-hari.
+zh-4	请用简单的语言解释一下光合作用的过程，并说明它为什么对地球上的生命很重要。
+zh-5	帮我写一份周末去杭州旅游的两日行程安排，包括景点和美食推荐。
+zh-6	如何在家里养好一盆绿萝？请给出浇水、光照和施肥的建议。
+es-7	Explica de forma sencilla qué es la inteligencia artificial y cómo se usa en la vida diaria.
+es-8	Escribe una receta detallada de tortilla de patatas para cuatro personas.
+es-9	¿Cuáles son los consejos más útiles para aprender un idioma nuevo como adulto?

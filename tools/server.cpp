@@ -513,16 +513,22 @@ class Server {
       if (!whisper_props_.is_null()) r.set("whisper", whisper_props_);
       r.set("speech_reserve_bytes", (double)speech_reserve_);
       r.set("gpus", gpus_);
-      r.set("mtp", eng_.has_mtp);
+      r.set("mtp", eng_.has_mtp);  // (any drafter, as before; drafter says which)
+      r.set("drafter", !eng_.has_mtp ? "none" : eng_.dfl_ ? "dflash2" : eng_.dsp_on() ? "dspark" : "mtp");
       r.set("mtp_drafts", eng_.opt.mtp_drafts);
       {  // (the web UI's controls follow the model: its thinking switch, Qwen3.8's effort levels, the GGUF's sampling)
         const std::string& tpl = eng_.gguf().get_str("tokenizer.chat_template");
-        r.set("thinking", tpl.empty() || tpl.find("enable_thinking") != std::string::npos);
+        // (Muse Glimmer: its template has no enable_thinking but a reasoning strength, and its renderer
+        //  (src/chat_glimmer.h) a switch of its own: shown with its four levels. Without it the web UI hid the row and
+        //  sent every message with thinking off, so Glimmer never reasoned there (casteng, #239))
+        r.set("thinking", glim_ || tpl.empty() || tpl.find("enable_thinking") != std::string::npos);
         Json eff = Json::array();
         if (q38_)
           for (const char* e : {"low", "medium", "xhigh"}) eff.push(e);
         if (q4_)
           for (const char* e : {"low", "high", "xhigh"}) eff.push(e);
+        if (glim_)
+          for (const char* e : {"low", "medium", "high", "xhigh"}) eff.push(e);
         r.set("reasoning_effort", eff);
         Json smp = Json::object();
         smp.set("temperature", (double)defaults_.temperature);
@@ -583,6 +589,25 @@ class Server {
   bool q38_ = false, gemma_ = false, ink_ = false;  // (ink_: Inkling 2, src/chat_inkling.h)
   bool ds41_ = false;  // (DeepSeek-V4.1, src/chat_deepseek.h)
   bool glim_ = false;  // (Muse Glimmer, src/chat_glimmer.h)
+  // The reasoning's presence penalty when a request sends none, by model family (one table, 2026-12-22); the answer
+  // and its tool calls keep the request's value (0 by default). -1: the request's value in the reasoning too.
+  // - Qwen's recommendation for thinking, against endless reasoning: the 35B once circled "Let's run." for 7,000
+  //   tokens without closing </think>. Inkling 2 as well: asked for three names from a 30.5K-token document at
+  //   temperature 0.7, its reasoning circled them to 2,500 tokens 3 of 4 times without it on an A770, with it 0 of 4
+  //   there and 1 of 4 on a Pro B60 (#210; llama.cpp's CPU path circles too: the model's, not the engine's).
+  // - Muse Glimmer 0 (the user, 2026-12-22): its drafts are the model's own top tokens, which the penalty turns down.
+  //   DFlash2 on the laptop, greedy, 256 tokens: 151 of 226 drafts accepted (67 %) with 1.5, 169 of 208 (81 %)
+  //   without, 6.6 -> 8.35 tok/s (#122).
+  // - Gemma 4 and DeepSeek-V4.1: none (nothing measured there that asks for it).
+  struct ThinkPenalty { const char* family; float pp; };
+  static constexpr ThinkPenalty kThinkPenalty[] = {
+      {"gemma", -1.0f}, {"deepseek-v4.1", -1.0f}, {"muse-glimmer", 0.0f}, {"other", 1.5f}};
+  const char* family() const { return gemma_ ? "gemma" : ds41_ ? "deepseek-v4.1" : glim_ ? "muse-glimmer" : "other"; }
+  float think_penalty_default() const {
+    for (const ThinkPenalty& t : kThinkPenalty)
+      if (std::string(t.family) == family()) return t.pp;
+    return 1.5f;
+  }
   int user_tok_ = -1;  // (Inkling 2, DeepSeek-V4.1: the token that opens a user message)
   bool rings_ = false;  // (ring caches, no recurrent state: a prefix is reused by rewind(), not snapshots)
 
@@ -1215,7 +1240,8 @@ static int server_main(int argc, char** argv) {
   int port = 8090;  // (the port zero-server, both launchers and Docker use; 8080 before 2026-11-19, launcher review)
   bool help_all = false;  // (--help all: every option; --help alone: the short page)
   bool swap = true, help = false, web_tools = true, terminal = true, precise = false, fast = false;
-  bool faster_precise = false;  // (--faster-precise: Qwen4 precise mode keeps the int8 KV cache)
+  bool faster_precise = false;  // (--faster-precise: Qwen4 precise mode keeps the int8 KV cache, the default)
+  bool precise_f16 = false;     // (--precise-f16: Qwen4 precise mode with the f16 KV cache, ARC_FN_PRECISE=1)
   bool trust_proxy = false;  // (--trust-local-proxy, #109: tools/server_remote.h trusted_proxy)
   // (--no-webui / INFERZERO_NO_WEBUI=1: API only, src/http.h api_only; for use behind a reverse proxy)
   bool no_webui = getenv("INFERZERO_NO_WEBUI") && atoi(getenv("INFERZERO_NO_WEBUI")) != 0;
@@ -1250,7 +1276,7 @@ static int server_main(int argc, char** argv) {
       {"--expert-cache-gb", "GiB, e.g. 6"}, {"--expert-cache-pct", "a percentage, e.g. 40"}, {"--expert-ram-gb", "GiB, e.g. 200"}, {"--driver-reserve-gb", "GiB, 0 to 8, e.g. 0.5"},{"--no-stream", ""},
       {"--pack", "a MoE .gguf file (its -00001-of- part when split)"}, {"--alias", "a model id"},
       {"--webui", "a folder with index.html"}, {"--budget", "GiB"}, {"--fit", "auto, speed, context or weights"},{"--attn-f32", ""}, {"--act256", ""}, {"--precise", ""}, {"--fast", ""}, {"--npu", "on, off or force"},
-      {"--faster-precise", ""},
+      {"--faster-precise", ""}, {"--precise-f16", ""},
       {"--mtp", ""}, {"--mtp-model", "an MTP head .gguf"},
       {"--dflash", "a DFlash2 drafter folder (with model.safetensors) or .gguf file"},
       {"--dspark", "a DSpark drafter .gguf"}, {"--no-dflash", ""},
@@ -1371,7 +1397,8 @@ static int server_main(int argc, char** argv) {
     else if (a == "--act256") so.eo.act32_all = false;
     else if (a == "--precise") precise = true;
     else if (a == "--fast") fast = true;  // (Flash Next's fast mode, ARC_FN_PRECISE=0)
-    else if (a == "--faster-precise") faster_precise = true;  // (Qwen4 precise mode, ARC_KV8_PRECISE=1)
+    else if (a == "--faster-precise") faster_precise = true;  // (Qwen4 precise mode, ARC_FN_PRECISE=2)
+    else if (a == "--precise-f16") precise_f16 = true;  // (ARC_FN_PRECISE=1)
     else if (a == "--npu") {  // (kept by every model switch: so.eo)
       std::string v = next();
       for (char& c : v) c = (char)tolower((unsigned char)c);
@@ -1480,19 +1507,20 @@ static int server_main(int argc, char** argv) {
   ClRt::use_sysman() = sysman_vram::enabled();
 #endif
   if (!help) {
-    // (--fast: Flash Next's fast mode, as ARC_FN_PRECISE=0, read by the engine when it first loads such a model; for
-    //  the whole process, so a model switch keeps it. Precise mode is the default since 2026-11-22: --precise, as
-    //  ARC_FN_PRECISE=1, asks for it by name and wins over --fast)
-    if (precise) {
+    // (--fast: Qwen4 / Flash Next's fast mode, as ARC_FN_PRECISE=0, read by the engine when it first loads such a
+    //  model; for the whole process, so a model switch keeps it. Precise mode is the default since 2026-11-22:
+    //  --precise and --faster-precise, as ARC_FN_PRECISE=2 (Qwen4's int8 KV cache since 2026-12-22; Flash Next's f16
+    //  one), ask for it by name and win over --fast; --precise-f16, ARC_FN_PRECISE=1 (Qwen4's f16 KV cache), wins
+    //  over both)
+    if (precise_f16) {
       plat::set_env("ARC_FN_PRECISE", "1");
+    } else if (precise || faster_precise) {
+      plat::set_env("ARC_FN_PRECISE", "2");
     } else if (fast) {
       plat::set_env("ARC_FN_PRECISE", "0");
       zlog::eprintf("fast mode: on (Qwen4 / Qwen3.8 Flash Next: one int8 pass, about 1.7x the prompt speed, KL up to "
                     "~0.05 on markdown and code)\n");
     }
-    // (--faster-precise: Qwen4 precise mode keeps the int8 KV cache, as ARC_KV8_PRECISE=1; ignored in fast mode or
-    //  on other models by the engine, one log line)
-    if (faster_precise) plat::set_env("ARC_KV8_PRECISE", "1");
     if (port < 1 || port > 65535) throw std::runtime_error("--port: expected 1..65535 (got " + std::to_string(port) + ")");
     if (host.empty()) throw std::runtime_error("--host: an address or name is required");
     if (!so.ctx_auto && so.eo.ctx < 1) throw std::runtime_error("--ctx: expected 1 or more tokens (or auto)");
@@ -1562,7 +1590,7 @@ static int server_main(int argc, char** argv) {
             "  --gpus N              one model over N GPUs (--split layer: by layers; docs/multi-gpu.md)\n"
             "  --slots N             N conversations at once (1..8)\n"
             "  --fast                Qwen4 / Qwen3.8 Flash Next's fast mode (prompts ~1.7x as fast, less exact)\n"
-            "  --faster-precise      Qwen4 precise mode, int8 KV cache (opt-in; ignored in fast mode or other models)\n"
+            "  --precise-f16         Qwen4 precise mode with the f16 KV cache (the default keeps an int8 one)\n"
             "  --think-budget N      at most N reasoning tokens a reply\n"
             "  --alias NAME          the model's id in the API (default: the file name)\n"
             "  --list-models         the models it can load, as JSON, each with its automatic context\n"
@@ -1706,15 +1734,16 @@ static int server_main(int argc, char** argv) {
             "                        rows for the PLE block, requantized Q4_K prompt rows: about 1.7x the prompt\n"
             "                        speed, KL on markdown 0.0033 -> 0.0415, prose 0.0073 -> 0.0109 (Flash Next's);\n"
             "                        other models are unchanged. The default is the precise mode (--precise: BF16\n"
-            "                        hyper-connection, router and PLE rows, two int8 passes everywhere, f16 keys and\n"
-            "                        values). With ARC_XCPU (the CPU computing missed experts: the default on\n"
-            "                        discrete 16-lane cards) the CPU's experts run one pass by default;\n"
-            "                        ARC_XCPU_Q2=1: both (exact)\n"
-            "  --faster-precise      Qwen4 precise mode keeps the int8 KV cache: four 64-dim scale blocks a row,\n"
-            "                        a f16 ring of the last 128 tokens' K/V for decode (single slot); about 0.6 GiB\n"
-            "                        less at 64K and more room for the expert cache; opt-in (changes the logits).\n"
-            "                        Ignored in --fast mode, with --attn-f32 and on other models. Saved states\n"
-            "                        carry -kv8\n"
+            "                        hyper-connection, router and PLE rows, two int8 passes everywhere; Qwen4's\n"
+            "                        keys and values int8, Flash Next's f16). With ARC_XCPU (the CPU computing\n"
+            "                        missed experts: the default on discrete 16-lane cards) the CPU's experts run\n"
+            "                        one pass by default; ARC_XCPU_Q2=1: both (exact)\n"
+            "  --faster-precise      Qwen4's precise mode as it is by default since 2026-12-22 (ARC_FN_PRECISE=2):\n"
+            "                        the int8 KV cache, four 64-dim scale blocks a row, a f16 ring of the last 128\n"
+            "                        tokens' K/V for decode (single slot); about 0.6 GiB less at 64K than f16 and\n"
+            "                        more room for the expert cache. Saved states carry -kv8\n"
+            "  --precise-f16         Qwen4 precise mode with the f16 KV cache, the default before 2026-12-22\n"
+            "                        (ARC_FN_PRECISE=1); wins over --precise, --faster-precise and --fast\n"
             "  GPU: picked at start: Xe2 / Xe3 GPUs (no 8-lane sub-groups) get 16-lane kernels, and XMX for the prompt\n"
             "  GEMMs when their results match the DP4a kernels' on a test (ARC_NO_XMX=1: DP4a; ARC_NO_SG8=1: 16 lanes).\n"
             "  Discrete cards also: prompt attention as flash attention on XMX (ARC_ATTN_FX=0: off; iGPUs with 16-lane\n"

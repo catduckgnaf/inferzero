@@ -81,14 +81,15 @@
     // (never with the NPU: its shares copy a weight (N.gate = L.gate) over the same buffers, so the in-place conversion
     //  ran twice on the shared rows, and the NPU read its own rows as W8 after they had become H8; kernel audit 2026-11-03)
     // (p140_: the Arc 140T preset; h8_auto_: the default on discrete cards for Qwen dense models; zero/xe2/engine_xe2.h)
-    h8_ = (h8_env() || p140_ || h8_auto_ || h8_dp4a_ || h8p_) && !q2mm_ && !npu_wanted();
+    h8_ = (h8_env() || p140_ || h8_auto_ || h8_dp4a_ || h8p_) && !q2mm_ && h8_model_ok() && !npu_wanted();
     if (h8_ && h8_float()) {
       h8f_off_ = (size_t)max_chunk * aq_max_k();
       h8f_defs_ = " -DH8F=" + std::to_string(h8f_off_);
     }
-    if (h8_env() && q2mm_ && !opt.dry)
-      zlog::eprintf("inferzero: ARC_H8 is not for a two-pass model: its prompt GEMMs stay as they are\n");
-    if (h8_env() && !q2mm_ && npu_wanted() && !opt.dry)
+    if (h8_env() && (q2mm_ || !h8_model_ok()) && !opt.dry)
+      zlog::eprintf("inferzero: ARC_H8 is not for %s: its prompt GEMMs stay as they are\n",
+                    q2mm_ ? "a two-pass model" : "Gemma 4 or Qwen3 dense");
+    if (h8_env() && !q2mm_ && h8_model_ok() && npu_wanted() && !opt.dry)
       zlog::eprintf("inferzero: ARC_H8 is off with ARC_NPU (both convert the same weights)\n");
     // (H8 is this GPU's default, and the NPU turns it off: a B390's 27B 4K prompt 628 tok/s alone, 194-330 with the
     //  NPU at every share from 0.12 to 0.5; gee456, issue #31, 2026-11-18)
@@ -268,7 +269,7 @@
   // rotation reads big_ itself and swiglu_quant is left out. Bit-identical; ARC_H8_SWI=0 as before.
   // h8_takes: matmul1's prompt path takes the H8 GEMM for w (its first branch past the GEMVs)
   bool h8_takes(const GpuWeight& w, int Mp) const {
-    return cur_T_ > 8 && !q2mm_ && h8_ok(w) && (!p140_ || h8_env() || p140_take(w, Mp)) &&
+    return cur_T_ > 8 && !q2mm_ && h8_ok(w) && (!p140_ || h8_env() || p140_take(w, Mp) || p140_q8_take(w, Mp)) &&
            (!h8p_ || h8p_take(w, Mp)) && (w.wq || h8_igpu_rows_ok(Mp));
   }
   // (2026-11-19) iGPUs with 16-lane XMX (Lunar Lake's Arc 140V, Panther Lake's B390) take the default H8 from chunks
@@ -644,12 +645,12 @@
     const int cg = pt ? 2 : h8_cg_for(w.N);
     cl_kernel k = pt ? gemm_kernel(h8_qtype(), false, 1, 2, 32, p140_g128(h8_qtype())) : gemm_kernel(h8_qtype(), false, -1, cg);
     int M = Mp, N = w.N, K = w.K;
-    static const int rg_env = getenv("ARC_GEMM_RG") ? std::max(1, atoi(getenv("ARC_GEMM_RG"))) : 4;
+    static const int rg_env = getenv("ARC_GEMM_RG") ? std::max(1, atoi(getenv("ARC_GEMM_RG"))) : 0;
     static const int wgy_max = getenv("ARC_GEMM_WGY") ? atoi(getenv("ARC_GEMM_WGY")) : 8;
     const int tm = pt ? 32 : gemm_tm();
     if (Mp % tm || N % 16 || K % 256)
       throw std::runtime_error(std::string("gemm ") + name + ": shape not a multiple of " + std::to_string(tm) + " x 16 x 256");
-    const int nsb = K / 256, splits = h8_splits(K, a), rgroup = rg_env;
+    const int nsb = K / 256, splits = h8_splits(K, a), rgroup = rg_env > 0 ? rg_env : prompt_rg();
     int wgy = 1;
     while (wgy < wgy_max && (Mp / tm) % (wgy * 2) == 0) wgy *= 2;
     size_t gws[2] = {(size_t)N * (Mp / tm / wgy), (size_t)wgy}, lws[2] = {16 * (size_t)cg, (size_t)wgy};

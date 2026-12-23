@@ -20,8 +20,8 @@
 # number, in any order, the first the main one; --main-gpu goes first and leaves the list; --gpus N is the count),
 # --think-budget N (8192; -1 no limit), --session-cache-gb N (8; 0 off),
 # --chunk N (default: the server's), --no-auto (not scripts/best-setups.tsv's best measured settings for this PC),
-# --faster-precise (Qwen4 precise mode keeps the int8 KV cache; opt-in, changes the logits; ignored in fast mode or
-# on other models), --no-opt fn_precise (Qwen4 / Flash Next's fast mode, as serverz --fast),
+# --precise-f16 (Qwen4 precise mode with the f16 KV cache, the default before 2026-12-22; --faster-precise: the int8
+# one, its default now), --no-opt fn_precise (Qwen4 / Flash Next's fast mode, as serverz --fast),
 # --no-browser, --no-webui (API only, no web UI: /v1/*, /health, /props; for use from other machines behind a reverse
 # proxy (TLS, a key), see USAGE.md; the browser is not opened), --yes (no questions), --log-dir D (the server's log folder, default ~/.inferzero/logs; also ARC_LOG_DIR), --logs (the log's
 # last lines), --model-dirs / --add-model-dir D / --remove-model-dir D (folders searched for .gguf models),
@@ -148,6 +148,22 @@ run_check() {
     for node in "${nodes[@]}"; do [ -r "$node" ] && [ -w "$node" ] && acc=0; done
     _c $acc "access to the render node (sudo usermod -aG render \$USER, then log in again)"
   fi
+  # (each Intel GPU's kernel driver, from sysfs: told only, nothing is changed. On i915 the engine sends its kernels
+  #  in recorded lists by itself; an A-series card or a Meteor / Arrow Lake iGPU, which xe also runs, gets a note
+  #  with the page that says how to move it: generation measured 2-3x faster on xe, 2026-12-23)
+  local dev drv id
+  for dev in /sys/bus/pci/devices/*; do
+    [ "$(cat "$dev/vendor" 2>/dev/null)" = 0x8086 ] || continue
+    case "$(cat "$dev/class" 2>/dev/null)" in 0x03*) ;; *) continue;; esac
+    drv=$(basename "$(readlink "$dev/driver" 2>/dev/null)" 2>/dev/null); id=$(cat "$dev/device" 2>/dev/null)
+    [ -n "$drv" ] || drv="none"
+    case "$drv:$id" in
+      i915:0x56*|i915:0x7d*)
+        CHECK_LINES+=("  note  GPU ${dev##*/} [${id#0x}] runs on the i915 kernel driver: slower generation than on xe"\
+" (docs/install.md, \"Run the GPU on the xe kernel driver\")");;
+      *) CHECK_LINES+=("  ok    GPU ${dev##*/} [${id#0x}] runs on the $drv kernel driver");;
+    esac
+  done
   local r; r=$(ram_gb)
   # (#99: a 14.3 GiB box with an A380 failed this at 15 GB, so plain ./zero-launcher.sh would not start; a discrete
   #  card holds the 4B / 9B / E4B's weights itself, and 8 GB of RAM is enough for those)
@@ -1156,6 +1172,7 @@ server_cmd() {  # PATH MTP: fills CMD (the menu's Drafting and Images: SEL_DRAFT
   [ "${SEL_IMG:-1}" = 0 ] && CMD+=(--no-mmproj)
   [ -n "$HOST" ] && CMD+=(--host "$HOST")
   [ "${FASTER_PRECISE:-0}" = 1 ] && ! extra_has --faster-precise && CMD+=(--faster-precise)
+  [ "${PRECISE_F16:-0}" = 1 ] && ! extra_has --precise-f16 && CMD+=(--precise-f16)
   [ "${API_ONLY:-0}" = 1 ] && ! extra_has --no-webui && CMD+=(--no-webui)
   [ "${GPUS:-0}" -gt 1 ] && CMD+=(--gpus "$GPUS")
   opt_effect
@@ -1468,7 +1485,7 @@ main() {
   local mode="" arg_model="" arg_dl="" md_add="" md_rm=""
   PORT=8090; HOST=""; GPUS=0; NO_BROWSER=0; API_ONLY=0; YES=0; MTP=0; INSTALL_SERVICE=0; SERVICE_NAME=inferzero
   THINK=8192; SESS_GB=8; CHUNK=""; CTX=""; NO_AUTO=0  # (as zero-server's defaults on Windows: the launcher spec A2 / A3, 2026-11-22)
-  FASTER_PRECISE=0
+  FASTER_PRECISE=0; PRECISE_F16=0
   REPLACE_SERVICE=0; EXTRA=(); DSPARK=auto; DSPARK_FILE=""; BUDGET=""; GPU_ORDER=""; MAIN_GPU=""; GPU_LIST=""
   local opt_args=() a no_saved=0
   opt_load
@@ -1485,6 +1502,7 @@ main() {
       --model) arg_model=${2:-}; shift;;
       --mtp) MTP=1;;
       --faster-precise) FASTER_PRECISE=1;;
+      --precise-f16) PRECISE_F16=1;;
       --dspark) DSPARK=${2:-}; shift;;
       --no-dspark) DSPARK=off;;
       --port) PORT=${2:-}; shift;;
@@ -1579,6 +1597,7 @@ main() {
     say "(./zero-launcher.sh --check lists everything)"
     [ -x "$SERVERZ" ] || return 1
   fi
+  printf '%s\n' "${CHECK_LINES[@]}" | grep '^  note  ' | sed 's/^  note  /note: /' || true
   if [ -n "$arg_model" ]; then
     if m_known "$arg_model"; then
       case "$DSPARK" in auto|off) ;; *) sw_has "$(m_words "$arg_model")" dspark || { err "zero-launcher: --dspark: the DSpark drafter is Inkling 2's; $arg_model is not Inkling 2"; return 2; };; esac

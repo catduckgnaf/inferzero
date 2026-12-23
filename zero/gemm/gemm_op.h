@@ -10,6 +10,7 @@
 #include "kind.h"     // (Kind, kind_name, kind_of)
 #include "kind_defaults.h"  // (the per-kind entries: GpuDefaults, defaults_for)
 #include "attn_plan.h"      // (the attention strategy's plan: AttnPlan, plan_attention)
+#include "float_attn.h"     // (the float attention's forms: FloatAttn, plan_float_attn)
 #include "moe_plan.h"       // (the one-token MoE layer's keys: MoePlan, plan_moe)
 #include <atomic>
 #include <cstddef>
@@ -222,7 +223,8 @@ struct ExpertParams {
   bool ink_dn = false;       // ... and its down projection
   bool down_tile = false;    // Inkling's prompt down projection per tile (ARC_INK_DOWN_TILE)
   bool q2gemm = false;       // a two-pass model's chunk through decode + GEMM, both passes on one decode (ARC_MOE_Q2_GEMM)
-  bool q2dn = false;         // ... and its down projection, Q4_K / Q5_K with their mins (gemm.cl 103, ARC_MOE_Q2_DOWN)
+  bool q2dn = false;         // ... and its down projection (ARC_MOE_Q2_DOWN): Q4_K / Q5_K with their mins (gemm.cl 103)
+  bool q2dn_mins = false;    //     where q2dn_mins, else (=2) a type without mins on the plain tile
   bool rgx = false;          // the layer's moe_rg on XMX (ARC_MOE_RG_XMX), where decode + GEMM ran
   int gu_rows = 1;           // the per-tile kernels' rows a sub-group: gate / up (ARC_MOE_GR_GU) ...
   int dn_rows = 4;           // ... and down at this chunk's rows (ARC_MOE_GR_DN one token, _DN_S 2-8 rows, 1 prompts)
@@ -251,6 +253,10 @@ struct ExpertParams {
   // that many sub-groups a work-group (ARC_MOE_W8I_WY), where moe_gemm_w8i_ok takes the matrix
   bool w8_inline = false;
   int w8i_wy = 8;
+  // ... the down projection's sub-groups (w8i_wy for gate / up), and whether the slab route asked for it (ARC_MOE_PLAN
+  // slab: 256 registers, its first launch per form checked against decode_w8 + the tile)
+  int w8i_wy_dn = 8;
+  bool slab = false;
   // ... into registers, a superblock at a time for w8i_nt tiles (gemm.cl -DW8I_REG, ARC_MOE_XUNPACK, _NT)
   bool w8i_reg = false;
   bool w8_inline_own = false;  // (the decoding tile asked for by itself, ARC_MOE_W8_INLINE or the kind: not by w8i_reg)

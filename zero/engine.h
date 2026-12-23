@@ -18,6 +18,7 @@
 #include "../src/sysman_vram.h"  // (cross-process free VRAM ceiling on Linux discrete cards)
 #include "cpu/cpu_experts.h"  // (CPU dot products for expert rows in their GGUF blocks, ARC_XCPU: zero/cpu/engine_xcpu.h)
 #include "gemm/expert_types.h"
+#include "gemm/accuracy.h"  // (the int8 passes a model needs, and the routes refused below them)
 #include "gemm/catalog.h"  // (the shared GEMM layer's types and per-GPU-kind catalogs, zero/gemm/: Phase 1)
 #include "hc_rows.h"  // (the HC mixer rows' form on the GPU: engine_load.h hc_mixer_weight)
 #include "mgpu/tp_rules.h"  // (the tensor split's rules by block kind: Engine::T, zero/mgpu/engine_tp_shard.h)
@@ -50,6 +51,7 @@ extern char** environ;  // (the ARC_* switches in the warm-up marker: Engine::wa
 // (GpuWeight::type of the HC mixers' -DHC_Q8S rows, not a GGUF type: 16 f32 scales + 256 int8 a superblock, 320
 //  bytes; only hc_down1 / hc_up1 / hc_gemm_f32 read them, hc_rows.h q8s_rows)
 static constexpr uint32_t kHcQ8S = 1000;
+static constexpr uint32_t kHcQ4S = 1001;  // (the HC mixers' Q4_K rows, exact: zero/hc_rows.h Q4S, -DHC_Q4S)
 
 struct GpuWeight {
   uint32_t type = 0;  // GGUF type of the raw rows (BF16/F16/F32 matrices are requantized to Q8_0)
@@ -98,6 +100,7 @@ struct Hparams {
   //  Layer::attn_out_norm / ffn_out_norm, before the residual add, post_norms (block_out); the logits times
   //  logit_scale before the softcap, folded into output_norm's weights (load_head))
   bool embd_norm = false, post_norms = false;
+  bool geglu = false;  // (the FFN's gate through gelu instead of silu: Gemma 4)
   float post_eps = 0.0f, logit_scale = 1.0f;
   // Gemma 4 (head_dim above = the largest head size, for buffer sizing)
   int n_swa = 0, hd_swa = 0, hd_full = 0;
@@ -138,7 +141,7 @@ struct EngineOptions {
   int qsa = -2;        // ARC_QSA: -1 the model's own attention, 0 full, 1 sparse; -2: ARC_QSA / ARC_QSA_DENSE
   int mtp_vocab = -1;  // ARC_MTP_VOCAB: the drafts' head rows (0: the full head); -1: ARC_MTP_VOCAB
   int h8_q2 = -1;      // ARC_H8_Q2: 0 / 1; -1: ARC_H8_Q2
-  int fn_precise = -1;  // Flash Next's precise mode: 0 (the fast mode) / 1; -1: ARC_FN_PRECISE, unset: on (--fast: 0)
+  int fn_precise = -1;  // Qwen4 / Flash Next's mode: 0 fast, 1 precise f16 KV, 2 precise int8 KV; -1: ARC_FN_PRECISE
   int ctx = 8192;
   int chunk = 0;              // prompt tokens per forward step; 0 = auto
   int min_chunk = 0;          // at least this many (Gemma 4 images: one non-causal block of up to the image limit)
@@ -623,7 +626,10 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     return known[cl_.device_id] = tf;
   }
   static uint64_t raw_bytes(const GpuWeight& w) {
-    return (uint64_t)w.N * (w.K / 256) * (w.type == kHcQ8S ? 320 : gguf_sb_bytes(w.type));
+    return (uint64_t)w.N * (w.K / 256) * raw_sb_bytes(w.type);
+  }
+  static int raw_sb_bytes(uint32_t t) {  // (bytes a superblock of 256 values, the mixers' own forms included)
+    return t == kHcQ8S ? hcrows::kQ8sBytes : t == kHcQ4S ? hcrows::kQ4sBytes : gguf_sb_bytes(t);
   }
   std::map<std::string, double> prof_ms;
   std::map<std::string, int> prof_n;
@@ -775,6 +781,12 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     if (opt.side) return;
     zrt::Dev& d = zrt::D();
     if (d.batch_gpu < 0) d.batch_gpu = d.batch_def;
+    // (the default that comes from the driver, said once a GPU, so an owner's log shows why its kernels go in lists)
+    if (zrt::batch_env() < 0 && d.batch_def > 0 && !d.batch_i915_said && zrt::kmd_of(d.dev) == gemm::Kmd::I915) {
+      d.batch_i915_said = true;
+      zlog::eprintf("inferzero: GPU %d runs on Linux's i915 driver: kernels sent in recorded lists of up to %d "
+                    "(ARC_BATCH=0: one by one); the xe driver needs none (docs/install.md)\n", d.index, d.batch_def);
+    }
     if (d.batch_gpu <= 0 || gemm_kind() != gemm::Kind::XeHPG || !zrt::kmd_xe(d.dev)) return;
     const bool moe = hp.moe || hp.n_expert > 0;
     d.batch_def = moe ? 0 : d.batch_gpu;
@@ -796,15 +808,15 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     batch_for_model();
     if (opt.no_weights && (hp.moe || hp.n_expert > 0)) opt.no_weights = false;  // (gemm_check's expert checks read the layers' own router and shared expert)
     // Flash Next precision includes attention: per-row int8 Q/K/V can amplify small errors through routing.
-    // (ARC_KV8_PRECISE=1, opt-in: Qwen4 precise mode keeps the int8 KV cache; its fast mode already uses it. Halves
-    //  the KV memory (64K: 1.25 -> 0.64 GiB); changes the logits, so opt-in.)
-    static const bool kv8_precise = getenv("ARC_KV8_PRECISE") && atoi(getenv("ARC_KV8_PRECISE")) != 0;
-    if (hp.hc && ((fn_precise() && !(kv8_precise && hp.qwen4)) || fn_kv16())) opt.attn_int8 = false;
-    if (kv8_precise && !opt.dry) {
+    // (Qwen4's precise mode keeps the int8 KV cache, ARC_FN_PRECISE=2, its default since 2026-12-22 (fn_mode): half
+    //  the KV memory (64K: 1.25 -> 0.64 GiB). Flash Next's precise mode and ARC_FN_PRECISE=1: the f16 cache)
+    if (hp.hc && ((fn_precise() && !kv8_q4()) || fn_kv16())) opt.attn_int8 = false;
+    if (getenv("ARC_KV8_PRECISE") && !opt.dry) {
       static std::atomic<bool> said{false};
       if (!said.exchange(true))
-        LOG_INF("inferzero: ARC_KV8_PRECISE=1: %s\n", hp.qwen4 && fn_precise() && !fn_kv16() && opt.attn_int8
-            ? "Qwen4 precise mode keeps the int8 KV cache" : "ignored (Qwen4 precise mode only, without --attn-f32)");
+        LOG_WRN("inferzero: ARC_KV8_PRECISE is ARC_FN_PRECISE now: =1 as ARC_FN_PRECISE=2 (Qwen4's default since "
+                "2026-12-22, the int8 KV cache), =0 as ARC_FN_PRECISE=1 (the f16 one)%s\n",
+                getenv("ARC_FN_PRECISE") ? "; ignored, ARC_FN_PRECISE is set" : "");
     }
     // (Flash Next only: a qwen35 head borrowed from the base model, PR #68, has no QSA)
     // (mtp_own_: the model's own metadata already gave layer n_layer its ratio, load_hparams)
@@ -1071,13 +1083,13 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       leave_out_ = opt.no_weights && !opt.dry;  // (the model's own matrices only: engine_load.h upload_padded)
       load_weights();
       leave_out_ = false;
-      if (hc_rows_n_[0] + hc_rows_n_[1] + hc_rows_n_[2] + hc_rows_n_[3] + hc_rows_n_[4] && !opt.dry)
-        LOG_INF("inferzero: HC mixer matrices: %d as Q8_0, %d as Q8 with Q6_K's scales, %d as BF16, %d as f32 "
-                "(the Q8 forms by default; ARC_HC_Q8EXACT=0 would load f32)\n", hc_rows_n_[0], hc_rows_n_[1],
-                hc_rows_n_[2], hc_rows_n_[3]);
-      if (hc_rows_n_[4] && !opt.dry)
+      if (hc_rows_n_[0] + hc_rows_n_[1] + hc_rows_n_[2] + hc_rows_n_[3] + hc_rows_n_[4] + hc_rows_n_[5] && !opt.dry)
+        LOG_INF("inferzero: HC mixer matrices: %d as Q8_0, %d as Q8 with Q6_K's scales, %d as Q4_K's steps, %d as "
+                "BF16, %d as f32 (the exact forms by default; ARC_HC_Q8EXACT=0 would load f32)\n", hc_rows_n_[0],
+                hc_rows_n_[1], hc_rows_n_[4], hc_rows_n_[2], hc_rows_n_[3]);
+      if (hc_rows_n_[5] && !opt.dry)
         LOG_INF("inferzero: %d HC mixer matrices requantized to Q8_0 (the Arc 140T / 130T refuses f32 mixer rows: "
-                "they lost the GPU in hc_gemm_f32, #127)\n", hc_rows_n_[4]);
+                "they lost the GPU in hc_gemm_f32, #127)\n", hc_rows_n_[5]);
       if (ple_file_n_ && !opt.dry)
         LOG_INF("inferzero: %d PLE matrices as the file's own weights, not precise mode's f32 rows (the Arc 140T / "
                 "130T: f32 rows lost the GPU in hc_gemm_f32, #127)\n", ple_file_n_);
@@ -2205,6 +2217,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   bool q2_fuse_ = false, q2_fused_ = false;  // (matmul -> matmul1: run the fused two-pass GEMV; it ran)
   size_t q2_aq_ = 0, q2_sc_ = 0, q2_ab_ = 0;  // bytes
   std::string q2_defs_;
+  gemm::Accuracy acc_need_ = gemm::Accuracy::OnePass;  // (what matmul1 holds every route to: q2_init)
+  gemm::AccuracyModel accuracy_model() const { return {hp.gemma, hp.gemma && hp.n_ple > 0, hp.qwen3}; }
   void q2_init() {
     q2_ = hp.gemma;  // (Gemma 4's only mode since 2026-10-22: KL < 0.01 against f32, the one-pass mode removed)
     if (hp.hc && fn_precise()) q2_ = true;  // (Flash Next's precise mode: two passes, the experts too)
@@ -2214,13 +2228,18 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     // (Gemma 4 E2B / E4B (per-layer embeddings): one int8 pass for the matmuls, the float attention kept; the
     //  user's limit is KL 0.015 and the one-pass E4B measured 0.0010 with int8 attention as well (2026-10-23).
     //  ARC_G4_Q2MM=1: two passes there too, as before)
-    // (ARC_G4_ONE=1: one pass on any Gemma 4, to measure its KL)
-    const bool g4_one = hp.gemma && ((hp.n_ple > 0 && !(getenv("ARC_G4_Q2MM") && atoi(getenv("ARC_G4_Q2MM")) != 0)) ||
-                                     (getenv("ARC_G4_ONE") && atoi(getenv("ARC_G4_ONE")) != 0));
     // (Qwen3 dense, Qwen3-ASR: two passes too. 72-token prompt against f32: one pass KL 0.0064 prompt / 0.0093 decode,
-    //  two passes < 0.00001; 2048-token prompt 1376 -> 901 tok/s, generation 24.5 -> 22.2 tok/s. ARC_Q3_Q2=0: one pass)
-    const bool q3_one = getenv("ARC_Q3_Q2") && atoi(getenv("ARC_Q3_Q2")) == 0;
-    q2mm_ = (q2_ && !g4_one) || (hp.hc && getenv("ARC_FN_Q2") && atoi(getenv("ARC_FN_Q2")) > 0) || (hp.qwen3 && !q3_one);
+    //  two passes < 0.00001; 2048-token prompt 1376 -> 901 tok/s, generation 24.5 -> 22.2 tok/s)
+    // (the model's accuracy class decides, zero/gemm/accuracy.h; ARC_G4_ONE=1 and ARC_Q3_Q2=0, one pass on a model that
+    //  needs two, are test switches for a KL bisect)
+    const auto env = [](const char* n) { return getenv(n) ? (atoi(getenv(n)) != 0 ? 1 : 0) : -1; };
+    const gemm::AccuracyEnv ae{env("ARC_G4_ONE"), env("ARC_G4_Q2MM"), env("ARC_Q3_Q2")};
+    const bool two = gemm::accuracy_run(accuracy_model(), ae) == gemm::Accuracy::TwoPass;
+    const char* test = gemm::accuracy_test(accuracy_model(), ae);
+    acc_need_ = test ? gemm::Accuracy::OnePass : gemm::accuracy_of(accuracy_model());
+    if (test && !opt.dry && first_for_device("accuracy"))
+      LOG_WRN("inferzero: %s, a test switch: one int8 pass, too coarse for this model (KL)\n", test);
+    q2mm_ = two || (hp.hc && (fn_precise() || (getenv("ARC_FN_Q2") && atoi(getenv("ARC_FN_Q2")) > 0)));
     g4_att8_ = q2_ && hp.gemma && hp.n_ple > 0 && !(getenv("ARC_G4_ATT8") && atoi(getenv("ARC_G4_ATT8")) == 0);
     if (!q2mm_) return;
     const size_t M = max_chunk;
@@ -2300,6 +2319,10 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   // layer's route and its spill record, nothing with the layer off
   void matmul1(const char* name, const GpuWeight& w, int Mp, cl_mem C, int ldc, int c_off, int acc, bool act32) {
     gemm::Plan p = plan_dense(w, Mp, acc, act32);
+    // (a route below the model's accuracy class never runs; the drafter's and the encoders' own products have none)
+    if (!q2_off_ && !gemm::accuracy_ok(accuracy_model(), acc_need_, p.route == gemm::Route::H8, q2mm_ ? 2 : 1))
+      throw std::logic_error(std::string(name) + ": route " + gemm::route_name(p.route) +
+                             " is too coarse for this model's int8 passes");
     gemm_check_plan(gemm::OpKind::Dense, p, name, &w);  // (the layer on: its catalog entry, ARC_GEMM_PLAN's line)
     if (zrt::launch_stats)  // (the activation-bytes budget from the plan's values, gemm_op.h act_bytes; runz prints it)
       gemm::act_bytes_n.fetch_add(gemm::act_bytes(p, (uint64_t)w.K, (uint64_t)w.N, (uint64_t)cur_T_, (uint64_t)Mp, acc),
@@ -2499,13 +2522,6 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     gpufail::last_layer.store(L.il, std::memory_order_relaxed);
     gpufail::last_rows.store(T, std::memory_order_relaxed);
     struct Reset { int& g; ~Reset() { g = -1; } } reset{prof_group_};
-    if (hp.gemma) {  // (ARC_DUMP_ROWS after each half as below: before 2026-12-03 this branch returned first, #125)
-      layer_gemma_attn(L, T, Mp);
-      if (dbg_rows) dbg_row(T - 1);
-      layer_gemma_ffn(L, T, Mp);
-      if (dbg_rows) dbg_row(T - 1);
-      return;
-    }
     if (hp.ds41) return ds_layer(L, T, Mp);
     if (hp.inkling) {  // (Inkling 2: the whole looped graph on the first layer, zero/engine_inkling.h)
       if (&L == &layers_.front()) ink_forward(T, Mp);
@@ -2524,7 +2540,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
         hc_pend_ld_ = -1;
         hc_mix(L.hc_norm[0], L.hc_down[0], L.hc_up[0], T, Mp, act32_for(false), 0,
                L.il == hp.ple_layer ? -1 : 2 * L.il - 1, cmb0);
-        if (dfl_) dfl_capture(L.il - 1, T, Mp, true);  // (quantized again for fc: the same rows, aq_ unchanged)
+        if (dfl_) dfl_capture(L.il - 1, T, Mp, true);  // (quantized again for fc, aq_ unchanged: dfl_capture)
         if (hp.recurrent(L.il)) layer_gdn(L, T, Mp);
         else layer_attn(L, T, Mp);
         // (ARC_HC_CFUSE: one row's combine done inside the FFN mixer right after it, hc_mix's cmb_ld; not with the
@@ -2565,8 +2581,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     else if (tp_att_idle_) tp_attn_idle(L.attn_out_norm);  // (ARC_TP_ATT_KVSPLIT: no attention here, its weights, KV)
     else layer_attn(L, T, Mp);
     if (dbg_rows) dbg_row(T - 1);
-    if (hp.moe) layer_moe(L, T, Mp);
-    else layer_ffn(L, T, Mp);
+    if (hp.moe && !hp.gemma) layer_moe(L, T, Mp);
+    else layer_ffn(L, T, Mp);  // (Gemma 4's 26B: the experts beside the dense FFN, ffn_out)
     if (dbg_rows) dbg_row(T - 1);
     if (dfl_) dfl_capture(L.il, T, Mp);
   }
@@ -2582,7 +2598,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     dbg_.push_back(std::move(v));
   }
 
-#include "engine_gemma.h"  // (Gemma 4 layers)
+#include "engine_gemma.h"  // (what Gemma 4's layers have of their own)
 
   // x_ = (x_ + rmsnorm(big_) * w) * s over the first T rows, then the next GEMV input from the new x_ (rmsnorm * w2,
   // or plain with norm2 = false) into aq_ / asc_ / absum_
@@ -2625,15 +2641,15 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   }
   // RoPE table of the current rows (pos .. pos + T - 1) for the sliding (0) or global (1) layers, computed once per
   // pass (T <= 8) or per chunk
-  cl_mem rope_table(int type, int hd, float base, cl_mem ff, int T) {
-    if (rt_pos_[type] == pos && rt_T_[type] == T) return rope_tab_[type];
+  cl_mem rope_table(int type, int hd, float base, cl_mem ff, int p, int T) {
+    if (rt_pos_[type] == p && rt_T_[type] == T) return rope_tab_[type];
     if (!k_rope_tab_) k_rope_tab_ = kernel("ops", "", "rope_table");
-    int h = hd, p0 = pos, uff = ff ? 1 : 0;
+    int h = hd, p0 = p, uff = ff ? 1 : 0;
     float b = base;
     set_args(k_rope_tab_, 0, rope_tab_[type], h, p0, b, ff ? ff : rope_tab_[type], uff);
     size_t gws[2] = {(size_t)hd / 2, (size_t)T};
     run("attn_prep", k_rope_tab_, 2, gws, nullptr);
-    rt_pos_[type] = pos;
+    rt_pos_[type] = p;
     rt_T_[type] = T;
     return rope_tab_[type];
   }
@@ -2682,7 +2698,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     // the Gemma 4 assistant drafter's layers (n_q_heads given) keep the original kernels and split choices
     const bool drafter = n_q_heads != 0;
     // heads per sub-group: one at HD 512 (registers); else as the prompt kernels. (Gemma 4's own layers run their
-    // float attention in layer_gemma_attn; only its assistant drafter comes here)
+    // float attention in layer_float_attn; only its assistant drafter comes here)
     const int hs = hd >= 512 ? 1 : attn_hs_for(hpg), nsp = hpg / hs;
     // (the split's values are the attention plan's since 2026-12-05, zero/gemm/attn_plan.h: the GPU kind's entry, or
     //  ARC_ATTN_PLAN's keys dsg / dsmax / dgrf / kw8 / ds / dslen / dsfrom, or the switches below; the Gemma 4 assistant
@@ -2727,13 +2743,17 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       const bool alch_ds = qwen_ds < 0 && hpg < ap.ds_hpg && ds_from_env >= 0;
       if (!drafter && !hp.gemma && hd == 256 && hpg % 2 == 0 &&
           (qwen_ds == 1 || (qwen_ds < 0 && hpg >= ap.ds_hpg) || (alch_ds && pos0 + r0 >= ds_from_env))) {
-        const int hg = hpg % 4 == 0 && qwen_ds != 1 ? 4 : 2, n = hg == 4 ? 1 : std::min(left, 2), tr = n, nsub = 4;
+        // (Qwen4's KV8 f16 ring: one row a launch, each reading its own window from the ring as a single token does;
+        //  before 2026-12-22 only a pass's last row did, the others read the window from int8: MTP / DFlash2 text
+        //  left plain decoding's)
+        const int hg = hpg % 4 == 0 && qwen_ds != 1 ? 4 : 2;
+        const int n = hg == 4 || kv8_ring() > 0 ? 1 : std::min(left, 2), tr = n, nsub = 4;
         const int sgs = hpg / hg * nsub, lsz = 16 * sgs;
         const int lo = win ? std::max(0, pos0 + r0 - win + 1) : 0, plast = pos0 + r0 + n - 1;
         const int qs_len = ap.ds_len;  // (ARC_QWEN_DS_S, at least 256: apart_ holds ctx / 256 + 1 splits)  // (experiment)
         int S = qs_len, kstart = lo / S * S, ns = (plast - kstart) / S + 1;
         int wsplit = -1, wstart = 0;
-        const bool kw8 = kv8_ring() > 0 && left == 1 && win == 0 && !drafter;
+        const bool kw8 = kv8_ring() > 0 && n == 1 && win == 0 && !drafter;
         if (kw8) {
           const int W = kv8_win(), p = pos0 + r0;
           wstart = p + 1 > W ? ((p + 1 - W + S - 1) / S) * S : 0;

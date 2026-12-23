@@ -71,19 +71,25 @@ int main() {
           !d(K::XeLPGPlus, 1024).gdn_ahead && !d(K::XeLP, 0).gdn_ahead && !d(K::XeHPC, 0).gdn_ahead);
   bool others = false;
   for (int k = 0; k < (int)K::Count; ++k)
-    if ((K)k != K::Xe2HPG) others = others || d((K)k, 0).vit_xmx || d((K)k, 0).vit_attn_xmx;
-  def("the encoders' XMX forms: both on the B-series, no other kind",
-      d(K::Xe2HPG, 1024).vit_xmx && d(K::Xe2HPG, 2048).vit_xmx && d(K::Xe2HPG, 1280).vit_attn_xmx && !others);
+    if ((K)k != K::Xe2HPG)
+      others = others || d((K)k, 0).vit_attn_xmx ||
+               (d((K)k, 0).vit_xmx && (K)k != K::XeLPGPlus && (K)k != K::XeHPG);
+  def("the encoders' XMX forms: both on the B-series; the products also on the 140T and Alchemist (2026-12-22)",
+      d(K::Xe2HPG, 1024).vit_xmx && d(K::Xe2HPG, 2048).vit_xmx && d(K::Xe2HPG, 1280).vit_attn_xmx &&
+          d(K::XeLPGPlus, 1024).vit_xmx && d(K::XeHPG, 4096).vit_xmx && !others);
   {  // (2026-12-18, release .05: the lean expert tile, H8_DENSE and MOE_GEMM_Q8's 1, the B-series with DPAS only;
-     //  the lean tile also on Xe3-LPG since 2026-12-20)
+     //  the lean tile also on Xe3-LPG since 2026-12-20; H8_DENSE also on Alchemist with DPAS since 2026-12-23)
     bool rest = false;
     for (int k = 0; k < (int)K::Count; ++k)
       if ((K)k != K::Xe2HPG)
-        rest = rest || ((K)k != K::Xe3LPG && d((K)k, 0).moe_lean) || d((K)k, 0).h8_dense || d((K)k, 0).moe_gemm_q8 != 0;
+        rest = rest || ((K)k != K::Xe3LPG && d((K)k, 0).moe_lean) ||
+               ((K)k != K::XeHPG && d((K)k, 0).h8_dense) || d((K)k, 0).moe_gemm_q8 != 0;
     const gemm::GpuDefaults nod = gemm::defaults_for(K::Xe2HPG, false, 2048, false);
-    def("the lean expert tile, H8_DENSE and MOE_GEMM_Q8=1 by default: the B-series with DPAS, no other kind",
-        d(K::Xe2HPG, 1024).moe_lean && d(K::Xe2HPG, 2048).h8_dense && d(K::Xe2HPG, 1280).moe_gemm_q8 == 1 && !rest &&
-            !nod.moe_lean && !nod.h8_dense && nod.moe_gemm_q8 == 0);
+    const gemm::GpuDefaults nod_alch = gemm::defaults_for(K::XeHPG, false, 4096, false);
+    def("the lean expert tile and MOE_GEMM_Q8=1 on the B-series; H8_DENSE on the B-series and Alchemist with DPAS",
+        d(K::Xe2HPG, 1024).moe_lean && d(K::Xe2HPG, 2048).h8_dense && d(K::XeHPG, 4096).h8_dense &&
+            d(K::Xe2HPG, 1280).moe_gemm_q8 == 1 && !rest &&
+            !nod.moe_lean && !nod.h8_dense && !nod_alch.h8_dense && nod.moe_gemm_q8 == 0);
   }
   {  // (2026-12-18, release .06: the lean tile's Q8_0 form off everywhere; H8_DENSE for Inkling alone also on
      //  Alchemist, and the 140T since 2026-12-19; Inkling's deep expert prefetch off on Alchemist only; all with DPAS)
@@ -98,7 +104,7 @@ int main() {
         "prefetch off on Alchemist",
         !q8 && !ink && !xd && d(K::Xe2HPG, 2048).h8_dense_ink && d(K::XeHPG, 4096).h8_dense_ink &&
             d(K::XeLPGPlus, 1024).h8_dense_ink && !gemm::defaults_for(K::XeLPGPlus, false, 1024, false).h8_dense_ink &&
-            !d(K::XeHPG, 4096).h8_dense && d(K::XeHPG, 4096).xdeep_off_ink && !nod.h8_dense_ink);
+            d(K::XeHPG, 4096).h8_dense && !nod.h8_dense && d(K::XeHPG, 4096).xdeep_off_ink && !nod.h8_dense_ink);
   }
   {  // (switch, --compare's choice, the kind's default, an encoder it holds for, DPAS offered)
     const auto m = gemm::encoder_xmx_mode;
@@ -143,6 +149,11 @@ int main() {
       d(K::XeLPG, 896).moe_q2_gemm && d(K::XeLPGPlus, 1024).moe_q2_gemm && d(K::XeHPG, 4096).moe_q2_gemm &&
           d(K::Xe2HPG, 1280).moe_q2_gemm && d(K::Xe2LPG, 0).moe_q2_gemm && !d(K::Xe3LPG, 0).moe_q2_gemm &&
           !d(K::XeLP, 0).moe_q2_gemm);
+  def("the two-pass experts' down without mins through decode + GEMM on the B-series and Alchemist only",
+      d(K::Xe2HPG, 1280).moe_q2_down == 2 && d(K::Xe2HPG, 2048).moe_q2_down == 2 &&
+          d(K::XeHPG, 4096).moe_q2_down == 2 && d(K::XeLPG, 896).moe_q2_down == 0 &&
+          d(K::XeLPGPlus, 1024).moe_q2_down == 0 && d(K::Xe2LPG, 0).moe_q2_down == 0 &&
+          d(K::Xe3LPG, 0).moe_q2_down == 0 && d(K::XeLP, 0).moe_q2_down == 0);
   def("the GEMV's window ahead on Alchemist's dense models, not its MoE models or the iGPUs",
       d(K::XeHPG, 4096).gemv_pf == 1 && gemm::defaults_for(K::XeHPG, true, 4096, true).gemv_pf == 0 &&
           d(K::Xe2HPG, 2048).gemv_pf == 1 && gemm::defaults_for(K::Xe2HPG, true, 2048, true).gemv_pf == 2 &&
@@ -160,9 +171,16 @@ int main() {
       d(K::XeHPG, 4096).gdn_spec_fuse && d(K::XeLPGPlus, 1024).gdn_spec_fuse && !d(K::XeLPG, 896).gdn_spec_fuse &&
           !d(K::Xe2HPG, 2048).gdn_spec_fuse && !d(K::Xe2LPG, 0).gdn_spec_fuse && !d(K::Xe3LPG, 0).gdn_spec_fuse &&
           !d(K::XeLP, 0).gdn_spec_fuse);
-  def("hc_up1 quantizes its rows on Xe-LPG and the B-series (2026-12-19)",
+  def("hc_up1 quantizes its rows on Xe-LPG and the B-series (2026-12-19), Alchemist (2026-12-22)",
       d(K::XeLPG, 896).hc_up1_quant && d(K::Xe2HPG, 2048).hc_up1_quant && !d(K::XeLPGPlus, 1024).hc_up1_quant &&
-          !d(K::XeHPG, 4096).hc_up1_quant && !d(K::Xe3LPG, 0).hc_up1_quant && !d(K::XeLP, 0).hc_up1_quant);
+          d(K::XeHPG, 4096).hc_up1_quant && !d(K::Xe3LPG, 0).hc_up1_quant && !d(K::XeLP, 0).hc_up1_quant);
+  {
+    bool rest = false;
+    for (int k = 0; k < (int)K::Count; ++k)
+      if ((K)k != K::XeHPG) rest = rest || d((K)k, 0).ze_unordered || gemm::ze_unordered_default((K)k);
+    def("unordered kernel lists by default on Alchemist alone (2026-12-22)",
+        d(K::XeHPG, 4096).ze_unordered && gemm::ze_unordered_default(K::XeHPG) && !rest);
+  }
   def("one token's experts ahead: every type on Xe-LPG, Q4_K alone on the B-series (2026-12-19)",
       d(K::XeLPG, 896).moe_t1_ahead && !d(K::XeLPG, 896).moe_t1_ahead_q4k && !d(K::Xe2HPG, 2048).moe_t1_ahead &&
           d(K::Xe2HPG, 2048).moe_t1_ahead_q4k && !d(K::XeHPG, 4096).moe_t1_ahead_q4k &&
@@ -179,6 +197,36 @@ int main() {
             gemm::moe_lean_grf128(K::Xe3LPG, true, false) && gemm::moe_lean_grf128(K::Xe3LPG, false, false) &&
             !gemm::moe_lean_grf128(K::Xe2HPG, true, false) && gemm::moe_lean_grf128(K::Xe2HPG, false, false) &&
             !d(K::XeHPG, 4096).moe_tile_ahead && !d(K::XeLPG, 896).moe_tile_ahead && !d(K::Xe2LPG, 0).moe_lean);
+  }
+  {  // (ARC_BATCH's default: zrt::batch_default_kind's rule)
+    using M = gemm::Kmd;
+    def("kernels recorded by default: Alchemist, the 140T, and every kind under Linux's i915 (2026-12-23)",
+        gemm::batch_default(K::XeLPG, true, false, M::I915) == 64 &&
+            gemm::batch_default(K::XeLPG, true, false, M::Xe) == 0 &&
+            gemm::batch_default(K::XeLPG, true, false, M::Other) == 0 &&
+            gemm::batch_default(K::XeLPGPlus, true, true, M::Other) == 64 &&
+            gemm::batch_default(K::XeHPG, false, true, M::Other) == 64 &&
+            gemm::batch_default(K::XeHPG, false, true, M::Xe) == 64 &&
+            gemm::batch_default(K::Xe2HPG, false, false, M::I915) == 64 &&
+            gemm::batch_default(K::XeLP, true, true, M::I915) == 64 &&
+            gemm::batch_default(K::XeLP, false, true, M::I915) == 64 &&
+            gemm::batch_default(K::XeHPC, false, false, M::I915) == 64 &&
+            gemm::batch_default(K::XeLP, true, true, M::Xe) == 0 &&
+            gemm::batch_default(K::XeLP, true, true, M::Other) == 0 &&
+            gemm::batch_default(K::Xe2HPG, false, false, M::Xe) == 0 &&
+            gemm::batch_default(K::Xe2LPG, true, false, M::Xe) == 0 &&
+            gemm::batch_default(K::Xe3LPG, true, false, M::Xe) == 0);
+  }
+  def("hc_cnorm_vec on Xe-LPG, Alchemist and the B-series only (2026-12-23)",
+      d(K::XeLPG, 896).hc_cnorm_vec && d(K::XeHPG, 4096).hc_cnorm_vec && d(K::Xe2HPG, 2048).hc_cnorm_vec &&
+          !d(K::XeLPGPlus, 1024).hc_cnorm_vec && !d(K::Xe2LPG, 0).hc_cnorm_vec &&
+          !d(K::Xe3LPG, 0).hc_cnorm_vec && !d(K::XeLP, 0).hc_cnorm_vec && !d(K::XeHPC, 0).hc_cnorm_vec);
+  {
+    bool other_tm = false;
+    for (int k = 0; k < (int)K::Count; ++k)
+      if ((K)k != K::XeHPG) other_tm = other_tm || d((K)k, 0).hc_upmix_tm != 0;
+    def("hc_upmix_tm is 8 on Alchemist and 0 on every other kind (2026-12-23)",
+        d(K::XeHPG, 4096).hc_upmix_tm == 8 && !other_tm);
   }
   printf(fails ? "%d FAILED\n" : "ALL OK\n", fails);
   return fails ? 1 : 0;

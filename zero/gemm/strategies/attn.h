@@ -3,8 +3,9 @@
 // zero/gemm/attn_plan.h) is built once an engine from its GPU kind's entry and the switches (ARC_ATTN_PLAN, and the
 // older ones it aliases); the Qwen models' route functions read it: layer_attn / qsa_attention / qsa_float_attention
 // (engine_qwen.h), attn_decode_rows (engine.h), the XMX forms' set-up (zero/xe2/engine_xe2.h attnx_* / attnfx_*).
-// Today's values everywhere, so the same kernels, options and launches as before. Gemma 4's attention
-// (engine_gemma.h) and Inkling's (ink_attn) do not read it; attn_hs / attn_tpw keep Gemma's own rule.
+// Today's values everywhere, so the same kernels, options and launches as before. Gemma 4's and Qwen3
+// dense's float attention (attn_float.h) and Inkling's (ink_attn) do not read it; attn_hs / attn_tpw keep Gemma's
+// own rule.
 
 // (built again when the q heads per kv head change: load_hparams' shape check reads it before a split's tp_setup, and
 //  ARC_TP_ATT_QSPLIT=1 gives a shard fewer q heads per kv head than the model's: Qwen4 over 3, 4 of its 8. Planned for
@@ -22,6 +23,7 @@ const gemm::AttnPlan& attn_plan() const {
     gemm::AttnIn in;
     in.kind = gemm_kind(), in.dpas = cl_.xmx, in.integrated = zrt::integrated();
     in.hpg = hpg;
+    in.slm = plan_dev_ ? (int)std::min<uint32_t>(zrt::slm_bytes(plan_dev_->dev), 1u << 30) : 0;
     in.hd = hp.head_dim, in.fx_hd = hp.qwen3 ? hp.head_dim : 256, in.gemma = hp.gemma, in.inkling = hp.inkling;
     in.xmx16 = (cl_.xmx && !cl_.sg8) || (attn_xemu() && !attn_xemu8());
     in.xmx8 = (cl_.xmx && cl_.sg8) || attn_xemu8();
@@ -79,6 +81,20 @@ void attn_wg_drop(const char* key, const char* kern, int lsz, uint32_t limit) co
       zlog::eprintf("inferzero: ARC_ATTN_PLAN: %s left out: the driver refused %s's work-group %d\n", key, kern, lsz);
   }
 }
+// A cache with several scales a row (Qwen4's precise mode) runs attn_q8 at 2 q heads a sub-group at most (attn_hs) and
+// then at 32 / nsp tokens a work-group (attn_tpw): an hs or tpw set by hand that it does not take is said, once a
+// process (2026-12-23: tpw= without hs=1 or hs=2 was dropped without a word)
+void attn_sb_note() const {
+  const gemm::AttnPlan& ap = attn_plan();
+  if (kv8_sb(hp.head_dim) <= 1 || ap.hs <= 2 || !(ap.hs_set || ap.tpw_set)) return;
+  static std::atomic<bool> said{false};
+  if (said.exchange(true)) return;
+  const std::string a = ap.hs_set ? "hs=" + std::to_string(ap.hs) + " taken as 2" : std::string();
+  const std::string b =
+      ap.tpw_set ? "tpw=" + std::to_string(ap.tpw) + " left out (it is read with hs=1 or hs=2)" : std::string();
+  zlog::eprintf("inferzero: ARC_ATTN_PLAN: %s%s%s: this cache has %d scales a row, where attn_q8 spills past 2 q heads "
+                "a sub-group\n", a.c_str(), a.empty() || b.empty() ? "" : ", ", b.c_str(), kv8_sb(hp.head_dim));
+}
 // attn_q8 (and its sparse masks' form) built with the plan's tokens a work-group: opts(tpw) gives its build options.
 // A tpw whose work-group the built kernel cannot take goes back to the default, 32 / nsp (512 work-items)
 // (the plan's k4, K's tile read as uint4, joins the options of the Qwen routes only: Gemma's attn_q8 builds as before)
@@ -87,6 +103,7 @@ template <class F> cl_kernel attn_q8_kernel(F opts0) {
   auto opts = [&](int tpw) { return opts0(tpw) + k4; };
   cl_kernel k = kernel("ops", opts(attn_tpw()), "attn_q8");
   if (hp.gemma) return k;
+  attn_sb_note();
   uint32_t lim = 0;
   if (kernel_group_fits(k, (uint32_t)attn_lsz(), &lim)) return k;
   attn_wg_drop(("tpw=" + std::to_string(attn_tpw())).c_str(), "attn_q8", attn_lsz(), lim);
@@ -164,14 +181,19 @@ gemm::AttnLayer attn_layer(int il) const {
 int att_cap(const gemm::AttnLayer& a, int c) const {
   return a.ring ? std::min(c, (a.window + max_chunk + 15) / 16 * 16) : c;
 }
+// the rows a pass takes the decode attention for, row by row as single tokens: 8, or 16 with Qwen4's KV8 f16 ring
+// (kv8_ring: one token reads its last kv8_win() keys from the f16 ring, the rest from int8). DFlash2 verifies 16
+// rows: through attn_q8 they read every key from int8, and drafted text left plain decoding's (Qwen4 story prompt:
+// at token 36, 2026-12-22). attn_prep writes the f32 q rows the ring's reads take for up to 16 rows
+int dec_rows_max() const { return kv8_ring() > 0 ? 16 : 8; }
 // The route of one layer's attention over T rows from position p0 (layer_attn's order): the float attention where
 // the model keeps float K / V (Qwen4 / Flash Next precise); the sparse masks' attn_q8 -DQSA (layer_attn takes
 // attn_fxq there where the plan's qfx asks for it and its check passed) / attn_decode -DQSA; up to
-// 8 rows the decode; a prompt chunk by the plan (attn_prompt_route)
+// dec_rows_max() rows the decode; a prompt chunk by the plan (attn_prompt_route)
 gemm::AttnRoute attn_route(bool sparse, int T, int p0) const {
   if (!opt.attn_int8) return gemm::AttnRoute::Fa;
-  if (sparse) return T > 8 ? gemm::AttnRoute::Q8 : gemm::AttnRoute::Dec;
-  if (T <= 8) return gemm::AttnRoute::Dec;
+  if (sparse) return T > dec_rows_max() ? gemm::AttnRoute::Q8 : gemm::AttnRoute::Dec;
+  if (T <= dec_rows_max()) return gemm::AttnRoute::Dec;
   return gemm::attn_prompt_route(attn_plan(), T, p0, k_attn_fx_ != nullptr, attn_q8x_on_);
 }
 // ARC_GEMM_PLAN=1: the attention's line, once a distinct plan an engine, with its catalog entry (a route the kind's

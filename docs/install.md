@@ -89,6 +89,26 @@ The headless server and a terminal launcher (no window), on Ubuntu 24.04 or newe
    notes](https://github.com/catduckgnaf/catduck-unraid-templates#inferzero), with an image built from release
    2026.11.21.18 (issue #46). Its maintainer has started it on an Intel GPU host but not run a model with it yet.
 
+**Run the GPU on the `xe` kernel driver, not `i915`.** Linux has two drivers for Intel GPUs. Battlemage cards
+(B580, Pro B50 / B60 / B70), Lunar Lake and Panther Lake use `xe` already. A-series cards (A770, A750, A580, A380) and
+Meteor Lake / Arrow Lake iGPUs (Core Ultra 100 / 200 H, U and S) start on the older `i915` unless told otherwise, and
+inferzero generates slower there: each kernel it sends costs more CPU time in `i915`, and a token is hundreds of them.
+
+- What we measured, on one machine (a Core Ultra 5 245K with an A770), Qwen4 35B-A3B UD-IQ4_XS, generation: the A770
+  29-33 tok/s on `i915` and 55 on `xe`; the 245K's iGPU 4.7 and 16.3. The Linux kernel (7.0 to 7.3.8) and the compute
+  runtime (26.40 to 26.44) were updated in the same step, so the driver's own share of that gain is not known.
+  An owner's Core Ultra 9 185H shows the same shape: 4.0 tok/s under Linux's `i915` against 17.7 under Windows (#267).
+- Which driver a GPU uses: `lspci -k | grep -A3 -Ei 'vga|display'`, the line "Kernel driver in use".
+- To switch, find the GPU's ID with `lspci -nn | grep -Ei 'vga|display'` (the four characters after `8086:`, for
+  example `56a0` for an A770 or `7d55` for a Meteor Lake H iGPU). In `/etc/default/grub`, add
+  `i915.force_probe=!56a0 xe.force_probe=56a0` (with your ID) to `GRUB_CMDLINE_LINUX_DEFAULT`, run
+  `sudo update-grub` and restart. Use a recent kernel (6.12 or newer) and keep the compute runtime current.
+- To go back, remove the two settings, run `sudo update-grub` and restart. If the screen stays dark after the
+  switch, pick the previous entry or edit the command line in the GRUB menu at startup.
+- Where staying on `i915` is the only choice, every GPU on it sends its kernels in recorded lists by default since
+  2026-12-23 (`ARC_BATCH=64`; the start-up log says so), which recovered most of the gap on an owner's 125H (10.7 to
+  20.7 tok/s, #129). `./zero-launcher.sh --check` shows the kernel driver each Intel GPU runs on.
+
 **The server hangs at startup on a card with no monitor, often one passed through to a VM** (#148, an Arc Pro B50 in a
 Proxmox VM). The log stops after the `options:` line, no port opens, and the process can't be killed:
 `ps -o stat= -C serverz` shows `D`. `sudo dmesg` then has "task serverz ... blocked" next to `output_poll_execute`:

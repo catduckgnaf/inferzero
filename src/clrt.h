@@ -22,6 +22,9 @@ struct ClRt {
   cl_device_id device = nullptr;
   cl_context ctx = nullptr;
   cl_command_queue queue = nullptr;
+  // (the GPU offers 8-lane sub-groups, as zero/clrt.h's sg8: else a test builds the engine's kernels with -DNO_SG8, as
+  //  zero/engine_setup.h does; ARC_NO_SG8=1 the 16-lane kernels anyway)
+  bool sg8 = true;
 
   bool init(bool profiling = true) {
     // (a GPU hang since this computer started: no GPU work, code 3. This OpenCL path's waits have no limit: its
@@ -64,6 +67,14 @@ struct ClRt {
     clGetDeviceInfo(device, CL_DEVICE_NAME, sizeof(name) - 1, name, nullptr);
     clGetDeviceInfo(device, CL_DRIVER_VERSION, sizeof(drv) - 1, drv, nullptr);
     device_id = std::string(name) + "|" + drv;
+    {  // (CL_DEVICE_SUB_GROUP_SIZES_INTEL, 0x4108)
+      size_t sz[8] = {}, ret = 0;
+      if (clGetDeviceInfo(device, 0x4108, sizeof sz, sz, &ret) == CL_SUCCESS && ret >= sizeof(size_t)) {
+        sg8 = false;
+        for (size_t i = 0; i < ret / sizeof(size_t) && i < 8; ++i) sg8 = sg8 || sz[i] == 8;
+      }
+      if (getenv("ARC_NO_SG8") && atoi(getenv("ARC_NO_SG8")) != 0) sg8 = false;
+    }
     if (!getenv("ARC_NO_KCACHE")) {  // (a folder per driver, swept once per process: kcache.h)
       cache_dir = kcache_dir(app_dir() / "kernels", drv);
       kcache_sweep(app_dir() / "kernels", cache_dir);

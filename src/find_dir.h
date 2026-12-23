@@ -7,8 +7,25 @@
 #include <filesystem>
 #include <string>
 #include <system_error>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace finddir {
+
+// this program's folder (runz, serverz and the other tools next to it); empty when it cannot be read
+inline std::filesystem::path exe_dir() {
+#ifdef _WIN32
+  wchar_t b[MAX_PATH * 2];
+  const DWORD n = GetModuleFileNameW(nullptr, b, (DWORD)(sizeof b / sizeof b[0]));
+  if (n == 0 || n >= sizeof b / sizeof b[0]) return {};
+  return std::filesystem::path(std::wstring(b, n)).parent_path();
+#else
+  std::error_code ec;
+  const std::filesystem::path p = std::filesystem::read_symlink("/proc/self/exe", ec);
+  return ec ? std::filesystem::path() : p.parent_path();
+#endif
+}
 
 // the first of exe_dir/../name, exe_dir/name and cwd/name that is a folder; none: name as given. An empty exe_dir
 // (the program's place unknown) leaves its two out, as they would be the current folder's under another name.

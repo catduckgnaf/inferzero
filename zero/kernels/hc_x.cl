@@ -14,8 +14,11 @@
 // Options: -DHX_TM=8 / 16 / 32 tokens a sub-group; -DHX_XMX: the int8 products on 16-lane DPAS (with -DTILE_EMU
 // emulated, test_hc's check), else DP4a;
 // -DHX_Q8S: the rows engine_load.h hc_q8s_rows writes (an f32 scale per 16 values, 320 bytes), else the W8 form of
-// Q8_0 (gemm.cl QTYPE 8: 16 columns interleaved, a scale per 32 values); -DHX_CHAIN: the second pass's products
-// added to the first pass's sum one by one (hc_gemm_q8s on a two-pass model), else summed alone and then added.
+// Q8_0 (gemm.cl QTYPE 8: 16 columns interleaved, a scale per 32 values); -DHX_Q4S (2026-12-23): the Q4_K rows' exact
+// form (zero/hc_rows.h q4s_sb: per 32 values an f32 scale and min, the 4-bit steps, 192 bytes), as hc_gemm_q4s: each
+// group's int sum times its scale, less its min times the activations' int sum over the group; -DHX_CHAIN: the
+// second pass's products added to the first pass's sum one by one (hc_gemm_q8s / hc_gemm_q4s on a two-pass model),
+// else summed alone and then added.
 // -DHX_AHEAD (ARC_HC_UPMIX_AHEAD): each stream's rows of xn (or of the streams and their 1 / rms) read at the top of
 // that stream's iteration, before its products, instead of after them: the same values, bit for bit.
 // K, the up projection's inputs, is one superblock (256).
@@ -30,12 +33,30 @@
 #define HX_BCAST(x, i) intel_sub_group_shuffle((x), (i))
 
 // the int8 sums of 8 rows (component r = row r) x 16 columns (lanes) over one 64-value chunk. lo / hi: the columns'
-// values 0..31 and 32..63. Per 32 values: c[0], c[1]; with HX_Q8S per 16: c[0..3]. The rows are kept as 8-wide vectors,
-// not arrays of rows: the compiler left the loops over those rolled and put them in private memory
-#ifdef HX_Q8S
+// values 0..31 and 32..63. Per 32 values: c[0], c[1]; with HX_Q8S per 16: c[0..3]; with HX_Q4S c[0], c[1] and the
+// activations' sums of those 32 values, c[2], c[3]. The rows are kept as 8-wide vectors, not arrays of rows: the
+// compiler left the loops over those rolled and put them in private memory
+#if defined(HX_Q8S) || defined(HX_Q4S)
 #define HX_NC 4
 #else
 #define HX_NC 2
+#endif
+#if defined(HX_Q8S) && defined(HX_Q4S)
+#error "hc_upmix: HX_Q8S or HX_Q4S"
+#endif
+#ifdef HX_Q4S
+// (a group's 32 4-bit steps, two to a byte, as bytes in order: hc_gemm_q4s's spreading)
+inline uint8 hx_q4(const uint4 w) {
+  const uint ww[4] = {w.x, w.y, w.z, w.w};
+  uint b[8];
+#pragma unroll
+  for (int h = 0; h < 8; ++h) {
+    uint t = (ww[h / 2] >> (16 * (h % 2))) & 0xFFFFu;
+    t = (t | (t << 8)) & 0x00FF00FFu;
+    b[h] = (t | (t << 4)) & 0x0F0F0F0Fu;
+  }
+  return (uint8)(b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
+}
 #endif
 #ifdef HX_XMX
 #define HX_ROW(p, o) \
@@ -50,6 +71,12 @@ inline void hx_sums(__global const char* a, int m0, const uint8 lo, const uint8 
   c[1] = convert_float8(tile_i8_r8(al, as_int8((uint8)(z, lo.hi)), (int8)(0)));
   c[2] = convert_float8(tile_i8_r8(ah, as_int8((uint8)(hi.lo, z)), (int8)(0)));
   c[3] = convert_float8(tile_i8_r8(ah, as_int8((uint8)(z, hi.hi)), (int8)(0)));
+#elif defined(HX_Q4S)  // (and each row's sum of the group's activations: the same rows against ones)
+  const int8 ones = as_int8((uint8)(0x01010101u));
+  c[0] = convert_float8(tile_i8_r8(al, as_int8(lo), (int8)(0)));
+  c[1] = convert_float8(tile_i8_r8(ah, as_int8(hi), (int8)(0)));
+  c[2] = convert_float8(tile_i8_r8(al, ones, (int8)(0)));
+  c[3] = convert_float8(tile_i8_r8(ah, ones, (int8)(0)));
 #else
   c[0] = convert_float8(tile_i8_r8(al, as_int8(lo), (int8)(0)));
   c[1] = convert_float8(tile_i8_r8(ah, as_int8(hi), (int8)(0)));
@@ -65,6 +92,12 @@ inline float4 hx_row(__global const char* a, int m, const uint8 lo, const uint8 
   const int4 s = (int4)(HX_D4(b0, 0), HX_D4(b1, 4), HX_D4(b2, 8), HX_D4(b3, 12));
 #ifdef HX_Q8S
   return convert_float4(s);
+#elif defined(HX_Q4S)  // (the row's sums of values 0..31 (words 0-7, lanes 0-7) and 32..63 (lanes 8-15))
+  int o = dot_4x8packed_ss_int(aw, 0x01010101u);
+  o += intel_sub_group_shuffle_xor(o, 1);
+  o += intel_sub_group_shuffle_xor(o, 2);
+  o += intel_sub_group_shuffle_xor(o, 4);
+  return (float4)((float)(s.x + s.y), (float)(s.z + s.w), (float)HX_BCAST(o, 0), (float)HX_BCAST(o, 8));
 #else
   return (float4)((float)(s.x + s.y), (float)(s.z + s.w), 0.0f, 0.0f);
 #endif
@@ -75,7 +108,7 @@ inline void hx_sums(__global const char* a, int m0, const uint8 lo, const uint8 
                r6 = hx_row(a, m0 + 6, lo, hi), r7 = hx_row(a, m0 + 7, lo, hi);
   c[0] = (float8)(r0.x, r1.x, r2.x, r3.x, r4.x, r5.x, r6.x, r7.x);
   c[1] = (float8)(r0.y, r1.y, r2.y, r3.y, r4.y, r5.y, r6.y, r7.y);
-#ifdef HX_Q8S
+#if defined(HX_Q8S) || defined(HX_Q4S)
   c[2] = (float8)(r0.z, r1.z, r2.z, r3.z, r4.z, r5.z, r6.z, r7.z);
   c[3] = (float8)(r0.w, r1.w, r2.w, r3.w, r4.w, r5.w, r6.w, r7.w);
 #endif
@@ -89,6 +122,13 @@ inline float8 hx_add(float8 r, const float8* s, const float4 d, const float8 a) 
   r = fma(d.y * s[1], a, r);
   r = fma(d.z * s[2], a, r);
   return fma(d.w * s[3], a, r);
+}
+#elif defined(HX_Q4S)
+// (hc_gemm_q4s: each 32-value group's sum times its scale less its min times the activations' sum, then the row's
+//  scale, added in K order; d: the two groups' scales, then their mins)
+inline float8 hx_add(float8 r, const float8* s, const float4 d, const float8 a) {
+  r = fma(d.x * s[0] - d.z * s[2], a, r);
+  return fma(d.y * s[1] - d.w * s[3], a, r);
 }
 #endif
 
@@ -122,9 +162,13 @@ __kernel void hc_upmix(__global const uint* restrict wq, __global const uint* re
 #pragma unroll
   for (int t = 0; t < HX_T8; ++t) acc[t] = (float8)(0.0f);
   for (int c = 0; c < HC; ++c) {
-#ifdef HX_Q8S
+#if defined(HX_Q8S) || defined(HX_Q4S)
     const int n = c * E + gc * SG + lane;
+#ifdef HX_Q4S
+    __global const uchar* wp = (__global const uchar*)wq + (size_t)n * 192;
+#else
     __global const uchar* wp = (__global const uchar*)wq + (size_t)n * 320;
+#endif
     __global const float* wd = (__global const float*)wp;
     __global const uint* wv = (__global const uint*)(wp + 64);
 #else
@@ -159,7 +203,10 @@ __kernel void hc_upmix(__global const uint* restrict wq, __global const uint* re
 #endif
     HX_JLOOP
     for (int j = 0; j < 4; ++j) {
-#ifdef HX_Q8S
+#ifdef HX_Q4S
+      const uint8 lo = hx_q4(vload4(2 * j, wv)), hi = hx_q4(vload4(2 * j + 1, wv));
+      const float4 d = (float4)(vload2(j, wd), vload2(j, wd + 8));
+#elif defined(HX_Q8S)
       const uint8 lo = vload8(2 * j, wv), hi = vload8(2 * j + 1, wv);
       const float4 d = vload4(j, wd);
 #else
@@ -174,7 +221,7 @@ __kernel void hc_upmix(__global const uint* restrict wq, __global const uint* re
 #ifdef HX_CHAIN
         hx_sums((ps ? aq1 : aq0) + 64 * j, mt, lo, hi, s);
         s0[t] = hx_add(s0[t], s, d, hx_scales((ps ? asc1 : asc0) + mt));
-#elif defined(HX_Q8S)
+#elif defined(HX_Q8S) || defined(HX_Q4S)
         hx_sums(aq0 + 64 * j, mt, lo, hi, s);
         s0[t] = hx_add(s0[t], s, d, hx_scales(asc0 + mt));
         hx_sums(aq1 + 64 * j, mt, lo, hi, s);
@@ -192,7 +239,7 @@ __kernel void hc_upmix(__global const uint* restrict wq, __global const uint* re
       const int mt = m0 + 8 * t;
 #if defined(HX_CHAIN)
       const float8 gate = s0[t];
-#elif defined(HX_Q8S)
+#elif defined(HX_Q8S) || defined(HX_Q4S)
       const float8 gate = s0[t] + s1[t];
 #else  // (gemm.cl: the row's scale after the superblock's sum)
       const float8 gate = fma(hx_scales(asc0 + mt), s0[t], (float8)(0.0f)) +

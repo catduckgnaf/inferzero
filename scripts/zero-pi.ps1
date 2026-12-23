@@ -156,6 +156,8 @@ LAUNCHER OPTIONS
   --fast, -Fast                  Qwen4 / Qwen3.8 Flash Next's fast mode: prompts about 1.7x as fast, less exact (KL
                                  on Flash Next's markdown 0.0033 -> 0.0415); its default is the precise mode. Kept like
                                  --npu (--precise: back to precise; --no-precise: --fast)
+  --precise-f16, -PreciseF16     Qwen4's precise mode with the f16 KV cache, its default before 2026-12-22 (now the
+                                 int8 one). Kept like --fast; --precise goes back
   --gpus <N>, -Gpus              one model split over N GPUs (1-64; tensor parallel: Qwen3.5 / 3.6 / 3.8, Qwen4,
                                  Flash Next, Inkling 2, DeepSeek-V4.1; by layers, zero-server -Opt split_layer: Qwen
                                  dense, the 35B-A3B, Qwen4, Flash Next and Inkling 2; Gemma 4 on neither; a split has
@@ -210,7 +212,7 @@ SERVER COMMANDS (zero-server)
   zero-server start ... -DryRun   check the options, print the serverz.exe command and a GPU memory estimate
   zero-server help [options|writing|errors|all]   its own help; its options:
     -Model <shortcut|text|path>  -Ctx <N|auto>  -Chunk <N>  -SessionCacheGb <N>  -NoMtp  -Vision on|off  -NoStream
-    -Slots <N>  -Npu on|off  -Fast / -Precise  -FasterPrecise  -Whisper auto|on|off|<folder>  -WhisperDevice gpu|npu
+    -Slots <N>  -Npu on|off  -Fast / -Precise  -PreciseF16  -Whisper auto|on|off|<folder>  -WhisperDevice gpu|npu
     -Asr auto|off|<file>
     -WhisperMaxMinutes <N>  (speech to text: Qwen3-ASR by default, Whisper large-v3, Gemma 4 E4B; for the web
     UI's Transcripts / Meetings tabs, voice messages and /v1/audio/transcriptions; kept until stop)
@@ -247,7 +249,7 @@ bin\serverz.exe --help all)
   --slots <N>                    hold N conversations at once, taking turns step by step
   --gpus <N>                     one model split over N GPUs (Qwen3.5 / 3.6 / 3.8, Qwen4, Flash Next, Inkling 2,
                                  DeepSeek-V4.1)
-  --fast / --faster-precise      Qwen4 / Flash Next's fast mode / Qwen4 precise mode with an int8 KV cache
+  --fast / --precise-f16         Qwen4 / Flash Next's fast mode / Qwen4 precise mode with the f16 KV cache
   --npu on|off|force             the NPU next to the GPU for prompt chunks (on: 27B, Gemma 4 12B; force: all)
   --whisper auto|on|<dir>|off    speech to text (Whisper large-v3; turbo when large-v3 is not cached; <dir>: the
                                  folder that holds model.bin)
@@ -362,6 +364,7 @@ shortens a long conversation (the details it drops are gone for the model).
   elseif ($a -in "--gpus", "-Gpus") { $gpus = [int](Need-Number $a (Need-Value $args $i $a "1..64") "1..64"); $i++ }  # (one model over N GPUs)
   elseif ($a -in "--precise", "-Precise") { $precise = "on" }  # (Flash Next's precise mode, its default; kept by zero-server)
   elseif ($a -in "--fast", "-Fast", "--no-precise", "-NoPrecise") { $precise = "off" }  # (its fast mode)
+  elseif ($a -in "--precise-f16", "-PreciseF16") { $precise = "f16" }  # (Qwen4's precise mode with the f16 KV cache)
   elseif ($a -in "--npu", "-Npu") { $npu = Need-Value $args $i $a "on or off"; $i++ }  # (the NPU next to the GPU; zero-server checks it)
   # speech to text, passed to zero-server (which checks the values and paths): before, these went to Pi
   elseif ($a -in "--whisper", "-Whisper") { $whisper = Need-Value $args $i $a "auto, on, off, or the folder that holds model.bin"; $i++ }
@@ -398,6 +401,7 @@ if ($port -gt 0) { $sessArg.Port = $port }  # (the server on that port; Pi's mod
 if ($gpus -gt 0) { $sessArg.Gpus = $gpus }  # (only when given: a running split server keeps its GPUs)
 if ($npu) { $sessArg.Npu = $npu }  # (not given: a running server keeps its setting, also on another model)
 if ($precise -eq "on") { $sessArg.Precise = $true } elseif ($precise -eq "off") { $sessArg.Fast = $true }
+elseif ($precise -eq "f16") { $sessArg.PreciseF16 = $true }
 if ($whisper) { $sessArg.Whisper = $whisper }  # (not given: a running server keeps its speech setting)
 if ($asr) { $sessArg.Asr = $asr }
 if ($whDev) { $sessArg.WhisperDevice = $whDev }

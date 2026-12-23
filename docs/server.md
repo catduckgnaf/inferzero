@@ -126,7 +126,8 @@
 - Sampling and output (chat): `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `frequency_penalty`,
   `repeat_penalty` / `repeat_last_n`, `logit_bias`, `seed` (0 is a seed too), `stop`, `max_tokens`; `logprobs` /
   `top_logprobs`; `top_k` 0 or less: no top-k (not sent: the model's own default);
-  `presence_penalty` not sent: 1.5 during the reasoning (against endless reasoning; not on Gemma 4), 0 for the answer;
+  `presence_penalty` not sent: 1.5 during the reasoning on Qwen and Inkling 2 (against endless reasoning), 0 on Muse
+  Glimmer, Gemma 4 and DeepSeek-V4.1; 0 for the answer;
   `n` > 1 (without streaming; `/v1/completions` takes `n` too); `response_format` `json_object` / `json_schema` (sampling is constrained, so the answer
   always parses and fits the schema: types, properties / required / additionalProperties, items, prefixItems
   (`items: false`: none past them), minItems / maxItems, enum, const, anyOf / oneOf, allOf (object parts merged into
@@ -340,11 +341,13 @@
 - Qwen3.8 Flash Next (inferzero only): pass the first part (`...-IQ3_S-00001-of-00002.gguf`) with `-m`; part 2
   must sit next to it (or use the packaged single file); context up to 262,144 with `--ctx`. The precise mode is
   the default since 2026-11-22 (KL under 0.015); `--fast` (or `ARC_FN_PRECISE=0`) is the opt-in fast mode, prompts
-  ~1.7x as fast and less exact on markdown and code (KL up to ~0.05). Qwen4 takes the same two modes, and a third:
-  `--faster-precise` (opt-in; `zero-server start -FasterPrecise`), the precise mode with an int8 KV cache (four 64-dim
-  scale blocks a row, the last 128 tokens also in f16 for generation), about 0.6 GiB less at 64K, KL under 0.015; it
-  keeps saved conversations and system prompts, which the plain precise mode does not
-  ([options.md](options.md#faster-precise-mode---faster-precise)). Flash Next's MTP head comes as a file of its own
+  ~1.7x as fast and less exact on markdown and code (KL up to ~0.05). Qwen4 takes the same two modes; its precise
+  mode keeps an int8 KV cache since 2026-12-22 (`--faster-precise` asks for it by name; four 64-dim scale blocks a
+  row, the last 128 tokens also in f16 for generation with one slot), about 0.6 GiB less at 64K than f16, KL under
+  0.015, and it keeps saved conversations and system prompts
+  ([options.md](options.md#faster-precise-mode---faster-precise)).
+  `--precise-f16` (`zero-server start -PreciseF16`, `ARC_FN_PRECISE=1`) is the f16 cache of before: a little closer to
+  full precision, more memory, no saved conversations. Flash Next's MTP head comes as a file of its own
   (`--mtp-model`, above). Its speed and KL: the tables above and "Supported models"; running it:
   [USAGE.md, section 3](../USAGE.md#3-managing-the-server); where its time goes and what was tried: QUEUE F21.13 /
   F21.15.
@@ -399,7 +402,8 @@ comes with every package and has over 16K. The first run fills the expert cache,
 To compare two versions, give both the same copy of the file: it changes with the kernels.
 
 `--mtp` turns on speculative decoding, `--ctx N` sets the context; with `ARC_PROF_LAYERS=8` the profile is split
-into groups of 8 layers. `--faster-precise` runs Qwen4's precise mode with the int8 KV cache, as in the server.
+into groups of 8 layers. `--precise-f16` runs Qwen4's precise mode with the f16 KV cache (its default keeps the int8
+one), as in the server.
 `runz MODEL --text-file docs\architecture.md --kernel-kit` times each kernel's forms on the real model; it refuses on
 discrete cards for now (`ARC_KIT_DISCRETE=1` runs it there, for a check), after it hung B-series cards (#123).
 

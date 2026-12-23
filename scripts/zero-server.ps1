@@ -53,6 +53,7 @@ param(
   [switch]$NoPrecise,
   [switch]$Fast,
   [switch]$FasterPrecise,
+  [switch]$PreciseF16,
   [switch]$SplitLayer,
   [object]$TensorSplit = "",  # (a list: 3,1 or "3,1"; joined to text after the preset)
   [object]$GpuOrder = "",  # (a list too. ARC_GPU_ORDER: which card is GPU 0, 1, ...; empty: measured, #120)
@@ -188,7 +189,8 @@ function Find-Opt([string]$id) {
 # an option given on the command line wins over the preset's.
 $presetDir = Join-Path $stateDir "presets"
 $presetKeys = @("Model", "Ctx", "Chunk", "SessionCacheGb", "Port", "NoMtp", "Vision", "NoStream", "Slots", "Gpus", "Npu", "Precise",
-  "NoPrecise", "Fast", "FasterPrecise", "SplitLayer", "TensorSplit", "Opt", "NoOpt", "DefaultOpt", "ExpertRamGb",
+  "NoPrecise", "Fast", "FasterPrecise", "PreciseF16", "SplitLayer", "TensorSplit", "Opt", "NoOpt", "DefaultOpt",
+  "ExpertRamGb",
   "ExpertCacheGb",
   "ExpertCachePct", "MtpModel", "Mmproj", "Alias", "NoWebTools", "NoTerminal", "NoWebui", "LogFile", "LogVerbosity", "Whisper", "WhisperDevice", "Asr", "WhisperMaxMinutes", "AsrSlots", "MtpDrafts", "DFlash", "DriverReserveGb",
   "ThinkBudget", "ImageMinTokens", "ImageMaxTokens", "BudgetGb", "AttnF32", "PreserveThinking", "NoPrefixCache",
@@ -488,7 +490,7 @@ Common options for start / restart:
   -Slots <N>         conversations at once          -Host 0.0.0.0   reachable from other computers
   -Gpus <N>          one model split over N GPUs (Qwen3.5 / 3.6 / 3.8, Qwen4, Flash Next, Inkling 2, DeepSeek-V4.1;
                      not Gemma 4)
-  -Fast | -FasterPrecise   Qwen4 / Flash Next's fast mode | Qwen4 precise mode with an int8 KV cache
+  -Fast | -PreciseF16      Qwen4 / Flash Next's fast mode | Qwen4 precise mode with the f16 KV cache
   -DryRun           check the options, print the server's command line and a GPU memory estimate; start nothing
 
 More: zero-server help options (every option) | help writing (values, paths) | help errors (what a message means)
@@ -596,11 +598,13 @@ Options for start / restart:
   -Fast / -Precise               Qwen4 / Qwen3.8 Flash Next's fast mode: about 1.7x the prompt speed, less exact
                                  (Flash Next's KL on markdown 0.0033 -> 0.0415, prose 0.0073 -> 0.0109). The default is
                                  its precise mode (BF16 hyper-connection, router and PLE rows, two int8 passes
-                                 everywhere); other models are unchanged. Kept like -Npu; -Precise goes back
-                                 (-NoPrecise: -Fast)
-  -FasterPrecise                 Qwen4 precise mode keeps the int8 KV cache (opt-in, faster through the freed
-                                 memory, changes the logits; ignored in fast mode or on other models). Kept like
-                                 -Npu; -Precise goes back
+                                 everywhere; Qwen4's keys and values int8, Flash Next's f16); other models are
+                                 unchanged. Kept like -Npu; -Precise goes back (-NoPrecise: -Fast)
+  -FasterPrecise                 Qwen4's precise mode as it is by default since 2026-12-22, the int8 KV cache (the
+                                 same as -Precise)
+  -PreciseF16                    Qwen4 precise mode with the f16 KV cache, the default before 2026-12-22 (a little
+                                 closer to full precision, more memory, no saved conversations). Kept like -Npu;
+                                 -Precise goes back
   -Whisper auto|on|off|<folder>  speech to text at /v1/audio/transcriptions (OpenAI's API) and the Transcripts tab:
                                  Qwen3-ASR (default), Gemma 4 E4B or Whisper large-v3 (turbo when large-v3 is not
                                  in the Hugging Face cache; <folder>: a faster-whisper folder); Whisper and Qwen3-ASR
@@ -1214,8 +1218,8 @@ switch ($Action) {
       }
       $stF = ""
       if (Test-Path $stateFile) { $stF = Get-StateFlags (Get-Content -Encoding UTF8 $stateFile -Raw | ConvertFrom-Json)}
-      if ($stF -match '(^|\s)--faster-precise(\s|\||$)') {
-        Say "  faster precise mode: on (-FasterPrecise; Qwen4; kept like -Npu, -Precise turns it off)"
+      if ($stF -match '(^|\s)--precise-f16(\s|\||$)') {
+        Say "  precise mode with the f16 KV cache: on (-PreciseF16; Qwen4; kept like -Npu, -Precise turns it off)"
       }
       if ((Test-Path $stateFile) -and ($c = (Get-Content -Encoding UTF8 $stateFile -Raw | ConvertFrom-Json).cmd)) { Say "  command: $c" }
     } else { Say "inferzero server is not running." }
@@ -1399,14 +1403,17 @@ if ($gpuList -or $MainGpu -ge 0) {
 if (-not $Npu -and $Action -in "start", "restart" -and $st -and (Get-StateFlags $st) -match "--npu on") { $Npu = "on" }
 # -Fast: Qwen4 / Flash Next's fast mode (serverz --fast; precise mode the default since 2026-11-22), kept the same way
 # (-Precise turns it off; -NoPrecise, the switch of before, is -Fast)
-# -FasterPrecise: Qwen4 precise mode with the int8 KV cache (serverz --faster-precise), kept like -Fast
+# -PreciseF16: Qwen4 precise mode with the f16 KV cache (serverz --precise-f16), kept like -Fast. -FasterPrecise: the
+# int8 one, Qwen4's default since 2026-12-22 (serverz --faster-precise), the same as -Precise
 if ($NoPrecise) { $Fast = [switch]$true }
-if (-not $Fast -and -not $Precise -and -not $FasterPrecise -and $Action -in "start", "restart" -and $st) {
+$modeGiven = $Fast -or $Precise -or $FasterPrecise -or $PreciseF16
+if (-not $modeGiven -and $Action -in "start", "restart" -and $st) {
   $stFlags = Get-StateFlags $st
   if ($stFlags -match '(^|\s)--fast(\s|\||$)') { $Fast = [switch]$true }
-  elseif ($stFlags -match '(^|\s)--faster-precise(\s|\||$)') { $FasterPrecise = [switch]$true }
+  elseif ($stFlags -match '(^|\s)--precise-f16(\s|\||$)') { $PreciseF16 = [switch]$true }
 }
-if ($Precise) { $Fast = [switch]$false }
+if ($Precise -or $FasterPrecise) { $Fast = [switch]$false; $PreciseF16 = [switch]$false }
+if ($PreciseF16) { $Fast = [switch]$false }
 # -Whisper: kept the same way (with its device; -Whisper off turns it off)
 $stWhisper = $(if (-not $st) { "" } elseif ($st.PSObject.Properties["whisper"]) { "$($st.whisper)" } elseif ("$($st.extra)" -match '--whisper ("[^"]*"|[^\s|]+)') { $Matches[1].Trim('"') } else { "" })
 if (-not $Whisper -and $Action -in "start", "restart" -and $stWhisper) {
@@ -1466,8 +1473,10 @@ if ($Slots -gt 1) { $extra += @("--slots", $Slots) }
 if ($Gpus -gt 1) { $extra += @("--gpus", $Gpus) }
 if ($Npu -eq "on") { $extra += @("--npu", "on") }
 # (-Precise passes --precise too: it then wins over an ARC_FN_PRECISE=0 from options.json)
-if ($Fast) { $extra += "--fast" } elseif ($Precise) { $extra += "--precise" }
-if ($FasterPrecise) { $extra += "--faster-precise" }
+if ($Fast) { $extra += "--fast" }
+elseif ($PreciseF16) { $extra += "--precise-f16" }
+elseif ($Precise) { $extra += "--precise" }
+if ($FasterPrecise -and -not $PreciseF16) { $extra += "--faster-precise" }
 if ($Whisper -and $Whisper -ne "off") {
   $extra += @("--whisper", $(if ($Whisper -eq "auto") { "auto" } else { "`"$Whisper`"" }))
   if ($WhisperDevice -eq "npu") { $extra += @("--whisper-device", "npu") }
@@ -1528,7 +1537,7 @@ $extraKey = "$($extra -join ' ')|think $ThinkBudget$(if ($optFx.envs.Count) { '|
 # (compared with the running server's only when given: zero-pi's plain start keeps a server started with other options)
 $extraGiven = @("MtpDrafts", "DFlash", "DSpark", "DriverReserveGb", "ThinkBudget", "ImageMinTokens", "ImageMaxTokens", "BudgetGb", "AttnF32", "PreserveThinking", "NoPrefixCache",
   "PrefixCacheGb", "NoSwap", "ListenHost", "SessionDir", "Slots", "Gpus", "NoStream", "Npu", "Precise", "NoPrecise",
-  "Fast", "FasterPrecise", "SplitLayer", "TensorSplit", "GpuOrder", "MainGpu", "Whisper", "WhisperDevice",
+  "Fast", "FasterPrecise", "PreciseF16", "SplitLayer", "TensorSplit", "GpuOrder", "MainGpu", "Whisper", "WhisperDevice",
   "Asr", "AsrSlots",
   "WhisperMaxMinutes", "Opt", "NoOpt", "DefaultOpt", "ExpertRamGb", "ExpertCacheGb", "ExpertCachePct", "MtpModel",
   "Mmproj", "Alias", "NoWebTools", "NoTerminal", "NoWebui",

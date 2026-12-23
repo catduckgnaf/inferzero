@@ -121,14 +121,11 @@
     }
     if (body["min_p"].is_number()) sp.min_p = (float)body["min_p"].as_number();
     if (body["presence_penalty"].is_number()) sp.presence_penalty = (float)body["presence_penalty"].as_number();
-    // Qwen's reasoning: presence_penalty 1.5 unless the request sets one (Qwen's recommendation for thinking, against
-    // endless reasoning: the 35B once circled "Let's run." for 7,000 tokens without closing </think>); the answer and
-    // its tool calls keep the request's value (0: code is not penalized for reusing its tokens). Inkling 2 as well:
-    // asked for three names from a 30.5K-token document at temperature 0.7, its reasoning circled them to 2,500 tokens
-    // 3 of 4 times without it on an A770, with it 0 of 4 there and 1 of 4 on a Pro B60 (#210; llama.cpp's CPU path
-    // circles too: the model's, not the engine's)
-    // (not DeepSeek-V4.1: nothing measured there that asks for it)
-    const float think_pp = !gemma_ && !ds41_ && !body["presence_penalty"].is_number() ? 1.5f : sp.presence_penalty;
+    // (the reasoning's presence penalty when the request sends none: the model family's, kThinkPenalty in
+    //  tools/server.cpp; the answer and its tool calls keep the request's value, 0: code is not penalized for reusing
+    //  its tokens)
+    const float tpd = think_penalty_default();
+    const float think_pp = !body["presence_penalty"].is_number() && tpd >= 0.0f ? tpd : sp.presence_penalty;
     if (body["frequency_penalty"].is_number()) sp.frequency_penalty = (float)body["frequency_penalty"].as_number();
     if (body["repeat_penalty"].is_number()) sp.repeat_penalty = (float)body["repeat_penalty"].as_number();
     if (body["repeat_last_n"].is_number()) sp.repeat_last_n = (int)body["repeat_last_n"].as_clamped(64, -1, INT_MAX);

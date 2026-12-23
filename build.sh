@@ -11,7 +11,11 @@
 #                              the GEMM layer's check on this card, tools/gemm_check.cpp, which the contributor kit
 #                              runs; task_gen, task_run: the task tests, docs/design-task-tests.md; pp_kit: new
 #                              kernel forms timed without a model, bench/pp_kit.cpp; vision_testz: an image
-#                              encoder on a picture, zero/vision_testz.cpp)
+#                              encoder on a picture, zero/vision_testz.cpp; hc_up1_check: the HC mixers' up kernels
+#                              bit for bit, two sources and the weight forms, bench/hc_up1_check.cpp;
+#                              make_tiny_gemma4: a small random Gemma 4, tools/make_tiny_gemma4.cpp)
+#   ./build.sh test_hc         a test: test_<name> builds tests/test_<name>.cpp (the ones the docs ask owners to run,
+#                              test_hc / test_fa / test_attn_plan ...; none in the default set)
 # (ref_forward is built without -ffast-math, as the Windows build keeps it off /fp:fast: it is the reference)
 # Needs g++ 13 or newer (C++20) and an x86-64 CPU; with AVX2 / FMA / F16C (as the Windows build) or, without them,
 # a build for this CPU alone (-march=native, below). Nothing else at
@@ -24,14 +28,20 @@ declare -A SRC=([runz]=zero/runz.cpp [serverz]=zero/serverz.cpp [mgpu_probe]=zer
                 [gguf_dump]=tools/gguf_dump.cpp [replay_probe]=bench/replay_probe.cpp [gemm_check]=tools/gemm_check.cpp
                 [membw_probe]=bench/membw_probe.cpp [clinfo]=tools/clinfo.cpp [gemv_grid]=bench/gemv_grid.cpp
                 [task_gen]=bench/task_gen.cpp [task_run]=bench/task_run.cpp [order_probe]=bench/order_probe.cpp
-                [pp_kit]=bench/pp_kit.cpp [vision_testz]=zero/vision_testz.cpp)
+                [pp_kit]=bench/pp_kit.cpp [vision_testz]=zero/vision_testz.cpp [hc_up1_check]=bench/hc_up1_check.cpp
+                [make_tiny_gemma4]=tools/make_tiny_gemma4.cpp)
 targets=("$@")
 # (membw_probe: the GPU's plain read rate; clinfo: the GPU, its driver and EUs. bench/gemv_probe.sh reads both, and a
 #  Linux build without them printed "GPU ?, driver ?, 0 EUs" and skipped the read-rate rows; #121, 2026-12-07)
 [ ${#targets[@]} -eq 0 ] && targets=(runz serverz mgpu_probe ref_forward gpu_bench gguf_dump membw_probe clinfo
                                 gemv_grid)
 for t in "${targets[@]}"; do
-  [ -n "${SRC[$t]:-}" ] || { echo "build.sh: unknown program '$t' (one of: ${!SRC[*]})" >&2; exit 2; }
+  # (test_<name>: tests/test_<name>.cpp, 2026-12-23; the box built test_hc by hand)
+  if [ -z "${SRC[$t]:-}" ] && [[ "$t" =~ ^test_[a-z0-9_]+$ ]] && [ -f "tests/$t.cpp" ]; then SRC[$t]="tests/$t.cpp"; fi
+  [ -n "${SRC[$t]:-}" ] || {
+    echo "build.sh: unknown program '$t' (one of: ${!SRC[*]}, or test_<name> for tests/test_<name>.cpp)" >&2
+    exit 2
+  }
 done
 command -v "$CXX" >/dev/null || { echo "build.sh: $CXX not found (sudo apt install g++)" >&2; exit 1; }
 mkdir -p bin

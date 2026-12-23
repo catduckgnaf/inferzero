@@ -2,6 +2,7 @@
 # tests/launch_budget.txt, the kernel launches of one generated token and of one 512-row prompt chunk must not grow.
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\test_launch_budget.ps1 [-Models a.gguf,b.gguf]
 #       [-Budget <file>] [-TimeoutS 1200] [-HostRuns 3] [-AllowNone]
+# (Linux: tests/test_launch_budget.sh, the same checks against the same rows, with --write to record a card's rows)
 # Per model, two runs through bench\gpu_guard.ps1, as table G measured them:
 #   a token  ARC_LAUNCH_STATS=1 runz --bench-pp 512 --n 32: "launches: N per token"
 #   a chunk  runz --bench-pp 512 --n 1 --prof: the launches of the profile's table (the last profiled prompt pass)

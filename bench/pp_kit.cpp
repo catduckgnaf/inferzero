@@ -17,7 +17,10 @@
 //   hc    a token's HC mixers (Qwen4 / Flash Next), one token and a verification pass's 2-8 rows, in the engine's
 //         forms against an empty launch, a plain read and the forms without their dots (bench/pp_kit_hc.h). Any GPU,
 //         no XMX needed; not in all
-// usage: pp_kit [gdn|moe|ink|iattn|attn|vit|all]   pp_kit hc [--rows 1,2,4,8]
+//   slab  a prompt's expert products: decode_w8 alone, the engine's expert tile alone, both, and the tile that decodes
+//         its own weights (bench/pp_kit_slab.h): the decode's share, the most a read-once form saves. Qwen4's expert
+//         shapes and a dense 5,120 x 25,600 matrix at 16 rows. Any GPU (its engine's tile form); not in all
+// usage: pp_kit [gdn|moe|ink|iattn|attn|vit|all]   pp_kit hc [--rows 1,2,4,8]   pp_kit slab
 //   from the repository's (or the package's) root: it reads zero/kernels and bench
 // env: PK_T (tokens of the DeltaNet's chunk, 8192), PK_ITERS (timed passes, 12), PK_EMU=1 (no XMX: DPAS emulated, the
 //      check alone means anything), PK_SG16=1 (the kernels of a GPU without 8-lane sub-groups),
@@ -215,12 +218,13 @@ static bool gdn_part(ClRt& cl, bool emu) {
 #include "pp_kit_attn.h"
 #include "pp_kit_vit.h"
 #include "pp_kit_hc.h"
+#include "pp_kit_slab.h"
 
 int main(int argc, char** argv) {
   const std::string what = argc > 1 ? argv[1] : "all";
   if (what != "gdn" && what != "moe" && what != "ink" && what != "iattn" && what != "attn" && what != "vit" &&
-      what != "all" && what != "hc") {
-    printf("usage: pp_kit [gdn|moe|ink|iattn|attn|vit|all], pp_kit hc [--rows 1,2,4,8]\n"
+      what != "all" && what != "hc" && what != "slab") {
+    printf("usage: pp_kit [gdn|moe|ink|iattn|attn|vit|all], pp_kit hc [--rows 1,2,4,8], pp_kit slab\n"
            "It takes the first Intel GPU; ZE_AFFINITY_MASK=N takes another (a number with no GPU ends in a crash of "
            "the driver)\n");
     return 2;
@@ -237,6 +241,11 @@ int main(int argc, char** argv) {
         for (std::string t; std::getline(ss, t, ',');) rows.push_back(atoi(t.c_str()));
       }
     const bool ok = hc_part(cl, rows);
+    printf("\npp_kit: %s\n", ok ? "done, every check ok" : "done, SOMETHING FAILED, see above");
+    return ok ? 0 : 1;
+  }
+  if (what == "slab") {  // (the experts' decoding against their products: every GPU, XMX or not)
+    const bool ok = slab_part(cl, env("PK_EMU", 0) != 0);
     printf("\npp_kit: %s\n", ok ? "done, every check ok" : "done, SOMETHING FAILED, see above");
     return ok ? 0 : 1;
   }

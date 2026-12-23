@@ -750,7 +750,10 @@ function Mdec-Keys($o) {
   foreach ($l in $o) {
     if ($l -match 'MoE plan: (.*)$' -and $l -notmatch '\(not on ') {
       $t = $Matches[1].Trim() -split '\s+'
-      for ($i = 0; $i + 1 -lt $t.Count; $i += 2) { if ($t[$i + 1] -match '^\d+$') { $v[$t[$i]] = [int]$t[$i + 1] } }
+      # (the one-token keys only, 0 / 1: the prompt's slab keys are not this sweep's)
+      for ($i = 0; $i + 1 -lt $t.Count; $i += 2) {
+        if ($t[$i + 1] -match '^[01]$' -and $t[$i] -notlike 'slab*') { $v[$t[$i]] = [int]$t[$i + 1] }
+      }
       break
     }
   }

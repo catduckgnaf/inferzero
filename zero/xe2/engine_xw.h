@@ -308,6 +308,17 @@
     static const XwBig cd = xw_big_make();
     return cd;
   }
+  // (the kind defaults of this thread's GPU (its ID and sub-group sizes, zrt::kind_for), one per discrete or
+  //  integrated GPU as xw_big_cfg's)
+  static const gemm::GpuDefaults& xw_kind_defaults() {
+    auto make = [] { return gemm::defaults_for(zrt::kind_for(zrt::D().dev), true, (int)zrt::hw_threads(), false); };
+    if (zrt::integrated()) {
+      static const gemm::GpuDefaults di = make();
+      return di;
+    }
+    static const gemm::GpuDefaults dd = make();
+    return dd;
+  }
   static XwBig xw_big_make() {
     {
       XwBig b;
@@ -323,7 +334,8 @@
         if (sscanf(w, "%d,%d", &x, &y) == 2 && (x == 2 || x == 4 || x == 8) && (y == 2 || y == 4 || y == 8) && x * y <= 32)
           b.x = x, b.y = y;
         else zlog::eprintf("inferzero: ARC_GEMM_XW_SLM_WG=%s not X,Y with 2 / 4 / 8 each and X x Y <= 32: 4,4\n", w);
-      } else if (!zrt::integrated() && xw_split_env() && (!getenv("ARC_GEMM_XW_SLM_TILE") || (b.tm == 32 && b.nc == 2)) &&
+      } else if (!zrt::integrated() && !xw_kind_defaults().xw_wg44 && xw_split_env() &&
+                 (!getenv("ARC_GEMM_XW_SLM_TILE") || (b.tm == 32 && b.nc == 2)) &&
                  (!getenv("ARC_GEMM_XW_SLM_CPS") || atoi(getenv("ARC_GEMM_XW_SLM_CPS")) == 1)) {
         // (a tile or stages set to the default values, 32x32 / CPS 1, count as unset: a sweep row that names them
         //  measured 4 x 4, not the default; audit 2026-11-23)
@@ -332,7 +344,8 @@
         // (4 x 8 on discrete 8-lane cards, Alchemist, with the split barrier since 2026-11-23: skipzx-lab's A770, the
         //  27B 4K 1,594 -> 1,701 with the split on the per-GEMM shapes, 1,710 with every GEMM at 4 x 8 (gdn_recur and
         //  attention back to 343 / 133.5 ms); Windows confirmed (hansong80: 1,653 -> 1,760 against SPLIT=0). ARC_GEMM_XW_SLM_WG=4,4 and
-        //  ARC_GEMM_XW_SLM_WG_GU=4,8 give the shapes of before; ARC_GEMM_XW_SPLIT=0 gives them too)
+        //  ARC_GEMM_XW_SLM_WG_GU=4,8 give the shapes of before; ARC_GEMM_XW_SPLIT=0 gives them too. Alchemist at 4 x 4
+        //  again since 2026-12-22, every GEMM, with the row groups at 8: gemm::GpuDefaults::xw_wg44)
         b.y = 8;
       } else if (zrt::integrated() && p140_big_env() && !getenv("ARC_GEMM_XW_SLM_TILE") && !getenv("ARC_GEMM_XW_SLM_CPS")) {
         // (the 140T preset with ARC_140T_BIG, its default since 2026-11-30: 4 x 8 sub-groups, PascalSoftwares' phase X
@@ -386,8 +399,8 @@
             2L * b.cps * ((long)y * (b.tm / 8) * 512 + (long)x * b.nc * 1024) <= 65536)
           b.x = x, b.y = y;
         else zlog::eprintf("inferzero: ARC_GEMM_XW_SLM_WG_GU=%s not X,Y with 2 / 4 / 8 each, X x Y <= 32, in 64 KB: as the other GEMMs\n", w);
-      } else if (!getenv("ARC_GEMM_XW_SLM_WG") && !zrt::integrated() && b.x == 4 && b.y == 4 && b.cps == 1 && b.tm == 32 &&
-                 b.nc == 2) {
+      } else if (!getenv("ARC_GEMM_XW_SLM_WG") && !zrt::integrated() && !xw_kind_defaults().xw_wg44 && b.x == 4 &&
+                 b.y == 4 && b.cps == 1 && b.tm == 32 && b.nc == 2) {
         // (a discrete 8-lane card where xw_big_cfg left 4 x 4, i.e. a tile, stages or SPLIT=0 asked: the gate / up at 4 x 8;
         //  skipzx-lab's A770 (Linux, #45); Windows confirmed (hansong80: 1,653 -> 1,760 against SPLIT=0); docs/before-after.md)
         b.y = 8;
@@ -505,13 +518,16 @@
     return on;
   }
   bool p140_big() const { return p140_big_env() && xw8_preset() && zrt::integrated() && cl_.sg8; }
-  // (the row groups of the big tile's launches: ARC_GEMM_RG when set, else 4; the 140T preset with ARC_140T_BIG: 2 from
-  //  2,048 tokens, 8 below)
+  // (the row groups of the big tile's launches: ARC_GEMM_RG when set, else the kind's prompt_rg (Alchemist 8), else 4;
+  //  the 140T preset with ARC_140T_BIG: 2 from 2,048 tokens, 8 below)
   int xw_rg(int Mp) const {
     static const int e = getenv("ARC_GEMM_RG") ? std::max(1, atoi(getenv("ARC_GEMM_RG"))) : 0;
     if (e > 0) return e;
-    return p140_big() ? (Mp >= 2048 ? 2 : 8) : 4;
+    return p140_big() ? (Mp >= 2048 ? 2 : 8) : prompt_rg();
   }
+  // (the prompt GEMMs' row groups where ARC_GEMM_RG is not set: the kind's, else 4; h8_matmul1, x16_launch, the gate /
+  //  up's fused launch)
+  int prompt_rg() const { return gemm_defaults().prompt_rg > 0 ? gemm_defaults().prompt_rg : 4; }
   bool xw_big_on() const {
     static const int env = getenv("ARC_GEMM_XW_BIG") ? atoi(getenv("ARC_GEMM_XW_BIG")) : -1;
     static const bool fixed = getenv("ARC_GEMM_XW_TM") || getenv("ARC_GEMM_XW_NC") || getenv("ARC_GEMM_XW_WGX") ||
@@ -900,11 +916,12 @@
     const uint64_t act0 = h8_act_calls_;
     h8_act(Mp, gw.K, act32);
     h8_input_check(act0, "gemm_gateup");
-    static const int rg_env = getenv("ARC_GEMM_RG") ? std::max(1, atoi(getenv("ARC_GEMM_RG"))) : 4;
+    static const int rg_e = getenv("ARC_GEMM_RG") ? std::max(1, atoi(getenv("ARC_GEMM_RG"))) : 0;
     static const int wgy_max = getenv("ARC_GEMM_WGY") ? atoi(getenv("ARC_GEMM_WGY")) : 8;
     int wgy = 1;
     while (wgy < wgy_max && (Mp / xw_tm()) % (wgy * 2) == 0) wgy *= 2;
-    xw_gu_run("gemm_gateup", wqg, whg, wqu, whu, h8_aq_, h8_asc_, Mp, gw.N, gw.K, C, ldc, 0, rg_env, wgy);
+    xw_gu_run("gemm_gateup", wqg, whg, wqu, whu, h8_aq_, h8_asc_, Mp, gw.N, gw.K, C, ldc, 0,
+              rg_e > 0 ? rg_e : prompt_rg(), wgy);
     return true;
   }
   // the fused launch against the two it replaces (gate stored, then up with the fused SwiGLU), both through gemm_xw,

@@ -4,6 +4,7 @@ switch	kind	steers	lists	fate
 ARC_140T	the wide-tile XMX GEMM and the GPU kind	yes	sweep,kind	catalog + tuner
 ARC_140T_BIG	the wide-tile XMX GEMM and the GPU kind	yes	kind	catalog + tuner
 ARC_140T_MIN	the wide-tile XMX GEMM and the GPU kind	yes	docs	catalog + tuner
+ARC_140T_Q8	the wide-tile XMX GEMM and the GPU kind	yes	kind	the XMX + H8 preset's chunks of 512+ tokens with the Q8_0-type weights (Q8_0, Q6_K) in H8 too, as ARC_H8=1 runs them: on by default on Alchemist since 2026-12-22 (the Qwen3.5 9B / 4B pp4096 +6-10 %, #125; the 4B's KL 0.0144 -> 0.0017), =0 off; =1 elsewhere with the preset
 ARC_140T_RES	the wide-tile XMX GEMM and the GPU kind	yes	user,best,sweep	stays: a user option
 ARC_ARG_CACHE	command submission	no	docs	registry row
 ARC_ASR_Q2	the encoders (vision, audio, speech)	yes	docs	registry row
@@ -27,7 +28,7 @@ ARC_AUDIO_EMB	tests	no	userdoc	stays: a documented diagnostic
 ARC_AUDIO_PREP	tests	no	none	stays hidden: test / log / profile
 ARC_AUDIO_REPLY	tests	no	none	stays hidden: test / log / profile
 ARC_AUDIO_WAV	tests	no	none	stays hidden: test / log / profile
-ARC_BATCH	command submission	no	user,sweep,kind,test	stays: a user option
+ARC_BATCH	command submission	no	user,sweep,kind,userdoc,test	stays: a user option
 ARC_BENCH_RUNS	logs, profiles and the KL tools	no	sweep,test	stays hidden: test / log / profile
 ARC_CHECK_ROUTES	tests	no	docs	stays: the failsafe
 ARC_CONV_GRF	DeltaNet	yes	docs	retire
@@ -89,7 +90,7 @@ ARC_FN_Q2	a model's own path: Flash Next	yes	docs	retire
 ARC_FN_RT32	a model's own path: Flash Next	yes	docs	registry row
 ARC_G4_ATT8	a model's own path: Gemma 4	yes	docs	registry row
 ARC_G4_KF16	a model's own path: Gemma 4	yes	docs	registry row
-ARC_G4_ONE	a model's own path: Gemma 4	yes	docs	registry row
+ARC_G4_ONE	a model's own path: Gemma 4	yes	docs	stays hidden: test / log / profile
 ARC_G4_Q2MM	a model's own path: Gemma 4	yes	docs	registry row
 ARC_G4_RG_GU	the experts	yes	docs	catalog + tuner
 ARC_G4_RTILE	the experts	yes	docs	catalog + tuner
@@ -112,7 +113,7 @@ ARC_GEMM_CG	the prompt GEMMs	yes	sweep,kind	catalog + tuner
 ARC_GEMM_DEFS	the prompt GEMMs	yes	docs	stays hidden: test / log / profile
 ARC_GEMM_GRF	the prompt GEMMs	yes	sweep,kind	catalog + tuner
 ARC_GEMM_PLAN	logs, profiles and the KL tools	no	sweep,kind,test	stays hidden: test / log / profile
-ARC_GEMM_RG	the prompt GEMMs	yes	sweep,kind	catalog + tuner
+ARC_GEMM_RG	the prompt GEMMs	yes	sweep,kind	the H8 / XMX prompt GEMMs' row groups: 8 on Alchemist since 2026-12-22 (the 27B pp4096 +4.2 % with ARC_GEMM_XW_SLM_WG=4,4, bit for bit, #125), 4 elsewhere; the 140T preset 2 from 2K tokens, 8 below; the DP4a W8 tile's own default per kind (tile_rgroup)
 ARC_GEMM_SHARED	the prompt GEMMs	yes	test	retire at Phase 4 (the shared layer's gate, design 6.0a point 2)
 ARC_GEMM_SPLIT	the prompt GEMMs	yes	sweep,kind	catalog + tuner
 ARC_GEMM_TM	the prompt GEMMs	yes	sweep,kind	catalog + tuner
@@ -144,7 +145,7 @@ ARC_GEMM_XW_SHAPE	the wide-tile XMX GEMM and the GPU kind	yes	kind	catalog + tun
 ARC_GEMM_XW_SLM	the wide-tile XMX GEMM and the GPU kind	yes	docs	catalog + tuner
 ARC_GEMM_XW_SLM_CPS	the wide-tile XMX GEMM and the GPU kind	yes	sweep,kind	catalog + tuner
 ARC_GEMM_XW_SLM_TILE	the wide-tile XMX GEMM and the GPU kind	yes	sweep,kind	catalog + tuner
-ARC_GEMM_XW_SLM_WG	the wide-tile XMX GEMM and the GPU kind	yes	sweep,kind	catalog + tuner
+ARC_GEMM_XW_SLM_WG	the wide-tile XMX GEMM and the GPU kind	yes	sweep,kind	the 8-lane big XMX tile's column x token sub-groups (X,Y): 4,4 for every GEMM on Alchemist since 2026-12-22 (with ARC_GEMM_RG=8, the 27B pp4096 +4.2 %, bit for bit, #125), 4,8 before; the 140T preset 4,8
 ARC_GEMM_XW_SLM_WG_GU	the wide-tile XMX GEMM and the GPU kind	yes	kind	catalog + tuner
 ARC_GEMM_XW_SLM_WG_ROLES	the wide-tile XMX GEMM and the GPU kind	yes	kind	catalog + tuner
 ARC_GEMM_XW_SPLIT	the wide-tile XMX GEMM and the GPU kind	yes	kind	catalog + tuner
@@ -206,7 +207,7 @@ ARC_HC_CFUSE	a model's own path: Flash Next	yes	kind	the default since 2026-12-0
 ARC_HC_CNORM	a model's own path: Flash Next	yes	kind	the default for Qwen4 on Xe-LPG, the 140T, Alchemist and the B-series since 2026-12-15, on Xe3-LPG since 2026-12-16, where hc_upmix reads the streams (bit for bit; the laptop +12 % fast pp4096, +3.9 % precise), =0 off; =1 elsewhere to try, then the default where it wins
 ARC_HC_CNORM_ILP	a model's own path: Flash Next	yes	kind	opt-in everywhere (bit for bit, the norm's sums of all streams in one loop; the laptop already at ~95 % of its bandwidth, a little slower): the B70 / B60 to measure hc_cnorm, then the default where it wins
 ARC_HC_CNORM_SLM	a model's own path: Flash Next	yes	docs	opt-in everywhere (bit for bit, with HC_CNORM_VEC; slower on the laptop): the B70 / B60 to measure hc_cnorm, then the default where it wins
-ARC_HC_CNORM_VEC	a model's own path: Flash Next	yes	docs	on on Xe-LPG (the laptop's 125H, Qwen4 4K prompt fast +8.6 %, bit for bit), opt-in on the other kinds: the B70 / B60 to measure hc_cnorm, then the default where it wins
+ARC_HC_CNORM_VEC	a model's own path: Flash Next	yes	docs	on on Xe-LPG (the laptop's 125H, Qwen4 4K prompt fast +8.6 %, bit for bit), the B-series since 2026-12-22 (a Pro B60's hc_cnorm -49 %, TTFT -4.3 %, #121) and Alchemist since 2026-12-23 (#125), opt-in on the other kinds
 ARC_HC_DOWN_AHEAD	a model's own path: Flash Next	yes	kind	opt-in everywhere (bit for bit, one token's and a verification pass's hc_down1 with its weights read first; the laptop 13 % slower): the B70 / B60 to measure, then the default where it wins
 ARC_HC_DOWN_GRF	a model's own path: Flash Next	yes	kind	catalog + tuner
 ARC_HC_DOWN_WAVE	a model's own path: Flash Next	yes	kind	the default on the B-series above 1,280 threads since 2026-12-13 (bit for bit, single tokens; a B70 +1.1 %), =0 off; =1 elsewhere to try
@@ -217,8 +218,8 @@ ARC_HC_LFUSE	a model's own path: Flash Next	yes	kind	the default since 2026-12-0
 ARC_HC_Q8EXACT	a model's own path: Flash Next	yes	kind	registry row
 ARC_HC_RINV	a model's own path: Flash Next	yes	kind	the default since 2026-12-07 with HC_UPN (bit for bit; Xe-LPG, a B580 and a B390 faster); =0 off
 ARC_HC_UP_RT	a model's own path: Flash Next	yes	kind	opt-in everywhere (bit for bit): a verification pass's 2-8-row hc_up1 in one token's forms, =1 HC_UPN, =2 also HC_SHAPE; the owners to measure, then the default where it wins
-ARC_HC_UP1_QUANT	a model's own path: Flash Next	yes	docs	the default on Xe-LPG and the B-series since 2026-12-19 (bit for bit: hc_up1 writes a token's int8 rows itself, one launch fewer a mixer; the laptop +1.8 % tg, a B70 +1.1 % after 16K, #122), =0 off; =1 elsewhere to try (the A770 to measure)
-ARC_HC_UPMIX	a model's own path: Flash Next	yes	kind	the default on Xe-LPG, the 140T, Alchemist and the B-series since 2026-12-15, on Xe3-LPG since 2026-12-16 (bit for bit; the laptop +6.8 % fast pp4096, with ARC_HC_CNORM a B390 +25 %, a 140T +14.6 %, a B580 +10.8 %, an A770 +4.1 %), =0 off; =1 elsewhere to try, then the default where it wins
+ARC_HC_UP1_QUANT	a model's own path: Flash Next	yes	docs	the default on Xe-LPG and the B-series since 2026-12-19, on Alchemist since 2026-12-22 (bit for bit: hc_up1 writes a token's int8 rows itself, one launch fewer a mixer; the laptop +1.8 % tg, a B70 +1.1 % after 16K, #122; an A770 +1.7 %, #125), =0 off; =1 elsewhere to try
+ARC_HC_UPMIX	a model's own path: Flash Next	yes	kind	the default on Xe-LPG, the 140T, Alchemist and the B-series since 2026-12-15, on Xe3-LPG since 2026-12-16, Lunar Lake since 2026-12-22 (a 130V +9 % fast, #128) (bit for bit; the laptop +6.8 % fast pp4096, with ARC_HC_CNORM a B390 +25 %, a 140T +14.6 %, a B580 +10.8 %, an A770 +4.1 %; 8 tokens on Alchemist since 2026-12-23, #125), =0 off; =1 elsewhere to try, then the default where it wins
 ARC_HC_UPMIX_AHEAD	a model's own path: Flash Next	yes	docs	opt-in everywhere (bit for bit, hc_upmix's stream rows read before its products): the B70 / B60 to measure, then the default where it wins
 ARC_HC_UPN	a model's own path: Flash Next	yes	kind	the default since 2026-12-07 with HC_RINV (bit for bit, single tokens; Xe-LPG, a B580 and a B390 faster); =0 off
 ARC_HC_W8	a model's own path: Flash Next	yes	kind	the default on the B-series, Xe3-LPG, Xe-LPG and the 140T since 2026-12-08, Lunar Lake since 2026-12-09, Alchemist since 2026-12-10 (DP4a, KL-checked; a 140V +5.6 % precise pp4096; an A770 +4.7 %, +18.7 % with MOE_Q2_GEMM, #125; a B580's mixers 4x faster, two 125Hs +9-10 % precise pp4096, a 140T +10.9 % with MOE_Q2_GEMM and vb), =0 off; opt-in elsewhere
@@ -272,7 +273,7 @@ ARC_KL_TIE	logs, profiles and the KL tools	no	test	stays hidden: test / log / pr
 ARC_KLIST	logs, profiles and the KL tools	no	userdoc	stays: a documented diagnostic
 ARC_KV_V4R	attention	yes	userdoc	opt-in (KL-checked: the int8 cache's V rotated per head and stored in 4 bits): the laptop's KL and A B B A at depth, then the owners
 ARC_KV_V4R_WIN	attention	yes	userdoc	opt-in (KL-checked: with ARC_KV_V4R, the last N keys' V as int8 for the decode attention; the laptop's V4R KL back to the int8 cache's, tg flat at 8K / 32K): the owners' runs at depth, then a default with ARC_KV_V4R
-ARC_KV8_PRECISE	attention	yes	kind	opt-in (changes the logits; Qwen4 precise mode keeps the int8 KV cache, SB=4 and a f16 recent window): IQ4_XS KL prompt 0.01107/98.0 %, decode 0.00738/98.3 %; A750 33.8-35.0 tok/s vs 25.2-27.3 off
+ARC_KV8_PRECISE	attention	yes	kind	alias of ARC_FN_PRECISE (=1: 2, =0: 1; a one-line note); retire after a release
 ARC_KV_HOST_MIRROR	attention	yes	userdoc	opt-in (inert: allocate each Qwen4 fast-mode QSA layer's K/V and scale mirrors in host USM; no gather or VRAM change)
 ARC_LAUNCH_STATS	logs, profiles and the KL tools	no	sweep,kind,test	stays hidden: test / log / profile
 ARC_LOG_DIR	logs, profiles and the KL tools	no	userdoc	stays: a user option
@@ -300,7 +301,7 @@ ARC_MOE_GU_SWQ	the experts	yes	kind	catalog + tuner
 ARC_MOE_GU2	the experts	yes	docs	decide in item 7: an opt-in form, kept or deleted with its check
 ARC_MOE_LEAN	the experts	yes	kind	catalog + tuner
 ARC_MOE_PLAN	the experts	yes	sweep,kind	catalog + tuner
-ARC_MOE_Q2_DOWN	the experts	yes	kind	opt-in (KL-checked: 0.0057 / 0.0033 prose / code against moe_rg's 0.0035 / 0.0018; the laptop +1.7 % pp4096 inside its drift): the Xe-LPG / 140T owners to measure, then the default where it wins
+ARC_MOE_Q2_DOWN	the experts	yes	kind	opt-in (KL-checked: 0.0057 / 0.0033 prose / code against moe_rg's 0.0035 / 0.0018; the laptop +1.7 % pp4096 inside its drift): the Xe-LPG / 140T owners to measure, then the default where it wins; =2 (2026-12-22) the down types without mins (IQ2_XS, IQ2_S, ...) on the plain tile, XMX where on, =3 both: the default on the B-series and Alchemist since 2026-12-23 (B580 +7.6 %, A770 +11.4 % precise pp4096; KL 0.0080 / 0.0062 prose / code against 0.0070 / 0.0066)
 ARC_MOE_Q2_GEMM	the experts	yes	kind	on for Xe-LPG and the 140T, Alchemist since 2026-12-10 (an A770 +12.6 %, #125), the B-series since 2026-12-16 (a B580 +2.8 %, #123), Lunar Lake since 2026-12-20 (a 140V +14.7 %, #128), precise pp4096: Qwen4 precise mode's long chunks' gate / up through decode + GEMM, two passes on one decode; K-quant gate / up and every down stay on moe_rg; =0 off, =1 on other kinds
 ARC_MOE_Q2F_GRF	the experts	yes	kind	the default (fit: 128 for the types that spill nothing there) on Xe-LPG and the 140T since 2026-12-09 (bit for bit; the laptop's IQ4_XS gate / up -9 %), on Lunar Lake too since 2026-12-09 (a 140V's moe_down -18 %), on Alchemist too since 2026-12-10 (an A770's moe_gateup -11 %, #125), =256 off; =fit elsewhere to try (the 140T to confirm in an A B B A)
 ARC_MOE_RG_FOLD	the experts	yes	kind	the default on the B-series since 2026-12-08 (bit for bit; a B60 +8 % precise pp4096 on top of XMX) and the B390 since 2026-12-16 (+5 %), =0 off; opt-in elsewhere (the laptop's DP4a 2x slower in gate / up)
@@ -331,7 +332,7 @@ ARC_MOE_XUNPACK	the experts	yes	kind	catalog + tuner
 ARC_MOE_XUNPACK_NT	the experts	yes	kind	catalog + tuner
 ARC_MOE_XW8	the experts	yes	sweep,kind	catalog + tuner
 ARC_MOE_XW8_TEST	tests	no	kind	stays hidden: test / log / profile
-ARC_MT_STACK	the generation GEMVs and the head	yes	kind	the default on Alchemist since 2026-12-19 (bit for bit: two A770s +2.3-5.5 % with MTP on the 35B MoE models, #228); other kinds to measure before default
+ARC_MT_STACK	the generation GEMVs and the head	yes	kind	the default on Alchemist since 2026-12-19 (bit for bit: two A770s +2.3-5.5 % with MTP on the 35B MoE models, #228) and the B-series since 2026-12-22 (two B70s +2.6 % / +1 %, #122); other kinds to measure before default
 ARC_MTP_AUTO	drafting	no	docs	stays: the server's drafting guard, on by default since 2026-12-10 (a slot drafts only while drafting is faster than plain decoding, measured per slot); =0 drafts at every step, as before
 ARC_MTP_TRACE	drafting	no	docs	registry row
 ARC_MTP_VOCAB	drafting	no	user,test	stays: a user option
@@ -365,7 +366,7 @@ ARC_PROMPT_GRF	the prompt GEMMs	yes	kind	the default (256) on Alchemist and the 
 ARC_PROMPT_LAYERS	the server and its files	no	docs	stays: a user option
 ARC_PROMPT_WARM	memory and the memory plan	no	none	stays hidden: test / log / profile
 ARC_Q3_KF32	a model's own path: Qwen3	yes	docs	registry row
-ARC_Q3_Q2	a model's own path: Qwen3	yes	docs	registry row
+ARC_Q3_Q2	a model's own path: Qwen3	yes	docs	stays hidden: test / log / profile
 ARC_QSA	a model's own path: Flash Next	yes	user,test	stays: a user option
 ARC_QSA_ALWAYS	a model's own path: Flash Next	yes	kind	stays hidden: test / log / profile
 ARC_QSA_DENSE	a model's own path: Flash Next	yes	docs	retire (an alias of ARC_QSA=0)
@@ -439,7 +440,7 @@ ARC_VIS_TEXT	tests	no	none	stays hidden: test / log / profile
 ARC_VIT_ATTN_XMX	the encoders (vision, audio, speech)	yes	kind	B-series on (Qwen images, 2026-12-18); others to measure (KindEntry::vit_attn_xmx)
 ARC_VIT_F32	the encoders (vision, audio, speech)	yes	docs	registry row
 ARC_VIT_Q2	the encoders (vision, audio, speech)	yes	kind	registry row
-ARC_VIT_XMX	the encoders (vision, audio, speech)	yes	kind	B-series on (Qwen images, 2026-12-18); others to measure (KindEntry::vit_xmx)
+ARC_VIT_XMX	the encoders (vision, audio, speech)	yes	kind	B-series on (Qwen images, 2026-12-18), the 140T and Alchemist since 2026-12-22 (the encoder -27 % / -15 %, #127 / #125); others to measure (KindEntry::vit_xmx)
 ARC_VIT_XMX_LANES	the encoders (vision, audio, speech)	yes	kind	stays hidden: test / log / profile
 ARC_W8_MINS	the prompt GEMMs	yes	docs	registry row
 ARC_W8_PARTIAL_GB	the prompt GEMMs	yes	sweep,kind	registry row
@@ -480,7 +481,7 @@ ARC_XCPU_THREADS	the expert cache and its file	no	docs	registry row
 ARC_XDEEP_MIN	the expert cache and its file	no	kind	registry row
 ARC_XFILL_OOM_TEST	tests	no	none	stays hidden: test / log / profile
 ARC_XHIST	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
-ARC_XHOST	the expert cache and its file	no	kind	bit for bit: =2 the default on discrete cards whose RAM tier holds every expert the cache lacks (2026-12-21: a B70 +34 % one conversation #122; with SSD reads two B60s -5 % #121, so not there); =1 full-tier zero-copy, opt-in (A770 +13 % tg at 72 % cached, B60 flat); =0 off
+ARC_XHOST	the expert cache and its file	no	kind	bit for bit: =2 the default on discrete cards whose RAM tier holds every expert the cache lacks (2026-12-21: a B70 +34 % one conversation #122; with SSD reads two B60s -5 % #121, so not there; not Alchemist under Windows, an A770 lost the GPU #125); =1 full-tier zero-copy, opt-in (A770 +13 % tg at 72 % cached, B60 flat); =0 off
 ARC_XLIST_SYNC	the expert cache and its file	no	kind	stays hidden: test / log / profile
 ARC_XMX_FORCE	the wide-tile XMX GEMM and the GPU kind	yes	sweep,kind	catalog + tuner
 ARC_XMX_Q8_TEST	tests	no	none	stays hidden: test / log / profile
@@ -510,6 +511,6 @@ ARC_ZE_GROUP_H8_TEST	tests	no	docs	stays hidden: test / log / profile
 ARC_ZE_GUARD	tests	no	docs	stays hidden: test / log / profile
 ARC_ZE_KPROPS	the kernels' build and cache	no	docs	stays: the failsafe
 ARC_ZE_SYNC_EACH	the failsafe	no	docs	stays: the failsafe
-ARC_ZE_UNORDERED	command submission	no	docs	opt-in everywhere (bit for bit; Inkling 2 tg128 +5.0 % on an A770, +3.5 % on a Pro B60; ARC_BATCH off with it): the default once more models have launch groups
+ARC_ZE_UNORDERED	command submission	no	docs	the default on Alchemist since 2026-12-22, each GPU by its own kind (bit for bit; an A770: Qwen4 IQ2_XXS fast tg +5.3 %, the 27B +5.9 %, the 9B +1.6 %, #125), =0 off; opt-in elsewhere (Inkling 2 tg128 +3.5 % on a Pro B60)
 ARC_ZE_WATCH	the failsafe	no	docs	stays: the failsafe
 ARC_ZERO_NO_STREAM	the expert cache and its file	no	none	alias of a user option (--no-stream)

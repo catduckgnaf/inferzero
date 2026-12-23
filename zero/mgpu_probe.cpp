@@ -5,7 +5,8 @@
 // a 20 KB / 40 MB copy GPU A -> GPU B directly (peer) and through host memory, each on the compute queue and on a
 // copy-engine queue where the GPU has one. With one GPU it runs GPU 0 to itself (a check of the tool, not of a link).
 // Also host memory <-> each GPU one way (pinned / pageable, both queues) and every GPU at once: the link that MoE
-// experts streamed from RAM come over.
+// experts streamed from RAM come over. On Linux, GPUs of different drivers (one per GPU kind) through a dma-buf,
+// both ways, and whether the kernel kept the buffer in VRAM (P2PDMA) or moved it to system memory (2026-12-23).
 //   bin\mgpu_probe.exe            all GPUs (Linux: ./mgpu_probe, the same options; peer access may exist there)
 //   bin\mgpu_probe.exe --reps 500 more repetitions for the latencies (default 200)
 #include "ze_min.h"
@@ -14,6 +15,9 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 typedef ze_result_t(__stdcall* PFN_canAccessPeer)(ze_device_handle_t, ze_device_handle_t, uint8_t*);
 static PFN_canAccessPeer zeDeviceCanAccessPeer_ = nullptr;
@@ -66,6 +70,120 @@ static double via_host_us(ze_command_list_handle_t a, ze_command_list_handle_t b
   return median(t);
 }
 
+#ifndef _WIN32
+// ---- GPUs of different Level Zero drivers (Linux has one per GPU kind: a B580, an A770 and an iGPU are three): no
+// context holds two of them, so no peer access. What they can share is a dma-buf: GPU B's buffer exported as one and
+// imported by A's driver, read and written by A's queue. The kernel then either maps B's VRAM for A (P2PDMA: what
+// iommu=pt and a PCIe topology that allows it give) or moves the buffer to system memory and both read it there
+// (bounced). Which one, the copy's speed alone cannot say; B's own read of its buffer after A's use can: VRAM speed
+// stays, system memory falls to the link's. (ze_api.h's external memory structures: export desc 0x18, import fd
+// 0x19, export fd 0x1a; ZE_EXTERNAL_MEMORY_TYPE_FLAG_DMA_BUF 2)
+struct ze_ext_desc_t { ze_structure_type_t stype; const void* pNext; uint32_t flags; };
+struct ze_ext_fd_t { ze_structure_type_t stype; const void* pNext; uint32_t flags; int fd; };
+struct DrvGpu {
+  Gpu g;
+  ze_context_handle_t ctx = nullptr;
+  int drv = 0;
+  void *ex = nullptr, *loc = nullptr, *host = nullptr;  // (exported, plain, pinned host: 256 MiB each)
+  int fd = -1;
+};
+static double gbs(size_t bytes, double us) { return us > 0 ? bytes / us / 1000 : -1; }
+static void cross_drivers(const std::vector<std::vector<Gpu>>& by_drv, const std::vector<ze_driver_handle_t>& drvs) {
+  std::vector<DrvGpu> all;
+  for (size_t d = 0; d < by_drv.size(); ++d) {
+    if (by_drv[d].empty()) continue;
+    ze_context_desc_t cd{ZE_STYPE_CONTEXT_DESC, nullptr, 0};
+    ze_context_handle_t ctx = nullptr;
+    if (zeContextCreate(drvs[d], &cd, &ctx) != 0) continue;
+    for (const Gpu& g0 : by_drv[d]) {
+      DrvGpu x;
+      x.g = g0, x.ctx = ctx, x.drv = (int)d;
+      x.g.cl = make_list(ctx, x.g.dev, x.g.compute_ord);
+      if (x.g.cl) all.push_back(x);
+    }
+  }
+  int ndrv = 0;
+  for (size_t i = 0; i < all.size(); ++i) ndrv = std::max(ndrv, all[i].drv + 1);
+  if (all.size() < 2 || ndrv < 2) {
+    printf("\nGPUs of different drivers: none here (every GPU is on one driver)\n");
+    return;
+  }
+  const size_t n = (size_t)256 << 20;
+  const int reps = 5;
+  for (DrvGpu& x : all) {
+    ze_ext_desc_t ed{0x18u, nullptr, 2u};
+    ze_device_mem_alloc_desc_t dd{ZE_STYPE_DEVICE_MEM_ALLOC_DESC, &ed, 0, 0};
+    ze_device_mem_alloc_desc_t pd{ZE_STYPE_DEVICE_MEM_ALLOC_DESC, nullptr, 0, 0};
+    ze_host_mem_alloc_desc_t hd{ZE_STYPE_HOST_MEM_ALLOC_DESC, nullptr, 0};
+    if (zeMemAllocDevice(x.ctx, &dd, n, 64, x.g.dev, &x.ex) != 0) x.ex = nullptr;
+    if (zeMemAllocDevice(x.ctx, &pd, n, 64, x.g.dev, &x.loc) != 0) x.loc = nullptr;
+    if (zeMemAllocHost(x.ctx, &hd, n, 64, &x.host) != 0) x.host = nullptr;
+    if (x.ex) {
+      const int zero = 0;
+      zeCommandListAppendMemoryFill(x.g.cl, x.ex, &zero, 4, n, nullptr, 0, nullptr);
+      zeCommandListHostSynchronize(x.g.cl, UINT64_MAX);
+      ze_ext_fd_t ef{0x1au, nullptr, 2u, -1};
+      ze_memory_allocation_properties_t mp{ZE_STYPE_MEMORY_ALLOCATION_PROPERTIES, &ef, 0, 0, 0};
+      ze_device_handle_t owner = nullptr;
+      if (zeMemGetAllocProperties && zeMemGetAllocProperties(x.ctx, x.ex, &mp, &owner) == 0) x.fd = ef.fd;
+    }
+  }
+  printf("\nGPUs of different drivers, through a dma-buf (256 MiB; GB/s, median of %d). \"B's buffer after\": B's own\n"
+         "read of the shared buffer once A used it, VRAM speed kept (P2PDMA: A read B's VRAM) or the link's (bounced:\n"
+         "the kernel moved it to system memory). An iGPU's memory is system memory anyway.\n", reps);
+  printf("%-4s %-34s %-34s %-6s %7s %7s %9s %10s  %s\n", "A<-B", "A", "B", "peer", "A reads", "A writes",
+         "via host", "B before", "B's buffer after");
+  for (size_t a = 0; a < all.size(); ++a)
+    for (size_t b = 0; b < all.size(); ++b) {
+      if (a == b || all[a].drv == all[b].drv) continue;
+      DrvGpu &A = all[a], &B = all[b];
+      uint8_t peer = 0;
+      if (zeDeviceCanAccessPeer_) zeDeviceCanAccessPeer_(A.g.dev, B.g.dev, &peer);
+      char pa[48];
+      snprintf(pa, sizeof pa, "%zu<-%zu", a, b);
+      if (B.fd < 0 || !A.loc || !B.loc || !A.host || !B.host) {
+        printf("%-4s %-34.34s %-34.34s %-6s %s\n", pa, A.g.p.name, B.g.p.name, peer ? "yes" : "no",
+               B.fd < 0 ? "B's buffer cannot be exported as a dma-buf" : "cannot allocate 256 MiB");
+        continue;
+      }
+      const double before = copy_us(B.g.cl, B.loc, B.ex, n, reps);
+      ze_ext_fd_t imp{0x19u, nullptr, 2u, dup(B.fd)};
+      ze_device_mem_alloc_desc_t id{ZE_STYPE_DEVICE_MEM_ALLOC_DESC, &imp, 0, 0};
+      void* in = nullptr;
+      if (zeMemAllocDevice(A.ctx, &id, n, 64, A.g.dev, &in) != 0 || !in) {
+        close(imp.fd);
+        printf("%-4s %-34.34s %-34.34s %-6s A's driver refused the import\n", pa, A.g.p.name, B.g.p.name,
+               peer ? "yes" : "no");
+        continue;
+      }
+      close(imp.fd);  // (the import holds its own reference to the dma-buf: our copy of the descriptor goes)
+      const double rd = copy_us(A.g.cl, A.loc, in, n, reps), wr = copy_us(A.g.cl, in, A.loc, n, reps);
+      const double after = copy_us(B.g.cl, B.loc, B.ex, n, reps);
+      zeMemFree(A.ctx, in);
+      // (through host memory: B to its pinned buffer, then A from its own: two copies, the CPU's memcpy between the
+      //  two contexts' buffers not counted)
+      const double h1 = copy_us(B.g.cl, B.host, B.ex, n, reps), h2 = copy_us(A.g.cl, A.loc, A.host, n, reps);
+      const double vh = h1 > 0 && h2 > 0 ? h1 + h2 : -1;
+      const bool igpu = (B.g.p.flags & 1u) != 0;  // (ZE_DEVICE_PROPERTY_FLAG_INTEGRATED)
+      const char* why = rd < 0 || wr < 0 ? "copy failed"
+                        : igpu           ? "system memory (B is an iGPU)"
+                        : after > 0 && before > 0 && after > 3 * before ? "bounced to system memory"
+                                                                        : "P2PDMA (stayed in B's VRAM)";
+      char c[4][16];
+      const double v[4] = {gbs(n, rd), gbs(n, wr), gbs(n, vh), gbs(n, before)};
+      for (int k = 0; k < 4; ++k)
+        if (v[k] > 0) snprintf(c[k], 16, "%.1f", v[k]); else snprintf(c[k], 16, "-");
+      printf("%-4s %-34.34s %-34.34s %-6s %7s %7s %9s %10s  %s (after: %.1f)\n", pa, A.g.p.name, B.g.p.name,
+             peer ? "yes" : "no", c[0], c[1], c[2], c[3], why, gbs(n, after));
+    }
+  for (DrvGpu& x : all) {
+    if (x.fd >= 0) close(x.fd);
+    for (void* p : {x.ex, x.loc, x.host})
+      if (p) zeMemFree(x.ctx, p);
+  }
+}
+#endif
+
 int main(int argc, char** argv) {
   int reps = 200;
   for (int i = 1; i < argc; ++i)
@@ -93,7 +211,9 @@ int main(int argc, char** argv) {
   // the driver with the most GPUs (one context holds them all; Intel's GPUs share one driver)
   ze_driver_handle_t drv = nullptr;
   std::vector<Gpu> gpus;
-  for (ze_driver_handle_t d : drvs) {
+  std::vector<std::vector<Gpu>> by_drv(drvs.size());  // (every driver's GPUs, for the dma-buf pairs)
+  for (size_t di = 0; di < drvs.size(); ++di) {
+    ze_driver_handle_t d = drvs[di];
     uint32_t n = 0;
     if (zeDeviceGet(d, &n, nullptr) != 0 || !n) continue;
     std::vector<ze_device_handle_t> devs(n);
@@ -123,6 +243,7 @@ int main(int argc, char** argv) {
         }
       here.push_back(g);
     }
+    by_drv[di] = here;
     if (here.size() > gpus.size()) { gpus = here; drv = d; }
   }
   if (gpus.empty()) { zlog::eprintf("no Level Zero GPU found\n"); return 1; }
@@ -276,6 +397,9 @@ int main(int argc, char** argv) {
     printf("\n27B tensor parallel: ~128 syncs per token x %.1f us = %.1f ms per token added", best_small, per_tok_ms);
     printf(" (one B60 generates a token of the 27B IQ3_S in ~46 ms)\n");
   }
+#ifndef _WIN32
+  cross_drivers(by_drv, drvs);
+#endif
   printf("\nPlease paste this whole output into the GitHub issue.\n");
   for (void* p : dbuf) zeMemFree(ctx, p);
   zeMemFree(ctx, host);

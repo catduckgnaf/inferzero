@@ -198,13 +198,14 @@ Unit "Every kernel has a route in docs/routes.md (the migration leaves none behi
 Unit "Every switch has a kind and a fate in scripts/switches.tsv (the registry's first step)" (Get-Command powershell).Source @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tests\test_switch_registry.ps1") "is current"
 Unit "inert Qwen4 host KV mirror sizing, refusal and lifetime" (Get-Command powershell).Source @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tests\test_kv_host_mirror.ps1") "test_kv_host_mirror: all passed"
 if (Test-Path .\bin\serverz.exe) {
-  $o = Run-Exe .\bin\serverz.exe @("--faster-precise", "--help")
-  Check "serverz accepts --faster-precise, --help lists it" ($script:exitCode -eq 0 -and
-      $o -match '--faster-precise')
+  $o = Run-Exe .\bin\serverz.exe @("--faster-precise", "--precise-f16", "--help")
+  Check "serverz accepts --faster-precise and --precise-f16, --help lists --precise-f16" ($script:exitCode -eq 0 -and
+      $o -match '--precise-f16')
 }
 if (Test-Path .\bin\runz.exe) {
   $o = Run-Exe .\bin\runz.exe @("--help")
-  Check "runz --help lists --faster-precise" ($script:exitCode -eq 0 -and $o -match '--faster-precise')
+  Check "runz --help lists --precise-f16 and --faster-precise" ($script:exitCode -eq 0 -and
+      $o -match '--precise-f16' -and $o -match '--faster-precise')
 }
 # (g++ in WSL refuses what MSVC lets through, e.g. narrowing in gemm::KindEntry's positional rows)
 Unit "The programs parse under g++ (WSL)" (Get-Command powershell).Source @(
@@ -247,7 +248,9 @@ Unit "when a remembered --ctx auto row is used again" .\bin\test_ctx_row.exe @()
 Unit "the expert types decode + GEMM takes, two-pass models unchanged (#122)" .\bin\test_expert_types.exe @() "ALL OK"
 Unit "the shared GEMM layer's GPU kinds by device ID (DG1, the 140T, Lunar Lake)" .\bin\test_gemm_kind.exe @() "ALL OK"
 Unit "the shared GEMM layer's per-kind defaults against the trait rules they replaced" .\bin\test_gemm_params.exe @() "ALL OK"
+Unit "the accuracy classes: only a test switch gives a two-pass model one pass" .\bin\test_accuracy.exe @() "ALL OK"
 Unit "the attention plan against the rules it replaced, and ARC_ATTN_PLAN's keys against their aliases" .\bin\test_attn_plan.exe @() "ALL OK"
+Unit "the float attention's plan against Gemma 4's and Qwen3's own choices" .\bin\test_float_attn.exe @() "ALL OK"
 Unit "the MoE layer's plan per kind, and ARC_MOE_PLAN's keys against their alias (ARC_MOE_DN_QIN)" .\bin\test_moe_plan.exe @() "ALL OK"
 if (Test-Path .\bin\test_json.exe) { Unit "JSON parser and schema checks (numbers, escapes, repeated keys, string bounds, patterns)" .\bin\test_json.exe @() "test_json: all passed" }
 if (Test-Path .\bin\test_cpu_kquants.exe) { Unit "CPU experts' K-quant dot products (ARC_XCPU) against dequant_row" .\bin\test_cpu_kquants.exe @() "test_cpu_kquants: all passed" }
@@ -685,8 +688,8 @@ foreach ($eng in $engines) {
     Check "$tag JSON nested 100,000 deep -> 400" ((Status-Line $r) -match "^HTTP/1\.[01] 400") (Status-Line $r)
     Check "$tag /health after the nested JSON" (Health $Port)
 
-    # ARC_KV8_PRECISE: saved states have their own -kv8 layout; the state saved above (switch off) is not loaded with
-    # it on.
+    # ARC_KV8_PRECISE, ARC_FN_PRECISE's alias since 2026-12-22: only Qwen4's precise mode keeps its saved states apart
+    # (-kv8); another model (this one) keeps its folder and the conversation saved above with it set
     if (-not $srv.HasExited) { Stop-Process -Id $srv.Id -Force -ErrorAction SilentlyContinue; $srv.WaitForExit() }
     $oldKv8 = $env:ARC_KV8_PRECISE
     $srv2 = $null
@@ -701,8 +704,8 @@ foreach ($eng in $engines) {
       Check "$tag ARC_KV8_PRECISE server /health" $up2
       if ($up2) {
         $state2 = Invoke-RestMethod $sessionsUrl
-        Check "$tag ARC_KV8_PRECISE keeps saved states apart (-kv8)" ($state2.conversations -eq 0 -and
-            $state2.dir -eq "$($state.dir)-kv8")
+        Check "$tag ARC_KV8_PRECISE leaves another model's saved states (Qwen4 only: -kv8)" (
+            $state2.conversations -eq $state.conversations -and $state2.dir -eq $state.dir)
       }
     } finally {
       if ($null -eq $oldKv8) { Remove-Item Env:ARC_KV8_PRECISE -ErrorAction SilentlyContinue }

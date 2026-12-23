@@ -3,6 +3,7 @@
 //   runz model.gguf (PROMPT | --text-file F | --tokens 1,2,3 | --tokens-file ids.txt) [--n 16] [--prof] [--chunk N] [--ctx N]
 //   runz model.gguf --bench-pp 2048 [--prof]
 #include "../src/full_speed.h"
+#include "../src/find_dir.h"  // (zero/kernels: the program's own folder first, as serverz does)
 #include "engine.h"  // inferzero (Level Zero)
 #include "mtp_generation.h"
 #include "../src/tokenizer.h"
@@ -496,6 +497,11 @@ static int run_pp(const std::string& model, const EngineOptions& eo, int gpus, c
     el.warm_up_once(prompt[0], false, split_key);
   }
   if (bench_pp > 0) el.forward(prompt.data(), std::min((int)prompt.size(), 64));  // warm-up (kernels, page-in)
+  if (bench_pp > 0) {  // (the PLE table's warm-up done before timing: Engine::ple_warm_wait)
+    double w = 0;
+    for (int s = 0; s < pp.stages(); ++s) w += pp.stage(s).ple_warm_wait();
+    if (w > 0) printf("(waited %.1f s for the PLE table's warm-up before timing)\n", w / 1e3);
+  }
   const int runs = bench_pp > 0 ? 3 : 1;
   std::vector<float> lg;
   for (int r = 0; r < runs; ++r) {
@@ -1057,6 +1063,11 @@ static int run_tp(const std::string& model, const EngineOptions& eo, int gpus, c
     tp.reset();
     tp.forward(&t, 1);
   }
+  if (bench_pp > 0) {  // (the PLE table's warm-up done before timing: Engine::ple_warm_wait; shard 0 warms the file)
+    double w = 0;
+    for (int r = 0; r < gpus; ++r) w += tp.shard(r).ple_warm_wait();
+    if (w > 0) printf("(waited %.1f s for the PLE table's warm-up before timing)\n", w / 1e3);
+  }
   const int runs = bench_pp > 0 ? 3 : 1;
   std::vector<float> lg;
   // (--prof / --prof-gen on the tensor split: each shard's events, collected on its own GPU)
@@ -1238,6 +1249,8 @@ static int run_main(int argc, char** argv) {
             "generation:\n"
             "  --n N                 tokens to generate (default 16)     --show   print the generated text\n"
             "  --dump-logits F       write the prompt logits and every generation step's (f32) to F, to compare runs bitwise\n"
+            "                        (plain decoding writes one row more, its last token's: a drafted run's rows are\n"
+            "                        the plain run's first N, so compare those)\n"
             "  --ring-snap-test      Gemma 4: a snapshot's ring copy restored after the rings moved on (a 7,600+ token\n"
             "                        prompt), the next tokens' logits against a fresh run, bit for bit\n"
             "  --snap-test           a snapshot (device, then host) restored after other tokens, the next tokens' logits\n"
@@ -1281,8 +1294,9 @@ static int run_main(int argc, char** argv) {
             "                        cost little, but one request runs at about one card's speed. --tensor-split\n"
             "                        a,b,...: each GPU's share of the layers\n"
             "  --attn-f32           f32 attention (f16 K/V)      --act256    one activation scale per 256 values (not 32)\n"
-            "  --faster-precise     Qwen4 precise mode keeps the int8 KV cache (opt-in; ignored in the fast mode,\n"
-            "                        ARC_FN_PRECISE=0, with --attn-f32 or on other models)\n"
+            "  --precise-f16        Qwen4 precise mode with the f16 KV cache, its default before 2026-12-22\n"
+            "                        (ARC_FN_PRECISE=1); --faster-precise: the int8 one, the default now (=2)\n"
+            "  --fast               Qwen4 / Flash Next's fast mode (ARC_FN_PRECISE=0), as serverz --fast\n"
             "  --npu on|off|force    the NPU computes part of each prompt chunk next to the GPU (27B, Gemma 12B; force: any\n"
             "                        Qwen3.5 / 3.6 / 3.8 or Gemma 4 model; default off, or ARC_NPU)\n"
             "profiling:\n"
@@ -1425,7 +1439,9 @@ static int run_main(int argc, char** argv) {
     else if (a == "--driver-reserve-gb" && i + 1 < argc) plat::set_env("ARC_DRIVER_RESERVE_GB", argv[++i]);  // (Engine::driver_slack)
     else if (a == "--act256") eo.act32_all = false;
     else if (a == "--attn-f32") eo.attn_int8 = false;
-    else if (a == "--faster-precise") plat::set_env("ARC_KV8_PRECISE", "1");  // (Qwen4 precise mode, ARC_KV8_PRECISE=1)
+    else if (a == "--faster-precise") plat::set_env("ARC_FN_PRECISE", "2");  // (Qwen4's default precise mode)
+    else if (a == "--precise-f16") plat::set_env("ARC_FN_PRECISE", "1");  // (Qwen4 precise mode with the f16 KV cache)
+    else if (a == "--fast") plat::set_env("ARC_FN_PRECISE", "0");  // (Qwen4 / Flash Next's fast mode, serverz's too)
     else if (a == "--npu") {  // the NPU next to the GPU for prompt chunks (zero/npu): on, off, force
       const std::string v = next();
       eo.npu = v == "on" ? 1 : v == "off" ? 0 : v == "force" ? 2 : -2;
@@ -1478,6 +1494,13 @@ static int run_main(int argc, char** argv) {
     else { zlog::eprintf("unknown option %s (--help: the options)\n", a.c_str()); return 1; }
   }
   std::vector<int> toks = parse_ids(tokens_arg);
+  // (zero/kernels as serverz finds it (src/find_dir.h): the program's own folder first (bin/.., then bin), the current
+  //  folder last. A runz started from another folder read zero/kernels of that folder, or found none; the drafting
+  //  vocabulary (scripts/draft-vocab) is looked for from this folder too, zero/engine_drafters.h)
+  {
+    std::error_code cwd_ec;
+    eo.kernel_dir = finddir::kernel_dir(eo.kernel_dir, finddir::exe_dir(), std::filesystem::current_path(cwd_ec));
+  }
   ClRt::split_gpus() = gpus;  // (a split's GPUs ordered by their host links when the runtime starts, issue #113)
   // (a layer split without --tensor-split sizes its stages by the GPUs' free VRAM through Sysman: asked for here,
   //  before the runtime starts, and only there)
@@ -1932,7 +1955,35 @@ static int run_main(int argc, char** argv) {
            "restore %.1f ms)\n", a, mid, rew ? "worked (test not valid)" : "refused", ok ? "ok" : "FAILED", tail,
            same ? "bit-identical" : "DIFFER", below ? "ACCEPTED (stale slots)" : "refused", snap_ms, before,
            host / 1048576.0, mid, mid_ms, rest_ms);
-    return same && !below && before == 0 && host > 0 ? 0 : 1;
+    // batched passes (--slots) raise the bound the rings can go back to as single ones do: slot 0 past the rings'
+    // reach, then K batched steps with slot 1. A rewind lower than the K rows they took must be refused; one to the
+    // lowest position left gives the logits of the same rewind before those steps, bit for bit
+    const int K = 32, p = eng.ring_cap() + 500;
+    eng.add_slots(2);
+    if (!eng.batch_ok()) {
+      printf("ring rewind after batched steps: no batched decoding for this model, skipped\n");
+      return same && !below && before == 0 && host > 0 ? 0 : 1;
+    }
+    eng.bind(1);
+    eng.reset();
+    feed(0, 16);
+    eng.bind(0);
+    eng.reset();
+    feed(0, p);
+    const int f0 = eng.rewind_floor(), f = f0 + K;
+    const std::vector<float> ref = eng.rewind(f) ? feed(f, f + tail) : std::vector<float>();
+    eng.reset();
+    feed(0, p);
+    for (int k = 0; k < K; ++k) eng.forward_batch({0, 1}, {toks[k], toks[k + 1]});
+    const int f1 = eng.rewind_floor();
+    const bool stale = eng.rewind(f - 1);
+    const std::vector<float> after = eng.rewind(f) ? feed(f, f + tail) : std::vector<float>();
+    const bool same_b = !ref.empty() && ref.size() == after.size() &&
+                        memcmp(ref.data(), after.data(), ref.size() * 4) == 0;
+    printf("ring rewind after %d batched steps at %d: the lowest position %d -> %d (%s), one below it %s; %d tokens' "
+           "logits from it %s\n", K, p, f0, f1, f1 == f ? "right" : "WRONG",
+           stale ? "ACCEPTED (stale slots)" : "refused", tail, same_b ? "bit-identical" : "DIFFER");
+    return same && !below && before == 0 && host > 0 && f1 == f && !stale && same_b ? 0 : 1;
   }
   if (snap_test) return run_snap_test(eng, toks, false);  // (--snap-test: run_snap_test, above)
   if (bench_batch > 1) {  // batched decoding (forward_batch) over 1..N slots holding the prompt, against one slot alone
@@ -2668,6 +2719,10 @@ static int run_main(int argc, char** argv) {
     //  the tokens only: "context overflow" on the first run after a build, #125)
     eng.reset();
     if (n_gen > 0) eng.warm_up_once(bt[0], false);
+    // (the PLE table's warm-up done before timing, Engine::ple_warm_wait: overlapping the runs, its SSD reads slowed a
+    //  token's cold rows; a model without a PLE table, or with the warm-up skipped, waits for nothing)
+    if (const double w = eng.ple_warm_wait(); w > 0)
+      printf("(waited %.1f s for the PLE table's warm-up before timing)\n", w / 1e3);
     // (ARC_BENCH_RUNS: prompt runs, default 3; long prompts: 1)
     const int runs = getenv("ARC_BENCH_RUNS") ? std::max(1, atoi(getenv("ARC_BENCH_RUNS"))) : 3;
     for (int r = 0; r < runs; ++r) {

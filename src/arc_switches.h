@@ -8,6 +8,7 @@ inline constexpr std::string_view kArcSwitches[] = {
     "ARC_140T",
     "ARC_140T_BIG",
     "ARC_140T_MIN",
+    "ARC_140T_Q8",
     "ARC_140T_RES",
     "ARC_ARG_CACHE",
     "ARC_ASR_Q2",

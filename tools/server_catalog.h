@@ -868,6 +868,17 @@ static std::string hc_rows_tag(const std::string& model) {
   //  since a Q8_0 file's own blocks are used, 2026-12-11: 1 GiB less on the GSQ-RCO files)
   return std::string(Engine::hc_bf16_env() ? "|hcb" : "|hcq") + (Engine::hc_q8exact_env() ? "8f" : "");
 }
+// (Qwen4's precise mode with the int8 KV cache, its default since 2026-12-22 (Engine::fn_mode): in the context key
+//  and the saved states' folder, as ARC_KV8_PRECISE was, so a size worked out with the f16 cache is not reused)
+static bool kv8_model(const std::string& model, const EngineOptions& eo) {
+  const int m = eo.fn_precise >= 0 ? eo.fn_precise : Engine::fn_mode_env();
+  if (!eo.attn_int8 || (m >= 0 && m != 2)) return false;
+  try {
+    return qwen4_file(GgufFile(model));
+  } catch (const std::exception&) {
+    return false;
+  }
+}
 static std::string ctx_key(const std::string& model, const EngineOptions& eo) {
   namespace fs = std::filesystem;
   std::error_code ec;
@@ -888,7 +899,7 @@ static std::string ctx_key(const std::string& model, const EngineOptions& eo) {
          (eo.mtp_model.empty() ? std::string() : "mm" + std::filesystem::path(eo.mtp_model).filename().string() + "|") +
          (eo.min_chunk ? "/" + std::to_string(eo.min_chunk) : std::string()) + "|" + (eo.mtp ? "mtp" : "-") + "|" +
          (!eo.attn_int8 ? "f32" : precise_model(model, eo.fn_precise) ? "p16" : "i8") +
-         ((getenv("ARC_KV8_PRECISE") && atoi(getenv("ARC_KV8_PRECISE")) != 0) ? "|kv8" : std::string()) +
+         (kv8_model(model, eo) ? "|kv8" : std::string()) +
          "|" + std::to_string(device_global_mem()) +
          (eo.tp_size > 1 ? "|tp" + std::to_string(eo.tp_size) + sim : std::string()) +  // (a split: shard 0's memory)
          (eo.pp_size > 1 ? "|pp" + std::to_string(eo.pp_begin) + "-" + std::to_string(eo.pp_end) + "/" +
@@ -1583,7 +1594,8 @@ static bool apply_variant(EngineOptions& eo, const std::string& option, const st
   if (option == "qsa") eo.qsa = v != 0 ? 1 : 0;
   else if (option == "mtp_vocab") eo.mtp_vocab = std::max(0, v);
   else if (option == "h8_q2") eo.h8_q2 = v != 0 ? 1 : 0;
-  else if (option == "fn_precise") eo.fn_precise = value == "0" || value == "off" ? 0 : 1;  // (-fast:0, the fast mode)
+  else if (option == "fn_precise")  // (-fast:0, the fast mode; 1 Qwen4's f16 KV cache, else the default precise mode)
+    eo.fn_precise = value == "0" || value == "off" ? 0 : value == "1" ? 1 : 2;
   else return false;
   return true;
 }

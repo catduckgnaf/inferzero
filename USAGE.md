@@ -342,14 +342,16 @@ and MTP is on (`runz --mtp`; a head elsewhere with `--mtp-model FILE`, in runz a
 reads images with its projector next to it (bartowski's `mmproj-Qwen3.8-Flash-Next-f16.gguf`); the packaged single
 file in `%USERPROFILE%\.inferzero\zero\models` works too.
 
-**Qwen4 35B-A3B (experimental): three modes.** It runs on Flash Next's path, in its precise mode by default (KL 0.0133
-against the f32 reference). `zero-server start -Model qwen4 -FasterPrecise` (serverz `--faster-precise`,
-`./zero-launcher.sh --faster-precise` on Linux) keeps the precise mode with an int8 KV cache: about 0.6 GiB less at
-64K, more room for the expert cache, KL 0.01107 on the prompt and 0.00738 token by token on 480 tokens of this guide
-(PR #233); on an 8 GB A750 at 64K its generation went from 25-27 to 34-35 tok/s. Unlike the plain precise mode it
-keeps saved conversations and system prompts. `-Fast` (`--fast`) is the fast mode, as Flash Next's: on an Arc 130T a
-6,762-token prompt at 386 tok/s against 260-285 in precise mode, KL 0.02377 against 0.01400 (PR #256).
-`--faster-precise` does nothing in fast mode or on other models.
+**Qwen4 35B-A3B (experimental): three modes.** It runs on Flash Next's path, in its precise mode by default, with an
+int8 KV cache since 2026-12-22 (PR #233's faster precise mode; serverz `--faster-precise` asks for it by name): about
+0.6 GiB less at 64K than f16, more room for the expert cache, KL 0.00908 on the prompt and 0.00651 token by token on
+480 tokens of this guide (the laptop; an A750 0.01107 / 0.00738); on an 8 GB A750 at 64K its generation went from
+25-27 to 34-35 tok/s. It keeps saved conversations and system prompts. `zero-server start -Model qwen4 -PreciseF16`
+(serverz `--precise-f16`, `./zero-launcher.sh --precise-f16` on Linux, `ARC_FN_PRECISE=1`) is the f16 cache of
+before: KL 0.00560 / 0.00293, more memory, no saved conversations. `-Fast` (`--fast`) is the fast mode, as Flash
+Next's: on an Arc 130T a 6,762-token prompt at 386 tok/s against 260-285 in precise mode, KL 0.02377 against 0.01400
+(PR #256).
+`--precise-f16` and `--faster-precise` do nothing in fast mode or on other models.
 
 Stop the server (`zero-server stop`) before using the laptop for other heavy GPU work (games, video editing), or
 before moving or rebuilding the inferzero folder.

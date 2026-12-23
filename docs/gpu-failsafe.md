@@ -151,6 +151,8 @@ grid=4096x1x1
 local=256x1x1
 pci=0000:00:02.0
 integrated=1
+queued=3
+queued_kernels=attn_prep@17/512,attn_q8@17/512,attn_x8@17/512
 layer=17
 rows=512
 elapsed_s=84.2
@@ -163,6 +165,8 @@ elapsed_s=84.2
   - `bytes=`: that launch's bytes, where its code knows them (`launch_bytes`).
   - `pci=` / `integrated=`: the GPU's PCI address and whether it's an iGPU, read when the device opened (no GPU call after the fault).
   - `elapsed_s=`: seconds since the process started.
+  - `queued=` / `queued_kernels=` (since 2026-12-22): how many kernels were queued on that GPU since its last finished
+    host wait, and the newest 64 of them, oldest first, each `name@layer/rows`. The kernel that hung is among them.
 - **The boot id:** on Linux `/proc/sys/kernel/random/boot_id`. On Windows the boot time (now minus `GetTickCount64`), counted as the same boot within ±2 minutes.
 - **The check:** every program built on `clrt.h` checks the marker when it opens the device, before creating a queue. A marker from this boot means it refuses, exit code 3:
 

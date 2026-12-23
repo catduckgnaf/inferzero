@@ -722,9 +722,9 @@ static std::unique_ptr<Loaded> load_model(const std::string& model, const std::s
   if (!eo.mtp) layout += "-std";
   if (eo.mtp && !eo.dflash.empty() && !eo.mtp_block) layout += "-nomtp";
   if (L->eng->hp.gemma) layout += "-q2";  // (Gemma 4: two-pass states; the one-pass ones of before 2026-10-22 stay unused)
-  // (ARC_KV8_PRECISE: precise mode's int8 KV cache has its own saved states, apart from the f16 ones and the fast
-  //  mode's)
-  if (getenv("ARC_KV8_PRECISE") && atoi(getenv("ARC_KV8_PRECISE")) != 0) layout += "-kv8";
+  // (Qwen4's precise mode with the int8 KV cache, its default since 2026-12-22: its own saved states, apart from the
+  //  f16 ones (ARC_FN_PRECISE=1) and the fast mode's)
+  if (L->eng->kv8_precise_on()) layout += "-kv8";
   // (the engine's own attention mode, not eo's: precise Flash Next turns int8 attention off in the
   //  engine, whose states then cannot be saved; with eo's the caches opened, saved nothing, and deleted the files the
   //  same model had saved in its fast mode as unreadable. Audit 2026-11-14)

@@ -294,7 +294,17 @@ It is an ops part in front of `ops_attn.cl` (`KernelParts::kOps`) and is put in 
 - Each kind's defaults are its entry's `KindAttn` (`zero/gemm/kind_defaults.h`); each kind's catalog lists the attention routes it can build (`AttnQ8`, `AttnPs`, `AttnFa`, `AttnDec` everywhere; `AttnQ8x`, `AttnFx` on 16-lane XMX).
 - `zero/gemm/strategies/attn.h` builds the plan once an engine; `layer_attn`, `qsa_attention`, `qsa_float_attention`, `attn_decode_rows` and the XMX forms' set-up read it. `ARC_GEMM_PLAN=1` prints a `gemm-layer plan: attention` line per route taken.
 - `ARC_ATTN_PLAN="route,key=value,..."` sets it by hand (the sweep tool's knob); `ARC_QWEN_PS`, `ARC_ATTN_FX_WG` and `ARC_ATTN_FA_GQ` are its aliases for a release.
-- Gemma 4's attention (`engine_gemma.h`) and Inkling's (`ink_attn`) do not read it yet: their families come onto the layer later.
+- Inkling's attention (`ink_attn`) does not read it yet: its family comes onto the layer later.
+- **The float attention (Gemma 4, Qwen3 dense).** Models whose KL needs more than the int8 attention's one rounding
+  share one float attention, `zero/gemm/strategies/attn_float.h` (f32 q, f16 or f32 K, f16 V, no int8). The model file
+  describes a layer (`FloatAttnLayer`: heads, the cache's rows, window, RoPE, how V is made, q's scale, whether it
+  writes K / V) and calls `float_attention` between its products. `gemm::plan_float_attn`
+  (`zero/gemm/float_attn.h`, a plain header) picks the form, build options and grid; `tests/test_float_attn.cpp`
+  checks it against the two attentions it replaced.
+- **Gemma 4's layers (after Qwen3 dense's).** They run `layer_float_attn` and `layer_ffn` with every other model's:
+  `Hparams::post_norms` (the output norms, as Muse Glimmer), `geglu`, and a layer's output scale. `engine_gemma.h` keeps
+  what no other model has: the attention's description, the 26B's experts beside the dense FFN, the per-layer
+  embeddings. Its two residual kernels stay until the fused one equals its chain (`post_norm_add`).
 - **The prep (2026-12-19, for Muse Glimmer).** The plan also names the form of `attn_prep`, the kernel that prepares
   q / K / V (`gemm::AttnPrep`):
   - `Fixed`, as Qwen3.5 has it: 256-dim heads with NEOX RoPE on their first 64 dims, and every route;
@@ -432,7 +442,7 @@ The shared layer gets toward the floor in eight ways. Ways 1-4, 6 and 8 keep eac
 8. **Small elementwise steps never get a launch of their own.** Conv taps, clips, the gate's sigmoid, softcap and the mask go into the producer's epilogue or the consumer's prologue. The plan checks this: an elementwise step with its own launch is reported as a fusion miss in `ARC_GEMM_PLAN`'s output.
 
 Not proposed:
-- A persistent kernel per layer ("megakernel"): it needs barriers across work-groups, and a hung barrier froze the laptop on 2026-11-23. Way 7 gets the cross-work-group reductions without one.
+- A persistent kernel per layer ("megakernel") as one of ways 1-8: it needs barriers across work-groups, and a hung barrier froze the laptop on 2026-11-23. Way 7 gets the cross-work-group reductions without one. Since 2026-12-23 a megakernel exists only as its own opt-in decode route, under the rules of 3.7b; ways 1-12 stay the default path and its reference.
 - Command-list replay: it lowers the cost per launch, not the count. It measured as a gain on B-series only (replay_probe), so it stays a B-series option outside this layer (3.9).
 
 #### 3.7a The lowest number of launches (the user, 2026-11-27; checked against the code by the Developer the same day)
@@ -496,8 +506,8 @@ boundaries that aren't of that kind. Each is exact **only under the conditions g
 **Not boundaries** (head- or channel-local, so prologue or epilogue): q / k norm, the short convs and their states,
 the KV store at short contexts, Inkling's mixes and post-convs.
 
-Joining any of the "can't go" steps inside one launch needs a barrier across work-groups, the persistent-kernel form
-rejected above because a hung barrier froze the laptop.
+Joining any of the "can't go" steps inside one launch needs a barrier across work-groups: the persistent-kernel form,
+which only 3.7b's opt-in decode route takes, under its rules (a hung barrier froze the laptop on 2026-11-23).
 
 **The lowest count, one generated token:**
 - **4** a DeltaNet layer with a dense FFN, and an attention layer at short contexts;
@@ -547,6 +557,115 @@ Flash Next's count follows 3.7's description of `hc_down` / `hc_up` as two globa
 Ways 9-12 come after Inkling is on the layer and ways 1-8 have brought it to its floor, not before.
 
 `ARC_GEMM_PLAN=1` also prints the launches a token by kind (GEMM, prologue, other), so each step's gain is visible. The goal is each model's floor in the table above, not a fixed number. `tests/launch_budget.txt` gets one row per model in that table: today's count, the floor, and the rule (1-8) that closes each part of the gap. The 2026-11-24 target (Inkling under 600 launches a token, against 1,356 today) is a first stop on the way.
+
+#### 3.7b A megakernel decode route, opt-in (the user, 2026-12-23)
+
+**Why.** The B70 targets reach 300+ tok/s for one generated token (an outside engine showed 311 on Qwen4 35B-A3B), so
+a token has ~3.3 ms. Qwen4 UD-IQ4_XS issues ~774 launches a token today (`tests/launch_budget.txt`), and ways 1-12
+bring that to a few hundred at best (3.7a). At ~0.6-2.7 µs a launch on the B-series (replay_probe; the B60 under
+Windows), plus the GPU's idle time between dependent kernels, launches alone would take a third or more of that
+budget. Below ~100 tok/s that was a small share; at the target it decides the result. Prompt chunks are unaffected:
+their launches are long, so they keep ways 1-12.
+
+**What.** One persistent kernel runs a whole generated token: every layer's steps, each step's work-groups taking
+their share of the step's work, the steps separated by barriers across the grid instead of by launches. The barrier
+points are exactly the global dependencies of 3.7a's "lowest count" (the steps that need every value of the step
+before), so the token becomes one launch, plus the head and the sampling where they stay apart.
+
+**Where it sits in the shared design.**
+- **A route of its own,** `Route::Mega`, for a whole token's decode (one row, T = 1; drafting's verification at
+  T <= 8 later), chosen by the planner per model and per GPU kind like any route, and printed in `ARC_GEMM_PLAN`.
+- **The same stages, not new kernels for each model:** each step is the shared layer's own product, prologue and
+  epilogue code (the strategies' GEMVs, the norms, the attention and DeltaNet steps), compiled as device functions
+  into one kernel per model and kind by the JIT of 3.12, from the layer chain its graph already knows. A model the
+  shared layer runs gets the route without code of its own.
+- **Ways 1-12 stay the default path and the reference.** `ARC_MEGA=0` (the default) runs today's launches;
+  `ARC_MEGA=1` the route where the kind allows it.
+
+**The rules that keep it from hanging the GPU** (a hung barrier froze the laptop on 2026-11-23):
+1. **Never more work-groups than the GPU keeps resident.** A barrier across work-groups deadlocks only when some
+   wait for others that never get scheduled. The grid is sized from the card's threads that can run at once (its
+   EUs x the threads an EU holds at the kernel's register mode), less what the kernel's local memory and sub-group
+   size allow, read from the built kernel's properties, not assumed. Where the count can't be established for a
+   card, the route is off there.
+2. **Every barrier has a bound.** A work-group waiting at a barrier spins on a device counter for at most a fixed
+   number of rounds; past it, it raises an abort flag that every work-group checks, and all exit. The host sees the
+   flag, runs that token again through ways 1-12, logs it once, and turns the route off for the session. The server
+   never stops on it (`server must not crash`).
+3. **Memory order as in way 7:** each work-group's writes are released before it arrives at a barrier, and every
+   work-group acquires at device scope after it (Intel's per-subslice L1 isn't coherent). Device-scope atomics are
+   checked per family at build; where they're missing (Xe-LP, older drivers) the route is off.
+4. **Short enough for the watchdogs:** a token is ~3-30 ms, far below Windows' ~2 s TDR. Cancel and stop stay
+   between tokens.
+5. **Exact:** each stage is the same code in the same operation order as its own launch, so the route gives ways
+   1-12's logits bit for bit, checked with `runz --dump-logits` before and after, and by a repeat test at random
+   sizes like `gemm_check`'s (one hash can't prove a memory-order fault).
+6. **Built and run on the box first, never on the laptop,** until it has run there for hours on every card the box
+   has without one abort. Opt-in per kind; a kind's default only from owners' runs, like any switch.
+
+**Checked against the code (the Developer, 2026-12-23).**
+- **Launches a token today:** 816 on the B580 and the A770, 774 on the iGPUs (Qwen4 UD-IQ4_XS, `tests/launch_budget.txt`,
+  one generated token). What they cost is the token's time outside its kernels, to measure per card before the route
+  is built (`--prof-gen`'s kernel time against the token's time).
+- **Residency (rule 1):** Level Zero gives it only through a cooperative launch:
+  `zeKernelSuggestMaxCooperativeGroupCount` for the grid and `zeCommandListAppendLaunchCooperativeKernel`, on a command
+  queue group with `ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COOPERATIVE_KERNELS`. The engine uses neither: `clrt.h`
+  takes the first compute group for its immediate and recorded lists. A count from the EUs and threads alone is no
+  guarantee, since another context can hold EUs (the desktop on an iGPU, another process, Windows' preemption). So
+  rule 1 means: the cooperative launch where the card's group has the flag, the driver's count as the grid, and the
+  route off where the flag or the count is missing. Whether the cooperative group is the one our lists use, or needs
+  a list of its own (and a wait between the lists), is to check per kind.
+- **Host steps inside a token end the kernel.** A Qwen4 token isn't GPU-only today:
+  - **The experts:** unless every expert is in the GPU's cache (`ExpertCache::all_in_ok`), the host reads each MoE
+    layer's expert ids and `ensure()` places the misses before that layer's expert kernels. A B580 holds not all of
+    Qwen4 UD-IQ4_XS's experts, so the token would split at every MoE layer (40 kernels, not one). The route needs
+    `all_in_ok` (or the experts read from the RAM tier by the GPU itself, `ARC_XHOST=2`'s form, without the host's
+    ids), else it's off for that model on that card.
+  - **The PLE rows** the host reads for the token: uploaded before the launch, as today.
+  - **The sampling and the drafter:** outside the kernel, as the head already is.
+- **The 3.12 JIT doesn't exist yet:** `zero/kernels/gemm/` holds only the shared tile functions (`tile.h.cl`); every
+  step is a `__kernel` of its own. The route needs, for each stage:
+  - its body as a function over a range of work-group indices, not `get_group_id`, so one grid serves every stage
+    (each stage loops over its own groups);
+  - **one work-group size and one sub-group size** for the whole kernel. Today's steps use several (256, 16 x 4, 512),
+    and on Alchemist 8-lane XMX tiles (`gemm_x8`) sit beside 16-lane kernels; a stage at another size can't join;
+  - local memory declared once at kernel scope (OpenCL C allows it nowhere else), the largest stage's, which lowers
+    residency for all;
+  - one copy per set of build constants: a UD file mixes weight types across layers (`-DQTYPE` and the like differ), so
+    the generator writes a renamed instance of a stage for each set it needs. That sets the kernel's size and its
+    compile time, and a very large kernel is where IGC has failed before (#270's internal error was on one mixer).
+- **Two more rules:**
+  - **Barriers count by token, not from zero:** the grid's counter carries a token number, so a late work-group of
+    one token can't pass the next token's barrier.
+  - **No split-K across work-groups with atomics in a stage:** a stage's sums keep their order whatever the grid
+    (the bit-for-bit rule); today's decode steps qualify (`hc_down1`'s 8 K slices are summed in a fixed order).
+
+**What it costs, to measure, not assume.**
+- **Registers:** one kernel holds every stage, so it runs at the register mode of its largest stage, which can lower
+  the threads a GEMV keeps in flight and so its bandwidth. The fastest form wins: if a token is slower as one kernel,
+  the route splits into a few kernels (one per layer group) or stays off for that kind.
+- **Idle work-groups:** steps with less work than the grid leave work-groups waiting at the next barrier. Small
+  elementwise steps already ride in prologues and epilogues (way 8), so these are the true global dependencies only.
+- **Compile time:** one large kernel per model and kind, cached like the others (`%USERPROFILE%\.inferzero\kernels`).
+
+**Old forms go once the new one wins (the user, 2026-12-23: "If new path is already better, we can demolish the old
+path").** A form that no card, model and mode picks any more is removed, with its kernel, its switch and its
+route-table row, in a cleanup branch of its own, so the code gets smaller as the route spreads. What stays is only
+what something still runs:
+- the per-step stages themselves, since the megakernel is built from them;
+- the launches of ways 1-12 wherever the route is off: prompt chunks, a card without a cooperative queue group,
+  a model whose experts don't all fit (until the GPU reads the RAM tier itself), multi-GPU, and the fallback after an
+  abort;
+- older forms that one kind still picks as its fastest.
+
+A form is removed only after the owners' runs on the newest release show no kind picks it: the same rule as a
+default (docs/xe2-tuning.md: owners' winners become the kind's default), measured, never assumed.
+
+**First target:** Qwen4 35B-A3B decode without a drafter, on the box's B580 and A770, then its 245K iGPU. Checks: the
+logits bit for bit with `ARC_MEGA=0`, plain A B B A generation speed, the launches a token in `ARC_GEMM_PLAN`, and
+no abort over long runs. Then drafting's verification (T <= 8), then the other models through the same plan (Qwen3.6,
+the 27B, Inkling 2, Glimmer), each measured. Multi-GPU (`zero/mgpu/`) keeps its launches in the first version: a
+token there already waits on the sums between GPUs.
 
 ### 3.8 Budgets that stay low
 
@@ -674,7 +793,7 @@ Kernels are already compiled at run time: OpenCL C through the driver, with `-D`
 - **Element-wise steps after a GEMM go into its epilogue:** `Act`, `Add`, `Combine`, `Softcap`.
 - **Quantization in the producer's epilogue.** A GEMM's tile can write its output already as int8 with per-32 scales for the next GEMM, when its tile covers whole 32-value blocks of a row (N a multiple of 32). This removes most `quant` / `*_quant` launches, and it gives the same values as quantizing afterwards: each block's max and its rounding see the same 32 numbers.
 - **A norm in the next GEMM's prologue,** when the row's statistics are ready. The sum of squares needs the whole row, so it is either a tiny pass of its own or computed in the previous row-wise step (the residual add), in the same order as today's `rmsnorm_quant`. Never with atomics, whose order changes.
-- **Not fused:** across layers (no persistent kernel); through a reduction whose order would change; attention and DeltaNet internals (3.6).
+- **Not fused:** across layers (no persistent kernel outside 3.7b's opt-in decode route); through a reduction whose order would change; attention and DeltaNet internals (3.6).
 
 **3. Choosing what to fuse: per architecture.** The catalog's fusion rules (3.11) say which legal fusions to use per shape class. Where no rule exists, the tuning cache times the fused and unfused forms on first use, since both are exact. That's how "XW double buffer: 32 × 16 yes, 16 × 32 no" on the A770 would be found without a hand rule.
 

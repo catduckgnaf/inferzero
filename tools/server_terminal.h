@@ -25,6 +25,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
+#include "../src/find_dir.h"  // (finddir::exe_dir)
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -73,9 +74,8 @@ struct OutKeep {
 // ---------------------------------------------------------------- Linux: bash
 // this program's folder (runz, serverz and the other tools next to it)
 inline std::string exe_dir() {
-  std::error_code ec;
-  const std::filesystem::path p = std::filesystem::read_symlink("/proc/self/exe", ec);
-  return ec ? std::string(".") : p.parent_path().string();
+  const std::filesystem::path p = finddir::exe_dir();  // (src/find_dir.h)
+  return p.empty() ? std::string(".") : p.string();
 }
 // the environment as name -> value
 inline std::map<std::string, std::string> env_map(char** env) {
@@ -312,10 +312,8 @@ inline std::string base64(const unsigned char* p, size_t n) {
 }
 // this program's folder (runz, serverz and the other tools next to it)
 inline std::string exe_dir() {
-  wchar_t b[MAX_PATH * 2];
-  const DWORD n = GetModuleFileNameW(nullptr, b, (DWORD)std::size(b));
-  std::wstring w(b, n);
-  w = w.substr(0, w.find_last_of(L"\\/"));
+  const std::wstring w = finddir::exe_dir().wstring();  // (src/find_dir.h)
+  if (w.empty()) return ".";
   const int m = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
   std::string s(m, '\0');
   WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), s.data(), m, nullptr, nullptr);

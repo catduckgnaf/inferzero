@@ -26,9 +26,9 @@
       L.hd = L.swa ? hp.hd_swa : hp.hd_full;
       L.cap = L.swa ? swa_cap_ : ctx;
       L.attn_norm = load_f32(p + "attn_norm.weight");
-      L.post_attn = load_f32(p + "post_attention_norm.weight");
-      L.ffn_norm = load_f32(p + "ffn_norm.weight");
-      L.post_ffw = load_f32(p + "post_ffw_norm.weight");
+      L.attn_out_norm = load_f32(p + "post_attention_norm.weight");
+      L.post_norm = load_f32(p + "ffn_norm.weight");
+      L.ffn_out_norm = load_f32(p + "post_ffw_norm.weight");
       L.wq = load_w(p + "attn_q.weight");
       if (il >= hp.n_layer_kv) L.kv_src = hp.n_layer_kv - (L.swa ? 2 : 1);  // llama.cpp's KV reuse rule
       if (L.kv_src < 0) {

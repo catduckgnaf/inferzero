@@ -1,7 +1,7 @@
 // The hang marker's probe decision (src/gpu_fail.h probe_allowed / probe_clears, #114), host only: which markers a
 // probe may clear (a hang or a lost device on a discrete card under Linux, the card named), and that a failed probe
-// never clears; and the marker's bytes= line, written in a temporary data folder. The probe itself needs a discrete
-// card under Linux (zero/clrt.h hang_probe): proven by a user's run.
+// never clears; the marker's bytes= line, written in a temporary data folder; and its queued= lines (queued_lines).
+// The probe itself needs a discrete card under Linux (zero/clrt.h hang_probe): proven by a user's run.
 // Build: .\build.ps1 tests\test_hang_probe.cpp   Run: .\bin\test_hang_probe.exe   (prints ALL OK)
 #include "../src/log.h"
 #include "../src/gpu_fail.h"
@@ -71,6 +71,33 @@ int main() {
   gpufail::last_bytes.store(0);  // (a launch whose bytes are not known: no stale figure)
   CHECK(gpufail::write_marker(gpufail::Lost, "attn_decode"));
   CHECK(gpufail::read_marker(kv) && !kv.count("bytes") && kv["kind"] == "lost");
+  // the queued= lines (zero/clrt.h notes each launch in its GPU's ring, gpufail::kQueued long): none since the sync;
+  // two, oldest first with their layer and rows; past the ring, its newest kQueued; a long name cut to 39 characters
+  {
+    gpufail::Queued qk[gpufail::kQueued] = {};
+    CHECK(gpufail::queued_lines(qk, 0) == "queued=0\nqueued_kernels=");
+    gpufail::last_layer.store(14), gpufail::last_rows.store(4);
+    gpufail::queued_note(qk[0], "moe_gateup");
+    gpufail::last_layer.store(15);
+    gpufail::queued_note(qk[1], "moe_route");
+    CHECK(gpufail::queued_lines(qk, 2) == "queued=2\nqueued_kernels=moe_gateup@14/4,moe_route@15/4");
+    for (uint32_t i = 0; i < 70; ++i) {
+      gpufail::last_layer.store((int)i);
+      gpufail::queued_note(qk[i % gpufail::kQueued], "k" + std::to_string(i));
+    }
+    const std::string l = gpufail::queued_lines(qk, 70);
+    CHECK(l.rfind("queued=70\nqueued_kernels=k6@6/4,k7@7/4,", 0) == 0);
+    CHECK(l.size() > 9 && l.compare(l.size() - 9, 9, ",k69@69/4") == 0);
+    gpufail::queued_note(qk[0], std::string(60, 'x'));
+    CHECK(gpufail::queued_lines(qk, 1) == "queued=1\nqueued_kernels=" + std::string(39, 'x') + "@69/4");
+    // (and in the marker, as launch_detail adds them in clrt.h)
+    static gpufail::Queued* qs = qk;
+    gpufail::launch_detail = [] { return gpufail::queued_lines(qs, 1); };
+    kv.clear();
+    CHECK(gpufail::write_marker(gpufail::Hang, "moe_gateup"));
+    CHECK(gpufail::read_marker(kv) && kv["queued"] == "1" && kv["queued_kernels"] == std::string(39, 'x') + "@69/4");
+    gpufail::launch_detail = nullptr;
+  }
   std::error_code ec;
   fs::remove_all(dir, ec);
   if (fails) { printf("%d failed\n", fails); return 1; }

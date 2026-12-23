@@ -49,7 +49,8 @@
   </dl>
   <p class="after">Pick a setup below. <b>December 2026</b> has the newest runs; the others are older, and each row
     names its release. The model is Qwen3.8 27B unless another is named. Flash Next and Qwen4 have a precise mode (the
-    default) and a faster one (<code>--fast</code>), and Qwen4 a third between them (<code>--faster-precise</code>);
+    default; Qwen4's with an 8-bit KV cache since 2026-12-22, <code>--precise-f16</code> the 16-bit one) and a faster
+    one (<code>--fast</code>);
     Flash Next's November numbers are the fast one's. Your setup isn't here? <a
     href="https://github.com/rizagp/inferzero/blob/main/CONTRIBUTING.md">Measure it</a>: that helps the most.</p>
   <nav class="jump" aria-label="Setups">
@@ -102,11 +103,12 @@
     <h3 class="sub">Qwen4 35B-A3B (mixture of experts, experimental)</h3>
     <p>Qwen4 runs in three modes. <b>Precise</b> is the default. <b>Fast</b> (<code>--fast</code>;
       <code>ARC_FN_PRECISE=0</code> in <code>runz</code>) reads prompts about twice as fast and generates a little
-      faster, a little less exact on markdown and code. <b>Faster precise</b> (<code>--faster-precise</code>, opt-in
-      since 2026-12-21, pull request <a href="https://github.com/rizagp/inferzero/pull/233">#233</a>) is the precise
-      mode with an 8-bit KV cache: 0.64 instead of 1.25 GiB at 64K tokens, room the expert cache can use. On an A750 at
+      faster, a little less exact on markdown and code. Since 2026-12-22 the precise mode keeps an 8-bit KV cache
+      (pull request <a href="https://github.com/rizagp/inferzero/pull/233">#233</a>'s faster precise mode;
+      <code>--precise-f16</code> the 16-bit one of before): 0.64 instead of 1.25 GiB at 64K tokens, room the expert
+      cache can use. On an A750 at
       a 64K context with a 6.5 GiB expert cache it generated 33.8-35.0 tok/s after a 698-token prompt against 25.2-27.3
-      in precise mode (Antiquete, the change's author; <a
+      with the 16-bit cache (Antiquete, the change's author; <a
       href="https://github.com/rizagp/inferzero/blob/main/docs/before-after.md">before-after</a>, 2026-12-20). No other
       card has timed it yet.</p>
     <div class="tbl"><table>

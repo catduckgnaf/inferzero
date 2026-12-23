@@ -843,10 +843,18 @@
   // (Flash Next's default since 2026-11-22, the user's choice once its PLE block and Q4_K prompt rows were made exact:
   //  KL on 480 tokens of markdown 0.0415 (the fast mode) -> 0.0033, prose 0.0109 -> 0.0073, at about 60 % of the fast
   //  mode's prompt speed. ARC_FN_PRECISE=0 / serverz --fast: the fast mode)
-  bool fn_precise() const {
-    static const bool env = !getenv("ARC_FN_PRECISE") || atoi(getenv("ARC_FN_PRECISE")) != 0;
-    return (opt.fn_precise >= 0 ? opt.fn_precise != 0 : env);  // (EngineOptions::fn_precise: a variant's)
+  // The modes, ARC_FN_PRECISE (the user, 2026-12-22: "make faster precise as default"): 0 the fast mode; 1 precise
+  // with the f16 K/V cache (Qwen4's default until 2026-12-22; serverz --precise-f16); 2 precise with Qwen4's int8 K/V
+  // cache, four 64-dim scale blocks a row and a f16 window of the last 128 tokens (the faster precise mode of #233;
+  // serverz --precise, --faster-precise). Unset: 2 on Qwen4; Flash Next's precise mode keeps the f16 cache (its int8
+  // one never checked in precise mode), so 2 is 1 there. ARC_KV8_PRECISE, the switch of before, where ARC_FN_PRECISE
+  // is unset: =1 as 2, =0 as 1 (a line at load)
+  // (fn_mode_env: the switches' value, in engine_slots.h with the other public ones the server reads)
+  int fn_mode() const {
+    const int m = opt.fn_precise >= 0 ? opt.fn_precise : fn_mode_env();  // (EngineOptions::fn_precise: a variant's)
+    return m >= 0 ? m : hp.qwen4 ? 2 : 1;
   }
+  bool fn_precise() const { return fn_mode() != 0; }
   // (each of precise mode's parts alone, for measuring which one carries the default mode's error (the plan's F1,
   //  2026-11-18). The HC mixers' rows as the file has them (BF16) are the default since 2026-11-19 (the user's
   //  choice): the default mode's KL against f32 0.0153 / 0.0283 / 0.0105 -> 0.0046 / 0.0083 / 0.0091 (160 code tokens,
@@ -904,7 +912,7 @@
   // take each product as (s x q) x x, the f32 rows' sums bit for bit at 320 bytes a superblock against 1,024
   // (2026-12-07; ARC_HC_Q8EXACT=0: f32 as before)
   // (a whole matrix falls back to f32 if one value does not come back: the load's log line says how many did)
-  int hc_rows_n_[5] = {0, 0, 0, 0, 0};  // (the mixer matrices loaded as Q8_0 / Q8S / BF16 / f32 / Q8_0 not exact)
+  int hc_rows_n_[6] = {};  // (the mixer matrices loaded as Q8_0 / Q8S / BF16 / f32 / Q4S / Q8_0 not exact)
   int ple_file_n_ = 0;  // (precise mode's PLE matrices loaded as the file's weights, not f32 rows: load_exact)
   // (the Arc 140T / 130T: no f32 mixer rows at all, hc_q8exact below. A matrix neither Q8 form holds exactly, such as
   //  Qwen4 UD files' Q5_K MTP block (blk.40.hc_*, nextn.hc_head_*: 6 matrices), loads as Q8_0 requantized there: with
@@ -968,25 +976,31 @@
     if (!hc_bf16()) return q8_weight();  // (Flash Next's Q8_0 rows of before, ARC_FN_HCBF16=0)
     const bool q8ok = hc_q8exact();
     const hcrows::Form form = hcrows::form(src, N, K, q8ok);
-    const bool requant = form == hcrows::Form::F32 && q8ok && hc_f32_rows_refused();  // (the 140T: requantized; above)
-    ++hc_rows_n_[requant ? 4 : (int)form];
+    // (the 140T: requantized, above; Q4S too there, whose prompt rows hc_gemm_f32 takes, the form that lost it)
+    const bool requant = (form == hcrows::Form::F32 || form == hcrows::Form::Q4S) && q8ok && hc_f32_rows_refused();
+    ++hc_rows_n_[requant ? 5 : (int)form];
     if (requant || form == hcrows::Form::Q8) return q8_weight();
-    if (form != hcrows::Form::Q8S) return hc_exact_weight(values, N, K, form == hcrows::Form::BF16);
+    const bool q4 = form == hcrows::Form::Q4S;
+    if (form != hcrows::Form::Q8S && !q4) return hc_exact_weight(values, N, K, form == hcrows::Form::BF16);
     GpuWeight w;
-    w.type = kHcQ8S;
+    w.type = q4 ? kHcQ4S : kHcQ8S;
     w.N = N;
     w.K = K;
-    const size_t bytes = (size_t)N * (K / 256) * hcrows::kQ8sBytes;
+    const size_t bytes = (size_t)N * (K / 256) * raw_sb_bytes(w.type);
     w.raw = buf(bytes + kRawSlack, nullptr);
     if (!w.raw) return w;  // (a load on paper)
-    std::vector<uint8_t> q8s;
-    hcrows::q8s_rows(*src[0], &q8s);
-    CL_CHECK(clEnqueueWriteBuffer(cl_.queue, w.raw, CL_TRUE, 0, bytes, q8s.data(), 0, nullptr, nullptr));
+    std::vector<uint8_t> rows;
+    hcrows::exact_rows(*src[0], &rows);
+    CL_CHECK(clEnqueueWriteBuffer(cl_.queue, w.raw, CL_TRUE, 0, bytes, rows.data(), 0, nullptr, nullptr));
     return w;
   }
   static std::string hc_weight_defs(const GpuWeight& w) { return hc_wdefs((int)w.type); }
   static std::string hc_wdefs(int type) {
-    return type == GGML_F32 ? " -DHC_F32" : type == GGML_BF16 ? " -DHC_BF16" : type == (int)kHcQ8S ? " -DHC_Q8S" : "";
+    return type == GGML_F32    ? " -DHC_F32"
+           : type == GGML_BF16 ? " -DHC_BF16"
+           : type == (int)kHcQ8S ? " -DHC_Q8S"
+           : type == (int)kHcQ4S ? " -DHC_Q4S"
+                                 : "";
   }
   // rows of f32 values that came from BF16 (exact) stored back as BF16, for the -DHC_BF16 kernels
   template <class V> GpuWeight bf16_weight(V values, int N, int K) {

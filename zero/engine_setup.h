@@ -277,6 +277,8 @@
     };
     hp.gemma = true;
     hp.swa_rings = true;
+    hp.post_norms = true;  // (at the file's eps)
+    hp.geglu = true;
     // the float attention's K rows in f16 instead of f32 (as Qwen3 dense has them; ARC_G4_KF16=0: f32 as before
     // 2026-11-11): half the K memory, so more context. The same speed on the laptop (its prompt attention is bound by
     // instructions, not bytes); KL against f32 as before: 20 tokens 12B 0.00000, E4B 0.00395 (0.00389), 26B 0.01013
@@ -291,7 +293,7 @@
     hp.hd_swa = I("attention.key_length_swa", hp.hd_full);
     hp.head_dim = std::max(hp.hd_full, hp.hd_swa);
     hp.n_swa = I("attention.sliding_window", 0);
-    hp.eps = (float)f_.get_float(a + ".attention.layer_norm_rms_epsilon", 1e-6);
+    hp.post_eps = hp.eps = (float)f_.get_float(a + ".attention.layer_norm_rms_epsilon", 1e-6);
     hp.rope_base = (float)f_.get_float(a + ".rope.freq_base", 1e6);
     hp.rope_base_swa = (float)f_.get_float(a + ".rope.freq_base_swa", 1e4);
     hp.softcap = (float)f_.get_float(a + ".final_logit_softcapping", 0.0);
@@ -370,9 +372,10 @@
   // ARC_KV_V4R=1 (opt-in, KL-checked): the int8 cache's V rotated per head (a fixed sign per dim, then Walsh-Hadamard)
   // and stored in 4 bits, half its bytes (kernels/ops_attn.cl -DV4R): K / V 520 -> 392 bytes a position and kv head.
   // Only where V is the int8 cache of the Qwen attention with one scale a row and 256-dim heads: Qwen3.5 / 3.6 / 3.8
-  // and Qwen4's fast mode, and its precise mode with ARC_KV8_PRECISE=1; not Qwen3 dense, Gemma 4, DeepSeek-V4.1 or
-  // Inkling 2, whose caches are their own. Every program builds the same choice (the switch read once, the rest from
-  // the model), the shards of a split model included. With it unset every build option and buffer is as before
+  // and Qwen4's fast mode (not its precise mode's int8 cache, four scale blocks a row); not Qwen3 dense, Gemma 4,
+  // DeepSeek-V4.1 or Inkling 2, whose caches are their own. Every program builds the same choice (the switch read
+  // once, the rest from the model), the shards of a split model included. With it unset every build option and buffer
+  // is as before
   bool kv_v4r() const {
     static const bool on = getenv("ARC_KV_V4R") && atoi(getenv("ARC_KV_V4R")) != 0;
     return on && opt.attn_int8 && !hp.gemma && !hp.swa_rings && !hp.qwen3 && !hp.ds41 && !hp.inkling &&
@@ -540,6 +543,20 @@
     return swq_src_;
   }
   std::string swq_src_;
+  // a build that may fail, null then: the caller takes another form (a compiler error on one form, #270)
+  cl_kernel kernel_soft(const std::string& which, const std::string& defs, const char* name) {
+    struct Soft {
+      bool& f;
+      bool was;
+      ~Soft() { f = was; }
+    } soft{cl_.soft_fail, cl_.soft_fail};
+    cl_.soft_fail = true;
+    try {
+      return kernel(which, defs, name);
+    } catch (const std::exception&) {
+      return nullptr;
+    }
+  }
   cl_kernel kernel(const std::string& which, const std::string& defs, const char* name) {
     const std::string key = which + defs + "|" + name;
     auto it = kcache_.find(key);

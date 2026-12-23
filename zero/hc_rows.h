@@ -11,9 +11,11 @@
 
 namespace hcrows {
 // Q8: Q8_0 rows that hold the values exactly. Q8S: Q6_K's own steps with its scales as f32 (320 bytes a superblock),
-// exact too. (The numbers index Engine::hc_rows_n_)
-enum class Form { Q8 = 0, Q8S = 1, BF16 = 2, F32 = 3 };
-constexpr int kQ8sBytes = 320;
+// exact too. Q4S: Q4_K's own 4-bit steps with its scales and mins as f32 (192 bytes a superblock), exact as well
+// (2026-12-22, #125: a UD-IQ2_XXS file's up projections are Q4_K; f32 rows before). (The numbers index
+// Engine::hc_rows_n_)
+enum class Form { Q8 = 0, Q8S = 1, BF16 = 2, F32 = 3, Q4S = 4 };
+constexpr int kQ8sBytes = 320, kQ4sBytes = 192;
 using Src = std::vector<const GgufTensor*>;  // (the tensors whose rows stand one below the other; null: none)
 
 inline bool bf16_exact(const float* v, size_t n) {
@@ -60,20 +62,45 @@ inline bool q8s_sb(const uint8_t* sb, uint8_t* d) {
   }
   return true;
 }
-// a whole Q6_K matrix as Q8S (out null: only whether every value comes back)
-inline bool q8s_rows(const GgufTensor& t, std::vector<uint8_t>* out) {
-  const int sbb = gguf_sb_bytes(GGML_Q6_K);
+// one Q4_K superblock as Q4S: 8 scales d x sc, 8 mins dmin x m (f32, one each per 32 values), then the 256 values'
+// 4-bit steps in order (value 2 i in byte i's low half, 2 i + 1 in its high one). d x sc and dmin x m hold at most 17
+// significant bits, s x q 21: exact, so s x q - m is one rounding however a compiler fuses it. False if a value is not
+// the one dequant_row gives
+inline bool q4s_sb(const uint8_t* sb, uint8_t* d) {
+  DecodedSB o;
+  decode_sb(GGML_Q4_K, sb, o);
+  float s[8], m[8];
+  for (int g = 0; g < 8; ++g) {
+    s[g] = o.d * (float)o.sc[g], m[g] = o.dmin * (float)o.mn[g];
+    memcpy(d + 4 * g, &s[g], 4);
+    memcpy(d + 32 + 4 * g, &m[g], 4);
+  }
+  memset(d + 64, 0, 128);
+  for (int e = 0; e < 256; ++e) {
+    const float back = s[e / 32] * (float)o.q[e] - m[e / 32];
+    const float ref = dequant_value(GGML_Q4_K, o, e);
+    if (o.q[e] < 0 || o.q[e] > 15 || memcmp(&back, &ref, 4) != 0) return false;
+    d[64 + e / 2] |= (uint8_t)(o.q[e] << (4 * (e % 2)));
+  }
+  return true;
+}
+// a whole Q6_K matrix as Q8S, or a Q4_K one as Q4S (out null: only whether every value comes back)
+inline bool exact_rows(const GgufTensor& t, std::vector<uint8_t>* out) {
+  const bool q4 = t.type == GGML_Q4_K;
+  const int sbb = gguf_sb_bytes(t.type), ob = q4 ? kQ4sBytes : kQ8sBytes;
   const int64_t nsb = (int64_t)(t.nelements() / 256);
-  if (out) out->assign((size_t)nsb * kQ8sBytes, 0);
+  if (out) out->assign((size_t)nsb * ob, 0);
   std::atomic<bool> ok{true};
 #pragma omp parallel for schedule(dynamic, 256)
   for (int64_t s = 0; s < nsb; ++s) {
     uint8_t tmp[kQ8sBytes];
     if (!ok.load(std::memory_order_relaxed)) continue;
-    if (!q8s_sb(t.data + (size_t)s * sbb, out ? out->data() + (size_t)s * kQ8sBytes : tmp)) ok = false;
+    uint8_t* d = out ? out->data() + (size_t)s * ob : tmp;
+    if (!(q4 ? q4s_sb : q8s_sb)(t.data + (size_t)s * sbb, d)) ok = false;
   }
   return ok;
 }
+inline bool q8s_rows(const GgufTensor& t, std::vector<uint8_t>* out) { return exact_rows(t, out); }
 // whether the file's own Q8_0 blocks can be taken as they are: every tensor Q8_0, its rows inside the [N][K] matrix
 inline bool own_q8_blocks(const Src& src, int N, int K) {
   int64_t n = 0;
@@ -102,9 +129,11 @@ inline Form form(const Src& src, int N, int K, bool q8) {
              return memcmp(p.data(), r.data(), p.size() * sizeof(float)) == 0;
            }));
   if (back) return Form::Q8;
-  if (src.size() == 1 && src[0]->type == GGML_Q6_K && src[0]->dims[0] == (uint64_t)K && K % 256 == 0 &&
-      src[0]->dims[1] == (uint64_t)N && q8s_rows(*src[0], nullptr))
-    return Form::Q8S;
-  return Form::F32;
+  // (Q8S / Q4S: a matrix of one tensor, whole superblocks a row, no padding)
+  const GgufTensor* t = src.size() == 1 ? src[0] : nullptr;
+  if (!t || (t->type != GGML_Q6_K && t->type != GGML_Q4_K) || t->dims[0] != (uint64_t)K || K % 256 ||
+      t->dims[1] != (uint64_t)N || !exact_rows(*t, nullptr))
+    return Form::F32;
+  return t->type == GGML_Q4_K ? Form::Q4S : Form::Q8S;
 }
 }  // namespace hcrows

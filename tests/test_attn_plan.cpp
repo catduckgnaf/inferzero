@@ -572,16 +572,19 @@ int main() {
               notes.find("rows left out") != std::string::npos,
           std::string("Inkling's prompt attention, 16 keys a tile, ") + hw.what);
     // (tile=3, 2026-12-17: ink_attn_x where the GPU has 16-lane XMX; the B-series' default since 2026-12-18, tile=2
-    //  and ARC_ATTN_XMX=0 the form before; a default lowered to 2 says nothing)
+    //  and ARC_ATTN_XMX=0 the form before; a default lowered to 2 says nothing. Alchemist's default too since
+    //  2026-12-22, ink_attn_x8 on its 8 lanes: its kind takes tile 3 wherever XMX is said)
     Sw t3, t2, x0;
     t3.plan = "tile=3", t2.plan = "tile=2", x0.xmx = "0";
-    const bool bs = in.kind == gemm::Kind::Xe2HPG;
+    const bool bs = in.kind == gemm::Kind::Xe2HPG || in.kind == gemm::Kind::XeHPG;
     std::string quiet;
     gemm::plan_attention(in, env_of(Sw{}), &quiet);
     gemm::AttnIn x16 = in;
     x16.xmx16 = true;
     const gemm::AttnPlan tx = gemm::plan_attention(x16, env_of(t3)), tn = gemm::plan_attention(in, env_of(t3));
-    check(tx.ink_tile == 3 && tx.ink_rows == 1 && tn.ink_tile == (reg64 ? 2 : 1) &&
+    // (tile=3 by hand without 16 lanes: kept on 8-lane XMX, ink_attn_x8, since 2026-12-18; lowered where there is none)
+    check(tx.ink_tile == 3 && tx.ink_rows == 1 && tn.ink_tile == (in.xmx8 ? 3 : reg64 ? 2 : 1) &&
+              tn.ink_x8 == in.xmx8 &&
               gemm::plan_attention(x16, env_of(Sw{})).ink_tile == (bs ? 3 : tile) &&
               gemm::plan_attention(x16, env_of(t2)).ink_tile == (reg64 ? 2 : 1) &&
               gemm::plan_attention(x16, env_of(x0)).ink_tile == tile && quiet.find("tile=") == std::string::npos,
@@ -655,6 +658,36 @@ int main() {
                   !gemm::plan_attention(q4, env_of(Sw{})).qfx,
               "Gemma 4, Inkling 2 and Qwen3 dense not planned for the sized prep, " + at);
       }
+    }
+  }
+  // ---- local memory (2026-12-23): attn_ps past the GPU's limit left out with a note; not checked where the limit is
+  //      not known (0); the two sizes as the kernels declare them; hs / tpw taken by hand are marked for the engine
+  {
+    gemm::AttnIn in;
+    in.kind = gemm::Kind::Xe2HPG, in.dpas = true, in.xmx16 = true, in.hpg = 8;
+    Sw s;
+    s.plan = "ps,pns=4,phg=8,ptt=1,ptpw=8";  // (32 sub-groups, 512 work-items; 8,192 + 64 x 8 x 8 x 4 = 24,576 bytes)
+    for (int slm : {0, 65536, 24576, 24575, 16384}) {
+      in.slm = slm;
+      std::string notes;
+      const gemm::AttnPlan p = gemm::plan_attention(in, env_of(s), &notes);
+      const bool fits = slm == 0 || slm >= 24576;
+      const bool said = notes.find("its local memory 24576 bytes is past this GPU's") != std::string::npos;
+      check((p.ps_pns == 4) == fits && said == !fits && (fits || !p.route_set),
+            "attn_ps's local memory against a GPU's " + std::to_string(slm) + " bytes (notes: " + notes + ")");
+    }
+    check(gemm::attn_ps_slm(256, 8, 4, 8) == 24576 && gemm::attn_ps_slm(256, 8, 1, 32) == 24576 &&
+              gemm::attn_ps_slm(256, 8, 4, 32) == 73728 && gemm::attn_fx16_slm(256, 4, 1) == 16384 &&
+              gemm::attn_fx16_slm(256, 16, 2) == 131072,
+          "attn_ps's and attn_fx16's local memory as the kernels declare it");
+    in.slm = 0;
+    for (const char* r : {"", "hs=2", "tpw=4", "hs=2,tpw=4", "hs=3", "tpw=64"}) {
+      Sw t;
+      t.plan = r;
+      const gemm::AttnPlan p = gemm::plan_attention(in, env_of(t));
+      const std::string k = r;
+      check(p.hs_set == (k.find("hs=2") != std::string::npos) && p.tpw_set == (k.find("tpw=4") != std::string::npos),
+            "hs / tpw marked as taken by hand with ARC_ATTN_PLAN=" + k);
     }
   }
   printf("%d cases, %d failed\n", cases, fails);

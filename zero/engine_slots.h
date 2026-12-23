@@ -21,18 +21,32 @@
     }
     return n;
   }
-  static bool kv8_precise_on() {
-    static const bool on = getenv("ARC_KV8_PRECISE") && atoi(getenv("ARC_KV8_PRECISE")) != 0;
-    return on;
+  // (ARC_FN_PRECISE's mode, -1 unset; ARC_KV8_PRECISE where it is unset: fn_mode, engine_load.h)
+  static int fn_mode_env() {
+    static const int m = [] {
+      if (const char* e = getenv("ARC_FN_PRECISE")) {
+        const int v = atoi(e);
+        return v == 0 ? 0 : v == 2 ? 2 : 1;
+      }
+      if (const char* k = getenv("ARC_KV8_PRECISE")) return atoi(k) != 0 ? 2 : 1;
+      return -1;
+    }();
+    return m;
   }
+  // (Qwen4's precise mode with the int8 K/V cache: ARC_FN_PRECISE=2, its default since 2026-12-22; not with
+  //  ARC_FN_KV16, and kv8_precise_on not with --attn-f32 either)
+  bool kv8_q4() const { return hp.qwen4 && fn_mode() == 2 && !fn_kv16(); }
+  bool kv8_precise_on() const { return kv8_q4() && opt.attn_int8; }
   // int8 attention scale blocks per row: Gemma 4's rings and Qwen4's KV8 cache use one per 64 dims; other Qwen
   // int8 caches keep one a row
   int kv8_sb(int hd) const {
     return hp.swa_rings ? hd / 64 : (hp.qwen4 && kv8_precise_on() ? 4 : 1);
   }
   // Qwen4 KV8 decode: the last 128 tokens' K/V stay in f16 in a ring of 1024 rows per kv head (single-slot only;
-  // multiple conversation slots keep int8 only)
-  int kv8_win() const { return hp.qwen4 && kv8_precise_on() && opt.slots <= 1 ? 128 : 0; }
+  // multiple conversation slots keep int8 only, slots added after the load too: the ring is not a slot's state, and
+  // two conversations shared it; runz --slots-check, 2026-12-22)
+  int kv8_win() const { return hp.qwen4 && kv8_precise_on() && opt.slots <= 1 && !kv8_win_off_ ? 128 : 0; }
+  bool kv8_win_off_ = false;  // (add_slots: more than one slot)
   int kv8_ring() const { return kv8_win() > 0 ? 1024 : 0; }
   // KV cache bytes of the MTP block's attention layer (allocated with the block)
   // Qwen KV bytes per position and kv head: K and V int8 + their scales
@@ -536,6 +550,9 @@
       LOG_WRN("Inkling 2: conversation slots are not supported yet; one slot\n");
       return;
     }
+    // (the decode attention's f16 window off from here: its kernels are built with it at their first use, after this
+    //  in runz; attn_prep, built at load, still writes the ring, which nothing reads then)
+    kv8_win_off_ = true;
     std::set<cl_mem> seen;
     auto add = [&](cl_mem& f) {
       if (f && seen.insert(f).second) roles_.push_back(&f);

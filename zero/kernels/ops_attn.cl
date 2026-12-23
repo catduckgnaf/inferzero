@@ -215,10 +215,11 @@ __kernel void attn_prep(__global const float* qkv, int ldq, int nh, int nkv, __g
   const int slot = pos;
 #endif
 #ifdef KV8_RING
-  // (f16 K/V ring of KV8_RING tokens for decode attention; f32 q rows for up to 8 decode rows; a chunk longer than
-  // the ring keeps its last KV8_RING tokens, whose positions then map to distinct ring slots)
+  // (f16 K/V ring of KV8_RING tokens for decode attention; f32 q rows for up to 16 decode rows, DFlash2's verification
+  // (dec_rows_max); a chunk longer than the ring keeps its last KV8_RING tokens, whose positions then map to distinct
+  // ring slots)
   if (isq) {
-    if (M_valid <= 8)
+    if (M_valid <= 16)
 #pragma unroll
       for (int i = 0; i < PREP_VPL; ++i) qout[((size_t)m * nh + hs) * PREP_HD + PREP_VPL * lane + i] = v[i];
   } else if (M_valid <= KV8_RING || m >= M_valid - KV8_RING) {

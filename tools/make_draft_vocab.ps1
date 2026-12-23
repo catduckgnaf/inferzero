@@ -9,10 +9,12 @@
 #  share 248,320)
 # The file: '#' lines, then one "id count" a line, most frequent first (ties: the lower id first). Windows PowerShell
 # 5.1 or 7.
-# Also the model's own answers in Indonesian, Chinese and Spanish (scripts\draft-vocab\corpus\*.ids: the greedy token ids
-# of runz --mtp on chat prompts in those languages, thinking off), each id counted -AnswerWeight times, so that a few
-# thousand tokens of other languages rank beside millions of the repository's English and code (FR-Spec counts the
-# model's own generations too)
+# Also the model's own answers in Indonesian, Chinese and Spanish (scripts\draft-vocab\corpus\<Vocab>\*.ids: the token
+# ids of its greedy answers to chat prompts in those languages, thinking off), each id counted -AnswerWeight times, so
+# that a few thousand tokens of other languages rank beside millions of the repository's English and code (FR-Spec
+# counts the model's own generations too). One folder per vocabulary: 248320 Qwen's (runz --mtp), 202048 Muse
+# Glimmer's (2026-12-22: serverz, its prompts in prompts.txt there, each answer through runz --dump-ids without the
+# BOS). An id outside the vocabulary is skipped and counted
 param([Parameter(Mandatory = $true)][string]$Model, [int]$Vocab = 248320, [string]$Out = "", [string]$Runz = "",
   [int]$AnswerWeight = 100)
 $ErrorActionPreference = "Stop"
@@ -43,12 +45,14 @@ try {
     $n++
   }
 } finally { Remove-Item $tmp -ErrorAction SilentlyContinue }
-$na = 0
-foreach ($f in @(Get-ChildItem -Path (Join-Path $root "scripts\draft-vocab\corpus\*.ids") -File -ErrorAction SilentlyContinue)) {
+$na = 0; $bad = 0
+$adir = Join-Path $root "scripts\draft-vocab\corpus\$Vocab"
+foreach ($f in @(Get-ChildItem -Path (Join-Path $adir "*.ids") -File -ErrorAction SilentlyContinue)) {
   foreach ($s in ([IO.File]::ReadAllText($f.FullName, $utf8) -split ',')) {
     $t = $s.Trim()
     if (-not $t) { continue }
     $id = [int]$t
+    if ($id -lt 0 -or $id -ge $Vocab) { $bad++; continue }
     if ($counts.ContainsKey($id)) { $counts[$id] += $AnswerWeight } else { $counts[$id] = $AnswerWeight }
     $na++
   }
@@ -56,6 +60,8 @@ foreach ($f in @(Get-ChildItem -Path (Join-Path $root "scripts\draft-vocab\corpu
 }
 $ranked = @($counts.GetEnumerator() | Sort-Object @{ Expression = { $_.Value }; Descending = $true }, @{ Expression = { $_.Key }; Ascending = $true })
 if (-not $Out) { $Out = Join-Path $root "scripts\draft-vocab\vocab-$Vocab.txt" }  # (the engine finds it by the model's vocabulary size)
+if ($bad) { Write-Host "skipped $bad answer ids outside the vocabulary of $Vocab" }
+if (-not $na) { Write-Host "no answers in scripts\draft-vocab\corpus\$($Vocab): the repository's files only" }
 New-Item -ItemType Directory -Force (Split-Path $Out) | Out-Null
 $sb = New-Object Text.StringBuilder
 [void]$sb.Append("# Token ids for drafting over a reduced vocabulary (ARC_MTP_VOCAB=N), most frequent first: tools\make_draft_vocab.ps1`n")

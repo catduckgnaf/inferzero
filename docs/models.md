@@ -88,6 +88,7 @@ rounding noise is ~0.0003. The limit kept for every model and change is KL < 0.0
 hyper-connection, router and PLE rows, two int8 passes everywhere, Q4_K prompt rows with their mins), under it: 0.0033
 on 480 tokens of markdown, 0.0073 on 3,584 of prose. Its fast mode (`zero-server -Fast`, `--fast`, the model
 `flash-fast`) reads prompts about 1.7x as fast and reaches 0.0415 on the markdown (0.0109 on the prose). Qwen4 has
-the same two modes (precise by default, `--fast` opt-in, ~0.05 at most on markdown and code) and a third,
-`--faster-precise`, the precise mode with an int8 KV cache, held under 0.015 like it. How each number was measured, every change with its before and after, and the
-consistency checks (56 of 56 regression runs bit-identical): **[docs/before-after.md](before-after.md)**.
+the same two modes (precise by default, `--fast` opt-in, ~0.05 at most on markdown and code); its precise mode keeps
+an int8 KV cache since 2026-12-22 (`--faster-precise`, held under 0.015), and `--precise-f16` the f16 one of before.
+How each number was measured, every change with its before and after, and the consistency checks (56 of 56 regression
+runs bit-identical): **[docs/before-after.md](before-after.md)**.

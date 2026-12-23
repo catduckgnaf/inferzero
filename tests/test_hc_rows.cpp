@@ -12,7 +12,7 @@ static int fails = 0;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); ++fails; } } while (0)
 using hcrows::Form;
 
-// as Engine::hc_mixer_weight chose until 2026-12-16
+// as Engine::hc_mixer_weight chose until 2026-12-16, with Q4_K's own form (Q4S) since 2026-12-22
 static Form before(const hcrows::Src& src, int N, int K, bool q8ok) {
   std::vector<float> v((size_t)N * K, 0.0f);
   size_t n0 = 0;
@@ -33,8 +33,19 @@ static Form before(const hcrows::Src& src, int N, int K, bool q8ok) {
   std::vector<float> r(v.size());
   dequant_row(GGML_Q8_0, q.data(), (int)r.size(), r.data());
   if (memcmp(r.data(), v.data(), v.size() * 4) == 0) return Form::Q8;
-  if (src.size() != 1 || src[0]->type != GGML_Q6_K || src[0]->dims[0] != (uint64_t)K || K % 256) return Form::F32;
+  if (src.size() != 1 || src[0]->dims[0] != (uint64_t)K || K % 256) return Form::F32;
   DecodedSB o;
+  if (src[0]->type == GGML_Q4_K) {
+    for (size_t s = 0; s < v.size() / 256; ++s) {
+      decode_sb(GGML_Q4_K, src[0]->data + s * gguf_sb_bytes(GGML_Q4_K), o);
+      for (int e = 0; e < 256; ++e) {
+        const float back = o.d * (float)o.sc[e / 32] * (float)o.q[e] - o.dmin * (float)o.mn[e / 32];
+        if (memcmp(&back, &v[s * 256 + e], 4) != 0) return Form::F32;
+      }
+    }
+    return Form::Q4S;
+  }
+  if (src[0]->type != GGML_Q6_K) return Form::F32;
   for (size_t s = 0; s < v.size() / 256; ++s) {
     decode_sb(GGML_Q6_K, src[0]->data + s * gguf_sb_bytes(GGML_Q6_K), o);
     for (int e = 0; e < 256; ++e) {
@@ -74,7 +85,7 @@ static Mat make(uint32_t type, int N, int K, bool exact = false) {
       memcpy(p + 208, &half, 2);
     } else if (type == GGML_Q8_0) {
       memcpy(p, &half, 2);
-    } else if (type == GGML_Q5_K) {
+    } else if (type == GGML_Q5_K || type == GGML_Q4_K) {
       memcpy(p, &half, 2);
       memcpy(p + 2, &half, 2);
     }
@@ -103,7 +114,7 @@ static void file(const char* path) {
   const GgufFile f(path);
   auto ms = [](auto d) { return std::chrono::duration<double, std::milli>(d).count(); };
   double t_new = 0, t_old = 0;
-  int n[4] = {}, all = 0;
+  int n[5] = {}, all = 0;
   for (const GgufTensor& t : f.tensors) {
     if (t.name.find("hc_") == std::string::npos || t.dims.size() != 2 || t.dims[1] < 2) continue;
     const int K = (int)t.dims[0], N = (int)t.dims[1];
@@ -116,18 +127,21 @@ static void file(const char* path) {
     if (a != b) printf("FAIL %s: form %d, before %d\n", t.name.c_str(), (int)a, (int)b), ++fails;
     ++n[(int)a], ++all;
   }
-  printf("%d mixer tensors: %d Q8_0, %d Q8 with Q6_K's scales, %d BF16, %d f32; chosen in %.0f ms, before %.0f ms\n",
-         all, n[0], n[1], n[2], n[3], t_new, t_old);
+  printf("%d mixer tensors: %d Q8_0, %d Q8 with Q6_K's scales, %d Q4_K's steps, %d BF16, %d f32; chosen in %.0f ms, "
+         "before %.0f ms\n", all, n[0], n[1], n[4], n[2], n[3], t_new, t_old);
 }
 
 static void forms() {
   const int N = 160, K = 512;
   Mat bf = make(GGML_BF16, N, K), q8 = make(GGML_Q8_0, N, K), q6 = make(GGML_Q6_K, N, K), q5 = make(GGML_Q5_K, N, K);
+  Mat q4 = make(GGML_Q4_K, N, K);
   Mat f16 = make(GGML_F16, N, K), f32 = make(GGML_F32, N, K), fex = make(GGML_F32, N, K, true);
   CHECK(same({at(bf)}, N, K) == Form::BF16);
   CHECK(same({at(q8)}, N, K) == Form::Q8);
   CHECK(same({at(q6)}, N, K) == Form::Q8S);
   CHECK(same({at(q5)}, N, K) == Form::F32);
+  CHECK(same({at(q4)}, N, K) == Form::Q4S);
+  CHECK(same({at(q4), nullptr}, N, K) == Form::F32);  // (Q4S, as Q8S, for a matrix of one tensor only)
   CHECK(same({at(f32)}, N, K) == Form::F32);
   CHECK(same({at(fex)}, N, K) == Form::BF16);
   same({at(f16)}, N, K);
@@ -165,6 +179,22 @@ static void forms() {
     eq = eq && sc * (float)(int8_t)out[i / 256 * 320 + 64 + i % 256] == v[i];
   }
   CHECK(eq);
+  // the Q4S bytes: the size, and every value back bit for bit as the kernels compute it (s x q - m)
+  CHECK(hcrows::exact_rows(*at(q4), &out) && out.size() == (size_t)N * (K / 256) * hcrows::kQ4sBytes);
+  dequant_row(GGML_Q4_K, q4.b.data(), N * K, v.data());
+  eq = true;
+  int mins = 0;
+  for (size_t i = 0; i < v.size(); ++i) {
+    const uint8_t* p = &out[i / 256 * 192];
+    const int e = (int)(i % 256);
+    float s, m;
+    memcpy(&s, p + e / 32 * 4, 4);
+    memcpy(&m, p + 32 + e / 32 * 4, 4);
+    const float back = s * (float)((p[64 + e / 2] >> (4 * (e % 2))) & 0xF) - m;
+    eq = eq && memcmp(&back, &v[i], 4) == 0;
+    mins += m != 0.0f;
+  }
+  CHECK(eq && mins > 0);
 }
 
 // the sizes a load on paper counts (src/quants.h) against the rows the conversions make

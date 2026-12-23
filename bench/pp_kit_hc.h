@@ -172,7 +172,8 @@ static bool hc_part(ClRt& cl, const std::vector<int>& rows_in) {
       d.up = wdef + upn + shp + " -DHC_CMB" + (d.upq ? " -DHC_UPQ" : "");
     } else {  // (a verification pass: the streams' norms from hc_combine_rms (ARC_HC_RINV, on), the up's plain form)
       d.dn = rt + wdef + " -DHC_RINV" + shp;
-      d.up = rt + wdef + (kind >= 5 ? upn : std::string()) + (kind == 6 ? shp : std::string());
+      const std::string skpc = " -DHC_SKPC=" + std::to_string((KP + 255) / 256 * 256);  // (as the engine pads it)
+      d.up = rt + wdef + (kind >= 5 ? upn : std::string()) + (kind == 6 ? shp : skpc);
     }
     if (kind == 4) d.dn += " -DHC_WAHEAD";
     return d;
@@ -259,6 +260,14 @@ static bool hc_part(ClRt& cl, const std::vector<int>& rows_in) {
           if (o[j] != it->second[j]) chk += std::string(chk.empty() ? "DIFFERENT:" : "") + " " + nm[j];
         if (chk.empty()) chk = "bit for bit";
         else ok = false;
+      }
+      {  // (the outputs' hash: the same kit against two kernel files' builds, bit for bit across them)
+        uint64_t hh = 1469598103934665603ull;
+        for (const auto& v : o)
+          for (uint8_t x : v) hh = (hh ^ x) * 1099511628211ull;
+        char hs[24];
+        snprintf(hs, sizeof hs, " %012llX", (unsigned long long)(hh & 0xFFFFFFFFFFFFull));
+        chk += hs;
       }
       double ea = 0, eb = 0, za = 0, zb = 0, ta = 0, tb = 0;
       {

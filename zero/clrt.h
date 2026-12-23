@@ -12,6 +12,7 @@
 #include "io_beat.h"  // (g_kernel_builds: a program build counted as a split model's sign of life, ClRt::build)
 #include "../src/load_progress.h"  // (kernel_compiled: the warm-up's count)
 #include "gemm/kind.h"  // (gemm::kind_of: ARC_GRF=256 ignored on Xe-LP, zrt::grf_xe_lp)
+#include "gemm/kind_defaults.h"  // (gemm::ze_unordered_default: a GPU's kernel lists, zrt::unordered)
 #ifdef _WIN32
 #include <dxgi1_4.h>
 #pragma comment(lib, "dxgi.lib")
@@ -198,6 +199,11 @@ struct Dev {
   // (host syncs of `cl` that finished: everything appended before one has run. Engine::write_nowait uses its staging
   //  again only once this has moved on since its copy; design-step-waits.md step 2)
   std::atomic<uint64_t> sync_gen{0};
+  // (the hang marker's queued= lines, src/gpu_fail.h queued_lines: the kernels appended to cl since its last host sync
+  //  that finished, qk_n of them, the newest kQueued in qk. Written by the launching thread, read only after a fault;
+  //  host bookkeeping only, the GPU's work unchanged)
+  gpufail::Queued qk[gpufail::kQueued] = {};
+  std::atomic<uint32_t> qk_n{0};
   ze_command_list_handle_t cl_tp = nullptr;  // (see tp_copy_list)
   ze_event_handle_t tp_ev[32] = {};          // (see tp_event)
   std::vector<ze_event_handle_t> ev_free;  // (see ev_get)
@@ -232,8 +238,13 @@ struct Dev {
   bool cl_unordered = false;  // (true only when d.cl was created without the in-order flag, i.e. ARC_BATCH=0)
   // (this GPU's own ARC_BATCH default, from its own kind: tiered placement P0, 2026-11-20; -1 until known)
   int batch_def = -1;
+  // (its kernel lists unordered by its kind's default, gemm::ze_unordered_default: 1 / 0, -1 not read yet; set when
+  //  it opens, before its lists are made. ARC_ZE_UNORDERED wins, zrt::unordered. Each GPU of a split its own kind's:
+  //  the order is a property of each GPU's own lists, and launch groups are single-GPU only, zrt::grouping)
+  int unord = -1;
   int batch_gpu = -1;  // (batch_def as the GPU's kind set it, before a model's choice: Engine::init, #194)
   int batch_said = -1;  // (the model's choice last logged: one line a change, not one per engine init)
+  bool batch_i915_said = false;  // (i915's default said: once a GPU)
   // (a GPU of another Level Zero driver than GPU 0's, a layer split's stage (#57: a B60 and an A770 on two drivers):
   //  that driver's context, which its memory, modules, lists and events are made in; null: the shared ctx)
   ze_context_handle_t zctx = nullptr;
@@ -496,24 +507,36 @@ inline int batch_env() {
   static const int n = getenv("ARC_BATCH") ? std::max(0, std::min(4096, atoi(getenv("ARC_BATCH")))) : -1;
   return n;
 }
-// ARC_ZE_UNORDERED=1 (off by default, 2026-12-14, #125): when ARC_BATCH is off, the immediate list (d.cl) is made
+// ARC_ZE_UNORDERED=1 / 0 (2026-12-14, #125; the GPU's kind's default since 2026-12-22, Dev::unord: Alchemist on, the
+// other kinds off): when ARC_BATCH is off, the immediate list (d.cl) is made
 // without the in-order flag and every command gets a barrier in front of it; when ARC_BATCH is on, d.cl stays
 // in-order (avoiding WDDM immediate-list barrier cost) and the recorded lists are unordered with barriers between
 // commands and a trailing barrier in flush(). Only inside a LaunchGroup (below) do launches after the first omit it
-inline bool unordered() {
-  static const bool u = [] {
-    const bool on = getenv("ARC_ZE_UNORDERED") && atoi(getenv("ARC_ZE_UNORDERED")) != 0;
-    if (on)
-      zlog::eprintf("inferzero: ARC_ZE_UNORDERED=1: unordered kernel lists, launch groups side by side\n");
-    return on;
+inline int unordered_env() {
+  static const int e = [] {
+    const int v = getenv("ARC_ZE_UNORDERED") ? (atoi(getenv("ARC_ZE_UNORDERED")) != 0 ? 1 : 0) : -1;
+    if (v == 1) zlog::eprintf("inferzero: ARC_ZE_UNORDERED=1: unordered kernel lists, launch groups side by side\n");
+    return v;
   }();
-  return u;
+  return e;
+}
+inline bool unordered(const Dev& d) { return unordered_env() >= 0 ? unordered_env() == 1 : d.unord == 1; }
+inline Dev& D();
+inline bool unordered() { return unordered(D()); }
+// d's Dev::unord from its kind, once, when it opens (before its lists); one line a process when a default turns it on
+inline void unord_for(Dev& d, gemm::Kind k) {
+  if (d.unord >= 0) return;
+  d.unord = gemm::ze_unordered_default(k) ? 1 : 0;
+  static std::atomic<bool> said{false};
+  if (d.unord == 1 && unordered_env() < 0 && !said.exchange(true))
+    zlog::eprintf("inferzero: %s: unordered kernel lists, launch groups side by side (ARC_ZE_UNORDERED=0: in order)\n",
+                  gemm::kind_name(k));
 }
 inline int batch_max(const Dev& d) {
   return batch_env() >= 0 ? batch_env() : std::max(0, d.batch_def);
 }
 inline int batch_max();
-// a GPU's default: 64 on a discrete GPU with 8-lane sub-groups (Alchemist) under Windows, 0 elsewhere
+// a GPU's default: 64 on a discrete GPU with 8-lane sub-groups (Alchemist), 0 elsewhere but the cases below
 // (Linux too since 2026-11-21: an A750 with the i915 driver, the 4B's generation 46.0 -> 66.6 tok/s, with MTP 68.4 ->
 //  88.5 with GU / DB as well (hakangit, issue #72); an A770 with the xe driver neither gains nor loses (128: -0.5 %
 //  against a 1.7 % drift; skipzx-lab, #45). The same commands in the same order: the same results)
@@ -522,25 +545,33 @@ inline int batch_max();
 //  ms of a 68-71 ms token at 0 and never at 64; pp512 409.0 -> 438 (#127). Measured on Linux only; Windows takes it
 //  as Alchemist does. Not Meteor Lake's Xe-LPG: the laptop's 125H (Windows), the same A B B A, tg64 17.18 -> 16.23
 //  tok/s, its GPU idle under 0.1 ms a token unbatched)
-// whether Linux runs this GPU with the xe kernel driver (/sys/bus/pci/devices/<address>/driver); false on Windows, with
-// i915, or when the address is not known
-inline bool kmd_xe(ze_device_handle_t dev) {
+// (Meteor / Arrow Lake's Xe-LPG under Linux with i915 too since 2026-12-23: pyjabox's 125H (0x7d55, i915, 26.44, in a
+//  VFIO VM), Qwen3.6 35B-A3B Q3_K_XL, generation at ARC_BATCH unset / 0 / 64 / 256 / 1024: 10.68 / 11.09 / 20.70 /
+//  21.46 / 21.48 tok/s, one CPU nearly all inside i915's execbuffer (~600 calls a token) and the GPU idle 34 of 94 ms
+//  unbatched (#129). An owner's run in a VM, which makes those calls dearer; not measured on i915 outside one.
+//  Windows stays unbatched (the 125H above))
+// (every kind under i915 the same day, the user: "for i915 make setup automatically activate batching". Measured on
+//  Xe-LPG (above) and Alchemist (#72) only; Xe-LP, DG1 and the others take it on the same reasoning, not on a run)
+// the kernel driver Linux runs this GPU with (/sys/bus/pci/devices/<address>/driver); Other on Windows, with another
+// driver, or when the address is not known
+inline gemm::Kmd kmd_of(ze_device_handle_t dev) {
 #ifdef _WIN32
   (void)dev;
-  return false;
+  return gemm::Kmd::Other;
 #else
   char a[32];
   ze_pci_address(dev, a, sizeof a);
-  if (!a[0]) return false;
+  if (!a[0]) return gemm::Kmd::Other;
   std::error_code ec;
   const auto t = std::filesystem::read_symlink(std::string("/sys/bus/pci/devices/") + a + "/driver", ec);
-  return !ec && t.filename() == "xe";
+  if (ec) return gemm::Kmd::Other;
+  return t.filename() == "xe" ? gemm::Kmd::Xe : t.filename() == "i915" ? gemm::Kmd::I915 : gemm::Kmd::Other;
 #endif
 }
-inline int batch_default_kind(uint32_t id, bool integrated, bool sg8) {
-  const gemm::Kind k = gemm::kind_of(id, integrated, false, sg8);
-  if (k == gemm::Kind::XeLPGPlus) return 64;
-  return sg8 && !integrated ? 64 : 0;  // (Alchemist, and a discrete GPU with 8-lane sub-groups not known by its ID)
+inline bool kmd_xe(ze_device_handle_t dev) { return kmd_of(dev) == gemm::Kmd::Xe; }
+// (the rule itself: gemm::batch_default, zero/gemm/kind_defaults.h)
+inline int batch_default_kind(uint32_t id, bool integrated, bool sg8, gemm::Kmd kmd) {
+  return gemm::batch_default(gemm::kind_of(id, integrated, false, sg8), integrated, sg8, kmd);
 }
 // A GPU's kind from its handle, for choices a split model makes over all its GPUs (TpEngine::choose_sums). Its ID
 // decides Ponte Vecchio (kind_of's own range); a discrete ID not known falls back on the sub-group sizes, as there.
@@ -569,7 +600,7 @@ inline int batch_default_for(ze_device_handle_t dev) {
   bool sg8 = false;
   for (uint32_t i = 0; i < cp.numSubGroupSizes && i < ZE_SUBGROUPSIZE_COUNT; ++i) sg8 = sg8 || cp.subGroupSizes[i] == 8;
   if (getenv("ARC_NO_SG8") && atoi(getenv("ARC_NO_SG8")) != 0) sg8 = false;
-  return batch_default_kind(p.deviceId, (p.flags & 1u) != 0, sg8);  // (flags bit 0: integrated)
+  return batch_default_kind(p.deviceId, (p.flags & 1u) != 0, sg8, kmd_of(dev));  // (flags bit 0: integrated)
 }
 struct BatchFns {
   struct ListDesc { ze_structure_type_t stype; const void* pNext; uint32_t ordinal, flags; };
@@ -654,7 +685,7 @@ inline void flush(Dev& d) {
   d.rec = nullptr;  // (before anything that could wait: an oom_hook that synchronizes comes back here)
   d.rec_n = 0;
   d.rec_cap = std::min(d.rec_cap * 2, batch_max(d));
-  if (unordered()) {
+  if (unordered(d)) {
     if (&d == &D() && grouping()) grp_first = true;
     ZE_CHECK(zeCommandListAppendBarrier(l, nullptr, 0, nullptr));
   }
@@ -728,6 +759,20 @@ inline WhyRow& why_row(const char* w) {
 }
 // the immediate list is cut here: the kernels since the last cut end a segment
 inline bool dep_on();
+inline bool guard_on();
+// ARC_ZE_WATCH=ms (diagnostics: which kernel runs long or loses the device; slow, every launch waited for alone).
+// Each launch signals an event of its own and is waited for on that event, not on the shared command list, so the
+// time and an error belong to it and not to another engine's work. A launch over `ms` is printed with its global /
+// local sizes and arguments ("slow kernel"); one still running after 1.5 s is printed while it runs (a TDR is coming:
+// Windows resets the GPU at 2 s); an error prints the last 64 launches (name, sizes, arguments, time) and ends the
+// process as before. The arguments are the values given to Level Zero (a buffer as its device address).
+inline const long watch_ms = getenv("ARC_ZE_WATCH") ? atol(getenv("ARC_ZE_WATCH")) : 0;
+// (ARC_ZE_SYNC_EACH or ARC_FAKE_OOM set: no launch or copy recorded, all through the immediate list as before)
+inline bool batch_switches_ok() {
+  static const bool ok =
+      !(getenv("ARC_ZE_SYNC_EACH") && atoi(getenv("ARC_ZE_SYNC_EACH")) != 0) && !getenv("ARC_FAKE_OOM");
+  return ok;
+}
 inline thread_local dep::Steps dep_steps;  // (this thread's launches, ARC_LAUNCH_STATS=2)
 inline void cut_note(Dev& d) {
   if (!launch_stats_on() || !d.ls_k.exchange(0, std::memory_order_relaxed)) return;
@@ -881,7 +926,7 @@ inline ze_command_list_handle_t rec_list(Dev& d) {
     d.rec_pool.resize(kPool);
     for (int i = 0; i < kPool; ++i) {
       BatchFns::ListDesc ld{0xfu /* ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC */, nullptr, ord,
-                            unordered() ? 0u : 8u /* in order */};
+                            unordered(d) ? 0u : 8u /* in order */};
       ZE_CHECK(batch_fns().create(ctx_of(d), d.dev, &ld, &d.rec_pool[i].l));
       ze_event_desc_t ed{ZE_STYPE_EVENT_DESC, nullptr, (uint32_t)i, 0x4 /* signal: host scope */, 0};
       ZE_CHECK(zeEventCreate(pool, &ed, &d.rec_pool[i].done));
@@ -1026,14 +1071,17 @@ inline void sync() {
   Dev& gd = d.g();
   if (!tp_guarded || (gd.sync_timeout_ns.load() == UINT64_MAX && !gd.abort.load())) {
     wait_plain(d, [&d](uint64_t t) { return marks_and_list(d, t); }, "the work it was given");  // (a prompt's progress)
-    d.sync_gen.fetch_add(1, std::memory_order_relaxed);
+    d.sync_gen.fetch_add(1, std::memory_order_relaxed), d.qk_n.store(0, std::memory_order_relaxed);
     return;
   }
   auto t0 = std::chrono::steady_clock::now();  // (in pieces of 100 ms: see Dev::sync_timeout_ns)
   unsigned long long beat = io_beat();
   for (;;) {  // (the limit and abort read again each piece: TpEngine::disarm can call a wait off)
     const ze_result_t r = zeCommandListHostSynchronize(d.cl, 100000000ull);
-    if (r == ZE_RESULT_SUCCESS) { d.sync_gen.fetch_add(1, std::memory_order_relaxed); return; }
+    if (r == ZE_RESULT_SUCCESS) {
+      d.sync_gen.fetch_add(1, std::memory_order_relaxed), d.qk_n.store(0, std::memory_order_relaxed);
+      return;
+    }
     if (r != ZE_RESULT_NOT_READY) ZE_CHECK(r);
     if (io_alive(beat)) t0 = std::chrono::steady_clock::now();  // (a shard compiling or reading: slow, not hung)
     const std::atomic<bool>* ab = gd.abort.load();
@@ -1052,7 +1100,7 @@ inline void sync() {
   }
 }
 inline bool want_cl_unordered(const Dev& d) {
-  return unordered() && !(batch_max(d) > 0 && batch_append_for(d) != nullptr);
+  return unordered(d) && !(batch_max(d) > 0 && batch_append_for(d) != nullptr);
 }
 // keep d.cl's in-order / unordered flag in step with ARC_ZE_UNORDERED and batching (#125 / #194: e.g. Linux xe
 // switching an Alchemist card's batch_def between 0 for MoE and 64 for dense, or a driver without list append).
@@ -1092,7 +1140,7 @@ inline void sync_cl_order(Dev& d) {
         sync();
       } else {
         wait_plain(d, [&d](uint64_t t) { return zeCommandListHostSynchronize(d.cl, t); }, "remaking the immediate list");
-        d.sync_gen.fetch_add(1, std::memory_order_relaxed);
+        d.sync_gen.fetch_add(1, std::memory_order_relaxed), d.qk_n.store(0, std::memory_order_relaxed);
       }
     } catch (const std::exception&) {
       return keep("its work did not finish");
@@ -1888,6 +1936,25 @@ inline cl_int clEnqueueCopyBuffer(cl_command_queue, cl_mem src, cl_mem dst, size
             n, so, n, src->size, doff, n, dst->size);
     return -30;
   }
+  // (ARC_BATCH: record into the active list so mid-step copies such as xhost_record do not cut the batch into
+  //  per-layer segments on Windows WDDM; falls back to imm() if recording fails or debug modes are on)
+  if (zrt::batch_switches_ok() && zrt::watch_ms <= 0 && !ev && !zrt::guard_on() && !zrt::dep_on() && !zrt::grouping()) {
+    zrt::Dev& d = zrt::D();
+    const bool same_dev = (!src->d || src->d == &d) && (!dst->d || dst->d == &d);
+    if (same_dev && zrt::batching(d)) {
+      const bool u = zrt::unordered(d);
+      if (u && d.rec && d.rec_n >= d.rec_cap) zrt::flush(d);
+      ze_command_list_handle_t rl = zrt::rec_list(d);
+      bool ok = true;
+      if (u && d.rec_n > 0) ok = zeCommandListAppendBarrier(rl, nullptr, 0, nullptr) == ZE_RESULT_SUCCESS;
+      if (ok && zeCommandListAppendMemoryCopy(rl, dst->ptr + doff, src->ptr + so, n, nullptr, 0, nullptr) ==
+                    ZE_RESULT_SUCCESS) {
+        ++d.rec_n;
+        if (d.rec_n >= d.rec_cap) zrt::flush(d);
+        return CL_SUCCESS;
+      }
+    }
+  }
   const zrt::WhyDefault why("copy");
   ZE_CHECK(zeCommandListAppendMemoryCopy(zrt::imm(), dst->ptr + doff, src->ptr + so, n, nullptr, 0, nullptr));
   return CL_SUCCESS;
@@ -2183,13 +2250,6 @@ struct LaunchTimer {
   }
 };
 
-// ARC_ZE_WATCH=ms (diagnostics: which kernel runs long or loses the device; slow, every launch waited for alone).
-// Each launch signals an event of its own and is waited for on that event, not on the shared command list, so the
-// time and an error belong to it and not to another engine's work. A launch over `ms` is printed with its global /
-// local sizes and arguments ("slow kernel"); one still running after 1.5 s is printed while it runs (a TDR is coming:
-// Windows resets the GPU at 2 s); an error prints the last 64 launches (name, sizes, arguments, time) and ends the
-// process as before. The arguments are the values given to Level Zero (a buffer as its device address).
-inline const long watch_ms = getenv("ARC_ZE_WATCH") ? atol(getenv("ARC_ZE_WATCH")) : 0;
 struct WatchEntry {
   uint64_t seq = 0;
   std::string name;
@@ -2480,16 +2540,19 @@ inline cl_int clEnqueueNDRangeKernel(cl_command_queue, cl_kernel k, cl_uint dim,
   zrt::last_k = k;
   if (zrt::dep_stats) zrt::dep_launch(k);
   gpufail::last_kernel.store(k->name.c_str(), std::memory_order_relaxed);  // (the failsafe's messages)
+  {  // (the hang marker's queued= lines: Dev::qk)
+    zrt::Dev& qd = zrt::D();
+    gpufail::queued_note(qd.qk[qd.qk_n.fetch_add(1, std::memory_order_relaxed) % gpufail::kQueued], k->name);
+  }
   for (int d = 0; d < 3; ++d) zrt::last_gs[d] = gs[d], zrt::last_ls[d] = ls[d];
   if (zrt::grp_chk && zrt::grouping()) zrt::group_launch(k);  // (ARC_ZE_GROUP_CHECK)
   ze_event_handle_t sig = ev || zrt::watch_ms > 0 ? zrt::ev_get() : nullptr;
   if (ev) *ev = (cl_event)sig;
   // (ARC_BATCH: recorded, see zrt::batch_max; a kernel with an event, ARC_ZE_SYNC_EACH or ARC_FAKE_OOM: as before)
   // (the switches once; whether this GPU batches, per GPU: tiered placement P0)
-  static const bool batch_ok = !(getenv("ARC_ZE_SYNC_EACH") && atoi(getenv("ARC_ZE_SYNC_EACH")) != 0) && !getenv("ARC_FAKE_OOM");
-  if (batch_ok && !sig && zrt::batching(zrt::D())) {
+  if (zrt::batch_switches_ok() && !sig && zrt::batching(zrt::D())) {
     zrt::Dev& d = zrt::D();
-    const bool u = zrt::unordered();
+    const bool u = zrt::unordered(d);
     const bool par = u && zrt::grouping() && !zrt::grp_first;
     if (u && d.rec && d.rec_n >= d.rec_cap && !par) zrt::flush(d);
     ze_command_list_handle_t rl = zrt::rec_list(d);
@@ -2703,7 +2766,8 @@ struct ClRt {
       //  .21.05's Linux default reached only a split model's other GPUs: one A750 stayed unbatched, hakangit, #72)
       // (only from GPU 0's own engine: a layer split's stage on another kind reads its own sg8 here)
       if (zrt::dev0.batch_def < 0 && zrt::D().dev == zrt::dev0.dev) {
-        zrt::dev0.batch_def = have0 ? zrt::batch_default_kind(p0.deviceId, (p0.flags & 1u) != 0, sg8) : 0;
+        zrt::dev0.batch_def =
+            have0 ? zrt::batch_default_kind(p0.deviceId, (p0.flags & 1u) != 0, sg8, zrt::kmd_of(zrt::dev0.dev)) : 0;
         zrt::sync_cl_order(zrt::dev0);
       }
     }
@@ -2911,6 +2975,8 @@ struct ClRt {
     zrt::driver = drvh;
     ze_command_queue_desc_t qd{ZE_STYPE_COMMAND_QUEUE_DESC, nullptr, 0, 0, 2 /* in order */, 2 /* asynchronous */, 0};
     ZE_CHECK(zeCommandListCreateImmediate(zrt::ctx, zrt::dev0.dev, &qd, &zrt::dev0.cl));
+    // (its lists' order by its kind; sync_cl_order makes cl so at the first engine)
+    zrt::unord_for(zrt::dev0, zrt::kind_for(zrt::dev0.dev));
     ze_fail_hook = [] { zrt::print_memory(zlog::ERR); };  // (after a fatal error: E lines, kept at -lv 0)
     ze_pci_address(zrt::dev0.dev, zrt::dev0.pci, sizeof zrt::dev0.pci);
     (void)zrt::integrated();  // (GPU 0's kind read now: the marker's integrated= then needs no GPU call)
@@ -2947,7 +3013,7 @@ struct ClRt {
     const zrt::Dev& d = zrt::D();
     snprintf(b, sizeof b, "grid=%ux%ux%u\nlocal=%ux%ux%u\npci=%s\nintegrated=%s", zrt::last_gs[0], zrt::last_gs[1],
              zrt::last_gs[2], zrt::last_ls[0], zrt::last_ls[1], zrt::last_ls[2], d.pci, d.integ < 0 ? "?" : d.integ ? "1" : "0");
-    return b;
+    return std::string(b) + "\n" + gpufail::queued_lines(d.qk, d.qk_n.load(std::memory_order_relaxed));
   }
   // (#114: the probe of a discrete card under Linux whose marker check_marker left to it, src/gpu_fail.h probe_allowed)
   // The GPU whose PCI address is pci, on any Level Zero driver: in a context of its own, a 1 MiB buffer filled with one
@@ -3140,6 +3206,8 @@ struct ClRt {
       // (its own ARC_BATCH default, P0; a simulated shard is GPU 0 again: GPU 0's)
       d->batch_def = sim ? std::max(0, zrt::dev0.batch_gpu >= 0 ? zrt::dev0.batch_gpu : zrt::dev0.batch_def)
                          : zrt::batch_default_for(d->dev);
+      if (sim) d->unord = zrt::dev0.unord;  // (its lists' order: GPU 0's again, or its own kind's)
+      else zrt::unord_for(*d, zrt::kind_for(d->dev));
       // (a GPU of another driver: ARC_BATCH's list append only where the loader exports it, as batch_fns otherwise
       //  takes its address from GPU 0's driver, which another driver's lists must not be given. Not on zctx alone:
       //  an isolated 1-GPU context (#219 Part A) is this driver's own, the append of GPU 0's driver is right there)
