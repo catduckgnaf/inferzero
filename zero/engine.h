@@ -2301,7 +2301,9 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   }
   // the longest row written into aq_ (the shared expert's input, and the MTP head's 2 * n_embd, count too)
   int aq_max_k() const {
-    return std::max({hp.n_embd, 2 * hp.n_embd, std::max(hp.n_ff, mtp_g_ff_), hp.ssm_d_inner, std::max(hp.n_head, mtp_g_nh_) * hp.head_dim, hp.hce(), hp.n_ff_exp_pad, hp.n_ff_shexp});
+    return std::max({hp.n_embd, 2 * hp.n_embd, std::max(hp.n_ff, mtp_g_ff_), hp.ssm_d_inner,
+                     std::max(hp.n_head, mtp_g_nh_) * hp.head_dim, hp.hce(), hp.n_ff_exp_pad, hp.n_ff_shexp,
+                     dfl_ ? std::max(dfl_F_, dfl_nh_ * 128) : 0});
   }
   // (ARC_ZE_UNORDERED=1 launch groups, #135: a dense product of T rows is one GEMV launch, plan_dense's Gemv or GemvMt
   //  route: one token, or 2-8 rows with the one-pass activations. With two passes at 2-8 rows matmul runs a second

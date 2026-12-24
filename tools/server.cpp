@@ -1598,10 +1598,10 @@ static int server_main(int argc, char** argv) {
     if (!model.empty() && model != "none") check("-m", model, false, ".gguf");
     if (model == "none" && !swap) throw std::runtime_error("-m none: a chat model loads later on request, which --no-swap turns off");
     if (!so.mmproj.empty() && so.mmproj != "-") check("--mmproj", so.mmproj, false, ".gguf");
-    // (a DFlash2 drafter: Qwen's safetensors folder, or a GGUF file, Muse Glimmer's, zero/engine_drafters.h)
+    // (a DFlash2 drafter: a safetensors folder or a GGUF file, zero/engine_drafters.h)
     if (!so.eo.dflash.empty()) {
-      if (fs::path(so.eo.dflash).extension() == ".gguf") check("--dflash", so.eo.dflash, false, ".gguf");
-      else check("--dflash", so.eo.dflash, true, "model.safetensors");
+      const bool gguf = lower_ascii(fs::path(so.eo.dflash).extension().string()) == ".gguf";
+      check("--dflash", so.eo.dflash, !gguf, gguf ? ".gguf" : "model.safetensors");
     }
     if (!so.eo.dspark.empty()) check("--dspark", so.eo.dspark, false, ".gguf");
     if (!so.webui.empty()) check("--webui", so.webui, true, "index.html");

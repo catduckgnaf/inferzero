@@ -130,6 +130,17 @@
   with Qwen4's precise mode now says that it was not taken: that mode's `attn_q8` runs 2 q heads a sub-group at most,
   and `tpw` is read only with `hs=1` or `hs=2`; it was dropped without a word. The defaults are unchanged on every
   GPU kind: the same kernels and results.
+- **DFlash2 drafters: two faults in how they were read, and GGUF drafters for every model (chaples55, #249).**
+  - Each of the drafter's convolutions has a base kernel with two sides, one for the step before the attention / the
+    MLP and one for the step after; both steps read the first side. Every DFlash2 drafter had this since 2026-10-16.
+  - A GGUF drafter's target layers count from the embeddings, so they were read one layer late (Muse Glimmer's
+    drafter: layers 2 14 26 38 50 where the model was trained on 1 13 25 37 49).
+  - `--dflash` takes a GGUF drafter for any model it fits, not only Muse Glimmer's, and the server finds one next to
+    the model, in the models folders or in the Hugging Face cache, by its width, depth and vocabulary. A drafter
+    file is no longer listed as a model. A model without an MTP block that has one gets its drafting entries.
+  Drafts are only guesses the model checks, so answers do not change; how many drafts are accepted does.
+  chaples55's A770, Qwen3.5 9B Q4_K_XL with a Q4_K_M GGUF drafter, code: 54.1 tok/s plain, 56.9 with it (71.9 %
+  accepted).
 - **Meteor / Arrow Lake iGPUs without XMX under Linux's i915 driver send a token's kernels in recorded lists by
   default (`ARC_BATCH=64`).** An owner's 125H in a VM generated at 10.7 tok/s unbatched and 20.7 at 64 (Qwen3.6 35B,
   pyjabox, #129): the CPU spent the token inside i915's submit call while the GPU sat idle a third of it. The results
