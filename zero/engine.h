@@ -75,6 +75,10 @@ struct GpuWeight {
   mutable int g1srows = 0, g1split = 1;  // (g1k[0]'s rows per sub-group and ARC_GEMV_SPLITK's sub-groups per row group)
   mutable bool g1vk = false, guvk = false;
   cl_mem outch = nullptr;  // (ARC_OUTCH=1: the column of the residual's outlier channel, zero/engine_outch.h)
+  // (a layer that runs again, Nanbeige4.3's: the weight of its first run, whose buffers these are. A record of what was
+  //  done to the buffers, H8's rotation in place, is kept under own(): under each run's it was done twice)
+  const GpuWeight* first = nullptr;
+  const GpuWeight* own() const { return first ? first : this; }
   // the same matrix without the GEMV kernels kept above: a copy used in another role (the output head for a drafter,
   // without the model's softcap) must choose its own
   GpuWeight unplanned() const {
