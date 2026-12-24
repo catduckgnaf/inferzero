@@ -442,7 +442,8 @@ int main(int argc, char** argv) {
     }
     size_t nz = 0;
     for (uint8_t c : out[0][0]) nz += c != 0;
-    const bool ok = nz > (size_t)Mv * K / 2 && out[0][0] == out[1][0] && out[0][1] == out[1][1] && out[0][2] == out[1][2];
+    bool ok = nz > (size_t)Mv * K / 2;
+    for (int b = 0; b < 3; ++b) ok = ok && out[0][b] == out[1][b];
     printf("attn_gate_quant GATE_NONE act32 %d: %s\n", act32, ok ? "byte for byte an open gate's, OK" : "FAIL");
     fails += !ok;
   }

@@ -1,8 +1,9 @@
-// A small Nanbeige4.3 (`nanbeige`) GGUF with the real layout and random weights, for checking the engine's path on every
-// weight type against tools/ref_forward without the real files (its random numbers, encoders and writer are
+// A small Nanbeige4.3 (`nanbeige`) GGUF with the real layout and random weights, for checking the engine's path on
+// every weight type against tools/ref_forward without the real files (its random numbers, encoders and writer are
 // tools/tiny_gguf.h). From PR #250 (chaples55), its vocabulary and its looped layers.
 //
-// The keys and tensor names of Xylolabs/Nanbeige4.3-3B-GGUF, smaller sizes, chosen so that the splits run on 2 and 4 GPUs:
+// The keys and tensor names of Xylolabs/Nanbeige4.3-3B-GGUF, smaller sizes, chosen so that the splits run on 2 and 4
+// GPUs:
 //  - 2 layers run twice, 4 for the engine, the output norm between the two runs;
 //  - head size 128 as the real model's, 24 query heads over 4 KV heads (GQA 6; the real 48 / 8);
 //  - n_embd 256, FFN 1,024 (4 units of 256: the tensor split over 4), RoPE base 120,000,000, eps 1e-5;
