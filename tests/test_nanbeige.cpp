@@ -45,6 +45,25 @@ static void test_chat_template() {
         "<|im_start|>assistant\n<think>\n";
     CHECK(p == want, "custom system + thinking on exact match");
   }
+  // 2b. a system or developer message after the first is left out (the template raises there), with and without tools,
+  //     and a leading developer message is the system prompt
+  {
+    const Json tools = Json::parse(R"([{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}])");
+    for (const char* first : {"system", "developer"})
+      for (const char* later : {"system", "developer"}) {
+        const std::string a = std::string(R"([{"role":")") + first +
+                              R"(","content":"Sys"},{"role":"user","content":"Q1"},)";
+        const std::string b = R"({"role":"assistant","content":"A1"},)", c = R"({"role":"user","content":"Q2"}])";
+        const std::string mid = std::string(R"({"role":")") + later + R"(","content":"LATER"},)";
+        const Json with = Json::parse(a + b + mid + c), without = Json::parse(a + b + c);
+        for (const Json& t : {Json(), tools}) {
+          const std::string p = nanbeige::render(with, t, ChatOptions());
+          CHECK(p == nanbeige::render(without, t, ChatOptions()), "a later system message is left out");
+          CHECK(p.find("<|im_start|>system\nSys") == 0, "the first one is the system prompt");
+        }
+        CHECK(chat::dropped_system(with, true) == 1 && chat::dropped_system(without, true) == 0, "and counted");
+      }
+  }
   // 3. preserve_thinking false vs true on multi-turn history
   {
     Json msgs = Json::parse(R"([
@@ -108,12 +127,12 @@ static void test_chat_template() {
     CHECK(tcs.size() == 1 && tcs[0].name == "get_weather" && tcs[0].arguments["city"].str() == "Paris",
           "OutputParser extracts XML tool call");
   }
-  // 6. System message after index 0 throws
+  // 6. A system message after the user's, none before: left out, the default system prompt kept
   {
-    Json msgs = Json::parse(R"([{"role":"user","content":"hi"},{"role":"system","content":"late"}])");
-    bool threw = false;
-    try { (void)nanbeige::render(msgs, Json(), ChatOptions{}); } catch (const std::exception&) { threw = true; }
-    CHECK(threw, "late system message throws");
+    const Json msgs = Json::parse(R"([{"role":"user","content":"hi"},{"role":"system","content":"late"}])");
+    const Json alone = Json::parse(R"([{"role":"user","content":"hi"}])");
+    CHECK(nanbeige::render(msgs, Json(), ChatOptions{}) == nanbeige::render(alone, Json(), ChatOptions{}),
+          "a late system message is left out");
   }
 
   // 7. Leading tool message (index 0) still opens <|im_start|>user

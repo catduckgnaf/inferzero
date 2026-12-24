@@ -127,6 +127,18 @@ static void test_calls() {
                           "write<arg_key>n</arg_key><arg_value>x", "<function=write>",
                           "write<arg_key>path</arg_key><arg_value>a</arg_value></tool_call>"})
     CHECK(con.check(bad) == tcon::FAIL, bad);
+  // tool_choice names "get", another tool's name goes on from it: held to the one tool (ToolCon::only)
+  {
+    const Json two = Json::parse(R"([{"function":{"name":"get","parameters":{"type":"object"}}},
+                                     {"function":{"name":"get_all","parameters":{"type":"object"}}}])");
+    tcon::QwenCall any(two, kArgKeyTags), one(two, kArgKeyTags);
+    one.only("get");
+    CHECK(any.check("get_all</tool_call>") == tcon::DONE && any.check("get</tool_call>") == tcon::DONE, "either tool");
+    CHECK(one.check("get") == tcon::PARTIAL && one.check("get</tool_call>") == tcon::DONE, "the forced tool");
+    one.set_prefix("get");  // (as the server: the forced name read, then each candidate token)
+    CHECK(one.check("get_") == tcon::FAIL && one.check("get_all</tool_call>") == tcon::FAIL, "not the longer name");
+    CHECK(one.check("get</tool_call>") == tcon::DONE && !one.empty(), "the forced tool, with the memo");
+  }
   CHECK(con.special_ok("<arg_key>") && con.special_ok("</arg_value>") && !con.special_ok("<think>"), "tag tokens");
   CHECK(!tcon::QwenCall(tools).special_ok("<parameter="), "Qwen's tags are no tokens");
 }
