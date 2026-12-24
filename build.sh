@@ -36,7 +36,7 @@ declare -A SRC=([runz]=zero/runz.cpp [serverz]=zero/serverz.cpp [mgpu_probe]=zer
                 [make_tiny_nemochonk]=tools/make_tiny_nemochonk.cpp
                 [pixtral_vit_ref]=tools/pixtral_vit_ref.cpp [make_tiny_nemotron]=tools/make_tiny_nemotron.cpp
                 [make_tiny_gemma4]=tools/make_tiny_gemma4.cpp
-                [make_tiny_flashnext]=tools/make_tiny_flashnext.cpp)
+                [make_tiny_flashnext]=tools/make_tiny_flashnext.cpp [coop_probe]=bench/coop_probe.cpp)
 targets=("$@")
 # (membw_probe: the GPU's plain read rate; clinfo: the GPU, its driver and EUs. bench/gemv_probe.sh reads both, and a
 #  Linux build without them printed "GPU ?, driver ?, 0 EUs" and skipped the read-rate rows; #121, 2026-12-07)

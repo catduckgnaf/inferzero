@@ -100,8 +100,15 @@ That property is what every speed change is held to:
   A770 and a 245K's iGPU). One-pass models keep the requantized form: Qwen3.5 4B in Q4_1 on prose 0.0028.
   Qwen4 with its gate and up experts in Q4_1, `ARC_FN_PRECISE=1`, 480 tokens of code: 0.02279 -> 0.01287 (B580) and
   0.02276 -> 0.01209 (A770); the same top token without near-ties 93.4 -> 95.2 % and 94.5 -> 95.6 %.
+  At 2,048 positions of code: Cascade 3 in Q4_1 on the A770 0.00213 (99.9 %), in Q5_1 on the B580 0.00099 (99.8 %).
+  That Qwen4 file on the A770, before -> after: `ARC_FN_PRECISE=1` 0.01697 -> 0.00970, 96.0 -> 97.6 %; the default mode
+  0.01827 -> 0.01559, 95.9 -> 96.4 %, still a little over 0.015. It is a test file of our own.
   It costs prompt speed: Cascade 3 in Q4_1 on the B580, pp2048 in turns (off, off, on, on, off), the second and third
-  pass of each run: 969.6 / 969.4, 969.9 / 969.5, 933.6 / 934.8, 937.3 / 937.2, 969.8 / 969.1 tok/s, -3.5 %.
+  pass of each run: 969.6 / 969.4, 969.9 / 969.5, 933.6 / 934.8, 937.3 / 937.2, 969.8 / 969.1 tok/s, -3.5 %:
+  the experts' two passes are not folded into one launch for this form (46 launches a chunk for 23).
+  Q5_1 there, eight runs in turns: off 796.9-800.1, on 802.4-804.6 tok/s.
+  Q4_1 on the A770 is faster, off 538.0-538.5 (one run 514), on 837.2-846.4 tok/s in eight runs in turns: the
+  requantized form spills registers there and the engine takes its expert tile in two halves, the exact one does not.
 - **2026-12-24, Nemotron-H: attention in float, precise mode only** (`Engine::float_attn_model`, the shared form of
   Qwen3 and Gemma 4 with f16 K / V; before: int8 attention). The 30B IQ4_XS file against the f32 reference, average KL
   and the same top token without near-ties, on a B580:
@@ -237,7 +244,7 @@ That property is what every speed change is held to:
     KL against f32 at 2,048 positions, off -> on: prose 0.01077 in both (96.4 % the same top token without near-ties),
     code 0.01482 in both (97.0 %). At 2,048-token chunks, before Qwen4's 4,096 there.
   - An A770, UD-IQ4_XS, the same: prose 0.01306 and code 0.01525 in both. It has no lean tile, so the switch changes
-    nothing there.
+    nothing there (timed on 2026-12-24, 4K code prompt, default mode: 993-994 tok/s off and on).
   - Switch off, the logits are main's bit for bit: the B580 and the A770, default and fast mode.
 - **2026-12-24, Qwen4's prompt chunks of 4,096 tokens on a B580 and an A770 16 GB** (`src/prompt_plan.h` `hc_chunk`, one
   rule for the engine and the server's catalog, which each had a copy). Before, 2,048 on every card below 20 GiB. Each
