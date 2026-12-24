@@ -1254,6 +1254,10 @@ and 2: the parts of a sum are added in another order, and the second token is a 
 - **Its drafter** (`mtp-*.gguf`): in a tensor split its layer and experts are on GPU 0, as the other models' MTP
   blocks, and each GPU has its share of the output head; in a layer split it is on the last stage. Not run on a GPU
   yet.
+- **Pictures**: the encoder on GPU 0 (a layer split's last stage), its rows to every GPU, or to the first stage. With
+  the drafter on they go in as a pass of their own, without it inside the text's. Not run on a split yet.
+- **To check both**: `bash tests/test_split_features.sh --sim` (small random models), or with the real files
+  `--model M.gguf --mtp --mmproj P.gguf --gpus 2,3`.
 
 ## Drivers measured
 
