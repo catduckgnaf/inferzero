@@ -247,6 +247,49 @@ inline ImageRGB resize_lanczos(const ImageRGB& src, int W, int H) {
   });
 }
 
+// OpenCV's bicubic (a = -0.75, 4 x 4 pixels whatever the scale, no smoothing when it shrinks; the edges repeated),
+// as llama.cpp resizes NemoChonk's pictures: H x W x 3 values on the pixels' 0..255 scale, neither rounded nor
+// clamped to it
+inline std::vector<float> resize_bicubic_opencv(const ImageRGB& src, int W, int H) {
+  std::vector<float> out((size_t)W * H * 3);
+  if (src.w == W && src.h == H) {
+    std::copy(src.px.begin(), src.px.end(), out.begin());
+    return out;
+  }
+  struct Tap {
+    int i[4];
+    float w[4];
+  };
+  auto taps = [](int in, int n) {
+    std::vector<Tap> t(n);
+    const double scale = (double)in / n;
+    const float a = -0.75f;
+    for (int k = 0; k < n; ++k) {
+      const float p = (float)((k + 0.5) * scale - 0.5);
+      const int b = (int)std::floor(p);
+      const float x = p - b, y = 1.0f - x;
+      for (int j = 0; j < 4; ++j) t[k].i[j] = std::clamp(b + j - 1, 0, in - 1);
+      t[k].w[0] = a * x * y * y;
+      t[k].w[1] = ((a + 2) * x - (a + 3)) * x * x + 1;
+      t[k].w[2] = ((a + 2) * y - (a + 3)) * y * y + 1;
+      t[k].w[3] = 1 - t[k].w[0] - t[k].w[1] - t[k].w[2];
+    }
+    return t;
+  };
+  const std::vector<Tap> cols = taps(src.w, W), rows = taps(src.h, H);
+#pragma omp parallel for
+  for (int y = 0; y < H; ++y)
+    for (int x = 0; x < W; ++x)
+      for (int c = 0; c < 3; ++c) {
+        float v = 0.0f;
+        for (int j = 0; j < 4; ++j)
+          for (int i = 0; i < 4; ++i)
+            v += src.px[((size_t)rows[y].i[j] * src.w + cols[x].i[i]) * 3 + c] * (cols[x].w[i] * rows[y].w[j]);
+        out[((size_t)y * W + x) * 3 + c] = v;
+      }
+  return out;
+}
+
 // Target size that keeps the aspect ratio, with both sides multiples of `align` and the pixel count within
 // [min_pixels, max_pixels] (llama.cpp mtmd's calc_size_preserved_ratio).
 inline void fit_size(int w, int h, int align, int64_t min_pixels, int64_t max_pixels, int& W, int& H) {

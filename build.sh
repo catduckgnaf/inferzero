@@ -14,6 +14,7 @@
 #                              encoder on a picture, zero/vision_testz.cpp; hc_up1_check: the HC mixers' up kernels
 #                              bit for bit, two sources and the weight forms, bench/hc_up1_check.cpp;
 #                              make_tiny_nemochonk: a small random NemoChonk of any weight types, for its checks;
+#                              pixtral_vit_ref: the f32 reference of its image encoder, tools/pixtral_vit_ref.cpp;
 #                              make_tiny_nemotron: the same for Nemotron-H MoE;
 #                              make_tiny_gemma4: a small random Gemma 4, tools/make_tiny_gemma4.cpp)
 #   ./build.sh test_hc         a test: test_<name> builds tests/test_<name>.cpp (the ones the docs ask owners to run,
@@ -32,7 +33,7 @@ declare -A SRC=([runz]=zero/runz.cpp [serverz]=zero/serverz.cpp [mgpu_probe]=zer
                 [task_gen]=bench/task_gen.cpp [task_run]=bench/task_run.cpp [order_probe]=bench/order_probe.cpp
                 [pp_kit]=bench/pp_kit.cpp [vision_testz]=zero/vision_testz.cpp [hc_up1_check]=bench/hc_up1_check.cpp
                 [make_tiny_nemochonk]=tools/make_tiny_nemochonk.cpp
-                [make_tiny_nemotron]=tools/make_tiny_nemotron.cpp
+                [pixtral_vit_ref]=tools/pixtral_vit_ref.cpp [make_tiny_nemotron]=tools/make_tiny_nemotron.cpp
                 [make_tiny_gemma4]=tools/make_tiny_gemma4.cpp)
 targets=("$@")
 # (membw_probe: the GPU's plain read rate; clinfo: the GPU, its driver and EUs. bench/gemv_probe.sh reads both, and a

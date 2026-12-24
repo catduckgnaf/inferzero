@@ -279,17 +279,7 @@ class VisionGlimmer : public ImageGridEncoder {
     for (int il = 0; il < n_layer; ++il) load_layer("v", il);
     post_w_ = f32("v.post_ln.weight");
     post_b_ = f32("v.post_ln.bias");
-    {  // mm.0's input: value c of patch s at c * 4 + s in the file, at s * E + c in the rows
-      const GgufTensor& t = f_.get("mm.0.weight");
-      const int N = (int)t.dims.back(), K = (int)(t.nelements() / N), n4 = kMerge * kMerge;
-      if (K != n4 * n_embd) throw std::runtime_error("mmproj: unexpected Muse Glimmer mm.0 shape");
-      const std::vector<float> v = host("mm.0.weight");
-      std::vector<float> w(v.size());
-      for (int n = 0; n < N; ++n)
-        for (int s = 0; s < n4; ++s)
-          for (int c = 0; c < n_embd; ++c) w[(size_t)n * K + s * n_embd + c] = v[(size_t)n * K + c * n4 + s];
-      mm0_ = f16(w, N, K, i8_ && int8_takes("mm.0.weight"));
-    }
+    mm0_ = merger("mm.0.weight", kMerge * kMerge);
     mm1_ = f16("mm.1.weight");
     mm2_ = f16("mm.2.weight");
     if (mm0_.N % 16 || mm1_.K != mm0_.N || mm1_.N % 16 || mm2_.K != mm1_.N || mm2_.N != n_out)

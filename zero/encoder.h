@@ -11,6 +11,7 @@
 // Gemma 4's (Desc::clamped): RMS norms for LayerNorm, no biases, every matrix's input and output clamped to the ranges
 // in its mmproj, a gated FFN (gate's GELU times up), and each block's output normed before it joins x:
 //   x += rms(clamp(y)) * post
+// NemoChonk's (Desc::gated): RMS norms, no biases, a gated FFN (gate's SiLU times up)
 #pragma once
 #include "engine.h"
 #include "../src/gguf.h"
@@ -36,6 +37,7 @@ class Encoder {
     int act;                                            // the FFN's GELU: 1 tanh, 2 erf
     bool clamped = false;                               // Gemma 4's layer
     bool pairs = false;  // the file's rotary pairs are neighbouring dims (0, 1), not a half head apart (0, hd / 2)
+    bool gated = false;                                 // NemoChonk's layer
   };
   Encoder(const std::string& path, Engine& eng, const Desc& d) : f_(path), e_(eng), d_(d) {}
 
@@ -67,7 +69,8 @@ class Encoder {
   // the layers' rows: the residual, the normed rows, the products' wide rows (3 E, F), the attention's output, and
   // q / k / v in f16, 64 bytes longer than their rows (the attention kernels read a block past the last one)
   cl_mem x_ = nullptr, hn_ = nullptr, h_ = nullptr, o_ = nullptr, q_ = nullptr, k_ = nullptr, v_ = nullptr;
-  cl_mem g_ = nullptr, t_ = nullptr;  // (Desc::clamped: the gated FFN's rows, a block's output before its norm)
+  cl_mem g_ = nullptr;  // (a gated FFN's rows)
+  cl_mem t_ = nullptr;  // (Desc::clamped: a block's output before its norm)
 
   // h_'s q / k / v rows into q_, k_, v_ ([nh][Mp][hd], q scaled), with the model's rotary positions
   virtual void heads(const Layer& l, int Mp, int N) = 0;
@@ -87,7 +90,7 @@ class Encoder {
     for (size_t il = 0; il < L_.size(); ++il) {
       const Layer& l = L_[il];
       const std::vector<Span>& spans = spans_of((int)il);
-      if (d_.clamped) rms(x_, l.ln1w, l.q.in_lo, l.q.in_hi, hn_, N);
+      if (d_.clamped || d_.gated) rms(x_, l.ln1w, l.q.in_lo, l.q.in_hi, hn_, N);
       else ln(x_, l.ln1w, l.ln1b, N, hn_);
       if (l.qkv.N) {
         gemm(hn_, E, l.qkv, h_, 3 * E, 0, false, Mp, N);
@@ -108,6 +111,12 @@ class Encoder {
         clamped_rest(l, Mp, N);
         continue;
       }
+      if (d_.gated) {
+        gemm(o_, E, l.out, x_, E, 0, true, Mp, N);
+        rms(x_, l.ln2w, l.gate.in_lo, l.gate.in_hi, hn_, N);
+        gated_ffn(l, Mp, N, x_, true, "-DGLU_SILU");
+        continue;
+      }
       gemm(o_, E, l.out, x_, E, 0, true, Mp, N);
       add(x_, E, l.out_b, false, N);
       ln(x_, l.ln2w, l.ln2b, N, hn_);
@@ -120,20 +129,25 @@ class Encoder {
 
   // Gemma 4's layer after its attention
   void clamped_rest(const Layer& l, int Mp, int N) {
-    const int E = n_embd, F = n_ff;
+    const int E = n_embd;
     clamp(o_, E, E, l.out.in_lo, l.out.in_hi, N);
     gemm(o_, E, l.out, t_, E, 0, false, Mp, N);
     rms_add(t_, l.post_attn, l.out.out_lo, l.out.out_hi, N);
     rms(x_, l.ln2w, l.gate.in_lo, l.gate.in_hi, hn_, N);
+    gated_ffn(l, Mp, N, t_, false, "");
+    rms_add(t_, l.post_ffw, l.down.out_lo, l.down.out_hi, N);
+  }
+  // out (+)= down . (act(gate . hn) * (up . hn)), each product clamped to its ranges (none: the widest floats)
+  void gated_ffn(const Layer& l, int Mp, int N, cl_mem out, bool acc, const char* act) {
+    const int E = n_embd, F = n_ff;
     gemm(hn_, E, l.gate, h_, 2 * F, 0, false, Mp, N);
     gemm(hn_, E, l.up, h_, 2 * F, F, false, Mp, N);
-    cl_kernel k = kern("g4v_geglu");
+    cl_kernel k = kern("g4v_geglu", act);
     const F8 cl = {{l.gate.out_lo, l.gate.out_hi, l.up.out_lo, l.up.out_hi, l.down.in_lo, l.down.in_hi, 0.0f, 0.0f}};
     set_args(k, 0, h_, F, cl, g_);
     size_t g[2] = {(size_t)F, (size_t)N};
     e_.run("g4v_geglu", k, 2, g, nullptr);
-    gemm(g_, F, l.down, t_, E, 0, false, Mp, N);
-    rms_add(t_, l.post_ffw, l.down.out_lo, l.down.out_hi, N);
+    gemm(g_, F, l.down, out, E, 0, acc, Mp, N);
   }
 
   // ---- the weights
@@ -225,6 +239,39 @@ class Encoder {
         l.up.in_lo != l.gate.in_lo || l.up.in_hi != l.gate.in_hi)
       throw std::runtime_error("mmproj: " + std::string(d_.who) + ": layer " + std::to_string(il) +
                                " has differing input clamps");
+  }
+  // a merger's first matrix, over s patches side by side: value c of patch p at c * s + p in the file, at p * E + c in
+  // the rows
+  FW merger(const std::string& name, int s) {
+    const std::vector<float> v = host(name);
+    const int N = (int)f_.get(name).dims.back(), K = (int)(v.size() / N);
+    if (K != s * n_embd) throw std::runtime_error("mmproj: " + std::string(d_.who) + ": unexpected shape of " + name);
+    std::vector<float> w(v.size());
+    for (int n = 0; n < N; ++n)
+      for (int p = 0; p < s; ++p)
+        for (int c = 0; c < n_embd; ++c) w[(size_t)n * K + p * n_embd + c] = v[(size_t)n * K + c * s + p];
+    return f16(w, N, K, i8_ && int8_takes(name));
+  }
+  // layer il of the tensors "<root>.blk.<il>.*" (Desc::gated)
+  void load_layer_gated(const std::string& root, int il) {
+    const std::string p = root + ".blk." + std::to_string(il) + ".";
+    Layer& l = L_.emplace_back();  // (in the list at once: a load that fails here drops it too)
+    auto mat = [&](const char* n, int rows, int cols) {
+      const std::vector<float> v = layer_rows(p, n);
+      if ((int)f_.get(p + n).dims.back() != rows || v.size() != (size_t)rows * cols)
+        throw std::runtime_error("mmproj: " + std::string(d_.who) + ": " + p + n +
+                                 " does not have the shape its header gives");
+      return f16(v, rows, cols, i8_ && int8_takes(p + n));
+    };
+    l.ln1w = f32(p + "ln1.weight");
+    l.ln2w = f32(p + "ln2.weight");
+    l.q = mat("attn_q.weight", n_embd, n_embd);
+    l.k = mat("attn_k.weight", n_embd, n_embd);
+    l.v = mat("attn_v.weight", n_embd, n_embd);
+    l.out = mat("attn_out.weight", n_embd, n_embd);
+    l.gate = mat("ffn_gate.weight", n_ff, n_embd);
+    l.up = mat("ffn_up.weight", n_ff, n_embd);
+    l.down = mat("ffn_down.weight", n_embd, n_ff);
   }
   // a layer's matrix or bias, with what the file keeps apart worked into its rows: a block's output scale (ls1 / ls2:
   // x += ls * (y . W + b)), and Desc::pairs: q's and k's rows in the order that puts a rotary pair half a head apart

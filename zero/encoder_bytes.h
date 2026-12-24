@@ -6,6 +6,7 @@
 #include "vision_gemma4v.h"
 #include "vision_glimmer.h"
 #include "vision_inkling2.h"
+#include "vision_pixtral.h"
 #include "vision_qwen3vl.h"
 
 // (arch: the text model's; g: its mmproj; img_max: the most tokens of a picture, 0: the encoder's own default. 0 when
@@ -21,6 +22,7 @@ inline size_t encoder_gpu_bytes(const std::string& arch, const GgufFile& g, int 
     b += VisionInkling2::gpu_bytes(g, img_max > 0 ? img_max : 2048);
   if (arch == "muse-glimmer" && VisionGlimmer::usable(g))
     b += VisionGlimmer::gpu_bytes(g, img_max > 0 ? img_max : 1024);
+  if (arch == "nemochonk" && VisionPixtral::usable(g)) b += VisionPixtral::gpu_bytes(g, img_max > 0 ? img_max : 2048);
   if (arch == "gemma4") {
     if (g.get_str("clip.vision.projector_type", "") == "gemma4v")
       b += VisionGemma4V::gpu_bytes(g, img_max > 0 ? img_max : 1120);

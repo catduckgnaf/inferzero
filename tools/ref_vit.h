@@ -69,6 +69,16 @@ inline void q8_rows(float* a, size_t n, int K, int passes) {
     memcpy(x, out, len * 4);
   }
 }
+inline __m256 vexp(__m256 v) {  // (MSVC's vector exp; g++ has none: a value at a time)
+#ifdef _MSC_VER
+  return _mm256_exp_ps(v);
+#else
+  alignas(32) float a[8];
+  _mm256_store_ps(a, v);
+  for (float& x : a) x = std::exp(x);
+  return _mm256_load_ps(a);
+#endif
+}
 inline float f16_round(float x) {  // (nearest even at 10 mantissa bits)
   uint32_t u;
   memcpy(&u, &x, 4);
@@ -214,7 +224,7 @@ inline void attention(const float* q, const float* k, const float* v, int N, int
         __m256d zd = _mm256_setzero_pd();
         int j = 0;
         for (; j + 8 <= N; j += 8) {
-          __m256 p = _mm256_exp_ps(_mm256_sub_ps(_mm256_loadu_ps(sr + j), mv));
+          __m256 p = vexp(_mm256_sub_ps(_mm256_loadu_ps(sr + j), mv));
           if (p8) p = _mm256_div_ps(_mm256_round_ps(_mm256_mul_ps(p, _mm256_set1_ps(255.0f)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC), _mm256_set1_ps(255.0f));
           _mm256_storeu_ps(sr + j, p);
           zd = _mm256_add_pd(zd, _mm256_add_pd(_mm256_cvtps_pd(_mm256_castps256_ps128(p)), _mm256_cvtps_pd(_mm256_extractf128_ps(p, 1))));

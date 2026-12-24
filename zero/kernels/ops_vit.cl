@@ -17,7 +17,8 @@ __kernel void vit_add(__global float* x, int N, __global const float* a, int per
 // positions of patch m (pos[m] = (row, column)): pair (i, i + QD/2) of each head turns by row * base^(-i/(QD/4)) for
 // i < QD/4 and by column * base^(-(i - QD/4)/(QD/4)) after (Hugging Face Qwen3-VL, ggml GGML_ROPE_TYPE_VISION: two
 // sections of QD/4). q is pre-scaled by 1/sqrt(QD). Output per head: [nh][Mp][QD] halves. QD = head size (-DQD, default
-// 64; Qwen3.5 9B: 72). grid (nh * QD/2, M_valid).
+// 64; Qwen3.5 9B: 72). -DROPE_TURNS (NemoChonk's Pixtral encoder): the two sections take the QD/2 frequencies in turn,
+// the column's half a step after the row's. grid (nh * QD/2, M_valid).
 #ifndef QD
 #define QD 64
 #endif
@@ -28,7 +29,12 @@ __kernel void vit_qkv_rope(__global const float* qkv, __global const float* bias
   __global const float* row = qkv + (size_t)m * 3 * E + h * QD;
   __global const float* bb = bias + h * QD;
   const int2 p = pos[m];
+#ifdef ROPE_TURNS
+  const float fi = (float)(i % qt) + (i < qt ? 0.0f : 0.5f);
+  const float theta = (float)(i < qt ? p.x : p.y) * exp2(-log2_base * fi / (float)qt);
+#else
   const float theta = (float)(i < qt ? p.x : p.y) * exp2(-log2_base * (float)(i % qt) / (float)qt);
+#endif
   const float c = cos(theta), s = sin(theta), qs = rsqrt((float)QD);
   const size_t o = ((size_t)h * Mp + m) * QD;
   const float q0 = row[i] + bb[i], q1 = row[i + hf] + bb[i + hf];
@@ -392,11 +398,16 @@ __kernel void g4v_std(__global float* x, int E, __global const float* bias, __gl
 }
 
 // FFN: out[m][n] = clamp(gelu_tanh(clamp(g, cl.s0, cl.s1)) * clamp(u, cl.s2, cl.s3), cl.s4, cl.s5) with
-// h[m] = [gate | up] (2F); the last clamp is the down projection's input range. grid (F, M_valid).
+// h[m] = [gate | up] (2F); the last clamp is the down projection's input range. -DGLU_SILU: SiLU in place of GELU.
+// grid (F, M_valid).
 __kernel void g4v_geglu(__global const float* h, int F, float8 cl, __global float* out) {
   const int n = get_global_id(0), m = get_global_id(1);
   const float g = clamp(h[(size_t)m * 2 * F + n], cl.s0, cl.s1), u = clamp(h[(size_t)m * 2 * F + F + n], cl.s2, cl.s3);
+#ifdef GLU_SILU
+  const float ge = g / (1.0f + exp(-g));
+#else
   const float ge = 0.5f * g * (1.0f + tanh(0.7978845608f * (g + 0.044715f * g * g * g)));
+#endif
   out[(size_t)m * F + n] = clamp(ge * u, cl.s4, cl.s5);
 }
 
