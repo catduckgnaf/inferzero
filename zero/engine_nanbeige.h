@@ -37,7 +37,9 @@
     hp.n_rot = I("rope.dimension_count", hp.head_dim);
     hp.full_attn_interval = 1;  // (recurrent() is false for every layer)
     hp.eps = (float)f_.get_float(a + ".attention.layer_norm_rms_epsilon", 1e-5);
-    hp.rope_base = (float)f_.get_float(a + ".rope.freq_base", 10000.0);
+    // (no default: the model's base is 1.2e8, llama.cpp's for a file without the key 10000, and either could be wrong)
+    hp.rope_base = (float)f_.get_float(a + ".rope.freq_base", 0.0);
+    if (!(hp.rope_base > 0)) throw std::runtime_error("missing hparam rope.freq_base");
     hp.rope_norm = true;
     hp.qk_norm = false;
     hp.attn_gate = gemm::AttnGate::None;

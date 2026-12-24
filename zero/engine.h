@@ -2633,6 +2633,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     if (hp.moe && !hp.gemma) layer_moe(L, T, Mp);
     else layer_ffn(L, T, Mp);  // (Gemma 4's 26B: the experts beside the dense FFN, ffn_out)
     if (dbg_rows) dbg_row(T - 1);
+    // (before the drafter's rows are taken: the original model's hidden states at the end of a run are the normed ones
+    //  too, modeling_nanbeige.py. Its DFlash2 drafter reads none of that layer: outputs 1, 10, 22, 32 and 40 of 0-43)
     if (loop_ends(L.il)) loop_norm(T);
     if (dfl_) dfl_capture(L.il, T, Mp);
   }

@@ -22,7 +22,11 @@ inline void nanbeige_layers(const std::vector<int>& toks, std::vector<float>& x)
   const int hd = hp("attention.key_length");
   const int nrot = hp("rope.dimension_count", hd);
   const float eps = (float)F->get_float(A + ".attention.layer_norm_rms_epsilon", 1e-5);
-  const double base = F->get_float(A + ".rope.freq_base", 1.2e8);
+  const double base = F->get_float(A + ".rope.freq_base", 0.0);
+  if (!(base > 0)) {  // (no default, as the engine: zero/engine_nanbeige.h)
+    zlog::eprintf("missing hparam rope.freq_base\n");
+    exit(1);
+  }
   const int hpg = nh / nkv;
   const std::vector<float> out_norm = vecf("output_norm.weight");
 

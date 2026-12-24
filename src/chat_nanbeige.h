@@ -41,7 +41,11 @@ inline std::string render(const Json& messages, const Json& tools, const ChatOpt
                           const std::string& tool_call_format = "xml") {
   std::string out;
   const size_t n = messages.size();
-  auto role = [&](size_t i) { return messages[i]["role"].str(); };
+  // (developer: OpenAI's word for system, which the template does not know)
+  auto role = [&](size_t i) {
+    const std::string r = messages[i]["role"].str();
+    return r == "developer" ? std::string("system") : r;
+  };
   const bool has_tools = tools.is_array() && tools.size() > 0;
   const bool json_tools = tool_call_format == "json";
 
@@ -112,10 +116,9 @@ inline std::string render(const Json& messages, const Json& tools, const ChatOpt
     const Json& m = messages[i];
     const std::string r = role(i);
     std::string content = visible_text(m["content"]);
-    if (r == "system") {
-      if (i != 0) throw std::runtime_error("System message must be at the beginning.");
-      continue;
-    }
+    // (the first is written above; the template refuses a later one, which agent programs do send: left out, as
+    //  Qwen's are, and counted by chat::dropped_system for the log's warning, tools/chat_input.h)
+    if (r == "system") continue;
     if (r == "assistant") {
       std::string reasoning;
       if (m["reasoning_content"].is_string()) {
