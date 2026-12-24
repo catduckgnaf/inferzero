@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2026-12-24: released as 2026.12.24.01
 
 - **First step of NemoChonk (Mistral 5 Nano) on the GPU: the text path, on one GPU or split over several.** The
   shared layers gained what it needs: three linear residual streams, a DeltaNet with three updates a token, latent
@@ -57,11 +57,90 @@
 - **`ref_forward` reads Nemotron-H MoE (Nemotron 3 Nano, Nemotron-Labs Cascade 3; #245).** The f32 CPU reference for
   the engine's KL checks. On two small random f32 models (`tools/make_tiny_nemotron`) its log-probabilities are within
   0.001 of llama.cpp's at seven prompt lengths from 1 to 150 tokens.
-- **`ref_forward` reads NemoChonk (Mistral 5 Nano).** The f32 CPU reference the engine's KL checks compare with. On small random models with F32 weights (`tools/make_tiny_nemochonk`)
-  it gives llama.cpp's log-probs to 0.00004, the sparse attention included.
+- **`ref_forward` reads NemoChonk (Mistral 5 Nano).** The f32 CPU reference the engine's KL checks compare with. On
+  small random models with F32 weights (`tools/make_tiny_nemochonk`) it gives llama.cpp's log-probs to 0.00004, the
+  sparse attention included.
 - **The expert file and packages (`serverz --pack`) take experts without a gate matrix** (NemoChonk's: up and down
   only). A record is then the up rows and the down rows; other models' files keep their layout, so none is written
   again.
+- **Experts in Q4_K, Q5_K and Q2_K are unpacked faster, opt-in** (`ARC_W8_FAST=3`, WitcherWanderer's PR #304), and those
+  no token of a prompt chose are skipped. On a Pro B70 in Qwen4's fast mode, a 4K prompt is 2.6 % faster with UD-IQ4_XS
+  and 4.4 % with UD-Q4_K_XL; on an A770 4 % with UD-IQ4_XS. The answers are the same, and it takes no extra GPU memory.
+- **Qwen4 reads prompts about 1 % faster.** Each token's input goes to the GPU once, not in four copies. A 4K prompt of
+  UD-IQ4_XS is 1.2 % faster in the fast mode on a B580 and an A770, and 0.6 % and 0.8 % in the default mode, measured at
+  2,048 tokens a step (both cards read 4,096 a step now). The answers are the same bit for bit. Flash Next and
+  DeepSeek-V4.1 take the same path; they were not measured.
+- **MoE models read long prompts faster when neither the GPU nor the free RAM holds every expert** (`ARC_XTIER_KEEP`,
+  `=0` for the old way). The RAM then holds only what the GPU lacks, and each expert copied to the GPU pushed another
+  one back to RAM. Now a prompt's experts keep their place in RAM, so most of those copies back are gone. An A770 with
+  Qwen4 UD-IQ4_XS reads a 4K prompt 26 % faster in that case (818 -> 1,029 tok/s), a B580 4 %. The answers are the same,
+  and it uses no more RAM. Little changes when the RAM set aside is too small for the experts the GPU lacks.
+- **Flash Next: two conversations answered in one batch give the same logits as each alone again.** A batched step
+  rounded the mixers' norms a little differently from a single token's step, so an answer could change slightly when
+  another conversation ran beside it. The size of the difference was within rounding. A prompt's last logits change
+  by the same rounding, at the same accuracy. Qwen4 is not affected, its logits are the same bit for bit.
+- **Qwen4 writes about 1 % faster on an Arc A770, with 60 MiB less GPU memory.** Part of its weights stay in the file's
+  6 bits on the GPU. With UD-IQ4_XS: +0.7 % in the fast mode, +1.0 % in the default mode, the prompt 0.1 % slower
+  (at 2,048 tokens a step; the A770 reads 4,096 now). The answers are the same bit for bit. `ARC_HC_Q6S=0` turns it off.
+- **Qwen4 reads prompts much faster on a B580, a B60 and an A770 16 GB.** A 4K prompt with UD-IQ4_XS in the
+  default mode, with room in the RAM for every expert: a B580 1,650 -> 2,860 tok/s, an A770 1,040 -> 1,300 (with
+  little free RAM 819 -> 957). In fast mode a B580 goes from 3,475 to 3,910. The experts now use one scale a column
+  and a token instead of one per 32 values, and in the default and precise modes the larger dense products keep the
+  weights' rounding error in a second plane (catduckgnaf's PR #300). The answers change slightly: on a B580 the KL
+  on prose goes from 0.0108 to 0.0116, on code it stays at 0.0148. In fast mode generation is about 4 % slower on a
+  B580, and prompts under 1,152 tokens are read as before. The B60 has the same chip as the B580 and has not been
+  measured. `ARC_MOE_ONE=0` with `ARC_H8_DENSE=0` gives the old behaviour in the default and precise modes,
+  `ARC_MOE_ONE=0` in fast mode.
+- **Flash Next takes the same mode switches as Qwen4.** `--faster-precise` (`-FasterPrecise`, `ARC_FN_PRECISE=2`) now
+  gives Flash Next the precise mode with an int8 KV cache too: less GPU memory, more room for the expert cache, and
+  saved conversations. Before, it ran the precise mode with the f16 cache there. The old switch `ARC_KV8_PRECISE=1` now
+  turns the int8 cache on for Flash Next too. Its accuracy on Flash Next has not been measured, so the default stays the
+  f16 cache (`--precise-f16`), and `--precise` still means each model's own default.
+  `ARC_MOE_BIG_CHUNK=1` also works in Flash Next's fast mode. The defaults of both models are unchanged.
+- **Flash Next can run with the rest of Qwen4's newer settings, opt-in** (`ARC_FN_QWEN4=1`). The two models share their
+  code, but several changes were kept to Qwen4 because nobody had measured Flash Next's accuracy with them. With the
+  switch, prompts take Qwen4's faster steps on each GPU kind, and the int8 KV cache becomes the default mode. Without
+  it nothing changes. Nothing of it was measured on the real model, only run on a small synthetic one: owners' accuracy
+  and speed numbers decide whether it becomes the default.
+- **`tools/make_tiny_flashnext`** writes a small Flash Next with the real shapes and random weights, to check the engine
+  against `ref_forward` without the real files.
+- **Qwen4's default mode can read prompts faster, opt-in** (`ARC_MOE_TILE_TWO=1`, catduckgnaf's PR #301). Its experts
+  run in two passes, and both now fit in one launch that reads the weights once. A 4K prompt with UD-IQ2_XXS is 7 %
+  faster on a Pro B50; with UD-IQ4_XS 5 % on a B580. No extra GPU memory. Off on every GPU kind for now.
+- **Qwen4 reads prompts faster on a B580 and an A770 16 GB**: 4,096 tokens a step instead of 2,048. A B580 with
+  UD-IQ4_XS reads a 4K prompt 18 % faster in fast mode (2,945 -> 3,470 tok/s) and 7 % faster in the default mode (1,542
+  -> 1,650). Generation after it is 5 % and 3 % slower, as the expert cache gets 0.6 GiB less. `--chunk 2048` gives the
+  old behaviour. Flash Next and the other cards are unchanged.
+- **Pro B50: Qwen4 generates up to 3 % faster** (catduckgnaf's PR #303). UD-IQ2_XXS in the default mode 53.9 -> 55.5
+  tok/s, UD-IQ4_XS 46.8 -> 47.5. The answers are the same. Other cards are unchanged.
+- **A faster one-token GEMV for Q4_K and Q5_K, opt-in** (`ARC_GEMV_PAIR64=1`, iluebbe's PR #296). On a Core Ultra 7
+  165U, Qwen3.5 2B Q4_K_S generates 11-16 % faster with it at the same rows a sub-group (`ARC_GEMV_ROWS=4`), 25-27 %
+  faster than the defaults with both; a Core Ultra 5 245K, Qwen3.5 4B, 13 % by itself. A B580 and an A770 gain 2-3 %.
+  Off on every GPU kind for now.
+- **MTP drafting keeps up in Japanese and other non-ASCII text, opt-in** (`ARC_MTP_VOCAB_TIER=1`, lact-lab's PR #281).
+  With `ARC_MTP_VOCAB`, the drafts come from the most common tokens only, which leaves out most of these scripts. A
+  chat that uses such tokens now drafts from the full output head for a while. No extra GPU memory, and the text stays
+  exactly the same. On A770s: Japanese +1.5 % to +59 %, English the same.
+- **Qwen4's one-token mixers have faster forms, opt-in** (`ARC_HC_DEC=3`, WitcherWanderer's PR #299). On a Pro B70 with
+  Qwen4 UD-IQ4_XS, generation is 2.0-2.7 % faster, with and without the drafter, with the same logits bit for bit. A
+  B580 gains 2 % without the drafter and nothing with it; an A770 is 1.5-2.6 % slower, so leave it off there.
+- **Muse Glimmer's GSQ-RCO files read and write numbers correctly (#239).** These files name the way text is cut into
+  tokens differently from Unsloth's, and the engine did not know the name. It cut every number into single digits and
+  some words in the wrong places, so `192.168.168.1` came out as `1.9.2.1.6.8.1.6.8.1`. Both now give the same tokens.
+  The log warns when a model file names a way the engine does not know.
+- **Muse Glimmer no longer reads a whole conversation again when you go on with it (#239).** Two causes are fixed. After
+  long answers or tool results the server could lose the place where your last message began, and then it started from
+  the first token. And a conversation loaded back from the disk kept only its last answer's place, not your message's.
+  A saved Glimmer conversation takes up to about 100 MiB more on the disk, and those saved by an older version are read
+  again once.
+- **Muse Glimmer no longer reads a whole conversation again after midnight (#239).** Its prompt begins with today's date,
+  so the first message of a new day changed the start of every chat. A chat now keeps the date it began with; a new
+  chat gets today's. This also holds for a chat loaded back from the disk.
+- **The server's log says why a long conversation is read again (#239).** Another request took its place, the
+  client sent an earlier part of it back changed, or the system prompt changed. The line gives the number of tokens.
+- **Web UI: switching a tool on while an answer is written no longer makes the model read the whole chat again (#298).**
+  An answer that works in several steps keeps the tools it began with. A tool switched on counts from your next
+  message; one switched off stops at once.
 - **Web UI: a message is saved the moment it is sent.** Before, it was saved only once its answer could begin. A page
   closed while it asked about your other chats, waited for its turn, started MCP servers or shortened a long chat
   lost the message.
@@ -204,6 +283,17 @@
   with Qwen4's precise mode now says that it was not taken: that mode's `attn_q8` runs 2 q heads a sub-group at most,
   and `tpw` is read only with `hs=1` or `hs=2`; it was dropped without a word. The defaults are unchanged on every
   GPU kind: the same kernels and results.
+- **DFlash2 drafters: two faults in how they were read, and GGUF drafters for every model (chaples55, #249).**
+  - Each of the drafter's convolutions has a base kernel with two sides, one for the step before the attention / the
+    MLP and one for the step after; both steps read the first side. Every DFlash2 drafter had this since 2026-10-16.
+  - A GGUF drafter's target layers count from the embeddings, so they were read one layer late (Muse Glimmer's
+    drafter: layers 2 14 26 38 50 where the model was trained on 1 13 25 37 49).
+  - `--dflash` takes a GGUF drafter for any model it fits, not only Muse Glimmer's, and the server finds one next to
+    the model, in the models folders or in the Hugging Face cache, by its width, depth and vocabulary. A drafter
+    file is no longer listed as a model. A model without an MTP block that has one gets its drafting entries.
+  Drafts are only guesses the model checks, so answers do not change; how many drafts are accepted does.
+  chaples55's A770, Qwen3.5 9B Q4_K_XL with a Q4_K_M GGUF drafter, code: 54.1 tok/s plain, 56.9 with it (71.9 %
+  accepted).
 - **Meteor / Arrow Lake iGPUs without XMX under Linux's i915 driver send a token's kernels in recorded lists by
   default (`ARC_BATCH=64`).** An owner's 125H in a VM generated at 10.7 tok/s unbatched and 20.7 at 64 (Qwen3.6 35B,
   pyjabox, #129): the CPU spent the token inside i915's submit call while the GPU sat idle a third of it. The results

@@ -98,6 +98,17 @@ inline uint rot_pack(const float* v, float inv) {
   return w;
 }
 
+// (-DWRES, ARC_H8_W2: what rot_pack's rounding leaves out of the same four values, in 1/254 of its step)
+inline uint rot_pack_res(const float* v, float inv) {
+  uint w = 0;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float x = v[i] * inv, q = (float)clamp((int)rint(x), -127, 127);
+    w |= ((uint)(clamp((int)rint((x - q) * 254.0f), -127, 127) & 0xFF)) << (8 * i);
+  }
+  return w;
+}
+
 // the float scale stored for an int8 value at amax: amax / 127, and the transform's 1 / sqrt(HB)
 inline float rot_scale(float amax) { return amax / (127.0f * sqrt((float)HB)); }
 #endif  // HB

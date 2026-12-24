@@ -27,6 +27,12 @@ int main() {
   split("ABC def", {"ABC", " def"});          // (A fails, B: U+)
   split("don't stop", {"don't", " stop"});    // (the contraction stays on its word)
   split("12345", {"123", "45"});
+  split("192.168.168.1", {"192", ".", "168", ".", "168", ".", "1"});
+  // (Muse Glimmer's files: Unsloth's say the first, GSQ-RCO the second)
+  for (const char* p : {"inkling2", "llama4", "gpt-4o"})
+    check(Tokenizer::gpt4o_pre(p), std::string("GPT-4o's split for tokenizer.ggml.pre ") + p);
+  for (const char* p : {"", "qwen2", "qwen35", "qwen4"})
+    check(!Tokenizer::gpt4o_pre(p), std::string("not GPT-4o's split for tokenizer.ggml.pre \"") + p + "\"");
   split("a  b", {"a", " ", " b"});            // (\s+(?!\S) leaves the last space to the word)
   split("hi\n\nthere", {"hi", "\n\n", "there"});
   split("foo/bar", {"foo", "/bar"});          // (a leading non-letter joins the word)

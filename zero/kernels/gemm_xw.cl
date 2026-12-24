@@ -128,6 +128,7 @@ inline int8 xw_mad(short8 a, uint8 b, int8 c) {
 #endif
 }
 
+#ifndef XW_W2
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void gemm_xw(__global const uint* restrict wq, __global const uint* restrict wh,
                       __global const char* restrict aq, __global const float* restrict asc,
@@ -403,3 +404,136 @@ __kernel void gemm_xw(__global const uint* restrict wq, __global const uint* res
     }
   }
 }
+
+#else  // XW_W2
+// -DXW_W2 (ARC_H8_W2=2, zero/engine_h8.h): the three products of the two-plane H8 GEMM in one launch: the activations
+// (aq, asc) x the weights (wq, wh), the activations' residual (aq2, asc2) x the weights, and the activations x the
+// weights' residual (wq2, wh2). A sub-group holds XW_TM tokens x XW_NC column groups in three sets of accumulators:
+// each operand is loaded once for two products, and C is written once, where the three launches read and wrote it
+// three times (at 2,048 x 2,048 x 2,048 32 MB each way, against 4 MB an operand). The sums are the three launches',
+// and the epilogue adds them to C in their order, each product and its add in
+// one rounding: the same as theirs to the last bit (checked at start, xw_w2_check).
+// Grid and work-group order as gemm_xw's, WGX as there (the work-group's column sub-groups share the activations in L1)
+inline void xw_w2_rows(__global const char* restrict aq, int M, int K, int s, int j, int m0, short8* al, short8* ah) {
+#pragma unroll
+  for (int t = 0; t < XW_TG; ++t) {
+#ifdef X2D
+    ushort d[16];
+    intel_sub_group_2d_block_read_8b_8r32x2c(aq, K, M, K, (int2)(s * 256 + j * 64, m0 + 8 * t), d);
+    al[t] = as_short8((ushort8)(d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]));
+    ah[t] = as_short8((ushort8)(d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15]));
+#else
+    short ta[8], tb[8];
+#pragma unroll
+    for (int p = 0; p < 8; ++p) {
+      __global const char* rp = aq + (size_t)(m0 + 8 * t + p) * K + s * 256 + j * 64;
+      ta[p] = as_short(intel_sub_group_block_read_us((__global const ushort*)rp));
+      tb[p] = as_short(intel_sub_group_block_read_us((__global const ushort*)(rp + 32)));
+    }
+    al[t] = (short8)(ta[0], ta[1], ta[2], ta[3], ta[4], ta[5], ta[6], ta[7]);
+    ah[t] = (short8)(tb[0], tb[1], tb[2], tb[3], tb[4], tb[5], tb[6], tb[7]);
+#endif
+  }
+}
+
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void gemm_xw_w2(__global const uint* restrict wq, __global const uint* restrict wh,
+                         __global const uint* restrict wq2, __global const uint* restrict wh2,
+                         __global const char* restrict aq, __global const float* restrict asc,
+                         __global const char* restrict aq2, __global const float* restrict asc2,
+                         __global float* restrict C, int M, int N, int K, int ldc, int c_off, int accumulate,
+                         int rgroup, int s_begin, int s_end) {
+  const int NB = N / (SG * XW_NC * XW_WGX), rows = M / (XW_TM * (int)get_local_size(1));
+  const int w = get_group_id(0), grp = w / (rgroup * NB), rem = w % (rgroup * NB);
+  const int rin = min(rgroup, rows - grp * rgroup);
+  const int cb = rem / rin, row = grp * rgroup + rem % rin;
+  const int m0 = (row * (int)get_local_size(1) + (int)get_local_id(1)) * XW_TM;
+  const int nsb = K / 256, g0 = (cb * XW_WGX + (int)get_local_id(0) / SG) * XW_NC;
+
+  int8 x0[XW_TG][XW_NC], x1[XW_TG][XW_NC], x2[XW_TG][XW_NC];
+#pragma unroll
+  for (int t = 0; t < XW_TG; ++t)
+#pragma unroll
+    for (int c = 0; c < XW_NC; ++c) x0[t][c] = x1[t][c] = x2[t][c] = (int8)(0);
+
+  for (int s = s_begin; s < s_end; ++s) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+#if XW_PF & 1
+      {
+        const int qn = s * 4 + j + XW_PFD;
+        if (qn < s_end * 4) {
+#pragma unroll
+          for (int c = 0; c < XW_NC; ++c) {
+            const size_t at = ((size_t)(g0 + c) * nsb * 4 + qn) * (16 * SG);
+            XW_PREF_W(wq + at);
+            XW_PREF_W(wq2 + at);
+          }
+        }
+      }
+#endif
+      short8 al[XW_TG], ah[XW_TG], bl[XW_TG], bh[XW_TG];
+      xw_w2_rows(aq, M, K, s, j, m0, al, ah);
+      xw_w2_rows(aq2, M, K, s, j, m0, bl, bh);
+#pragma unroll
+      for (int c = 0; c < XW_NC; ++c) {
+        const size_t at = ((size_t)(g0 + c) * nsb * 4 + s * 4 + j) * (16 * SG);
+        const uint8 lo = intel_sub_group_block_read8(wq + at), hi = intel_sub_group_block_read8(wq + at + 8 * SG);
+        const uint8 rlo = intel_sub_group_block_read8(wq2 + at), rhi = intel_sub_group_block_read8(wq2 + at + 8 * SG);
+#pragma unroll
+        for (int t = 0; t < XW_TG; ++t) x0[t][c] = xw_mad(ah[t], hi, xw_mad(al[t], lo, x0[t][c]));
+#pragma unroll
+        for (int t = 0; t < XW_TG; ++t) x1[t][c] = xw_mad(bh[t], hi, xw_mad(bl[t], lo, x1[t][c]));
+#pragma unroll
+        for (int t = 0; t < XW_TG; ++t) x2[t][c] = xw_mad(ah[t], rhi, xw_mad(al[t], rlo, x2[t][c]));
+      }
+    }
+  }
+
+  float av[XW_TM / 16], bv[XW_TM / 16];
+#pragma unroll
+  for (int v = 0; v < XW_TM / 16; ++v) {
+    av[v] = as_float(intel_sub_group_block_read((__global const uint*)(asc + m0 + 16 * v)));
+    bv[v] = as_float(intel_sub_group_block_read((__global const uint*)(asc2 + m0 + 16 * v)));
+  }
+#pragma unroll
+  for (int c = 0; c < XW_NC; ++c) {
+    const int g = g0 + c;
+    const float d = as_float(intel_sub_group_block_read(wh + (size_t)g * SG));
+    const float d2 = as_float(intel_sub_group_block_read(wh2 + (size_t)g * SG));
+#pragma unroll
+    for (int t = 0; t < XW_TG; ++t) {
+      const int8 v0 = x0[t][c], v1 = x1[t][c], v2 = x2[t][c];
+      const int i0[8] = {v0.s0, v0.s1, v0.s2, v0.s3, v0.s4, v0.s5, v0.s6, v0.s7};
+      const int i1[8] = {v1.s0, v1.s1, v1.s2, v1.s3, v1.s4, v1.s5, v1.s6, v1.s7};
+      const int i2[8] = {v2.s0, v2.s1, v2.s2, v2.s3, v2.s4, v2.s5, v2.s6, v2.s7};
+#ifdef X2D
+      const int2 at = (int2)(c_off + g * SG, m0 + 8 * t);
+      uint old[8], out[8];
+      if (accumulate) intel_sub_group_2d_block_read_32b_8r16x1c((__global const void*)C, ldc * 4, M, ldc * 4, at, old);
+#endif
+#pragma unroll
+      for (int r = 0; r < 8; ++r) {
+        const int m = 8 * t + r;
+        const float a = BCAST(av[m / 16], m % 16), b = BCAST(bv[m / 16], m % 16);
+        const float s0 = a * d;
+#ifdef X2D
+        float v = accumulate ? fma(s0, (float)i0[r], as_float(old[r])) : s0 * (float)i0[r];
+#else
+        __global uint* cp = (__global uint*)(C + c_off + (size_t)(m0 + m) * ldc + g * SG);
+        float v = accumulate ? fma(s0, (float)i0[r], as_float(intel_sub_group_block_read(cp))) : s0 * (float)i0[r];
+#endif
+        v = fma(b * d, (float)i1[r], v);
+        v = fma(a * d2, (float)i2[r], v);
+#ifdef X2D
+        out[r] = as_uint(v);
+      }
+      intel_sub_group_2d_block_write_32b_8r16x1c((__global void*)C, ldc * 4, M, ldc * 4, at, out);
+#else
+        intel_sub_group_block_write(cp, as_uint(v));
+      }
+#endif
+    }
+  }
+}
+#endif  // XW_W2

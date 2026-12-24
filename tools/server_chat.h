@@ -197,6 +197,7 @@
     if (max_tokens <= 0 || (int)P.size() + max_tokens > eng_.ctx) max_tokens = eng_.ctx - (int)P.size();
 
     if (!lock.owns_lock()) acquire(lock);
+    keep_date(P, body, input.sys_tokens);
     const int my_slot = claim_slot(lock, P, input.sys_tokens);
     struct SlotFree {  // (the lock is still held when this runs: declared after it)
       Server& s;
@@ -225,9 +226,11 @@
     const bool cache_prompt = !body["cache_prompt"].is_bool() || body["cache_prompt"].as_bool(true);
     size_t start = 0;
     if (cache_prompt) {
+      const std::vector<int> held = cached_;
       switch_conversation(P);
       load_prefix(P, sys_cut, folder);
       start = prepare_prefix(P);
+      say_reread(id, P, held, start, sys_cut);
     } else {
       // (the held conversation is saved first, as switch_conversation would; and the host snapshot of its system
       //  prompt goes too: a later request sharing this prompt's start would restore that other prompt's DeltaNet

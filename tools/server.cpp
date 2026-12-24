@@ -797,6 +797,26 @@ class Server {
         if (P[i] == im_start_ && !(i + 1 < P.size() && tok_.piece(P[i + 1]) == "system")) return i;
     return 0;
   }
+  // Muse Glimmer: a chat that goes on takes the date of the held or saved conversation it goes on from, the one that
+  // shares the most with it (glimmer::shared_but_date); a new chat keeps today's, and so does a request that names its
+  // own date. Under the lock, before the slot is chosen
+  void keep_date(std::vector<int>& P, const Json& body, size_t sys_known) const {
+    if (!glim_ || body["__raw_prompt"].is_string() || body["chat_template_kwargs"]["current_date"].is_string()) return;
+    bool goes_on = false;
+    for (const Json& m : body["messages"].items()) goes_on = goes_on || m["role"].str() == "assistant";
+    if (!goes_on) return;
+    size_t best = system_end(P, sys_known) + 8, head = 0;
+    const std::vector<int>* from = nullptr;
+    auto look = [&](const std::vector<int>& c) {
+      size_t h = 0;
+      const size_t n = glimmer::shared_but_date(P, c, [&](int t) { return tok_.piece(t); }, h);
+      if (n > best) best = n, head = h, from = &c;
+    };
+    for (int k = 0; k < (int)slots_.size(); ++k) look(k == cur_slot_ ? cached_ : slots_[k].cached);
+    if (slots_.empty()) look(cached_);
+    for (const SavedConv& s : saved_) look(s.tokens);
+    if (from) std::copy(from->begin(), from->begin() + head, P.begin());
+  }
   // A free slot for the request (waits while every slot is in use): the one whose conversation it continues (shares
   // more than the system prompt), else an empty one, else the one used longest ago (its conversation goes to the
   // session cache when the request does not continue it).
@@ -1069,6 +1089,14 @@ class Server {
   }
 
   static constexpr int kSnaps = 3;  // recurrent-state snapshot slots (see prepare_prefix)
+  // (prepare_prefix, a point the engine could not go back to: dropped, then the best of those left; a call drops one)
+  size_t prepare_without(int best, int bp, const std::vector<int>& P) {
+    LOG_WRN("inferzero: the kept state at token %d could not be used: an earlier one is taken\n", bp);
+    if (best < kSnaps) eng_.drop_snapshot(best);
+    else if (best == kSnaps) eng_.drop_host_snapshot();
+    else eng_.ckpt_drop_after(bp - 1);
+    return prepare_prefix(P);
+  }
   // Brings the engine to the state after `P[0..start)` reusing cached work; returns start.
   size_t prepare_prefix(const std::vector<int>& P) {
     if (P.empty()) return 0;  // (chat() refuses empty prompts; P.size() - 1 below would wrap)
@@ -1109,6 +1137,7 @@ class Server {
         cached_.resize(bp);
         return bp;
       }
+      if (best >= 0) return prepare_without(best, bp, P);
       eng_.reset();
       for (int s = 0; s < kSnaps; ++s) eng_.drop_snapshot(s);
       cached_.clear();
@@ -1130,7 +1159,7 @@ class Server {
     eng_.ckpt_drop_after((int)L);
     const int nc = eng_.ckpt_count();
     if (nc > 0 && eng_.ckpt_pos(nc - 1) > bp) { best = kSnaps + 1; bp = eng_.ckpt_pos(nc - 1); }
-    // (a restore the engine refuses: the conversation from the start, not the new tokens on the old position)
+    // (a restore the engine refuses: from the next point before it, not the new tokens on the old position)
     if (best >= 0 && (best > kSnaps    ? eng_.ckpt_restore(nc - 1)
                       : best == kSnaps ? eng_.restore_host()
                                        : eng_.restore(best))) {
@@ -1139,6 +1168,7 @@ class Server {
       cached_.resize(bp);
       return bp;
     }
+    if (best >= 0) return prepare_without(best, bp, P);
     eng_.reset();
     for (int s = 0; s < kSnaps; ++s) eng_.drop_snapshot(s);
     cached_.clear();
@@ -1181,12 +1211,40 @@ class Server {
     while (n < a.size() && n < b.size() && a[n] == b[n]) ++n;
     return n;
   }
+  // The log's line on why a long prompt is processed again although it was held (Andr010-lang, #239, 2026-12-24: a 200K
+  // conversation read again, now and then after every tool call, and nothing in the log said why). held: the slot's
+  // tokens when the request came; start: the tokens reused. Positions only, no text.
+  std::vector<int> displaced_;  // (the last long conversation another request took the place of: its tokens)
+  void say_reread(const std::string& id, const std::vector<int>& P, const std::vector<int>& held, size_t start,
+                  size_t sys) {
+    constexpr size_t kLong = 4096;  // (fewer tokens read again: not worth a line)
+    const size_t same = common_prefix(P, held), lost = common_prefix(P, displaced_);
+    // (the same turns behind another system prompt: a date in it, a changed tool list)
+    auto same_turns = [&] {
+      const size_t h = system_end(held), n = 32;
+      return same < sys && h > 0 && P.size() >= sys + n && held.size() >= h + n &&
+             std::equal(P.begin() + sys, P.begin() + sys + n, held.begin() + h);
+    };
+    if (same > sys + 8 && same >= start + kLong) {
+      LOG_WRN("[%s] %zu tokens are read again: the prompt is the same as the held conversation (%zu tokens) up to "
+              "token %zu, but the last point to go on from before it is token %zu\n",
+              id.c_str(), same - start, held.size(), same, start);
+    } else if (lost > sys + 8 && lost >= start + kLong) {
+      LOG_WRN("[%s] %zu tokens are read again: another request took this conversation's place in between%s\n",
+              id.c_str(), lost - start,
+              slots_.size() < 2 ? " (one is held at a time; --slots 2 holds two, for more GPU memory)" : "");
+    } else if (P.size() >= start + kLong && same_turns()) {
+      LOG_WRN("[%s] %zu tokens are read again: the system prompt or the tool list changed at token %zu\n", id.c_str(),
+              P.size() - start, same);
+    }
+    if (lost > sys + 8) displaced_.clear();
+    if (held.size() >= kLong && same <= sys + 8) displaced_ = held;
+  }
   // how much of P a state could keep: the largest resume point within the common prefix
   int usable(const std::vector<int>& P, const std::vector<int>& tokens, const std::vector<int>& resume, int floor) const {
     const int L = (int)std::min(common_prefix(P, tokens), P.size() - 1);
-    // (the shared attention's rings, Muse Glimmer: below the floor, the host snapshot, resume[0], carries its window)
-    if (rings_)
-      return L >= floor ? L : eng_.att_rings() && !resume.empty() && resume[0] >= 0 && resume[0] <= L ? resume[0] : 0;
+    // (the shared attention's rings, Muse Glimmer: below the floor, the snapshots, each with its window's copy)
+    if (rings_ && (L >= floor || !eng_.att_rings())) return L >= floor ? L : 0;
     int u = 0;
     for (int r : resume)
       if (r <= L) u = std::max(u, r);
@@ -1195,7 +1253,7 @@ class Server {
   std::vector<int> current_resume() const {
     // (the shared attention's rings: a host snapshot is saved only with its window's copy, Engine::hsnap_saved)
     std::vector<int> r = {eng_.hsnap_saved(true) ? eng_.host_snapshot_pos() : -1};
-    for (int s = 0; s < kSnaps; ++s) r.push_back(eng_.snapshot_pos(s));
+    for (int s = 0; s < kSnaps; ++s) r.push_back(eng_.snapshot_usable(s) ? eng_.snapshot_pos(s) : -1);
     if ((int)cached_.size() == eng_.pos) r.push_back(eng_.pos);
     return r;
   }
@@ -1271,8 +1329,8 @@ static int server_main(int argc, char** argv) {
   int port = 8090;  // (the port zero-server, both launchers and Docker use; 8080 before 2026-11-19, launcher review)
   bool help_all = false;  // (--help all: every option; --help alone: the short page)
   bool swap = true, help = false, web_tools = true, terminal = true, precise = false, fast = false;
-  bool faster_precise = false;  // (--faster-precise: Qwen4 precise mode keeps the int8 KV cache, the default)
-  bool precise_f16 = false;     // (--precise-f16: Qwen4 precise mode with the f16 KV cache, ARC_FN_PRECISE=1)
+  bool faster_precise = false;  // (--faster-precise: precise mode with the int8 KV cache, Qwen4's default)
+  bool precise_f16 = false;     // (--precise-f16: precise mode with the f16 KV cache, ARC_FN_PRECISE=1)
   bool trust_proxy = false;  // (--trust-local-proxy, #109: tools/server_remote.h trusted_proxy)
   // (--no-webui / INFERZERO_NO_WEBUI=1: API only, src/http.h api_only; for use behind a reverse proxy)
   bool no_webui = getenv("INFERZERO_NO_WEBUI") && atoi(getenv("INFERZERO_NO_WEBUI")) != 0;
@@ -1428,7 +1486,7 @@ static int server_main(int argc, char** argv) {
     else if (a == "--act256") so.eo.act32_all = false;
     else if (a == "--precise") precise = true;
     else if (a == "--fast") fast = true;  // (Flash Next's fast mode, ARC_FN_PRECISE=0)
-    else if (a == "--faster-precise") faster_precise = true;  // (Qwen4 precise mode, ARC_FN_PRECISE=2)
+    else if (a == "--faster-precise") faster_precise = true;  // (ARC_FN_PRECISE=2)
     else if (a == "--precise-f16") precise_f16 = true;  // (ARC_FN_PRECISE=1)
     else if (a == "--npu") {  // (kept by every model switch: so.eo)
       std::string v = next();
@@ -1540,13 +1598,13 @@ static int server_main(int argc, char** argv) {
   if (!help) {
     // (--fast: Qwen4 / Flash Next's fast mode, as ARC_FN_PRECISE=0, read by the engine when it first loads such a
     //  model; for the whole process, so a model switch keeps it. Precise mode is the default since 2026-11-22:
-    //  --precise and --faster-precise, as ARC_FN_PRECISE=2 (Qwen4's int8 KV cache since 2026-12-22; Flash Next's f16
-    //  one), ask for it by name and win over --fast; --precise-f16, ARC_FN_PRECISE=1 (Qwen4's f16 KV cache), wins
-    //  over both)
+    //  --precise, ARC_FN_PRECISE=on (Qwen4's int8 KV cache, Flash Next's f16 one), and --faster-precise,
+    //  ARC_FN_PRECISE=2 (the int8 one on both), ask for it by name and win over --fast; --precise-f16,
+    //  ARC_FN_PRECISE=1 (the f16 one on both), wins over all)
     if (precise_f16) {
       plat::set_env("ARC_FN_PRECISE", "1");
     } else if (precise || faster_precise) {
-      plat::set_env("ARC_FN_PRECISE", "2");
+      plat::set_env("ARC_FN_PRECISE", faster_precise ? "2" : "on");
     } else if (fast) {
       plat::set_env("ARC_FN_PRECISE", "0");
       zlog::eprintf("fast mode: on (Qwen4 / Qwen3.8 Flash Next: one int8 pass, about 1.7x the prompt speed, KL up to "
@@ -1596,10 +1654,10 @@ static int server_main(int argc, char** argv) {
     if (!model.empty() && model != "none") check("-m", model, false, ".gguf");
     if (model == "none" && !swap) throw std::runtime_error("-m none: a chat model loads later on request, which --no-swap turns off");
     if (!so.mmproj.empty() && so.mmproj != "-") check("--mmproj", so.mmproj, false, ".gguf");
-    // (a DFlash2 drafter: Qwen's safetensors folder, or a GGUF file, Muse Glimmer's, zero/engine_drafters.h)
+    // (a DFlash2 drafter: a safetensors folder or a GGUF file, zero/engine_drafters.h)
     if (!so.eo.dflash.empty()) {
-      if (fs::path(so.eo.dflash).extension() == ".gguf") check("--dflash", so.eo.dflash, false, ".gguf");
-      else check("--dflash", so.eo.dflash, true, "model.safetensors");
+      const bool gguf = lower_ascii(fs::path(so.eo.dflash).extension().string()) == ".gguf";
+      check("--dflash", so.eo.dflash, !gguf, gguf ? ".gguf" : "model.safetensors");
     }
     if (!so.eo.dspark.empty()) check("--dspark", so.eo.dspark, false, ".gguf");
     if (!so.webui.empty()) check("--webui", so.webui, true, "index.html");
@@ -1770,12 +1828,13 @@ static int server_main(int argc, char** argv) {
             "                        keys and values int8, Flash Next's f16). With ARC_XCPU (the CPU computing\n"
             "                        missed experts: the default on discrete 16-lane cards) the CPU's experts run\n"
             "                        one pass by default; ARC_XCPU_Q2=1: both (exact)\n"
-            "  --faster-precise      Qwen4's precise mode as it is by default since 2026-12-22 (ARC_FN_PRECISE=2):\n"
-            "                        the int8 KV cache, four 64-dim scale blocks a row, a f16 ring of the last 128\n"
-            "                        tokens' K/V for decode (single slot); about 0.6 GiB less at 64K than f16 and\n"
-            "                        more room for the expert cache. Saved states carry -kv8\n"
-            "  --precise-f16         Qwen4 precise mode with the f16 KV cache, the default before 2026-12-22\n"
-            "                        (ARC_FN_PRECISE=1); wins over --precise, --faster-precise and --fast\n"
+            "  --faster-precise      Qwen4 / Flash Next's precise mode, the int8 KV cache (ARC_FN_PRECISE=2; Qwen4's\n"
+            "                        default since 2026-12-22; Flash Next's KL with it is not measured yet): four\n"
+            "                        64-dim scale blocks a row, a f16 ring of the last 128 tokens' K/V for decode\n"
+            "                        (single slot); Qwen4 at 64K about 0.6 GiB less than f16, more room for the\n"
+            "                        expert cache. Saved states carry -kv8\n"
+            "  --precise-f16         the precise mode with the f16 KV cache, Flash Next's default and Qwen4's before\n"
+            "                        2026-12-22 (ARC_FN_PRECISE=1); wins over --precise, --faster-precise and --fast\n"
             "  GPU: picked at start: Xe2 / Xe3 GPUs (no 8-lane sub-groups) get 16-lane kernels, and XMX for the prompt\n"
             "  GEMMs when their results match the DP4a kernels' on a test (ARC_NO_XMX=1: DP4a; ARC_NO_SG8=1: 16 lanes).\n"
             "  Discrete cards also: prompt attention as flash attention on XMX (ARC_ATTN_FX=0: off; iGPUs with 16-lane\n"

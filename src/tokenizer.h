@@ -1,10 +1,12 @@
 // GPT-2 style byte-level BPE tokenizer from GGUF (Qwen2/Qwen3.5 pre-tokenizer), encode + decode.
 #pragma once
 #include "gguf.h"
+#include "log.h"
 #include "unicode_case.h"
 #include "unicode_tables.h"
 #include <algorithm>
 #include <functional>
+#include <mutex>
 #include <queue>
 #include <string>
 #include <string_view>
@@ -91,16 +93,25 @@ class Tokenizer {
     ds3_ = pre == "joyai-llm" || pre == "deepseek-v3";
     // Inkling 2 (llama.cpp: pre "inkling2" = GPT-4o's split, ignore_merges, no BOS): pretokenize_gpt4o, and a word
     // that is a token as a whole is that token, before any merge
-    gpt4o_ = pre == "inkling2";
+    gpt4o_ = gpt4o_pre(pre);
     // (Qwen4, llama.cpp's pre "qwen4": Qwen3.5's split (pretokenize, the default) with ignore_merges, as Inkling's)
     // (NemoChonk, llama.cpp's pre "tekken-num3": pretokenize_gpt4o's tekken form, ignore_merges, a BOS)
     // (Nemotron-H, llama.cpp's pre "tekken": the same words, a number split digit by digit)
     digits1_ = pre == "tekken" || pre == "pixtral";
     tekken_ = pre == "tekken-num3" || digits1_;
-    ignore_merges_ = gpt4o_ || tekken_ || pre == "qwen4";
+    ignore_merges_ = pre == "inkling2" || tekken_ || pre == "qwen4";
     // (Muse Glimmer has the same split with a BOS, tokenizer.ggml.add_bos_token true: llama.cpp takes the file's key;
     //  Inkling 2's files say false)
     if (gpt4o_ && f.get_int("tokenizer.ggml.add_bos_token", 0) == 0) bos = -1;
+    // (any other name gets Qwen's split: right for Qwen's files, a guess for the rest, so it is said)
+    if (!spm_ && !ds3_ && !gpt4o_ && !tekken_ && !pre.empty() && pre != "default" && pre != "qwen4" &&
+        pre != "qwen35" && pre != "qwen2" && pre != "deepseek-r1-qwen") {
+      static std::once_flag said;
+      std::call_once(said, [&] {
+        LOG_WRN("tokenizer: the file's way to split text, \"%s\", is not known here: Qwen's is used, so numbers and "
+                "words may reach the model in the wrong pieces\n", pre.c_str());
+      });
+    }
     static const std::vector<std::string> none;
     auto m = f.get_strs("tokenizer.ggml.merges");
     init(m ? *m : none);
@@ -113,6 +124,10 @@ class Tokenizer {
     gpt2_ = gpt2;
     init(merges);
   }
+  // whether tokenizer.ggml.pre names GPT-4o's split: "inkling2", or llama.cpp's other names for it. ISTA-DASLab's Muse
+  // Glimmer GSQ-RCO files say "llama4": they got Qwen's split, one token a digit, so the model read "192.168" in pieces
+  // it was not trained on and wrote 1.9.2.1.6.8 (Andr010-lang, #239, 2026-12-24)
+  static bool gpt4o_pre(const std::string& pre) { return pre == "inkling2" || pre == "llama4" || pre == "gpt-4o"; }
   // GPT-4o's pre-tokenizer split of text (Inkling 2; tekken: NemoChonk's), the words as text: for tests
   static std::vector<std::string> split_gpt4o(const std::string& text, bool tekken = false, bool digits1 = false) {
     std::vector<uint32_t> cps;

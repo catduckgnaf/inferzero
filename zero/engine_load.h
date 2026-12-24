@@ -872,18 +872,19 @@
   //  KL on 480 tokens of markdown 0.0415 (the fast mode) -> 0.0033, prose 0.0109 -> 0.0073, at about 60 % of the fast
   //  mode's prompt speed. ARC_FN_PRECISE=0 / serverz --fast: the fast mode)
   // The modes, ARC_FN_PRECISE (the user, 2026-12-22: "make faster precise as default"): 0 the fast mode; 1 precise
-  // with the f16 K/V cache (Qwen4's default until 2026-12-22; serverz --precise-f16); 2 precise with Qwen4's int8 K/V
+  // with the f16 K/V cache (Qwen4's default until 2026-12-22; serverz --precise-f16); 2 precise with the int8 K/V
   // cache, four 64-dim scale blocks a row and a f16 window of the last 128 tokens (the faster precise mode of #233;
-  // serverz --precise, --faster-precise). Unset: 2 on Qwen4; Flash Next's precise mode keeps the f16 cache (its int8
-  // one never checked in precise mode), so 2 is 1 there. ARC_KV8_PRECISE, the switch of before, where ARC_FN_PRECISE
-  // is unset: =1 as 2, =0 as 1 (a line at load)
+  // serverz --faster-precise). The same on Qwen4 and Flash Next (since 2026-12-24; before, 2 ran as 1 on Flash Next).
+  // Unset, or "on" (serverz --precise): the model's own, 2 on Qwen4, 1 on Flash Next, whose KL with the int8 cache has
+  // not been measured (2 with ARC_FN_QWEN4=1). ARC_KV8_PRECISE, the switch of before, where ARC_FN_PRECISE is unset:
+  // =1 as 2, =0 as 1 (a line at load)
   // (fn_mode_env: the switches' value, in engine_slots.h with the other public ones the server reads)
   // (Nemotron-H has the precise mode only: one int8 pass gave KL 0.0405 on 480 tokens of code, 92.2 % the same top
   //  token, with its attention in float already; the two passes 0.00045 and 100 %. IQ4_XS, 2026-12-24)
   int fn_mode() const {
     if (hp.one_mixer) return 1;
     const int m = opt.fn_precise >= 0 ? opt.fn_precise : fn_mode_env();  // (EngineOptions::fn_precise: a variant's)
-    return m >= 0 ? m : hp.qwen4 ? 2 : 1;
+    return m >= 0 && m != kFnPreciseOwn ? m : q4_forms() ? 2 : 1;
   }
   bool fn_precise() const { return fn_mode() != 0; }
   // (each of precise mode's parts alone, for measuring which one carries the default mode's error (the plan's F1,
@@ -1015,6 +1016,12 @@
     }
     return v;
   }
+  // ARC_HC_Q6S=1 / 0, else the kind's (gemm::GpuDefaults::hc_q6s): the Q6_K mixer rows kept as 6-bit steps, 224 bytes a
+  // superblock, not as int8 with f32 scales, 320 (2026-12-24): the same values, the same sums bit for bit
+  bool hc_q6s() const {
+    static const int env = getenv("ARC_HC_Q6S") ? (atoi(getenv("ARC_HC_Q6S")) != 0 ? 1 : 0) : -1;
+    return env >= 0 ? env == 1 : gemm_defaults().hc_q6s;
+  }
   GpuWeight hc_mixer_weight(const hcrows::Src& src, int N, int K) {
     const auto values = [&] { return hc_rows_f32(src, N, K); };
     const auto q8_weight = [&] {
@@ -1031,14 +1038,15 @@
     const bool q4 = form == hcrows::Form::Q4S;
     if (form != hcrows::Form::Q8S && !q4) return hc_exact_weight(values, N, K, form == hcrows::Form::BF16);
     GpuWeight w;
-    w.type = q4 ? kHcQ4S : kHcQ8S;
+    w.type = q4 ? kHcQ4S : hc_q6s() ? kHcQ6S : kHcQ8S;
     w.N = N;
     w.K = K;
     const size_t bytes = (size_t)N * (K / 256) * raw_sb_bytes(w.type);
     w.raw = buf(bytes + kRawSlack, nullptr);
     if (!w.raw) return w;  // (a load on paper)
     std::vector<uint8_t> rows;
-    hcrows::exact_rows(*src[0], &rows);
+    if (w.type == kHcQ6S) hcrows::q6s_rows(*src[0], rows);
+    else hcrows::exact_rows(*src[0], &rows);
     CL_CHECK(clEnqueueWriteBuffer(cl_.queue, w.raw, CL_TRUE, 0, bytes, rows.data(), 0, nullptr, nullptr));
     return w;
   }
@@ -1047,6 +1055,7 @@
     return type == GGML_F32    ? " -DHC_F32"
            : type == GGML_BF16 ? " -DHC_BF16"
            : type == (int)kHcQ8S ? " -DHC_Q8S"
+           : type == (int)kHcQ6S ? " -DHC_Q6S"
            : type == (int)kHcQ4S ? " -DHC_Q4S"
                                  : "";
   }

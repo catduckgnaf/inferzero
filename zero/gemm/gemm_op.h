@@ -115,6 +115,7 @@ struct GemvParams {
   bool ink_conv = false;  // Inkling 2's attention output: ink_conv1 and its add in the epilogue (-DINK_CONV)
   bool mroute = false;    // the stacked router: the token's experts chosen in the epilogue (-DMROUTE, moe.cl)
   bool gdn_conv = false;  // a DeltaNet layer's stacked qkvz: gdn_conv and its state update in the epilogue (-DGDN_CONV)
+  bool pair64 = false;    // Q4_K / Q5_K: 64 values a lane, four superblocks a step (-DGEMV_PAIR64, plan_pair64)
 };
 // 2-8 rows' GEMV (gemv_mt / gemv_mt_v)
 struct GemvMtParams {
@@ -264,6 +265,8 @@ struct ExpertParams {
   bool w8i_reg = false;
   bool w8_inline_own = false;  // (the decoding tile asked for by itself, ARC_MOE_W8_INLINE or the kind: not by w8i_reg)
   int w8i_nt = 4;
+  // moe_gemm's matrices with one scale a column and a token (moe_one.cl, ARC_MOE_ONE; expert.h moe_one)
+  bool one = false;
   // moe_gemm's tile reading decode_w8's words once for xgroup tiles (gemm.cl -DW8I_LOAD, ARC_MOE_XGROUP); 0 off
   int xgroup = 0;
 };

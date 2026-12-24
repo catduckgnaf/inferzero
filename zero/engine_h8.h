@@ -24,8 +24,8 @@
 // per matrix input, so the shards' parts still sum to the product. ARC_H8_HB=256 / 512: smaller blocks (tests).
 
   bool h8_ = false;
-  // (mxw8: zero/kernels/moe_xw8.cl, ARC_MOE_XW8; f32x: zero/kernels/f32_x.cl, ARC_F32_XMX)
-  std::string h8_src_, x8_src_, rot_src_, mxw8_src_, hcx_src_, f32x_src_;
+  // (mxw8: zero/kernels/moe_xw8.cl, ARC_MOE_XW8; one: moe_one.cl, ARC_MOE_ONE; f32x: f32_x.cl, ARC_F32_XMX)
+  std::string h8_src_, x8_src_, rot_src_, mxw8_src_, one_src_, hcx_src_, f32x_src_;
   cl_mem h8_aq_ = nullptr, h8_asc_ = nullptr;   // (one GEMM input rotated: int8 [M][K], per-256 scales [K / 256][M])
   cl_mem stage_hh_[kRoles] = {};                // (the H8 scales of the weight staged per role)
   bool stage_h8_[kRoles] = {};                  // (the staged weight is in its rotated H8 form, not W8: the 140T preset mixes both)
@@ -49,6 +49,7 @@
   }
   mutable int h8q2_ = -1;
   bool h8_q2() const {
+    if (h8p_ && q2mm_) return true;  // (ARC_H8_DENSE in the precise mode: its value and residual planes, h8_act)
     if (h8q2_ < 0) h8q2_ = (opt.h8_q2 >= 0 ? opt.h8_q2 != 0 : h8_q2_var()) && h8_row() ? 1 : 0;
     return h8q2_ == 1;
   }
@@ -56,6 +57,39 @@
   size_t h8_aq_bytes_ = 0;
   cl_mem h8_aq_un_ = nullptr;  // (ARC_GEMM_XW_WGL: an input in the block order copied back to the packed one, for a GEMM
                                //  the big tile does not take; made the first time one needs it, engine_xw.h xw_unwgl)
+  // ARC_H8_W2=1 (opt-in, with ARC_H8_DENSE=1 in the precise mode): the weights in two int8 planes too. The rotated
+  // weight's rounding, 8 bits a value at one scale a column, is most of that mode's KL; its residual is a second plane
+  // made in the same decode, and a third GEMM adds activations x residual (residual x residual is left out)
+  // ARC_H8_W2=2: the same three products in one launch on XMX (engine_xw.h xw_w2_matmul)
+  // Unset: =2 in Qwen4's precise mode where the kind has it (GpuDefaults::precise_one)
+  int h8_w2_env() const {
+    static const int v = getenv("ARC_H8_W2") ? std::max(0, atoi(getenv("ARC_H8_W2"))) : -1;
+    return v >= 0 ? v : q4_forms() && gemm_defaults().precise_one ? 2 : 0;
+  }
+  bool h8_w2() const { return h8_w2_env() != 0 && h8p_ && q2mm_ && h8_row(); }
+  // (the one launch on 8 lanes adds both residuals' products in one sum: the activations' residual in 1/254 of its
+  //  code's step then too, h8.cl -DQ2_FIX; for every GEMM of such a run, as they share their input)
+  bool h8_w2_fix() const { return h8_w2_env() == 2 && h8_w2() && xw_lanes() == 8; }
+  bool h8_w2_pass_ = false;  // (that third GEMM is running)
+  cl_mem stage_r_[kRoles] = {};  // (a role's residual plane, N x K bytes, then its N column scales)
+  size_t stage_r_bytes_[kRoles] = {};
+  // (a plane for the role's largest matrix; h8p_take's rows have 2,048 values or more, so its N scales fit in 1/512)
+  size_t h8_res_bytes(int role) const { return stage_need_q_[role] + stage_need_q_[role] / 512; }
+  // (with the stage buffers, alloc_buffers, a dry run too, so that the memory plan counts them: the roles h8p_take
+  //  names, where a matrix of 1,024 x 2,048 or more is staged)
+  void h8_w2_reserve() {
+    if (!h8_w2()) return;
+    for (int r = 0; r <= 6; ++r)
+      if (stage_need_q_[r] >= (size_t)1024 * 2048) stage_r_[r] = buf(stage_r_bytes_[r] = h8_res_bytes(r));
+  }
+  cl_mem h8_res_plane(const GpuWeight& w) {
+    const size_t need = std::max(h8_res_bytes(w.role), (size_t)w.N * w.K + (size_t)w.N * 4);
+    if (stage_r_bytes_[w.role] < need) {
+      if (stage_r_[w.role]) free_buf(stage_r_[w.role]);
+      stage_r_[w.role] = buf(stage_r_bytes_[w.role] = need);
+    }
+    return stage_r_[w.role];
+  }
   bool h8_q2_pass_ = false;                      // (the second pass is running: the rotation is already made)
   static bool h8_env() {
     static const bool on = getenv("ARC_H8") && atoi(getenv("ARC_H8")) != 0;
@@ -82,7 +116,7 @@
     // (never with the NPU: its shares copy a weight (N.gate = L.gate) over the same buffers, so the in-place conversion
     //  ran twice on the shared rows, and the NPU read its own rows as W8 after they had become H8; kernel audit 2026-11-03)
     // (p140_: the Arc 140T preset; h8_auto_: the default on discrete cards for Qwen dense models; zero/xe2/engine_xe2.h)
-    h8_ = (h8_env() || p140_ || h8_auto_ || h8_dp4a_ || h8p_) && !q2mm_ && h8_model_ok() && !npu_wanted();
+    h8_ = (h8_env() || p140_ || h8_auto_ || h8_dp4a_ || h8p_) && (!q2mm_ || h8p_) && h8_model_ok() && !npu_wanted();
     if (h8_ && h8_float()) {
       h8f_off_ = (size_t)max_chunk * aq_max_k();
       h8f_defs_ = " -DH8F=" + std::to_string(h8f_off_);
@@ -186,8 +220,10 @@
     // (-DROT_BYVAL: rot.cl's lane stages value by value, the same results; without it ocloc 26.40 spilled 128 bytes on
     //  dg2-g10 / arl-h for SRC 100 in the packed order, an Alchemist owner's driver too, #99; 2026-12-04)
     cl_kernel k = h8r_kernel(hb, w.gemm_qtype, "h8r_weights",
-                             std::string(" -DROT_BYVAL") + (packed ? " -DXW_PACKW_OUT" : ""));
+                             std::string(" -DROT_BYVAL") + (packed ? " -DXW_PACKW_OUT" : "") +
+                                 (h8_w2() ? " -DWRES" : ""));
     set_args(k, 0, wq, wh, it->second, K);
+    if (h8_w2()) set_args(k, 4, h8_res_plane(w));
     run("h8_weights", k, 2, gws, lws);
     return it->second;
   }
@@ -222,9 +258,11 @@
                                        " -DH8DR=" + std::to_string(rb) + " -DQT=" +
                                        std::to_string(w.type) + " -DHB=" + std::to_string(hb) + " -DSRC=" +
                                        std::to_string(w.gemm_qtype) + (packed ? " -DXW_PACKW_OUT" : "") +
-                                       (packed > 1 ? " -DXW_WGLB=" + std::to_string(packed) : std::string()), "h8r_decode");
+                                       (packed > 1 ? " -DXW_WGLB=" + std::to_string(packed) : std::string()) +
+                                       (h8_w2() ? " -DWRES" : ""), "h8r_decode");
     int N = w.N, K = w.K;
     set_args(k, 0, w.raw, N, K, tabs_, wq, col);
+    if (h8_w2()) set_args(k, 6, h8_res_plane(w));
     size_t gws[2] = {(size_t)N / 16 * 256, (size_t)((K / hb + rb - 1) / rb)}, lws[2] = {256, 1};
     // (--prof's bytes: the raw rows read, the rotated W8 rows written with their header, as decode_w8's)
     launch_bytes((uint64_t)N * (K / 256) * (raw_padded_sb_bytes(w.type) + 256 + w8_hdr_bytes(w.gemm_qtype)));
@@ -270,7 +308,8 @@
   // rotation reads big_ itself and swiglu_quant is left out. Bit-identical; ARC_H8_SWI=0 as before.
   // h8_takes: matmul1's prompt path takes the H8 GEMM for w (its first branch past the GEMVs)
   bool h8_takes(const GpuWeight& w, int Mp) const {
-    return cur_T_ > 8 && !q2mm_ && h8_ok(w) && (!p140_ || h8_env() || p140_take(w, Mp) || p140_q8_take(w, Mp)) &&
+    return cur_T_ > 8 && (!q2mm_ || (h8p_ && !q2_off_)) && h8_ok(w) &&
+           (!p140_ || h8_env() || p140_take(w, Mp) || p140_q8_take(w, Mp)) &&
            (!h8p_ || h8p_take(w, Mp)) && (w.wq || h8_igpu_rows_ok(Mp));
   }
   // (2026-11-19) iGPUs with 16-lane XMX (Lunar Lake's Arc 140V, Panther Lake's B390) take the default H8 from chunks
@@ -484,6 +523,12 @@
     if (h8_act_calls_ == calls_at_start)
       throw std::logic_error(std::string("gemm ") + name + ": H8 GEMM launched without its input prepared (h8_act not called)");
   }
+  // (the precise mode's input: the value and its residual, q2_aq_ bytes and q2_sc_ further on, added before the
+  //  rotation)
+  std::string h8_q2in_defs() const {
+    if (!q2mm_ || h8_fsrc_) return std::string();
+    return " -DQ2IN_AQ=" + std::to_string(q2_aq_) + " -DQ2IN_SC=" + std::to_string(q2_sc_ / 4);
+  }
   void h8_act(int Mp, int K, bool act32) {
     ++h8_act_calls_;
     if (h8_q2_pass_) return;  // (ARC_H8_Q2's second pass: both planes were made by the first)
@@ -501,7 +546,8 @@
       // (gemm_xw8's packed order where it will read them, ARC_GEMM_XW_PACK: engine_xw.h xw_pack_a)
       cl_kernel k = h8r_kernel(hb, 0, "h8r_act", (h8_fsrc_ ? std::string(" -DH8F=0") : h8f_defs_) +
                                                      (xw_pack_a(Mp, K) ? " -DXW_PACKA_OUT" : "") + xw_wgla_defs(Mp, K) +
-                                                     (h8_q2() ? " -DQ2" : ""));
+                                                     (h8_q2() ? h8_w2_fix() ? " -DQ2 -DQ2_FIX" : " -DQ2" : "") +
+                                                     h8_q2in_defs());
       set_args(k, 0, src, asc_, a32, h8_aq_, h8_asc_, M, KK);
       if (h8_q2()) set_args(k, 7, h8_aq2_, h8_asc2_);  // (after the 7 above: aqh2, asch2)
       const size_t wg = 16 * (size_t)(K / hb);
@@ -601,6 +647,10 @@
   // second pass on the residual plane, added (a = 1): the planes and the scales swapped in, the same kernels, pieces
   // and weights; the fused SwiGLU (a = 2) is not linear, so it is never asked for then (engine_qwen.h layer_ffn)
   void h8_matmul(const char* name, const GpuWeight& w, int Mp, cl_mem C, int ldc, int c_off, int a, bool act32) {
+    if (xw_w2_matmul(name, w, Mp, C, ldc, c_off, a, act32)) {
+      q2_fused_ = true;  // (both activation planes are in: matmul runs no second pass)
+      return;
+    }
     h8_matmul1(name, w, Mp, C, ldc, c_off, a, act32);
     if (!h8_q2()) return;
     if (a == 2) throw std::logic_error(std::string("gemm ") + name + ": ARC_H8_Q2 with the fused SwiGLU epilogue");
@@ -611,6 +661,14 @@
       void flip() { std::swap(e->h8_aq_, e->h8_aq2_); std::swap(e->h8_asc_, e->h8_asc2_); }
     } sw(this);
     h8_matmul1(name, w, Mp, C, ldc, c_off, 1, act32);
+    if (h8_w2()) {  // (the value plane again, on the weight's residual)
+      sw.flip();
+      h8_w2_pass_ = true;
+      h8_matmul1(name, w, Mp, C, ldc, c_off, 1, act32);
+      h8_w2_pass_ = false;
+      sw.flip();
+    }
+    if (q2mm_) q2_fused_ = true;  // (both planes are in: matmul runs no second pass)
   }
   void h8_matmul1(const char* name, const GpuWeight& w, int Mp, cl_mem C, int ldc, int c_off, int a, bool act32) {
     const uint64_t act0 = h8_act_calls_;  // (h8_input_check below)
@@ -631,6 +689,10 @@
     //  packed order, xw_unwgl)
     const int wb = pw ? xw_wgl_b(w, Mp) : 0;
     const int order = h8_prepare(w, wq, hh, wb > 1 ? wb : pw ? 1 : 0);
+    if (h8_w2_pass_) {
+      if (w.wq) throw std::logic_error("ARC_H8_W2: a resident weight");
+      wq = stage_r_[w.role], hh = from(stage_r_[w.role], (size_t)w.N * w.K);
+    }
     int pack = (xw_pack_a(Mp, w.K) ? 1 : 0) | (pw ? 2 : 0) | (order > 1 ? 8 : 0);
     if ((pack & 8) && xw_bg_on()) pack |= 16;  // (ARC_GEMM_XW_BG: B from global memory, engine_xw.h)
     h8_act(Mp, w.K, act32);

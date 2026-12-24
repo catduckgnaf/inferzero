@@ -198,6 +198,13 @@
         // (ARC_INK_MOE_GEMM's NVFP4 in the Q8_16 form: 16 header words a row and superblock, not 10)
         const size_t hw = ink_moe_gemm_on() && hp.inkling ? 16 : 10;
         moe_wh_ = buf(w8_bytes_h((int)(G * rows), (int)(F * E_exp / rows)) / 10 * hw);
+        if (moe_one_asked()) {  // (ARC_MOE_ONE's activation rows: a chunk's inputs or its slots', two passes' both)
+          const size_t rows1 = std::max((size_t)M, (size_t)S), bytes1 = std::max((size_t)M * E_exp, (size_t)S * F);
+          moe1_r2_ = bytes1;
+          moe1_aq_ = buf(bytes1 * (q2_ ? 2 : 1));
+          moe1_sc_ = buf(rows1 * 4);
+          if (moe_one_res()) moe1_wr_ = buf(G * F * E_exp / 2);  // (4 bits a value)
+        }
         if (moe_gemm_pad_on() && !opt.dry) {
           static std::once_flag said;
           std::call_once(said, [] {
@@ -252,6 +259,7 @@
         stage_q_[r] = buf(stage_have_q_[r] = stage_need_q_[r]);
         stage_h_[r] = buf(stage_have_h_[r] = stage_need_h_[r]);
       }
+    h8_w2_reserve();  // (ARC_H8_W2's residual planes: zero/engine_h8.h)
     if (hp.ds41) alloc_ds41();
     if (hp.inkling) alloc_inkling();
     // (DeepSeek-V4.1: with ARC_DS_LM only, zero/engine_ds41.h; not Inkling; lm_late: once the cache's size is known)

@@ -173,10 +173,10 @@ setup.cmd   setup.ps1: checks, builds, downloads models, connects Pi;  build.ps1
 - `tools/ref_forward` is an independent f32 CPU implementation of the model; `runz --kl-ref` reports the KL
   divergence of the engine's next-token distributions against it (averaged over the prompt positions), and
   `--kl-decode` does the same through the token-by-token generation path.
-- `tools/make_tiny_inkling2`, `make_tiny_glimmer`, `make_tiny_nemochonk`, `make_tiny_nemotron` and `make_tiny_gemma4`
-  write small models with the real files' keys and tensor names and random weights (their encoders and writer shared,
-  `tools/tiny_gguf.h`): `--mats-type T` puts every matrix in one GGUF type, so each type's path is checked against
-  `tools/ref_forward` without the real model.
+- `tools/make_tiny_inkling2`, `make_tiny_glimmer`, `make_tiny_nemochonk`, `make_tiny_nemotron`, `make_tiny_gemma4` and
+  `make_tiny_flashnext` write small models with the real files' keys and tensor names and random weights (their encoders
+  and writer shared, `tools/tiny_gguf.h`): `--mats-type T` puts every matrix in one GGUF type, so each type's path is
+  checked against `tools/ref_forward` without the real model.
 - `tests/run_tests.ps1` runs all of the above plus chat-template rendering against the GGUF Jinja templates and an
   OpenAI API test (streaming tool calls, prefix reuse); the Gemma 4 models found (or given with `-ModelGemma`)
   get a KL check against the f32 reference and drafter output identical to plain decoding; the 35B-A3B its greedy,

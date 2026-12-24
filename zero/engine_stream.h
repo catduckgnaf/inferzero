@@ -1253,10 +1253,11 @@
       snprintf(m, sizeof m, " | RAM tier %.2f GB, %llu records from it", x.st.ram_bytes() / 1e9, (unsigned long long)x.st.ram_hits.load());
       r += m;
       if (x.st.complement()) {  // (ARC_XTIER_COMP: experts the cache dropped copied in, records reused, none left)
-        snprintf(m, sizeof m, " (complement: %llu demoted, %llu reused, %llu evicted, %llu not kept: tier full, %llu on prompts)",
+        snprintf(m, sizeof m, " (complement: %llu demoted, %llu reused, %llu evicted, %llu not kept: tier full, "
+                 "%llu on prompts; %llu copied in and left there)",
                  (unsigned long long)x.st.comp_demoted.load(), (unsigned long long)x.st.comp_reused.load(),
                  (unsigned long long)x.st.comp_evicted.load(), (unsigned long long)x.st.comp_lost.load(),
-                 (unsigned long long)x.st.comp_scan.load());
+                 (unsigned long long)x.st.comp_scan.load(), (unsigned long long)x.st.comp_kept.load());
         r += m;
         // (issue #133: room of the tier the complement does not get: bytes allocated but holding no expert (and how
         //  many records of each size they hold now), the most bytes at once in records waiting to be published or given
@@ -1328,29 +1329,46 @@
     return i == 0 ? 0 : i == 1 ? (int)li.part[0] : (int)(li.part[0] + li.part[1]);
   }
   // decode_w8 of experts [e0, e0 + G) of matrix i from their records (moe_gemm)
-  void decode_w8_x(const Layer& L, int i, int e0, int G, int N, int K, const char* extra = "") {  // (extra: -DW8_NV16)
+  void decode_w8_x(const Layer& L, int i, int e0, int G, int N, int K, const char* extra = "",
+                   cl_mem tstart = nullptr) {  // (extra: -DW8_NV16 / -DW8_MINS)
     const uint32_t type = L.ex_type[i];
     const int nsb = K / 256;
     if (N % 16) throw std::runtime_error("decode_w8_x: N = " + std::to_string(N) + " is not a multiple of 16");
-    const bool sl = !w8_requant(type) && nsb <= 16 && N % 16 == 0 &&
-                    16 * nsb * raw_padded_sb_bytes(type) <= 32768 && type != GGML_IQ1_M && type != GGML_IQ1_S;
+    static const bool by_type = getenv("ARC_PROF_W8TYPE") != nullptr;
+    const std::string nm = by_type ? std::string("decode_w8_x_") + ggml_type_name(type) : std::string("decode_w8");
+    const int wf = w8_fast_mode();
+    const bool mins = std::string(extra).find("W8_MINS") != std::string::npos;
+    const size_t sb_b = raw_padded_sb_bytes(type);
+    const bool rq_t = !mins && (type == GGML_Q4_K || type == GGML_Q5_K || type == GGML_Q2_K);
+    const bool sl_rq = (wf & 1) != 0 && rq_t && nsb <= 16 && N % 16 == 0 && 16 * nsb * sb_b <= 32768;
+    const bool skip_e = (wf & 2) != 0 && tstart != nullptr;
+    const bool sl = (!w8_requant(type) && nsb <= 16 && N % 16 == 0 && 16 * nsb * sb_b <= 32768 &&
+                     type != GGML_IQ1_M && type != GGML_IQ1_S) || sl_rq;
+    if (wf > 0) w8_fast_log(wf);
     cl_mem tab = xc_->xtab[L.il];
     int NN = G * N, xo = xoff(L, i);
     if (sl) {
+      const int sl_ng = sl_rq && nsb <= 4 && N % 32 == 0 && 32 * nsb * sb_b <= 32768 ? 2 : 1;
       cl_kernel k = kernel("decode", w8dec_grf() + "-DXCACHE -DQT=" + std::to_string(type) + " -DSL_NSB=" +
-                                         std::to_string(nsb) + extra, "decode_w8_sl");
+                                         std::to_string(nsb) +
+                                         (sl_ng > 1 ? " -DSL_NG=" + std::to_string(sl_ng) : std::string()) +
+                                         (sl_rq ? " -DW8_SL_RQ" : "") + (skip_e ? " -DW8_TSTART" : "") + extra,
+                           "decode_w8_sl");
       set_args(k, 0, tab, NN, K, tabs_, moe_wq_, moe_wh_, tab, e0, N, xo);
-      size_t g1 = (size_t)NN * nsb, l1 = (size_t)16 * nsb;
-      run("decode_w8", k, 1, &g1, &l1);
+      if (skip_e) set_args(k, 10, tstart);
+      size_t g1 = (size_t)NN * nsb, l1 = (size_t)16 * sl_ng * nsb;
+      run(nm.c_str(), k, 1, &g1, &l1);
       return;
     }
     size_t lx = 256;
-    while (NN % lx) lx /= 2;
-    cl_kernel k = kernel("decode", w8sb_grf(type, std::string(extra).find("W8_MINS") != std::string::npos) + "-DXCACHE -DQT=" +
-                                         std::to_string(type) + extra + w8sb_defs(), "decode_w8_sb");
+    while ((skip_e ? (size_t)N : (size_t)NN) % lx) lx /= 2;
+    cl_kernel k = kernel("decode", w8sb_grf(type, mins) + "-DXCACHE -DQT=" +
+                                         std::to_string(type) + (skip_e ? " -DW8_TSTART" : "") + extra + w8sb_defs(),
+                         "decode_w8_sb");
     set_args(k, 0, tab, NN, K, tabs_, moe_wq_, moe_wh_, tab, e0, N, xo);
+    if (skip_e) set_args(k, 10, tstart);
     size_t gws[2] = {(size_t)NN, (size_t)nsb}, lws[2] = {lx, 1};
-    run("decode_w8", k, 2, gws, lws);
+    run(nm.c_str(), k, 2, gws, lws);
   }
   // layer L's standard experts (hp.moe_std): their types, and their rows on the GPU unless they are streamed
   void load_experts(Layer& L, const std::string& p) {

@@ -723,7 +723,7 @@ static std::unique_ptr<Loaded> load_model(const std::string& model, const std::s
   if (!eo.mtp) layout += "-std";
   if (eo.mtp && !eo.dflash.empty() && !eo.mtp_block) layout += "-nomtp";
   if (L->eng->hp.gemma) layout += "-q2";  // (Gemma 4: two-pass states; the one-pass ones of before 2026-10-22 stay unused)
-  // (Qwen4's precise mode with the int8 KV cache, its default since 2026-12-22: its own saved states, apart from the
+  // (precise mode with the int8 KV cache, Qwen4's default since 2026-12-22: its own saved states, apart from the
   //  f16 ones (ARC_FN_PRECISE=1) and the fast mode's)
   if (L->eng->kv8_precise_on()) layout += "-kv8";
   // (the engine's own attention mode, not eo's: the precise modes of Flash Next and NemoChonk turn int8 attention off

@@ -352,7 +352,10 @@ int8 KV cache since 2026-12-22 (PR #233's faster precise mode; serverz `--faster
 before: KL 0.00560 / 0.00293, more memory. `-Fast` (`--fast`) is the fast mode, as Flash
 Next's: on an Arc 130T a 6,762-token prompt at 386 tok/s against 260-285 in precise mode, KL 0.02377 against 0.01400
 (PR #256).
-`--precise-f16` and `--faster-precise` do nothing in fast mode or on other models.
+Flash Next takes the same three modes. Its default is the f16 cache (`-PreciseF16`); `-FasterPrecise`
+(`--faster-precise`, `ARC_FN_PRECISE=2`) gives it the int8 one, with less memory and saved conversations, but its KL
+with it has not been measured yet. `-Precise` goes back to each model's default. The two switches do nothing on other
+models.
 
 Stop the server (`zero-server stop`) before using the laptop for other heavy GPU work (games, video editing), or
 before moving or rebuilding the inferzero folder.

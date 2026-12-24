@@ -81,6 +81,40 @@ std::string gv_words_def(const GpuWeight& w) const {
   static const bool on = getenv("ARC_GV_WORDS") && atoi(getenv("ARC_GV_WORDS")) != 0;
   return on && !cl_.sg8 && w.type == GGML_IQ3_S && !w.iq3t ? " -DGV_WORDS" : "";
 }
+// ARC_GEMV_PAIR64=1 (2026-12-23, opt-in; else the kind's, gemm::GpuDefaults::gemv_pair64, off on every kind today):
+// the one-token gemv of Q4_K and Q5_K reads four superblocks a step in block reads, and a lane takes both nibbles of
+// the 32 code bytes it loads (decode.cl -DGEMV_PAIR64), where the window loop loads each code byte for two lanes. The
+// same integer sums, the float math grouped differently: not bit for bit. In place of the kind's reads ahead (g.pf),
+// not of one turned on by its switch. Not gemv_v, the fused two-pass form (-DQ2F), gemv_gu, split-K, rows below 1024
+// values, or Q5_K below 4 rows a sub-group: they keep their loops. Measured on a Core Ultra 7 165U only (64 EUs,
+// Xe-LPG), with ARC_GEMV_ROWS=4. The conditions are decode.cl's PAIR64's; the start line comes when such a kernel is
+// made (gemv1_defs)
+bool gemv_pair64_on(const GpuWeight& w) const {
+  static const int env = getenv("ARC_GEMV_PAIR64") ? (atoi(getenv("ARC_GEMV_PAIR64")) != 0 ? 1 : 0) : -1;
+  return (env < 0 ? gemm_defaults().gemv_pair64 : env == 1) && (w.type == GGML_Q4_K || w.type == GGML_Q5_K);
+}
+// (the first matrix left out, once a process, where the switch asked for it; a kind's default says nothing)
+static void pair64_left_out(const GpuWeight& w, const char* why) {
+  static const bool asked = getenv("ARC_GEMV_PAIR64") != nullptr;
+  static std::atomic<bool> said{false};
+  if (asked && !said.load(std::memory_order_relaxed) && !said.exchange(true))
+    LOG_INF("inferzero: ARC_GEMV_PAIR64: left out for some matrices (the first: %s, %s)\n",
+            ggml_type_name(w.type), why);
+}
+void plan_pair64(const GpuWeight& w, gemm::GemvParams& g) const {
+  if (!gemv_pair64_on(w)) return;
+  const auto num = [](const char* n) { return getenv(n) ? atoi(getenv(n)) : 0; };
+  static const bool ahead = num("ARC_GEMV_DB") != 0 || num("ARC_GEMV_PF") != 0 || num("ARC_GEMV_DEEP") >= 2;
+  static const bool probe = num("ARC_GV_PROBE") != 0;
+  const char* why = w.K < 1024 || w.K % 256 != 0 ? "K below 1024 or not a multiple of 256"
+                    : g.vk ? "gemv_v"
+                    : g.fused ? "the fused two-pass form"
+                    : g.split > 1 ? "split-K"
+                    : (g.pf != 0 && ahead) || (probe && !g.head) ? "a read-ahead switch or a probe"
+                    : w.type == GGML_Q5_K && g.srows < 4 ? "below 4 rows a sub-group" : nullptr;
+  if (why) return pair64_left_out(w, why);
+  g.pair64 = true, g.pf = 0;
+}
 // ARC_GV_SGNMASK=1 (2026-12-07, opt-in): gemv_v / gemv_mt_v of the codebook types with signs (IQ2_XXS / IQ2_XS / IQ2_S /
 // IQ3_XXS / IQ3_S) take each 32-block's byte masks from a table in local memory (decode.cl -DSGN_MASKS: 128 or 256
 // entries of two words, built with the codebook) instead of making them with multiplies; the same masks, so
@@ -307,6 +341,7 @@ bool gemv_gu(const GpuWeight& g, const GpuWeight& u, int Mp, cl_mem C,
     g.gurows = grows;
     g.guvk = vk;
     if (g.N % grows) return false;  // (the up rows must start a sub-group of their own: never kernel'd)
+    if (gemv_pair64_on(g)) pair64_left_out(g, "gemv_gu");
     const std::string grf = gemv_grf256() ? "-cl-intel-256-GRF-per-thread " : "";
     g.guk = kernel("decode", grf + "-DQT=" + std::to_string(g.type) + " -DGROWS=" + std::to_string(grows) +
                                  head_defs(false) + (vk ? std::string() : gemv_pf_opt()) + " -DGU2" + iq3t_def(g) +
@@ -345,7 +380,8 @@ bool gemv_g3(const char* name, const GpuWeight* const w[3], cl_mem const aq[3], 
   for (int i = 0; i < 3; ++i) plan_gemv(*w[i], g[i]);
   for (int i = 0; i < 3; ++i)
     if (g[i].split != 1 || g[i].fused || g[i].head || g[i].gdn_conv || g[i].ink_conv || g[i].vk != g[0].vk ||
-        g[i].srows != g[0].srows || g[i].grf256 != g[0].grf256 || g[i].pf != g[0].pf)
+        g[i].srows != g[0].srows || g[i].grf256 != g[0].grf256 || g[i].pf != g[0].pf ||
+        g[i].pair64 != g[0].pair64)
       return false;
   const int grows = g[0].srows, N = w[0]->N, K = w[0]->K, M = Mp;
   if (N % grows) return false;  // (the second and third matrices' rows start sub-groups of their own)
@@ -532,6 +568,7 @@ void plan_gemv(const GpuWeight& w, gemm::GemvParams& g) const {
     if ((dp && (!r64 || dp > 8)) || (!g.fused && !g.vk && gemv_wide(w) && !r64)) g.grf256 = true;
   }
   g.pf = g.vk ? 0 : gemv_pf_kind();  // (gemv_v reads its own way: no reads-ahead option; cached per engine)
+  plan_pair64(w, g);
 }
 // 2-8 rows: gemv_mt_v for the codebook types, IQ3_S and Qwen3-ASR's two-pass Q8_0; the rows per sub-group by type, row
 // length and token count, then by the GPU's thread count on discrete cards (gemv_mt_rows_by_threads).
@@ -618,11 +655,18 @@ std::string gemv1_defs(const GpuWeight& w, const gemm::GemvParams& g) {
   //  that form spills there even with 256 registers, ocloc 26.40 mtl-h 37 scratch messages, arl-h 33)
   int wide = !vk && split == 1 && !fz ? gemv_wide(w) : 0;
   if (wide == 2 && grows > 2 && (gemm_kind() == gemm::Kind::XeLPG || gemm_kind() == gemm::Kind::XeLPGPlus)) wide = 1;
+  static std::atomic<bool> p64_said{false};
+  if (g.pair64 && !p64_said.exchange(true))
+    LOG_INF("inferzero: one-token GEMVs of Q4_K / Q5_K: 64 values a lane (ARC_GEMV_PAIR64; the first: %s, "
+            "%d rows a sub-group)\n",
+            ggml_type_name(w.type), grows);
   const std::string defs = std::string(g.grf256 ? "-cl-intel-256-GRF-per-thread " : "") + "-DQT=" +
                            std::to_string(w.type) + " -DGROWS=" + std::to_string(grows) + head_defs(g.head) + am_def +
                            probe_def + split_def + (g.fused ? " -DQ2F" + q2_defs_ : std::string()) +
                            (wide ? " -DGEMV_WIDE=" + std::to_string(wide) : gemv_pf_def(g.pf)) + iq3t_def(w) +
-                           gv_words_def(w) + gv_mask_def(w, vk) + gv_sgn_def() + (fz ? std::string() : gv_deep_def(w, vk));
+                           gv_words_def(w) + gv_mask_def(w, vk) + gv_sgn_def() +
+                           (fz ? std::string() : gv_deep_def(w, vk)) +
+                           (g.pair64 ? " -DGEMV_PAIR64" : "");
   return defs;
 }
 // (ARC_ZE_GROUP_CHECK, zrt::group_note: the next GEMV reads its weight and writes C's columns c_off .. c_off + N - 1

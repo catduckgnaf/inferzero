@@ -974,6 +974,21 @@ static int run_snap_test(Engine& eng, const std::vector<int>& toks, bool split) 
     printf("rewind to %d after %d other tokens %s; the next %d tokens' logits %s\n", a, std::min(mid, 64),
            ok ? "ok" : "FAILED", tail, same ? "bit-identical" : "DIFFER");
     all = all && same;
+    // (two snapshots, as the server's: the user turn's, then a later one; back to the later, then to the earlier)
+    eng.reset();
+    feed(toks.data(), a);
+    eng.snapshot(2);
+    feed(other.data(), mid);
+    eng.snapshot(0);
+    feed(other.data(), mid);
+    const bool late = eng.restore(0) && eng.pos == a + mid, early = late && eng.restore(2) && eng.pos == a;
+    const std::vector<float> g2 = early ? feed(toks.data() + a, tail) : std::vector<float>();
+    const bool same2 = early && g2.size() == want.size() && memcmp(g2.data(), want.data(), g2.size() * 4) == 0;
+    printf("two snapshots at %d and %d: back to the later %s, then to the earlier %s; the next %d tokens' logits %s\n",
+           a, a + mid, late ? "ok" : "FAILED", early ? "ok" : "FAILED", tail, same2 ? "bit-identical" : "DIFFER");
+    all = all && same2;
+    eng.drop_snapshot(0);
+    eng.drop_snapshot(2);
   }
   // Flash Next verification embeds directly: forward() after restore would hide stale host PLE IDs.
   // Fixed draft IDs keep this independent of the drafter's predictions; every vocabulary logit is compared.
@@ -1474,8 +1489,8 @@ static int run_main(int argc, char** argv) {
             "                        cost little, but one request runs at about one card's speed. --tensor-split\n"
             "                        a,b,...: each GPU's share of the layers\n"
             "  --attn-f32           f32 attention (f16 K/V)      --act256    one activation scale per 256 values (not 32)\n"
-            "  --precise-f16        Qwen4 precise mode with the f16 KV cache, its default before 2026-12-22\n"
-            "                        (ARC_FN_PRECISE=1); --faster-precise: the int8 one, the default now (=2)\n"
+            "  --precise-f16        Qwen4 / Flash Next's precise mode with the f16 KV cache (ARC_FN_PRECISE=1), Flash\n"
+            "                        Next's default; --faster-precise: the int8 one (=2), Qwen4's default\n"
             "  --fast               Qwen4 / Flash Next's fast mode (ARC_FN_PRECISE=0), as serverz --fast\n"
             "  --npu on|off|force    the NPU computes part of each prompt chunk next to the GPU (27B, Gemma 12B; force: any\n"
             "                        Qwen3.5 / 3.6 / 3.8 or Gemma 4 model; default off, or ARC_NPU)\n"
@@ -1619,8 +1634,8 @@ static int run_main(int argc, char** argv) {
     else if (a == "--driver-reserve-gb" && i + 1 < argc) plat::set_env("ARC_DRIVER_RESERVE_GB", argv[++i]);  // (Engine::driver_slack)
     else if (a == "--act256") eo.act32_all = false;
     else if (a == "--attn-f32") eo.attn_int8 = false;
-    else if (a == "--faster-precise") plat::set_env("ARC_FN_PRECISE", "2");  // (Qwen4's default precise mode)
-    else if (a == "--precise-f16") plat::set_env("ARC_FN_PRECISE", "1");  // (Qwen4 precise mode with the f16 KV cache)
+    else if (a == "--faster-precise") plat::set_env("ARC_FN_PRECISE", "2");  // (precise mode, the int8 KV cache)
+    else if (a == "--precise-f16") plat::set_env("ARC_FN_PRECISE", "1");  // (precise mode, the f16 KV cache)
     else if (a == "--fast") plat::set_env("ARC_FN_PRECISE", "0");  // (Qwen4 / Flash Next's fast mode, serverz's too)
     else if (a == "--npu") {  // the NPU next to the GPU for prompt chunks (zero/npu): on, off, force
       const std::string v = next();

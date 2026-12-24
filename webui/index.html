@@ -2274,12 +2274,20 @@ async function runMemTool(name, args, card, signal, chat) {
   return JSON.stringify(j);
 }
 // one call: its card shows what runs and the outcome; returns the text the model gets as the tool's result
+// a tool whose switch was turned off while the answer that has it was still running: what it is called, else ""
+function toolOff(name, id) {
+  const has = (tools) => tools.some((t) => t.function.name === name);
+  return !$("web").checked && has(WEB_TOOLS) ? "web search" : !$("ftools").checked && has(FILE_TOOLS) ? "the file tools"
+    : has(MEM_TOOLS) && !memIn(id) ? "memory" : "";
+}
 async function runTool(call, card, signal, job) {
   const name = call.function.name;
   let args;
   try { args = JSON.parse(call.function.arguments || "{}"); } catch (e) { args = null; }
   card.head.textContent = args ? toolLabel(name, args) : name + " " + call.function.arguments;
   if (!args) { card.status.textContent = "invalid arguments"; return "error: the arguments are not valid JSON"; }
+  const off = toolOff(name, job?.id || convId);
+  if (off) { card.status.textContent = "· turned off"; return "error: the user turned " + off + " off"; }
   if (["list_files", "read_file", "search_file", "create_file", "search_chats", "digest_file"].includes(name)) return runFileTool(name, args, card, signal, job);
   if (name === "run_command") return runTermTool(args, card, signal, job);
   if (name === "web_download") return runDownload(args, card, signal, job);
@@ -2808,9 +2816,16 @@ async function streamTurn(el, st, onOverflow, job) {
   const stats = el.querySelector(".stats");
   stats.textContent = job.model !== loadedId ? "loading the model…" : "processing prompt…";
   const think = thinkingNow(job.voice);
+  // (one answer keeps the system text and the tools it began with, all its rounds: both stand in front of the chat, so
+  //  web search switched on while it wrote made the server read the whole chat again, 16,250 tokens and 170 s, #298.
+  //  A switch turned on counts from the next message; one turned off, at once: toolOff)
+  job.setup ??= { sys: sysMessages(job.id, job.voice), tools: toolsOn(job.id) ? [...($("web").checked ? WEB_TOOLS : []),
+    ...($("ftools").checked ? FILE_TOOLS : []), ...(termOffered(job.id) ? termTools() : []),
+    ...(memIn(job.id) ? MEM_TOOLS : []), ...mcpCached(job.id).tools] : null };
   let res;
   for (let attempt = 0; ; attempt++) {
-    const body = { model: job.model, messages: wire([...sysMessages(job.id, job.voice), ...trimTools(job.history, job.deepTrim)]), stream: true, stream_options: { include_usage: true },
+    const body = { model: job.model, messages: wire([...job.setup.sys, ...trimTools(job.history, job.deepTrim)]),
+      stream: true, stream_options: { include_usage: true },
       chat_template_kwargs: { enable_thinking: think.on } };
     if (think.effort && !(job.model !== loadedId && think.effort !== "none")) body.reasoning_effort = think.effort;
     if ($("tempon").checked) body.temperature = parseFloat($("temp").value);
@@ -2821,11 +2836,10 @@ async function streamTurn(el, st, onOverflow, job) {
       // (a project's chat: its files can be read where they are, and the .md goes into the project's "ocr" folder)
       if (caps.ocr && projectOf(job.id)) body.project_id = projectOf(job.id);
     }
-    if (toolsOn(job.id)) body.tools = [...($("web").checked ? WEB_TOOLS : []), ...($("ftools").checked ? FILE_TOOLS : []), ...(termOffered(job.id) ? termTools() : []),
-      ...(memIn(job.id) ? MEM_TOOLS : []), ...mcpCached(job.id).tools];
+    if (job.setup.tools) body.tools = job.setup.tools;
     // (the last turn after the tool rounds: the same tools, so the prompt cache holds, but no call can be written; the
     //  tools left out made the server process the whole chat again, and a call written anyway left an empty answer)
-    if (toolsOn(job.id) && job.noTools) body.tool_choice = "none";
+    if (job.setup.tools && job.noTools) body.tool_choice = "none";
     kick();
     // (the answer's model loads first: its steps from /health, which answers while it does; the watchdog waits with it)
     const poll = job.model !== loadedId ? setInterval(async () => {

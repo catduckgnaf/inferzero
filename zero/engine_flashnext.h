@@ -46,7 +46,7 @@
     return hc_cfuse_on() && hc_flat_env() != 0 && !hc_flat_failed_ && T == 1 && hc_shape_ok() &&
            hp.hce() <= 10240 && hc_lr_pad() <= 1024;
   }
-  // ARC_HC_CNORM=1 / 0, else the kind's on Qwen4 (gemm::GpuDefaults::hc_cnorm; Flash Next only with =1: not run
+  // ARC_HC_CNORM=1 / 0, else the kind's on Qwen4 (gemm::GpuDefaults::hc_cnorm; Flash Next only with =1: not compared
   // there yet, and the fused norm has no check at run time; 2026-12-15): a prompt chunk's combine done inside the next
   // mixer's norm (hc_norm_quant -DHN_ADD). Where hc_upmix runs, xn is not stored: hc_upmix computes it from the
   // streams and their 1 / rms (-DHN_RINV, -DHX_RES), and without the two-pass layout the norm writes the rows' rounding
@@ -59,7 +59,7 @@
   }
   bool hc_cnorm_ok(int T) const {
     const int env = hc_cnorm_env();
-    return (env >= 0 ? env == 1 : hp.qwen4 && gemm_defaults().hc_cnorm) && T > 8 && hp.hc_n <= 16;
+    return (env >= 0 ? env == 1 : q4_forms() && gemm_defaults().hc_cnorm) && T > 8 && hp.hc_n <= 16;
   }
   // ARC_HC_CNORM_VEC=1 / 0, else the kind's (gemm::GpuDefaults::hc_cnorm_vec): the norm's vector form, -DHN_VEC
   static int hc_cnorm_vec_env() {
@@ -171,7 +171,8 @@
   }
   bool hc_w8_ok(const GpuWeight& down, const GpuWeight& up) const {
     return (hc_w8_env() >= 0 ? hc_w8_env() == 1 : gemm_defaults().hc_w8) && hc_bf16() && down.type == GGML_Q8_0 &&
-           (up.type == kHcQ8S || up.type == kHcQ4S || up.type == GGML_Q8_0) && hp.hce() % 256 == 0 &&
+           (up.type == kHcQ8S || up.type == kHcQ6S || up.type == kHcQ4S || up.type == GGML_Q8_0) &&
+           hp.hce() % 256 == 0 &&
            hc_lr_pad() % 256 == 0;
   }
   // cmb_ld >= 0: the combine before this mixer (hc_combine(cmb_ld, T)) is still to do; done inside the mixer where it
@@ -180,6 +181,20 @@
   bool hc_up1_quant() const {
     static const int e = getenv("ARC_HC_UP1_QUANT") ? atoi(getenv("ARC_HC_UP1_QUANT")) : -1;
     return e >= 0 ? e != 0 : gemm_defaults().hc_up1_quant;
+  }
+  // ARC_HC_DEC=0..3, else GpuDefaults::hc_dec: bit 1 stream-per-WG hc_down1 (-DHC_KS4, bit for bit with HC_KS=8),
+  // bit 2 fast hc_up1 (-DHC_UP_OPT, bit for bit: stream-0 prefetch, idle-thread coalesced combine, single xs read,
+  // 16-lane parallel UPQ, weight-once multi-row); 3 both
+  int hc_dec_mode() const {
+    static const char* s = getenv("ARC_HC_DEC");
+    static const int e = [] {
+      if (!s) return -1;
+      const int v = atoi(s);
+      if (v >= 0 && v <= 3) return v;
+      zlog::eprintf("inferzero: ARC_HC_DEC=%s not supported (0..3): the default\n", s);
+      return -1;
+    }();
+    return e >= 0 ? e : gemm_defaults().hc_dec;
   }
   void hc_mix(cl_mem normw, const GpuWeight& down, const GpuWeight& up, int T, int Mp, int act32, int r0, int want = -1,
               int cmb_ld = -1) {
@@ -215,7 +230,7 @@
       //  the norm and the activations, -DHC_WAHEAD; the fixed shape, Q8 / Q8S weights)
       static const int wa_env = getenv("ARC_HC_DOWN_AHEAD") ? (atoi(getenv("ARC_HC_DOWN_AHEAD")) != 0 ? 1 : 0) : -1;
       const bool wahead = (wa_env >= 0 ? wa_env == 1 : gemm_defaults().hc_down_ahead) && !shp.empty() &&
-                          down.type != GGML_F32 && down.type != GGML_BF16;
+                          down.type != GGML_F32 && down.type != GGML_BF16 && down.type != kHcQ6S;
       // (ARC_HC_UPN, 2026-12-07: hc_up1 with every stream's row loaded before the reductions, -DHC_UPN; bit for bit.
       //  Single tokens only: with 8 rows and Q8S its HC x 8 sums spill on mtl / dg2-g10 (60 scratch messages, ocloc
       //  26.24); the verification passes keep the other form, the same sums. On by default since 2026-12-07 with
@@ -230,12 +245,34 @@
       //  same int8 rows, scales and sums. Per-32 scales only (one token's), and not with H8's float copy)
       const bool upq = T == 1 && act32 == 1 && h8f_defs_.empty() && E % 32 == 0 && hc_up1_quant();
       // (a verification pass's hc_up1 without the shape: its local array sized to KP anyway, -DHC_SKPC; bit for bit)
-      const bool ushp = T == 1 || urt == 2;
+      const int dec = hc_dec_mode();
+      const bool q_dn = down.type == GGML_Q8_0 || down.type == kHcQ8S;
+      const bool q_up = up.type == GGML_Q8_0 || up.type == kHcQ8S;
+      // (-DHC_KS4: 1 full stream/WG (grid y = HC = 4), SLM T * E * 4 <= 32 KiB so every GPU fits >= 2 WGs/core)
+      const bool ks4 = (dec & 1) != 0 && !shp.empty() && q_dn && HC == 4 && E % 512 == 0 && T * E * 4 <= 32768;
+      // (-DHC_UP_OPT: fast Q8/Q8S hc_up1 for KP == LR == 256, both 1-token and 2..8-row verification)
+      const bool up_opt = (dec & 2) != 0 && !shp.empty() && q_up && KP == 256 && LR == 256 &&
+                          (T > 1 || !upq || (HC == 4 && n <= 384));
+      if (dec > 0) {
+        static std::once_flag dec_once;
+        std::call_once(dec_once, [&] {
+          if (ks4 || up_opt)
+            zlog::eprintf("inferzero: HC mixers' fast decode forms (ARC_HC_DEC=%d):%s%s\n", dec,
+                          ks4 ? " hc_down1 (-DHC_KS4)" : "", up_opt ? " hc_up1 (-DHC_UP_OPT)" : "");
+          else
+            zlog::eprintf("inferzero: ARC_HC_DEC=%d not taken for this shape/type (E=%d HC=%d LR=%d KP=%d T=%d)\n",
+                          dec, E, HC, LR, KP, T);
+        });
+      }
+      const bool tail_on = tail && !ks4;
+      const bool wahead_on = wahead && !ks4;
+      const bool ushp = T == 1 || urt == 2 || up_opt;
       const std::string skpc = !ushp ? " -DHC_SKPC=" + std::to_string((KP + 255) / 256 * 256) : std::string();
-      const std::string udefs = rt + hc_weight_defs(up) + upn + (ushp ? shp : skpc) + cmbd + (upq ? " -DHC_UPQ" : "");
+      const std::string udefs = rt + hc_weight_defs(up) + (up_opt ? std::string() : upn) + (ushp ? shp : skpc) + cmbd +
+                                (upq ? " -DHC_UPQ" : "") + (up_opt ? " -DHC_UP_OPT" : "");
       const std::string d1 = rt + hc_weight_defs(down) + (rinv_pre ? " -DHC_RINV" : "") + shp + cmbd +
-                             (tail ? " -DHC_TAIL=" + std::to_string(n - 16) : std::string()) +
-                             (wahead ? " -DHC_WAHEAD" : "");
+                             (tail_on ? " -DHC_TAIL=" + std::to_string(n - 16) : std::string()) +
+                             (wahead_on ? " -DHC_WAHEAD" : "") + (ks4 ? " -DHC_KS4" : "");
       cl_kernel k1 = shp.empty() ? kernel("ops", d1, "hc_down1") : kernel_soft("ops", d1, "hc_down1");
       cl_kernel k2 = shp.empty() || !k1 ? nullptr : kernel_soft("ops", udefs, "hc_up1");
       if (!shp.empty() && (!k1 || !k2)) {  // (the forms without the shape, this mixer again: nothing launched yet)
@@ -251,7 +288,7 @@
         int off = hp.hc_lr;
         set_args(k1, 10, hco_, hc_lo_, off, hc_cw_);
       }
-      size_t g1[2] = {(size_t)256 * ((n + 15) / 16 - (tail ? 1 : 0)), 8}, l1[2] = {256, 1};  // (8 K slices: HC_KS)
+      size_t g1[2] = {(size_t)256 * ((n + 15) / 16 - (tail_on ? 1 : 0)), ks4 ? (size_t)HC : 8}, l1[2] = {256, 1};
       // (each launch's bytes for --prof-gen's rate, every array counted once: the weights, the residual rows and the
       //  norm's weights read, the partial sums written / read, the mixed rows and the block input's int8 rows written;
       //  with the combine inside, the block output read too and the streams written by hc_up1)
@@ -430,7 +467,8 @@
           if (up.type == GGML_Q8_0) {
             linear("hc_up", up, Mp, hc_gate_, W, 0, pass, false);
           } else {
-            cl_kernel kq = kernel("ops", "-DHCF_ROWS=16", up.type == kHcQ4S ? "hc_gemm_q4s" : "hc_gemm_q8s");
+            cl_kernel kq = kernel("ops", up.type == kHcQ6S ? "-DHCF_ROWS=16 -DHC_Q6S" : "-DHCF_ROWS=16",
+                                  up.type == kHcQ4S ? "hc_gemm_q4s" : "hc_gemm_q8s");
             int kk = KP, nn = W, lc = W, mm2 = Mp, ac = pass;
             set_args(kq, 0, aq_, asc_, kk, up.raw, nn, hc_gate_, lc, mm2, ac);
             size_t g2[2] = {(size_t)256 * ((W + 255) / 256), (size_t)(Mp + 15) / 16}, l2[2] = {256, 1};
@@ -476,6 +514,37 @@
     }
     gate_mean(false);
   }
+  // The input rows of the models with streams: rows 0 .. T - 1 of x_host_ (n_embd floats each) into x_ as hc_n copies
+  // a row, the rows T .. Mp - 1 zero. A prompt chunk uploads the rows once and hc_streams copies them on the GPU
+  // (hco_ holds them: the first mixer writes it only after this), where the host filled, copied and uploaded all the
+  // streams: 134 MB for 4,096 rows of Qwen4. Up to 8 rows are laid out on the host, no launch.
+  void write_streams(int T, int Mp) {
+    const int E = hp.n_embd, HC = hp.hc_n;
+    const size_t W = (size_t)hp.hce();
+    if (T > 8 && hco_ && E % 16 == 0) {
+      // (blocking: x_host_ is refilled by the next chunk; in order, so hco_'s readers of before are done)
+      const size_t bytes = (size_t)T * E * 4;
+      CL_CHECK(clEnqueueWriteBuffer(cl_.queue, hco_, CL_TRUE, 0, bytes, x_host_.data(), 0, nullptr, nullptr));
+      cl_kernel k = kernel("ops", "", "hc_streams");
+      set_args(k, 0, hco_, x_, E, HC, T);
+      size_t gws[2] = {16, (size_t)Mp}, lws[2] = {16, 1};
+      launch_bytes((uint64_t)T * E * 4 + (uint64_t)Mp * W * 4);
+      run("hc_streams", k, 2, gws, lws);
+      return;
+    }
+    // (in place, from the last row back: a row's streams start at or after the end of the rows before it)
+    float* const h = x_host_.data();
+    for (int t = T - 1; t >= 0; --t)
+      for (int c = HC - 1; c >= 0; --c) memmove(h + t * W + (size_t)c * E, h + (size_t)t * E, (size_t)E * 4);
+    std::fill(h + T * W, h + Mp * W, 0.0f);
+    // (Flash Next's one-token step: from staging, no round trip (design-step-waits.md step 2). Not DeepSeek-V4.1's
+    //  yet: its ds_prepare writes wait anyway, and it is not on the laptop to check bit for bit)
+    if (T == 1 && !hp.ds41)
+      write_nowait(nw_x_, x_, 0, h, Mp * W * 4);
+    else
+      CL_CHECK(clEnqueueWriteBuffer(cl_.queue, x_, CL_TRUE, 0, Mp * W * 4, h, 0, nullptr, nullptr));
+  }
+
   // x_ streams += 2 sigmoid(inject / hc_n) * block output (hco_), inject = columns hc_lr.. of hc_lo_ (row stride ld)
   // tag: 2 il + block, for the mixer after it (ARC_HC_RINV); -1 none
   void hc_combine(int ld, int T, int tag = -1) {
@@ -489,7 +558,9 @@
     hc_rinv_tag_ = -1;
     if (rinv_env && tag >= 0 && T <= 8 && hc * T <= 64 && hp.hce() <= 10240 && hc_lr_pad() <= 1024) {
       if (!hc_rinv_) hc_rinv_ = buf(64 * 4);
-      cl_kernel k = kernel("ops", "", "hc_combine_rms");
+      // (the width as hc_down1 has it: a build constant where its shape is one, hc_shape_defs)
+      const std::string cre = hc_flat_on() ? "-DHC_CRE=" + std::to_string(e) : std::string();
+      cl_kernel k = kernel("ops", cre, "hc_combine_rms");
       float eps = hp.eps;
       set_args(k, 0, x_, hco_, hc_lo_, l, off, e, hc, eps, hc_rinv_);
       size_t gws[3] = {256, (size_t)hc, (size_t)T}, lws[3] = {256, 1, 1};

@@ -21,11 +21,13 @@
 #include "gemm/accuracy.h"  // (the int8 passes a model needs, and the routes refused below them)
 #include "gemm/catalog.h"  // (the shared GEMM layer's types and per-GPU-kind catalogs, zero/gemm/: Phase 1)
 #include "hc_rows.h"  // (the HC mixer rows' form on the GPU: engine_load.h hc_mixer_weight)
+#include "mtp_vocab_tier.h"  // (ARC_MTP_VOCAB_TIER's non-ASCII fallback state: engine_sessions.h, engine_drafters.h)
 #include "mgpu/tp_rules.h"  // (the tensor split's rules by block kind: Engine::T, zero/mgpu/engine_tp_shard.h)
 #include "xram_plan.h"  // (the RAM tier's room and its runtime guard, pure functions: engine_stream.h, tests/test_xram_plan.cpp)
 #include "../src/json.h"
 #include "../src/load_progress.h"
 #include "../src/logits_scan.h"  // (a logits row's first maximum, its sum of exponentials, its k largest: the drafters)
+#include "../src/prompt_plan.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -51,6 +53,7 @@ extern char** environ;  // (the ARC_* switches in the warm-up marker: Engine::wa
 // (GpuWeight::type of the HC mixers' -DHC_Q8S rows, not a GGUF type: 16 f32 scales + 256 int8 a superblock, 320
 //  bytes; only hc_down1 / hc_up1 / hc_gemm_f32 read them, hc_rows.h q8s_rows)
 static constexpr uint32_t kHcQ8S = 1000;
+static constexpr uint32_t kHcQ6S = 1002;  // (Q8S's values in 224 bytes a superblock, ARC_HC_Q6S: hc_rows.h q6s_sb)
 static constexpr uint32_t kHcQ4S = 1001;  // (the HC mixers' Q4_K rows, exact: zero/hc_rows.h Q4S, -DHC_Q4S)
 
 struct GpuWeight {
@@ -195,7 +198,8 @@ struct EngineOptions {
   int qsa = -2;        // ARC_QSA: -1 the model's own attention, 0 full, 1 sparse; -2: ARC_QSA / ARC_QSA_DENSE
   int mtp_vocab = -1;  // ARC_MTP_VOCAB: the drafts' head rows (0: the full head); -1: ARC_MTP_VOCAB
   int h8_q2 = -1;      // ARC_H8_Q2: 0 / 1; -1: ARC_H8_Q2
-  int fn_precise = -1;  // Qwen4 / Flash Next's mode: 0 fast, 1 precise f16 KV, 2 precise int8 KV; -1: ARC_FN_PRECISE
+  int fn_precise = -1;  // Qwen4 / Flash Next's mode: 0 fast, 1 precise f16 KV, 2 precise int8 KV,
+                        // Engine::kFnPreciseOwn precise with the model's own KV; -1: ARC_FN_PRECISE
   int ctx = 8192;
   int chunk = 0;              // prompt tokens per forward step; 0 = auto
   int min_chunk = 0;          // at least this many (Gemma 4 images: one non-causal block of up to the image limit)
@@ -678,7 +682,10 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     return (uint64_t)w.N * (w.K / 256) * raw_sb_bytes(w.type);
   }
   static int raw_sb_bytes(uint32_t t) {  // (bytes a superblock of 256 values, the mixers' own forms included)
-    return t == kHcQ8S ? hcrows::kQ8sBytes : t == kHcQ4S ? hcrows::kQ4sBytes : gguf_sb_bytes(t);
+    return t == kHcQ8S   ? hcrows::kQ8sBytes
+           : t == kHcQ6S ? hcrows::kQ6sBytes
+           : t == kHcQ4S ? hcrows::kQ4sBytes
+                         : gguf_sb_bytes(t);
   }
   std::map<std::string, double> prof_ms;
   std::map<std::string, int> prof_n;
@@ -857,9 +864,9 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     batch_for_model();
     if (opt.no_weights && (hp.moe || hp.n_expert > 0)) opt.no_weights = false;  // (gemm_check's expert checks read the layers' own router and shared expert)
     // Flash Next precision includes attention: per-row int8 Q/K/V can amplify small errors through routing.
-    // (Qwen4's precise mode keeps the int8 KV cache, ARC_FN_PRECISE=2, its default since 2026-12-22 (fn_mode): half
-    //  the KV memory (64K: 1.25 -> 0.64 GiB). Flash Next's precise mode and ARC_FN_PRECISE=1: the f16 cache)
-    if (hp.streams() && ((fn_precise() && !kv8_q4()) || fn_kv16())) opt.attn_int8 = false;
+    // (ARC_FN_PRECISE=2, Qwen4's default since 2026-12-22 (fn_mode), keeps the int8 KV cache in precise mode: half the
+    //  KV memory (Qwen4 at 64K: 1.25 -> 0.64 GiB). =1, Flash Next's default: the f16 cache)
+    if (hp.streams() && ((fn_precise() && !kv8_hc()) || fn_kv16())) opt.attn_int8 = false;
     if (hp.one_mixer) {
       opt.attn_int8 = true;  // (its float attention is a form of its own: --attn-f32 asks for nothing more)
       if ((opt.fn_precise >= 0 ? opt.fn_precise : fn_mode_env()) == 0 && !opt.dry && first_for_device("one-mixer-fast"))
@@ -934,17 +941,20 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     // (discrete cards from 20 GiB since 2026-11-20, the user: "keep the faster one". An A770 16 GB (skipzx-lab, #57,
     //  Linux, 150 W): 4096 against 2048 the prompt only +3-6 % (16K 517 -> 535 tok/s) but generation after it 15.1 / 15.2
     //  -> 13.3 / 12.8 tok/s at 16K / 32K (-12-16 %), its expert cache 16 -> 14 %; a B60 24 GB: prompt +10 %, generation
-    //  -2 %. So 16 GB cards (A770, Pro B50, the B580's 12) keep 2048; iGPUs keep the 15 GiB line, as measured on the
+    //  -2 %. So 16 GB cards (A770, Pro B50, the B580's 12) keep 2048
+    //  (Qwen4: below); iGPUs keep the 15 GiB line, as measured on the
     //  laptop above)
     // (a split model keeps 4096 on any card, since 2026-11-20: hansong80's two A770s 16 GB (#45, .20.03), Flash Next
     //  IQ3_S at 2048 / 4096, prompt 465.9 / 466.3 -> 527.0 / 528.3 tok/s (+13 %), generation 12.17 / 12.76 -> 13.13 /
     //  13.43 (+5 %): a chunk's sums go through the split, 192 at 2048 against 96 at 4096, so the smaller chunk pays them
     //  twice; one card has none, and 2048 wins there. The user's "keep the faster one")
-    const bool fn_4k = o.tp_size > 1 || zrt::D().global_mem >= (zrt::integrated() ? (15ull << 30) : (20ull << 30));
+    // (Qwen4 on an A770 or a B580: 4096 since 2026-12-24, src/prompt_plan.h hc_chunk)
+    const int hc = prompt_plan::hc_chunk(hp.qwen4, o.tp_size > 1, zrt::integrated(), zrt::D().global_mem,
+                                         zrt::pci_device_id());
     // (the user, 2026-11-20: "Yes, 4096 for all", then "gemma4 2048 then": a MoE model with every expert on the GPU
     //  (the 35B-A3B on a B60 / B70) 2048 -> 4096 too, Gemma 4 2048 either way)
     max_chunk = o.chunk > 0 ? o.chunk : hp.ds41 ? 1024 : hp.inkling ? ink_chunk_default()
-              : stream_ ? (hp.gemma ? 2048 : hp.streams() ? (fn_4k ? 4096 : 2048) : 4096)
+              : stream_ ? (hp.gemma ? 2048 : hp.streams() ? hc : 4096)
               : hp.moe ? (hp.gemma ? 2048 : 4096)
               : tight_ ? (small_plan_ ? small_chunk_ : tight_chunk_)
                        : (w8_resident && !res_long ? 512 : 4096);
@@ -1146,9 +1156,10 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       load_weights();
       leave_out_ = false;
       if (hc_rows_n_[0] + hc_rows_n_[1] + hc_rows_n_[2] + hc_rows_n_[3] + hc_rows_n_[4] + hc_rows_n_[5] && !opt.dry)
-        LOG_INF("inferzero: HC mixer matrices: %d as Q8_0, %d as Q8 with Q6_K's scales, %d as Q4_K's steps, %d as "
+        LOG_INF("inferzero: HC mixer matrices: %d as Q8_0, %d as %s, %d as Q4_K's steps, %d as "
                 "BF16, %d as f32 (the exact forms by default; ARC_HC_Q8EXACT=0 would load f32)\n", hc_rows_n_[0],
-                hc_rows_n_[1], hc_rows_n_[4], hc_rows_n_[2], hc_rows_n_[3]);
+                hc_rows_n_[1], hc_q6s() ? "Q6_K's own steps" : "Q8 with Q6_K's scales", hc_rows_n_[4],
+                hc_rows_n_[2], hc_rows_n_[3]);
       if (hc_rows_n_[5] && !opt.dry)
         LOG_INF("inferzero: %d HC mixer matrices requantized to Q8_0 (the Arc 140T / 130T refuses f32 mixer rows: "
                 "they lost the GPU in hc_gemm_f32, #127)\n", hc_rows_n_[5]);
@@ -1279,6 +1290,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     att_hi_ = att_lo_ = 0;  // (the shared attention's rings, engine_rings.h)
     pend_toks_.clear();
     last_drafts_.clear();  // (a verification pass never settled, a batch that threw: nothing left of them)
+    mtp_tier_.reset();
     vrows_ = dfl_used_ = spec_ = false;
     batch_.clear();
     ckpts_.clear();  // (the prompt checkpoints: their KV cache rows are gone)
@@ -1686,12 +1698,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       // Flash Next's PLE n-gram
       // rows of <|image_pad|> (ple.image_token_id) for its id; a row of n_embd laid out as one stream put four image
       // rows into one row's streams, and the PLE block read the last text chunk's rows
-      const int W = hp.hce(), E = hp.n_embd;
-      std::fill(x_host_.begin(), x_host_.begin() + (size_t)Mp * W, 0.0f);
-      for (int t = 0; t < n; ++t)
-        for (int c = 0; c < hp.hc_n; ++c)
-          std::copy(embd + (size_t)t * E, embd + (size_t)(t + 1) * E, x_host_.begin() + (size_t)t * W + (size_t)c * E);
-      CL_CHECK(clEnqueueWriteBuffer(cl_.queue, x_, CL_TRUE, 0, (size_t)Mp * W * 4, x_host_.data(), 0, nullptr, nullptr));
+      std::copy(embd, embd + (size_t)n * hp.n_embd, x_host_.begin());
+      write_streams(n, Mp);
       if (has_ple()) {
         const std::vector<int> ids(n, hp.ple_img >= 0 ? hp.ple_img : (int)hp.ple_eos);
         ple_embed(ids.data(), n);
@@ -2038,7 +2046,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   // a snapshot restore() can use (Gemma: with its rings' copy; one of a loaded conversation has none)
   bool snapshot_usable(int slot) const {
     return snapshot_pos(slot) >= 0 && (!hp.swa_rings || snaps_[slot].ring_ok || snaps_[slot].ring_want) &&
-           (!att_rings() || snaps_[slot].att_ok || snaps_[slot].att_want);  // (engine_rings.h)
+           (!att_rings() || snaps_[slot].att_ok ||
+            (snaps_[slot].att_want && att_holds(snaps_[slot].pos)));  // (engine_rings.h)
   }
   size_t snapshot_host_bytes(int slot) const {  // (Gemma: the rings' copy in host memory)
     size_t n = 0;
@@ -2098,6 +2107,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     if (has_mtp) {
       CL_CHECK(clEnqueueCopyBuffer(cl_.queue, s.h, hlast_, 0, 0, mtp_hw() * 4, 0, nullptr, nullptr));
       pend_toks_.clear();
+      mtp_tier_.reset();
     }
     pos = s.pos;
     kv8_ring_from_ = pos;  // (the f16 ring is not snapshotted: restored keys read from int8)
@@ -2191,11 +2201,34 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     events_.clear();
   }
 
+  // ARC_W8_FAST=0..3, else GpuDefaults::w8_fast: bit 1 coalesced header-first SLM decode_w8_sl for requantized
+  // Q4_K / Q5_K / Q2_K (128 GRF, 0 spills); bit 2 skip empty MoE experts via mtstart; 3 both. Bit for bit.
+  int w8_fast_mode() const {
+    static const char* s = getenv("ARC_W8_FAST");
+    static const int e = [] {
+      if (!s) return -1;
+      const int v = atoi(s);
+      if (v >= 0 && v <= 3) return v;
+      zlog::eprintf("inferzero: ARC_W8_FAST=%s not supported (0..3): the default\n", s);
+      return -1;
+    }();
+    return e >= 0 ? e : gemm_defaults().w8_fast;
+  }
+  void w8_fast_log(int mode) const {
+    if (mode <= 0) return;
+    static std::once_flag once;
+    std::call_once(once, [&] {
+      zlog::eprintf("inferzero: fast W8 decode (ARC_W8_FAST=%d):%s%s\n", mode,
+                    (mode & 1) ? " coalesced header-first SLM (Q4_K/Q5_K/Q2_K)" : "",
+                    (mode & 2) ? " skip empty MoE experts (-DW8_TSTART)" : "");
+    });
+  }
   void decode_w8(const GpuWeight& w, cl_mem dq, cl_mem dh) { decode_w8(w.raw, w.type, w.N, w.K, dq, dh, w.iq3t, w.w8_mins); }
   // (iq3t: the rows tiled, ARC_IQ3S_TILE; the experts (engine_moe.h) never are)
   // (mins: a Q2_K / Q4_K / Q5_K matrix as its own values, scales and mins, gemm.cl's variants 102 / 103, kernels/decode.cl
   //  -DW8_MINS)
-  void decode_w8(cl_mem raw, uint32_t type, int N, int K, cl_mem dq, cl_mem dh, bool iq3t = false, bool mins = false) {
+  void decode_w8(cl_mem raw, uint32_t type, int N, int K, cl_mem dq, cl_mem dh, bool iq3t = false, bool mins = false,
+                 cl_mem tstart = nullptr, int te0 = 0, int tn = 0) {
     // (the W8 layout is in groups of 16 rows: a partial last group would write past w8_bytes_q / w8_bytes_h)
     if (N % 16) throw std::runtime_error("decode_w8: N = " + std::to_string(N) + " is not a multiple of 16");
     // (no buffer to decode into, or too small for it: an error, not a launch. A matrix decoded just in time for a role
@@ -2212,31 +2245,44 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     // local memory (27B, 11K prompt: IQ3_S / IQ4_XS / IQ3_XXS 5.8 -> 2.2 s than a per-32-block kernel)
     static const bool by_type = getenv("ARC_PROF_W8TYPE") != nullptr;  // (profiling: decode time per weight type)
     const std::string nm = by_type ? std::string("decode_w8_") + ggml_type_name(type) : std::string("decode_w8");
+    const int wf = w8_fast_mode();
+    const bool skip_e = (wf & 2) != 0 && tstart != nullptr && tn > 0 && tn % 16 == 0 && N % tn == 0;
     // Q8_0 / Q4_0 with their vector block decoder (vblock, decode_w8_vb): 3x faster than decode_w8_sb. (For the
     // codebook types it was slower: each lane loads its own superblock, 16 cache lines per load instruction.)
     size_t lx = 256;
-    while (N % lx) lx /= 2;
-    const bool vb = lx >= 64 && (type == GGML_Q8_0 || type == GGML_Q4_0);
+    while ((skip_e ? (size_t)tn : (size_t)N) % lx) lx /= 2;
+    const bool vb = !skip_e && lx >= 64 && (type == GGML_Q8_0 || type == GGML_Q4_0);
     // whole rows of up to 16 superblocks, staged in local memory with coalesced loads (decode_w8_sl): types without
     // mins (Qwen3.6 35B prompt experts, 2048-token chunk: IQ3_XXS 1038 -> 518 ms, IQ4_XS 433 -> 303 ms)
     const int nsb = K / 256;
+    const size_t sb_b = raw_padded_sb_bytes(type);
     // (--prof's bytes: the raw rows read, the W8 form written, its header 8 or 10 words a row and superblock)
-    const uint64_t dec_bytes = (uint64_t)N * nsb * (raw_padded_sb_bytes(type) + 256 + (is_per32_type(type) && !mins ? 32 : 40));
-    const bool sl = !w8_requant(type) && nsb <= 16 && N % 16 == 0 &&
-                    16 * nsb * raw_padded_sb_bytes(type) <= 32768 && type != GGML_IQ1_M && type != GGML_IQ1_S;
+    const uint64_t dec_bytes = (uint64_t)N * nsb * (sb_b + 256 + (is_per32_type(type) && !mins ? 32 : 40));
+    const bool rq_t = !mins && (type == GGML_Q4_K || type == GGML_Q5_K || type == GGML_Q2_K);
+    const bool sl_rq = (wf & 1) != 0 && rq_t && nsb <= 16 && N % 16 == 0 && 16 * nsb * sb_b <= 32768;
+    const bool sl = (!w8_requant(type) && nsb <= 16 && N % 16 == 0 && 16 * nsb * sb_b <= 32768 &&
+                     type != GGML_IQ1_M && type != GGML_IQ1_S) || sl_rq;
+    if (wf > 0) w8_fast_log(wf);
     if (sl) {
+      const int row_align = skip_e ? tn : N;
+      const int sl_ng = sl_rq && nsb <= 4 && row_align % 32 == 0 && 32 * nsb * sb_b <= 32768 ? 2 : 1;
       cl_kernel k = kernel("decode", w8dec_grf() + "-DQT=" + std::to_string(type) + " -DSL_NSB=" + std::to_string(nsb) +
-                                         (iq3t ? " -DIQ3T" : ""), "decode_w8_sl");
+                                         (sl_ng > 1 ? " -DSL_NG=" + std::to_string(sl_ng) : std::string()) +
+                                         (sl_rq ? " -DW8_SL_RQ" : "") + (iq3t ? " -DIQ3T" : "") +
+                                         (skip_e ? " -DW8_TSTART" : ""), "decode_w8_sl");
       set_args(k, 0, raw, N, K, tabs_, dq, dh);
-      size_t g1 = (size_t)N * nsb, l1 = (size_t)16 * nsb;
+      if (skip_e) set_args(k, 6, tstart, te0, tn);
+      size_t g1 = (size_t)N * nsb, l1 = (size_t)16 * sl_ng * nsb;
       launch_bytes(dec_bytes);
       run(nm.c_str(), k, 1, &g1, &l1);
       return;
     }
     cl_kernel k = kernel("decode", (vb ? w8dec_grf() : w8sb_grf(type, mins)) + "-DQT=" + std::to_string(type) +
-                         (iq3t ? " -DIQ3T" : "") + (mins ? " -DW8_MINS" : "") + (vb ? std::string() : w8sb_defs()),
+                         (iq3t ? " -DIQ3T" : "") + (mins ? " -DW8_MINS" : "") + (vb ? std::string() : w8sb_defs()) +
+                         (skip_e ? " -DW8_TSTART" : ""),
                          vb ? "decode_w8_vb" : "decode_w8_sb");
     set_args(k, 0, raw, N, K, tabs_, dq, dh);
+    if (skip_e) set_args(k, 6, tstart, te0, tn);
     size_t gws[2] = {(size_t)N, (size_t)K / 256}, lws[2] = {lx, 1};
     launch_bytes(dec_bytes);
     run(nm.c_str(), k, 2, gws, lws);
@@ -2350,7 +2396,9 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   bool two_pass_model() const { return hp.streams() || hp.one_mixer; }
   // the longest row written into aq_ (the shared expert's input, and the MTP head's 2 * n_embd, count too)
   int aq_max_k() const {
-    return std::max({hp.n_embd, 2 * hp.n_embd, std::max(hp.n_ff, mtp_g_ff_), hp.ssm_d_inner, std::max(hp.n_head, mtp_g_nh_) * hp.head_dim, hp.hce(), hp.n_ff_exp_pad, hp.n_ff_shexp});
+    return std::max({hp.n_embd, 2 * hp.n_embd, std::max(hp.n_ff, mtp_g_ff_), hp.ssm_d_inner,
+                     std::max(hp.n_head, mtp_g_nh_) * hp.head_dim, hp.hce(), hp.n_ff_exp_pad, hp.n_ff_shexp,
+                     dfl_ ? std::max(dfl_F_, dfl_nh_ * 128) : 0});
   }
   // (ARC_ZE_UNORDERED=1 launch groups, #135: a dense product of T rows is one GEMV launch, plan_dense's Gemv or GemvMt
   //  route: one token, or 2-8 rows with the one-pass activations. With two passes at 2-8 rows matmul runs a second
@@ -2541,31 +2589,24 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     attn_in_ready_ = ffn_in_ready_ = false;
     const size_t row_bytes = tok_embd_->nbytes / hp.n_vocab;
     if (hp.streams() || hp.ds41) {  // Flash Next, DeepSeek-V4.1, NemoChonk: hc_n copies of the embedding per row
-      const int W = hp.hce(), E = hp.n_embd;
-      std::fill(x_host_.begin(), x_host_.begin() + (size_t)Mp * W, 0.0f);
+      const int E = hp.n_embd;
+      const float* const* med = media_rows(tokens, T);
 #pragma omp parallel for if (T > 64)
       for (int t = 0; t < T; ++t) {
-        if (tokens[t] < 0 || tokens[t] >= hp.n_vocab) continue;
-        float* r = &x_host_[(size_t)t * W];
-        dequant_row(tok_embd_->type, tok_embd_->data + (size_t)tokens[t] * row_bytes, E, r);
-        for (int c = 1; c < hp.hc_n; ++c) memcpy(r + (size_t)c * E, r, (size_t)E * 4);
+        float* r = &x_host_[(size_t)t * E];
+        if (med && med[t])
+          std::copy(med[t], med[t] + E, r);
+        else if (tokens[t] < 0 || tokens[t] >= hp.n_vocab)
+          std::fill(r, r + E, 0.0f);
+        else
+          dequant_row(tok_embd_->type, tok_embd_->data + (size_t)tokens[t] * row_bytes, E, r);
       }
-      const float* const* med = media_rows(tokens, T);
-      if (med)
-        for (int t = 0; t < T; ++t)
-          if (med[t])
-            for (int c = 0; c < hp.hc_n; ++c) std::copy(med[t], med[t] + E, &x_host_[(size_t)t * W + (size_t)c * E]);
-      // (Flash Next's one-token step: from staging, no round trip, as below (design-step-waits.md step 2). Not
-      //  DeepSeek-V4.1's yet: its ds_prepare writes wait anyway, and it is not on the laptop to check bit for bit)
-      if (T == 1 && !hp.ds41)
-        write_nowait(nw_x_, x_, 0, x_host_.data(), (size_t)Mp * W * 4);
-      else
-        CL_CHECK(clEnqueueWriteBuffer(cl_.queue, x_, CL_TRUE, 0, (size_t)Mp * W * 4, x_host_.data(), 0, nullptr, nullptr));
+      write_streams(T, Mp);
       if (hp.ds41) ds_prepare(tokens, T);
       if (has_ple()) ple_embed_tokens(tokens, T, med);
       return;
     }
-    std::fill(x_host_.begin(), x_host_.begin() + (size_t)Mp * hp.n_embd, 0.0f);
+    std::fill(x_host_.begin() + (size_t)T * hp.n_embd, x_host_.begin() + (size_t)Mp * hp.n_embd, 0.0f);
     const float* const* med = media_rows(tokens, T);
     raw_rows_.clear();
     if (med && hp.inkling)
@@ -2577,11 +2618,15 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
         if (hp.embd_norm) embd_norm_row(&x_host_[(size_t)t * hp.n_embd]);
         continue;
       }
-      if (tokens[t] < 0 || tokens[t] >= hp.n_vocab) continue;
+      if (tokens[t] < 0 || tokens[t] >= hp.n_vocab) {
+        std::fill_n(&x_host_[(size_t)t * hp.n_embd], hp.n_embd, 0.0f);
+        continue;
+      }
       // (n_embd_file: the row's values, the rest of n_embd zeros)
-      dequant_row(tok_embd_->type, tok_embd_->data + (size_t)tokens[t] * row_bytes,
-                  hp.n_embd_file ? hp.n_embd_file : hp.n_embd,
+      const int Ef = hp.n_embd_file ? hp.n_embd_file : hp.n_embd;
+      dequant_row(tok_embd_->type, tok_embd_->data + (size_t)tokens[t] * row_bytes, Ef,
                   &x_host_[(size_t)t * hp.n_embd]);
+      std::fill_n(&x_host_[(size_t)t * hp.n_embd + Ef], hp.n_embd - Ef, 0.0f);
       if (hp.gemma) {  // Gemma scales the embeddings by sqrt(n_embd)
         const float sc = std::sqrt((float)hp.n_embd);
         for (int i = 0; i < hp.n_embd; ++i) x_host_[(size_t)t * hp.n_embd + i] *= sc;

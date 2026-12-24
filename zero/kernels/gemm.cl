@@ -418,7 +418,20 @@ __kernel void gemm(__global const uint* restrict wq, __global const uint* restri
                    __global const ushort* restrict absum, __global float* restrict C,
                    int M, int N, int K, int ldc, int accumulate, __global const int* restrict tiles,
                    __global const int* restrict tstart, int e0, int e1, __global const int* restrict rowmap,
-                   int use_map, __global const float* restrict rowscale, int use_scale GEMM_SITU_ARG) {
+                   int use_map, __global const float* restrict rowscale, int use_scale GEMM_SITU_ARG
+#ifdef TILE_TWO
+                   , __global const char* restrict aq1, __global const float* restrict asc1
+#endif
+                   ) {
+#ifdef TILE_TWO
+  // (-DTILE_TWO, ARC_MOE_TILE_TWO: a two-pass model's values and their residual (aq1, asc1) in one launch, each weight
+  //  read once for both; the passes' sums stay apart and are added at the end, as the second launch adds them)
+#if !defined(XMX) || !defined(TILE_RD64) || !defined(TILE_FSC) || defined(TILE_AHEAD) || defined(TILE_2D) || HAS_MIN
+#error "TILE_TWO: the lean XMX tile, form a + b, only"
+#endif
+  __global const char* const aqp[2] = {aq, aq1};
+  __global const float* const ascp[2] = {asc, asc1};
+#endif
   const int nsb = K / 256, s_begin = 0, s_end = nsb, lane = get_sub_group_local_id();
   // (a work-group may hold several sub-groups: along x the next column groups of the same tile (its activation rows
   //  shared through L1), along y the next tiles (mostly the same expert's: its weight columns shared). Each output is
@@ -472,6 +485,11 @@ __kernel void gemm(__global const uint* restrict wq, __global const uint* restri
   float res[TM];
 #pragma unroll
   for (int m = 0; m < TM; ++m) res[m] = 0.0f;
+#ifdef TILE_TWO
+  float res1[TM];
+#pragma unroll
+  for (int m = 0; m < TM; ++m) res1[m] = 0.0f;
+#endif
 #endif
 #if defined(H8R) && defined(XMX)
   int8 xacc[TM / 8];
@@ -575,6 +593,11 @@ __kernel void gemm(__global const uint* restrict wq, __global const uint* restri
     float tq[TM];
 #pragma unroll
     for (int m = 0; m < TM; ++m) tq[m] = 0.0f;
+#ifdef TILE_TWO
+    float tq1[TM];
+#pragma unroll
+    for (int m = 0; m < TM; ++m) tq1[m] = 0.0f;
+#endif
 #if HAS_MIN
     float tmn[TM];
 #pragma unroll
@@ -661,6 +684,12 @@ __kernel void gemm(__global const uint* restrict wq, __global const uint* restri
 #endif
 #endif
 
+#ifdef TILE_TWO
+#pragma unroll
+      for (int pl = 0; pl < 2; ++pl) {
+      __global const char* aq = aqp[pl];
+      __global const float* asc = ascp[pl];
+#endif
 #ifdef ACT32
       // per-32 activation scales (lane = token) and, for min types, per-16 activation sums
       float avl[TMV], avh[TMV];
@@ -879,6 +908,9 @@ __kernel void gemm(__global const uint* restrict wq, __global const uint* restri
 #if !F32S
 #if defined(DBG_NOPOST)
         tq[m] += as_float(plo + phi);
+#elif defined(TILE_TWO)
+        if (pl) tq1[m] = fma(BCAST(avl[0], m), plo, fma(BCAST(avh[0], m), phi, tq1[m]));
+        else tq[m] = fma(BCAST(avl[0], m), plo, fma(BCAST(avh[0], m), phi, tq[m]));
 #elif defined(ACT32)
         tq[m] = fma(BCAST(avl[m / 16], m % 16), (float)plo, fma(BCAST(avh[m / 16], m % 16), (float)phi, tq[m]));
 #if HAS_MIN
@@ -893,6 +925,9 @@ __kernel void gemm(__global const uint* restrict wq, __global const uint* restri
       }
 #endif  // !(H8R && XMX)
       }
+#ifdef TILE_TWO
+      }  // (pl)
+#endif
     }
 
 #if defined(ACT32) && !F32S
@@ -902,6 +937,9 @@ __kernel void gemm(__global const uint* restrict wq, __global const uint* restri
       res[m] = fma(d, tq[m], fma(-dmin, tmn[m], res[m]));
 #else
       res[m] = fma(d, tq[m], res[m]);
+#ifdef TILE_TWO
+      res1[m] = fma(d, tq1[m], res1[m]);
+#endif
 #endif
     }
 #endif
@@ -984,6 +1022,9 @@ __kernel void gemm(__global const uint* restrict wq, __global const uint* restri
     if (m >= nr) break;
     __global uint* cp = (__global uint*)(C + (size_t)(r0 + m) * ldc + gc * SG);
     float v = res[m] * BCAST(rsc, m);
+#ifdef TILE_TWO
+    v = fma(res1[m], BCAST(rsc, m), v);
+#endif
 #else
 #pragma unroll
   for (int m = 0; m < TM; ++m) {
