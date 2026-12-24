@@ -6,6 +6,9 @@
   thinking and tool calls. It runs on the engine's shared attention and layers, in every weight type, on one GPU or
   split over several. Text only; its DFlash2 drafter is not supported yet. The launchers offer the Q6_K file (`nb3b`,
   3.4 GB).
+- **Spark-X2.6 4B runs (#95).** A small dense model for agents: three of four layers see a window of 512 tokens, the
+  rest the whole context. Thinking at two strengths, tool calls, every weight type, one GPU or several. Text only. The
+  launchers offer the Q4_K_M file (`spark`, 3.5 GB).
 - **The web page tool no longer opens this computer's own public address.** On a server started with `--host 0.0.0.0`,
   a web page could have told the model to read the saved chats there and pass them on. `web_fetch`, `web_download` and
   `web_view` refuse it now, as they do 127.0.0.1 and home network addresses.

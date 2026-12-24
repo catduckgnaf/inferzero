@@ -455,7 +455,9 @@ static std::vector<ModelInfo> scan_models() {
       // (Unsloth's Muse Glimmer 1.5, the file the launchers download: its DFlash2 drafter and projector beside it)
       {"Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf", {"muse-glimmer-1.5-30b", "glimmer"}},
       {"Nanbeige4.3-3B-Q6_K.gguf", {"nanbeige4.3-3b", "nb3b"}},
-      {"Nanbeige4.3-3B-Q4_K_M.gguf", {"nanbeige4.3-3b-q4", "nb3b-q4"}}};
+      {"Nanbeige4.3-3B-Q4_K_M.gguf", {"nanbeige4.3-3b-q4", "nb3b-q4"}},
+      {"Spark-X2.6-4B-Q4_K_M.gguf", {"spark-x2.6-4b", "spark"}},
+      {"Spark-X2.6-4B-Q8_0.gguf", {"spark-x2.6-4b-q8", "spark-q8"}}};
   std::vector<ModelInfo> out;
   for (size_t i = 0; i < cands.size(); ++i) {
     const Cand& c = cands[i];
@@ -545,6 +547,7 @@ static std::vector<ModelInfo> scan_models() {
     m.supported = m.supported || m.arch == "muse-glimmer";
     if (m.arch == "muse-glimmer") m.note = glimmer_note();
     m.supported = m.supported || m.arch == "nanbeige";  // (Nanbeige4.3 looped dense Transformer)
+    m.supported = m.supported || m.arch == "spark2_5";  // (Spark-X2.6, zero/engine_spark.h)
     (void)gsq;
     m.vision = mmproj;  // (Gemma 4 12B: gemma4uv; E2B / E4B: gemma4v)
     m.audio = audio;
