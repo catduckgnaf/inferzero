@@ -6,6 +6,10 @@ computed off the GPU (a CPU or NPU function, the file marked `(CPU)` / `(NPU)`).
 turn, destination and check, and a new kernel without a row fails `tests/test_route_table.ps1`. When a route moves,
 its row's status column changes (old default, both, new default, old deleted), with the commit.
 
+A build option of many kernels, no kernel of its own: `-DPMIN` (Q4_1 / Q5_1 with their mins, `Engine::kernel` adds it
+where `w8_mins_on`) in `decode.cl`'s `decode_w8_*` and `gemv*` and in `decode_moe.cl`; the prompt GEMMs read such rows as
+QTYPE 7 of `gemm.cl` (`kGemmQ8M`).
+
 | File | Kernel | Turn | Destination | Checked by | Status |
 |---|---|---|---|---|---|
 | `asr.cl` | `q3a_gather` | Phase 3: encoders | stays Qwen3-ASR's own kernel | contributor with Qwen3-ASR | old default |
@@ -16,6 +20,7 @@ its row's status column changes (old default, both, new default, old deleted), w
 | `attn_fx16.cl` | `attn_fx16` | Phase 2 (discrete) | attention on XMX, stays its own kernel | contributors, golden at depth | old default |
 | `attn_fxq.cl` | `attn_fxq` | Phase 2 (discrete) | `ARC_ATTN_PLAN=qfx=1` / `0`, the default on the B-series for Qwen4: the fast mode's sparse prompt attention on XMX, stays its own kernel | contributors, KL against f32; golden Qwen4 with it off | both |
 | `decode.cl` | `amax_probe` | Phase 2 | stays: the start check of the head's argmax (engine_compact.h amax_selfcheck); the argmax itself becomes the head GEMV's epilogue | golden, runz --sample-check | old default |
+| `decode.cl` | `decode_w8_one` | Phase 2 (dense), item 7 (experts) | the weight loaders (W8 / H8 forms) | KL against f32 (prompt), the B580 | on in Qwen4's fast mode on a B580 and a B60, in its precise modes there and on an A770, else opt-in (`ARC_MOE_ONE`) |
 | `decode.cl` | `decode_w8_sb` | Phase 2 (dense), item 7 (experts) | the weight loaders (W8 / H8 forms) | golden, gemm_check | old default |
 | `decode.cl` | `decode_w8_sl` | Phase 2 (dense), item 7 (experts) | the weight loaders (W8 / H8 forms) | golden, gemm_check | old default |
 | `decode.cl` | `decode_w8_vb` | Phase 2 (dense), item 7 (experts) | the weight loaders (W8 / H8 forms) | golden, gemm_check | old default |
@@ -47,7 +52,9 @@ its row's status column changes (old default, both, new default, old deleted), w
 | `gemm_x16.cl` | `gemm_x16` | Phase 2 | `tile_f16` (or deleted if it never beats int8); `act_half` its prologue | contributors (140T) | old default |
 | `gemm_x8.cl` | `gemm_x8` | Phase 2 (8-lane XMX: the 140T, Alchemist) | `tile_xmx8` strategy | contributors (140T, A770), gemm_check | old default |
 | `gemm_xw.cl` | `gemm_xw` | Phase 2 (discrete / 140T) | `wide_h8r` strategy | contributors (B-series, 140T, A770), xw_peak | old default |
+| `gemm_xw.cl` | `gemm_xw_w2` | Phase 2 (16-lane XMX) | `wide_h8r` strategy: the two-plane H8 GEMM's three products in one launch (`ARC_H8_W2=2`) | its first-use check against the three `gemm_xw` launches, Qwen4's KL | on in Qwen4's precise modes on a B580 and a B60, else opt-in |
 | `gemm_xw8.cl` | `gemm_xw8` | Phase 2 (discrete / 140T) | `wide_h8r` strategy | contributors (B-series, 140T, A770), xw_peak | old default |
+| `gemm_xw8.cl` | `gemm_xw8_w2` | Phase 2 (discrete / 140T) | `wide_h8r` strategy: the two-plane H8 GEMM's three products in one launch (`ARC_H8_W2=2`) | its first-use check against the three `gemm_xw8` launches, Qwen4's KL | on in Qwen4's precise modes on an A770, else opt-in |
 | `h8.cl` | `h8_act` | Phase 2 (the 4B / 9B take H8 on the iGPU; the 27B does not) | the H8 rotation as the GEMM prologue (activations) and the weight loader (weights) | golden 4B / 9B, gemm_check | old default |
 | `h8.cl` | `h8_unwgl` | Phase 2 (the 4B / 9B take H8 on the iGPU; the 27B does not) | the H8 rotation as the GEMM prologue (activations) and the weight loader (weights) | golden 4B / 9B, gemm_check | old default |
 | `h8.cl` | `h8_weights` | Phase 2 (the 4B / 9B take H8 on the iGPU; the 27B does not) | the H8 rotation as the GEMM prologue (activations) and the weight loader (weights) | golden 4B / 9B, gemm_check | old default |
@@ -68,6 +75,8 @@ its row's status column changes (old default, both, new default, old deleted), w
 | `moe.cl` | `moe_route1` | item 7 | ExpertTiles prologue / epilogue: routing, scan, scatter, combine (every MoE model and the TP shards use them); its body also runs in the router's own launch, `ARC_MOE_ROUTE_EPI` (`-DMROUTE` of `gemv` / `gemv_v` / `gemv_bf16` / `ink_mm_f32_sg`) | golden 35B / Inkling, test_route | old default |
 | `moe.cl` | `moe_scan` | item 7 | ExpertTiles prologue / epilogue: routing, scan, scatter, combine (every MoE model and the TP shards use them) | golden 35B / Inkling, test_route | old default |
 | `moe.cl` | `moe_scatter` | item 7 | ExpertTiles prologue / epilogue: routing, scan, scatter, combine (every MoE model and the TP shards use them) | golden 35B / Inkling, test_route | old default |
+| `moe_one.cl` | `moe_one` | item 7 | ExpertTiles strategy, the experts with one scale a column and a token | KL against f32 (prompt), the B580 | on in Qwen4's fast mode on a B580 and a B60, in its precise modes there and on an A770, else opt-in (`ARC_MOE_ONE`) |
+| `moe_one.cl` | `moe_one_act` | item 7 | ExpertTiles strategy, the experts with one scale a column and a token | KL against f32 (prompt), the B580 | on in Qwen4's fast mode on a B580 and a B60, in its precise modes there and on an A770, else opt-in (`ARC_MOE_ONE`) |
 | `moe_xw8.cl` | `moe_xw8` | item 7 (8-lane XMX: the 140T, Alchemist) | ExpertTiles strategy, the experts' wide tile | contributors (A770, 140T) | old default |
 | `ops.cl` | `conv_state_update` | Phase 2 | the DeltaNet chain (its own kernels, prologue / epilogue around them) | golden | old default |
 | `ops.cl` | `gated_norm_h8r` | Phase 2 | GEMM prologue / epilogue (norm, quantization, rotation) | golden, gemm_check fused forms | old default |
@@ -79,6 +88,8 @@ its row's status column changes (old default, both, new default, old deleted), w
 | `ops.cl` | `post_norm_add` | Muse Glimmer (2026-12-20) | an output norm at its own eps added to the residual (`Hparams::post_norms`, `block_out`); a GEMM epilogue with the next pre-norm later ((1b) of the Glimmer row) | KL against f32 (Glimmer, prompt and decode), golden | new default for models with post_norms |
 | `ops.cl` | `rmsnorm_h8r` | Phase 2 | GEMM prologue / epilogue (norm, quantization, rotation) | golden, gemm_check fused forms | old default |
 | `ops.cl` | `rmsnorm_quant` | Phase 2 | GEMM prologue / epilogue (norm, quantization, rotation) | golden, gemm_check fused forms | old default |
+| `ops.cl` | `stream_read` | NemoChonk | the linear residual streams' read: its own kernel, also the norm and quantization in front of the next GEMM | tiny NemoChonk against ref_forward | new default |
+| `ops.cl` | `stream_write` | NemoChonk | the linear residual streams' write: its own kernel | tiny NemoChonk against ref_forward | new default |
 | `ops.cl` | `swiglu_quant` | Phase 2 | GEMM prologue / epilogue (norm, quantization, rotation) | golden, gemm_check fused forms | old default |
 | `ops.cl` | `wcopy_w` | Phase 2 | GEMM prologue / epilogue (norm, quantization, rotation) | golden, gemm_check fused forms | old default |
 | `ops.cl` | `wh_gelu_quant` | Phase 3: encoders | stays Whisper's; moves to the encoder's file (names table) | contributor with Whisper | old default |
@@ -136,6 +147,7 @@ its row's status column changes (old default, both, new default, old deleted), w
 | `ops_flashnext.cl` | `gemv_bf16` | Phase 2 (the Qwen4 pilot; the MoE routers of every model use them; Inkling's sinks and router in prompt chunks on the B-series, Alchemist and Meteor Lake, `ARC_INK_F32SG=2`) | `f32_small` strategy; file renamed (names table) | golden Qwen4 / 35B / Inkling | old default |
 | `ops_flashnext.cl` | `gemv_f32` | Phase 2 (the Qwen4 pilot; the MoE routers of every model use them) | `f32_small` strategy; file renamed (names table) | golden Qwen4 / 35B / Inkling | old default |
 | `ops_flashnext.cl` | `hc_combine` | Phase 2 (the Qwen4 pilot, its blocks: design-qwen4.md section 2 items 5-6) | its own kernels (`hc_*` mixers, QSA, PLE) or prologue / epilogue; `hc_down1` / `hc_up1` as `f32_small` | golden Qwen4; contributor with Flash Next, tiny Flash Next model | old default |
+| `ops_flashnext.cl` | `hc_streams` | Phase 2 (the Qwen4 pilot, its blocks: design-qwen4.md section 2 items 5-6) | stays its own kernel (a prompt chunk's input rows copied to every stream) | golden Qwen4; contributor with Flash Next, tiny Flash Next model | new default |
 | `ops_flashnext.cl` | `hc_combine_rms` | Phase 2 (the Qwen4 pilot, its blocks: design-qwen4.md section 2 items 5-6) | its own kernels (`hc_*` mixers, QSA, PLE) or prologue / epilogue; `hc_down1` / `hc_up1` as `f32_small` | golden Qwen4; contributor with Flash Next, tiny Flash Next model | old default |
 | `ops_flashnext.cl` | `hc_down1` | Phase 2 (the Qwen4 pilot, its blocks: design-qwen4.md section 2 items 5-6) | its own kernels (`hc_*` mixers, QSA, PLE) or prologue / epilogue; `hc_down1` / `hc_up1` as `f32_small` | golden Qwen4; contributor with Flash Next, tiny Flash Next model | old default |
 | `ops_flashnext.cl` | `hc_gate_mean_quant` | Phase 2 (the Qwen4 pilot, its blocks: design-qwen4.md section 2 items 5-6) | its own kernels (`hc_*` mixers, QSA, PLE) or prologue / epilogue; `hc_down1` / `hc_up1` as `f32_small` | golden Qwen4; contributor with Flash Next, tiny Flash Next model | old default |
@@ -153,12 +165,17 @@ its row's status column changes (old default, both, new default, old deleted), w
 | `ops_flashnext.cl` | `ple_hist_update` | Phase 2 (the Qwen4 pilot, its blocks: design-qwen4.md section 2 items 5-6) | its own kernels (`hc_*` mixers, QSA, PLE) or prologue / epilogue; `hc_down1` / `hc_up1` as `f32_small` | golden Qwen4; contributor with Flash Next, tiny Flash Next model | old default |
 | `ops_flashnext.cl` | `qsa_pool` | Phase 2 (the Qwen4 pilot, its blocks: design-qwen4.md section 2 items 5-6) | its own kernels (`hc_*` mixers, QSA, PLE) or prologue / epilogue; `hc_down1` / `hc_up1` as `f32_small` | golden Qwen4; contributor with Flash Next, tiny Flash Next model | old default |
 | `ops_flashnext.cl` | `qsa_q` | Phase 2 (the Qwen4 pilot, its blocks: design-qwen4.md section 2 items 5-6) | its own kernels (`hc_*` mixers, QSA, PLE) or prologue / epilogue; `hc_down1` / `hc_up1` as `f32_small` | golden Qwen4; contributor with Flash Next, tiny Flash Next model | old default |
+| `ops_flashnext.cl` | `layernorm_quant` | NemoChonk | GEMM prologue (LayerNorm and quantization in front of the sparse attention's query) | tiny NemoChonk against ref_forward | new default |
 | `ops_flashnext.cl` | `qsa_score` | Phase 2 (the Qwen4 pilot, its blocks: design-qwen4.md section 2 items 5-6) | its own kernels (`hc_*` mixers, QSA, PLE) or prologue / epilogue; `hc_down1` / `hc_up1` as `f32_small` | golden Qwen4; contributor with Flash Next, tiny Flash Next model | old default |
 | `ops_flashnext.cl` | `qsa_score_rt` | Phase 2 (the Qwen4 pilot, its blocks: design-qwen4.md section 2 items 5-6) | its own kernels (`hc_*` mixers, QSA, PLE) or prologue / epilogue; `hc_down1` / `hc_up1` as `f32_small` | golden Qwen4; contributor with Flash Next, tiny Flash Next model | old default |
 | `ops_flashnext.cl` | `qsa_select` | Phase 2 (the Qwen4 pilot, its blocks: design-qwen4.md section 2 items 5-6) | its own kernels (`hc_*` mixers, QSA, PLE) or prologue / epilogue; `hc_down1` / `hc_up1` as `f32_small` | golden Qwen4; contributor with Flash Next, tiny Flash Next model | old default |
 | `ops_flashnext.cl` | `qsa_tail` | Phase 2 (the Qwen4 pilot, its blocks: design-qwen4.md section 2 items 5-6) | its own kernels (`hc_*` mixers, QSA, PLE) or prologue / epilogue; `hc_down1` / `hc_up1` as `f32_small` | golden Qwen4; contributor with Flash Next, tiny Flash Next model | old default |
 | `ops_flashnext.cl` | `qsa_tq` | Phase 2 (the Qwen4 pilot, its blocks: design-qwen4.md section 2 items 5-6) | its own kernels (`hc_*` mixers, QSA, PLE) or prologue / epilogue; `hc_down1` / `hc_up1` as `f32_small` | golden Qwen4; contributor with Flash Next, tiny Flash Next model | old default |
 | `ops_gdn.cl` | `gdn_chunk` | Phase 2 | the DeltaNet chain, stays its own kernel | golden; XMX forms: contributors | old default |
+| `ops_mamba.cl` | `mamba_conv` | Phase 2 | Mamba-2's causal conv (Nemotron-H); stays its own kernel | tiny models against the f32 reference | none |
+| `ops_mamba.cl` | `mamba_conv_hist` | Phase 2 | the conv's last three rows; stays its own kernel | tiny models against the f32 reference | none |
+| `ops_mamba.cl` | `mamba_recur` | Phase 2 | the state update, a channel a lane; stays its own kernel | tiny models against the f32 reference | none |
+| `ops_mamba.cl` | `mamba_norm_quant` | Phase 2 | the gate, the group norm and the int8 rows; stays its own kernel | tiny models against the f32 reference | none |
 | `ops_inkling.cl` | `dsp_addb` | item 7 (Inkling) | the DSpark drafter's own kernels; its products through the layer | golden dspark kind (to add) | old default |
 | `ops_inkling.cl` | `dsp_attn` | item 7 (Inkling) | the DSpark drafter's own kernels; its products through the layer | golden dspark kind (to add) | old default |
 | `ops_inkling.cl` | `dsp_block_init` | item 7 (Inkling) | the DSpark drafter's own kernels; its products through the layer | golden dspark kind (to add) | old default |

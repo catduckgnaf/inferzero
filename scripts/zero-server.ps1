@@ -490,7 +490,7 @@ Common options for start / restart:
   -Slots <N>         conversations at once          -Host 0.0.0.0   reachable from other computers
   -Gpus <N>          one model split over N GPUs (Qwen3.5 / 3.6 / 3.8, Qwen4, Flash Next, Inkling 2, DeepSeek-V4.1;
                      not Gemma 4)
-  -Fast | -PreciseF16      Qwen4 / Flash Next's fast mode | Qwen4 precise mode with the f16 KV cache
+  -Fast | -PreciseF16      Qwen4 / Flash Next's fast mode | their precise mode with the f16 KV cache
   -DryRun           check the options, print the server's command line and a GPU memory estimate; start nothing
 
 More: zero-server help options (every option) | help writing (values, paths) | help errors (what a message means)
@@ -600,11 +600,12 @@ Options for start / restart:
                                  its precise mode (BF16 hyper-connection, router and PLE rows, two int8 passes
                                  everywhere; Qwen4's keys and values int8, Flash Next's f16); other models are
                                  unchanged. Kept like -Npu; -Precise goes back (-NoPrecise: -Fast)
-  -FasterPrecise                 Qwen4's precise mode as it is by default since 2026-12-22, the int8 KV cache (the
-                                 same as -Precise)
-  -PreciseF16                    Qwen4 precise mode with the f16 KV cache, the default before 2026-12-22 (a little
-                                 closer to full precision, more memory, no saved conversations). Kept like -Npu;
-                                 -Precise goes back
+  -FasterPrecise                 the precise mode with the int8 KV cache: Qwen4's default since 2026-12-22, on Flash
+                                 Next only with this (its accuracy is not measured yet). Kept like -Npu; -Precise
+                                 goes back to the model's default
+  -PreciseF16                    the precise mode with the f16 KV cache: Flash Next's default, Qwen4's before
+                                 2026-12-22 (a little closer to full precision, more memory, no saved
+                                 conversations). Kept like -Npu; -Precise goes back
   -Whisper auto|on|off|<folder>  speech to text at /v1/audio/transcriptions (OpenAI's API) and the Transcripts tab:
                                  Qwen3-ASR (default), Gemma 4 E4B or Whisper large-v3 (turbo when large-v3 is not
                                  in the Hugging Face cache; <folder>: a faster-whisper folder); Whisper and Qwen3-ASR
@@ -1219,7 +1220,10 @@ switch ($Action) {
       $stF = ""
       if (Test-Path $stateFile) { $stF = Get-StateFlags (Get-Content -Encoding UTF8 $stateFile -Raw | ConvertFrom-Json)}
       if ($stF -match '(^|\s)--precise-f16(\s|\||$)') {
-        Say "  precise mode with the f16 KV cache: on (-PreciseF16; Qwen4; kept like -Npu, -Precise turns it off)"
+        Say "  precise mode with the f16 KV cache: on (-PreciseF16; kept like -Npu, -Precise turns it off)"
+      }
+      if ($stF -match '(^|\s)--faster-precise(\s|\||$)') {
+        Say "  precise mode with the int8 KV cache: on (-FasterPrecise; kept like -Npu, -Precise turns it off)"
       }
       if ((Test-Path $stateFile) -and ($c = (Get-Content -Encoding UTF8 $stateFile -Raw | ConvertFrom-Json).cmd)) { Say "  command: $c" }
     } else { Say "inferzero server is not running." }
@@ -1403,14 +1407,16 @@ if ($gpuList -or $MainGpu -ge 0) {
 if (-not $Npu -and $Action -in "start", "restart" -and $st -and (Get-StateFlags $st) -match "--npu on") { $Npu = "on" }
 # -Fast: Qwen4 / Flash Next's fast mode (serverz --fast; precise mode the default since 2026-11-22), kept the same way
 # (-Precise turns it off; -NoPrecise, the switch of before, is -Fast)
-# -PreciseF16: Qwen4 precise mode with the f16 KV cache (serverz --precise-f16), kept like -Fast. -FasterPrecise: the
-# int8 one, Qwen4's default since 2026-12-22 (serverz --faster-precise), the same as -Precise
+# -PreciseF16: precise mode with the f16 KV cache (serverz --precise-f16), kept like -Fast. -FasterPrecise: the int8
+# one (serverz --faster-precise), Qwen4's default since 2026-12-22 and Flash Next's when asked for, kept the same way.
+# -Precise: the model's own default
 if ($NoPrecise) { $Fast = [switch]$true }
 $modeGiven = $Fast -or $Precise -or $FasterPrecise -or $PreciseF16
 if (-not $modeGiven -and $Action -in "start", "restart" -and $st) {
   $stFlags = Get-StateFlags $st
   if ($stFlags -match '(^|\s)--fast(\s|\||$)') { $Fast = [switch]$true }
   elseif ($stFlags -match '(^|\s)--precise-f16(\s|\||$)') { $PreciseF16 = [switch]$true }
+  elseif ($stFlags -match '(^|\s)--faster-precise(\s|\||$)') { $FasterPrecise = [switch]$true }
 }
 if ($Precise -or $FasterPrecise) { $Fast = [switch]$false; $PreciseF16 = [switch]$false }
 if ($PreciseF16) { $Fast = [switch]$false }

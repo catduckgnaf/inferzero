@@ -74,6 +74,16 @@ inline int8 hx_x8_mad(int8 a, int8 b, int8 c) {
 // values 0..31 and 32..63. Per 32 values: c[0], c[1]; with HX_Q8S per 16: c[0..3]; with HX_Q4S c[0], c[1] and the
 // activations' sums of those 32 values, c[2], c[3]. The rows are kept as 8-wide vectors, not arrays of rows: the
 // compiler left the loops over those rolled and put them in private memory
+#ifdef HX_Q6S  // (Q8S's values in 224 bytes a row: ops_flashnext.cl -DHC_Q6S; past the loads the same kernel)
+#define HX_Q8S
+// (two sub-blocks' 32 values as bytes: hc_q6's planes)
+inline uint8 hx_q6(const uint3 a, const uint3 b) {
+  const uint4 l = (uint4)(a.x, a.x >> 4, a.y, a.y >> 4), h = (uint4)(a.z, a.z >> 2, a.z >> 4, a.z >> 6);
+  const uint4 m = (uint4)(b.x, b.x >> 4, b.y, b.y >> 4), k = (uint4)(b.z, b.z >> 2, b.z >> 4, b.z >> 6);
+  const uint8 v = ((uint8)(l, m) & 0x0F0F0F0Fu) | (((uint8)(h, k) & 0x03030303u) << 4);
+  return ((v | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+}
+#endif
 #if defined(HX_Q8S) || defined(HX_Q4S)
 #define HX_NC 4
 #else
@@ -303,11 +313,17 @@ __kernel void hc_upmix(__global const uint* restrict wq, __global const uint* re
     const int n = c * E + gc * SG + lane;
 #ifdef HX_Q4S
     __global const uchar* wp = (__global const uchar*)wq + (size_t)n * 192;
+#elif defined(HX_Q6S)
+    __global const uchar* wp = (__global const uchar*)wq + (size_t)n * 224;
 #else
     __global const uchar* wp = (__global const uchar*)wq + (size_t)n * 320;
 #endif
     __global const float* wd = (__global const float*)wp;
+#ifdef HX_Q6S
+    __global const uint* wv = (__global const uint*)(wp + 32);
+#else
     __global const uint* wv = (__global const uint*)(wp + 64);
+#endif
 #elif defined(HX_XMX8)
     // W8 packs 16 columns interleaved (LS=16); each 8-lane sub-group takes one half of a 16-column group.
     const int g = (c * E) / LS + (gc >> 1);
@@ -349,6 +365,10 @@ __kernel void hc_upmix(__global const uint* restrict wq, __global const uint* re
 #ifdef HX_Q4S
       const uint8 lo = hx_q4(vload4(2 * j, wv)), hi = hx_q4(vload4(2 * j + 1, wv));
       const float4 d = (float4)(vload2(j, wd), vload2(j, wd + 8));
+#elif defined(HX_Q6S)
+      const uint8 lo = hx_q6(vload3(4 * j, wv), vload3(4 * j + 1, wv)),
+                  hi = hx_q6(vload3(4 * j + 2, wv), vload3(4 * j + 3, wv));
+      const float4 d = wd[0] * convert_float4(vload4(j, (__global const char*)wp + 16));
 #elif defined(HX_Q8S)
       const uint8 lo = vload8(2 * j, wv), hi = vload8(2 * j + 1, wv);
       const float4 d = vload4(j, wd);

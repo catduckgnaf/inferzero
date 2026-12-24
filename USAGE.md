@@ -351,7 +351,10 @@ int8 KV cache since 2026-12-22 (PR #233's faster precise mode; serverz `--faster
 before: KL 0.00560 / 0.00293, more memory, no saved conversations. `-Fast` (`--fast`) is the fast mode, as Flash
 Next's: on an Arc 130T a 6,762-token prompt at 386 tok/s against 260-285 in precise mode, KL 0.02377 against 0.01400
 (PR #256).
-`--precise-f16` and `--faster-precise` do nothing in fast mode or on other models.
+Flash Next takes the same three modes. Its default is the f16 cache (`-PreciseF16`); `-FasterPrecise`
+(`--faster-precise`, `ARC_FN_PRECISE=2`) gives it the int8 one, with less memory and saved conversations, but its KL
+with it has not been measured yet. `-Precise` goes back to each model's default. The two switches do nothing on other
+models.
 
 Stop the server (`zero-server stop`) before using the laptop for other heavy GPU work (games, video editing), or
 before moving or rebuilding the inferzero folder.
@@ -663,6 +666,8 @@ While the server is running:
   **Stop** cancels it.
 - **Well-formed tool calls** (Gemma 4 and Qwen): the server keeps every tool call valid for the tool's schema
   ([docs/server.md, "Run the server by hand"](docs/server.md#run-the-server-by-hand); `ARC_TOOL_CONSTRAINT=0` turns it off).
+- **NemoChonk always reasons**: its levels are `low`, `high` (the default) and `max`; a request that turns thinking off
+  gets `low`, and the web UI shows no "Off" for it.
 - **Qwen3.6 35B: `zero-pi 35b --preserve-thinking`**: the thinking of earlier turns stays in the prompt (an official
   option of the Qwen3.6 template; Qwen3.8 27B always does this). Follow-up messages do not process anything again;
   the context fills faster.

@@ -36,7 +36,7 @@
     std::optional<zrt::LaunchGroup> lg_rt;
     // (ARC_MOE_ROUTE_EPI: one token's routing in the router's launch, gemm/strategies/gemv.h MRouteEpi: softmax models
     //  with a shared expert here, Inkling's router in ink_layer; the routing below otherwise. Disarmed on every exit.
-    //  Not for latent experts: their caller ran the router before this, so no launch here is the router's)
+    //  Not for latent experts: their router ran before this, router_f32 armed it there)
     struct MRouteArm {
       MRouteEpi& m;
       ~MRouteArm() { m = {}; }
@@ -153,7 +153,7 @@
                              (Fp != F ? " -DFV=" + std::to_string(F) : std::string()) + (g4 ? " -DESCALE" : "") +
                              (hp.ds41 ? " -DROUTE_DS -DRSCALE=" + flt_def(ds_.wscale) : std::string()) +
                              (ink ? ink_route_defs() : std::string()) +
-                             (lat ? " -DROUTE_SIG -DRSCALE=" + flt_def(hp.expert_scale) : std::string());
+                             (lat ? lat_route_defs() : std::string());
     if (!pre || mroute_.ran) {  // (routed: an earlier step, or in the router's launch)
     } else if (T == 1 && !q2g) {  // one token: its NU experts are the tiles
       cl_kernel k = kernel("moe", defs, "moe_route1");
@@ -586,12 +586,12 @@
       // (the output read as zero by the kernel itself (z), not zeroed by a launch before it: a launch less a MoE layer,
       //  bit for bit (2026-12-03; a zero_k each layer before, design-step-waits.md step 1). Gemma 4 waits for its
       //  rebuild on the shared layer)
-      const int z = ink || lat ? 3 : (hp.hc || hp.ds41) ? 1 : 0;
+      const int z = hp.one_mixer ? 2 : ink || lat ? 3 : (hp.hc || hp.ds41) ? 1 : 0;
       int Ex = hp.exp_embd();
       if (g4) fill(gmoe_, (size_t)T * E * 4);    // (Gemma 4: the experts' sum alone; msh_ stays zero)
       // (Inkling: the experts' sum alone into ink_mo_; it is also the shared expert's input, read as 0 (z bit 2) times
       //  the zero gate, so no stale buffer enters the sum)
-      const cl_mem own = ink ? ink_mo_ : lat ? lat_ : nullptr;  // (the experts' sum alone)
+      const cl_mem own = ink ? ink_mo_ : hp.one_mixer ? x_ : lat ? lat_ : nullptr;  // (the experts' sum alone)
       set_args(k, 0, own ? own : g4 ? gmoe_ : hp.hc || hp.ds41 ? hco_ : x_, own ? own : msh_, sgate_, my_, minv_, Ex,
                z);
       size_t gws[2] = {((size_t)Ex + 255) / 256 * 256, (size_t)T}, lws[2] = {256, 1};  // (moe_combine checks c < N)

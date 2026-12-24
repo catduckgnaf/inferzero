@@ -472,15 +472,15 @@ struct InkConvEpi {
 };
 InkConvEpi ink_epi_;
 // One token's expert routing in the epilogue of the launch that writes the router's logits (ARC_MOE_ROUTE_EPI,
-// 2026-12-24; moe.cl's mroute block, -DMROUTE): layer_moe (Inkling: ink_layer) arms it around the router call with the
-// options moe_route1 is built with; the stacked router's GEMV (plan_gemv, mm_gemv) or the f32 router (mm_f32, ink_mm)
-// takes it where its plain form
-// runs and sets ran, and layer_moe then skips its moe_route launch. mr_cnt_: the count of finished sub-groups, back at
-// 0 after every launch
+// 2026-12-24; moe.cl's mroute block, -DMROUTE): layer_moe (Inkling: ink_layer; latent experts: router_f32) arms it
+// around the router call with the options moe_route1 is built with; the stacked router's GEMV (plan_gemv, mm_gemv) or
+// the f32 router (mm_f32, ink_mm) takes it where its plain form runs and sets ran, and layer_moe then skips its
+// moe_route launch. mr_cnt_: the count of finished sub-groups, back at 0 after every launch
 struct MRouteEpi {
   bool armed = false, ran = false;
   std::string defs;  // (-DMR_NE, -DMR_NU and the model's routing options: moe_route1's)
   int il = 0;        // (Inkling: the layer whose bias and scales the routing reads)
+  cl_mem bias = nullptr;  // (latent experts, router_f32: the layer's router bias)
 };
 MRouteEpi mroute_;
 cl_mem mr_cnt_ = nullptr;
@@ -494,10 +494,12 @@ void mroute_arm(const Layer& L, const std::string& more = "") {
   mroute_ = {true, false,
              " -DMR_NE=" + std::to_string(hp.n_expert) + " -DMR_NU=" + std::to_string(hp.n_expert_used) + more};
 }
-// the epilogue's arguments, after the kernel's own `first` ones (Inkling's logits have no gate row)
+// the epilogue's arguments, after the kernel's own `first` ones (Inkling's and the latent experts' logits have no gate
+// row)
 void mroute_args(cl_kernel k, int first, int il = 0) {
-  set_args(k, first, hp.n_expert + (hp.inkling ? 0 : 1), mr_cnt_, sgate_, mtiles_, stok_, swt_, minv_);
+  set_args(k, first, hp.n_expert + (hp.inkling || mroute_.bias ? 0 : 1), mr_cnt_, sgate_, mtiles_, stok_, swt_, minv_);
   if (hp.inkling) set_args(k, first + 7, ink_esc_dn(il), ink_ebias(il));
+  else if (mroute_.bias) set_args(k, first + 7, mroute_.bias);
   mroute_.ran = true;
   mroute_.armed = false;
 }

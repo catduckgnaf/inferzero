@@ -89,6 +89,7 @@ hyper-connection, router and PLE rows, two int8 passes everywhere, Q4_K prompt r
 on 480 tokens of markdown, 0.0073 on 3,584 of prose. Its fast mode (`zero-server -Fast`, `--fast`, the model
 `flash-fast`) reads prompts about 1.7x as fast and reaches 0.0415 on the markdown (0.0109 on the prose). Qwen4 has
 the same two modes (precise by default, `--fast` opt-in, ~0.05 at most on markdown and code); its precise mode keeps
-an int8 KV cache since 2026-12-22 (`--faster-precise`, held under 0.015), and `--precise-f16` the f16 one of before.
+an int8 KV cache since 2026-12-22 (`--faster-precise`, held under 0.015), and `--precise-f16` the f16 one of before;
+Flash Next takes both switches too, its default f16 and its KL with the int8 cache not measured yet.
 How each number was measured, every change with its before and after, and the consistency checks (56 of 56 regression
 runs bit-identical): **[docs/before-after.md](before-after.md)**.

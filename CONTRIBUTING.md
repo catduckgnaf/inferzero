@@ -166,7 +166,9 @@ saves a round trip; most items take a minute on a small change.
     `tests/test_launch_budget.sh`, the same checks and rows) passes on your card's rows
     (`tests/launch_budget.txt`: a generated token's launches and a 512-row prompt chunk's, per model). A count above its
     row fails (OVER): a launch was added, and a generated token's launches cost time on the B-series even when its
-    kernels are tiny. A count below its row is a gain: lower the row in the same commit.
+    kernels are tiny. A count below its row is a gain: lower the row in the same commit;
+  - a change to `zero/mgpu/` or to what a shard holds: `tests/test_split_sim.cpp` prints ALL OK (a small one-mixer
+    model over 2, 3 and 4 simulated GPUs against one).
 - **Platforms and text:**
   - Linux and Windows build and behave alike;
   - every PowerShell script works in Windows PowerShell 5.1 and PowerShell 7 (`tests/test_ps_compat.ps1`), and every
