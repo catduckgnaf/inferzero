@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Nanbeige4.3 3B runs (chaples55, #250).** A small dense model whose 22 layers run twice, with its own chat format,
+  thinking and tool calls. It runs on the engine's shared attention and layers, in every weight type, on one GPU or
+  split over several. Text only; its DFlash2 drafter is not supported yet. The launchers offer the Q6_K file (`nb3b`,
+  3.4 GB).
 - **The web page tool no longer opens this computer's own public address.** On a server started with `--host 0.0.0.0`,
   a web page could have told the model to read the saved chats there and pass them on. `web_fetch`, `web_download` and
   `web_view` refuse it now, as they do 127.0.0.1 and home network addresses.
