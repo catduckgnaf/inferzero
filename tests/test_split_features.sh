@@ -14,11 +14,11 @@
 #   --sim           every shard on one GPU (ARC_TP_SIM=1): correctness only
 #   --tokens IDS    the prompt's token ids (default: 96 made-up ones below 483, for the small models)
 #   --n N           tokens to generate (default 24)
-#   --runner "R"    put in front of every runz, e.g. a watchdog with its seconds
+#   --runner "R"    run in place of bin/runz, with its arguments: a watchdog that starts it, e.g. "./rz 300"
 # Exit code: 0 when all passed, 1 when a check failed, 2 when nothing could run.
 set -u
 cd "$(dirname "$0")/.." || exit 2
-MODEL="" DFLASH="" MTP=0 MMPROJ="" IMAGE="bench/small-text.png" GPUS="2,4" SIM=0 IDS="" N=24 RUNNER=""
+MODEL="" DFLASH="" MTP=0 MMPROJ="" IMAGE="bench/small-text.png" GPUS="2,4" SIM=0 IDS="" N=24 RUNNER="bin/runz"
 while [ $# -gt 0 ]; do
   case "$1" in
     --model) MODEL="${2:-}"; shift 2 ;;
@@ -47,12 +47,15 @@ check() {  # check NAME OK DETAIL
 run_ids() {
   local m="$1"; shift
   # shellcheck disable=SC2086  (the runner is words)
-  if [ $SIM = 1 ]; then ARC_TP_SIM=1 $RUNNER bin/runz "$m" --tokens "$IDS" --n "$N" "$@" > "$work/log" 2>&1
-  else $RUNNER bin/runz "$m" --tokens "$IDS" --n "$N" "$@" > "$work/log" 2>&1; fi
+  if [ $SIM = 1 ]; then ARC_TP_SIM=1 $RUNNER "$m" --tokens "$IDS" --n "$N" "$@" > "$work/log" 2>&1
+  else $RUNNER "$m" --tokens "$IDS" --n "$N" "$@" > "$work/log" 2>&1; fi
   rc=$?
   out=$(grep '^greedy:' "$work/log" | head -1)
   drafts=$(grep '^MTP: ' "$work/log" | head -1)
   if [ $rc -ne 0 ]; then tail -5 "$work/log" | sed 's/^/    /'; fi
+}
+stop_on_hang() {  # (a lost or hung GPU, or a run killed at its limit: nothing more is started on it)
+  case $rc in 3 | 4 | 124 | 137 | 143) echo "a hang or a lost GPU (exit $rc): stopped"; exit 1 ;; esac
 }
 # texts NAME MODEL draft-args...: every layout, plain and drafted
 texts() {
@@ -69,8 +72,7 @@ texts() {
     run_ids "$m" "${a[@]+"${a[@]}"}"
     plain="$out"
     check "$name, $at: plain" "$([ $rc = 0 ] && [ -n "$plain" ] && echo 1)" "(exit $rc)"
-    # (a lost or hung GPU: nothing more is started on it)
-    if [ $rc = 3 ] || [ $rc = 4 ] || [ $rc = 124 ]; then echo "a hang or a lost GPU: stopped"; exit 1; fi
+    stop_on_hang
     [ -z "$sp" ] && one="$plain"
     if [ -n "$sp" ] && [ "$plain" != "$one" ]; then
       echo "    one GPU: $one"; echo "    here:    $plain"
@@ -83,7 +85,7 @@ texts() {
     check "$name, $at: drafts made" "$(echo "$drafts" | grep -q '^MTP: [1-9]' && echo 1)" "$drafts"
     check "$name, $at: the drafted text is the plain text" "$([ $rc = 0 ] && [ "$out" = "$plain" ] && echo 1)" ""
     if [ "$out" != "$plain" ]; then echo "    plain:   $plain"; echo "    drafted: $out"; fi
-    if [ $rc = 3 ] || [ $rc = 4 ] || [ $rc = 124 ]; then echo "a hang or a lost GPU: stopped"; exit 1; fi
+    stop_on_hang
   done
 }
 # pictures NAME MODEL MMPROJ extra...: bench/vision_split.sh, a verdict a split
