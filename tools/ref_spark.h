@@ -101,4 +101,7 @@ inline void spark_layers(const std::vector<int>& toks, std::vector<float>& x) {
     fclose(df);
     if (const char* cmp = getenv("REF_CMP")) ref_cmp_dumps(getenv("REF_DUMP"), cmp, (size_t)E, 2);
   }
+  // (ref_forward.cpp leaves the output norm to the models that bring their own layers)
+  const std::vector<float> on = vecf("output_norm.weight");
+  for (int t = 0; t < T; ++t) rmsnorm(&x[(size_t)t * E], E, on.data(), eps);
 }

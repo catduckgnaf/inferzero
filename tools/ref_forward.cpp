@@ -1691,7 +1691,7 @@ int main(int argc, char** argv) {
   const bool nanb = A == "nanbeige";
   if (nanb) nanbeige_layers(toks, x);
   const bool spark = A == "spark2_5";
-  if (spark) spark_layers(toks, x);
+  if (spark) spark_layers(toks, x);  // (x: the output norm's result)
   const bool own = ink || glim || chonk || nemo || nanb || spark;  // (its layers and output norm ran above)
   for (int il = 0; il < nl && A != "gemma4" && A != "qwen4exp" && A != "deepseek41" && !own; ++il) {
     const std::string p = "blk." + std::to_string(il) + ".";
