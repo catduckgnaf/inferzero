@@ -11,6 +11,8 @@
 #include <ctime>
 #include <filesystem>
 #include <string>
+#include <chrono>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -753,6 +755,44 @@ struct BuildLock {
   HANDLE h_ = INVALID_HANDLE_VALUE;
 #else
   int fd_ = -1;
+#endif
+};
+// An exclusive lock on a file that stays (made when missing), between processes: waits up to wait_ms for another
+// holder, who lets go at the latest when its process ends. held(): false when it did not get it.
+struct FileLock {
+  FileLock(const std::filesystem::path& p, int wait_ms) {
+#ifdef _WIN32
+    h_ = CreateFileW(p.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                     nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h_ == INVALID_HANDLE_VALUE) return;
+#else
+    fd_ = ::open(p.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+    if (fd_ < 0) return;
+#endif
+    for (int waited = 0; !(held_ = try_lock()) && waited < wait_ms; waited += 5)
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  ~FileLock() {  // (closing it lets go)
+#ifdef _WIN32
+    if (h_ != INVALID_HANDLE_VALUE) CloseHandle(h_);
+#else
+    if (fd_ >= 0) ::close(fd_);
+#endif
+  }
+  bool held() const { return held_; }
+  FileLock(const FileLock&) = delete;
+  FileLock& operator=(const FileLock&) = delete;
+ private:
+  bool held_ = false;
+#ifdef _WIN32
+  HANDLE h_ = INVALID_HANDLE_VALUE;
+  bool try_lock() {
+    OVERLAPPED o{};
+    return LockFileEx(h_, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &o) != 0;
+  }
+#else
+  int fd_ = -1;
+  bool try_lock() { return flock(fd_, LOCK_EX | LOCK_NB) == 0; }
 #endif
 };
 // `from` renamed to `to`, an existing `to` replaced: false on failure (last_error() says why)

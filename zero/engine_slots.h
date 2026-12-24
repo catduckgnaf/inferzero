@@ -413,6 +413,7 @@
     if (has_mtp) {
       write_buf(hlast_, hsnap_.h);
       pend_toks_.clear();
+      mtp_tier_.reset();
     }
     pos = hsnap_.pos;
     kv8_ring_from_ = pos;  // (the f16 ring is not snapshotted: restored keys read from int8)
@@ -518,6 +519,7 @@
     dfl_wait_ = 0;
     dfl_gap_ = 8;
     dfl_probe_ = false;
+    mtp_tier_.reset();
   }
   int bound_slot() const { return slot_; }
   static constexpr int kMaxSlots = 8;
@@ -736,6 +738,7 @@
       SlotHost& h = slot_host_[q.slot];
       h.pos = q.pos + 1;
       h.att_hi = std::max(h.att_hi, h.pos);
+      note_mtp_vocab_tokens(&toks[q.row], 1, h.mtp_tier);
     }
     dfl_cap_lo_ = dfl_cap_end_ = 0;
     guard.parked = false;
@@ -899,6 +902,7 @@
     h.dfl_probe = dfl_probe_;
     h.dfl_used = dfl_used_;
     h.vrows = vrows_;
+    h.mtp_tier = mtp_tier_;
     h.last_drafts = std::move(last_drafts_);
     for (size_t i = 0; i < roles_.size(); ++i) slot_ptrs_[slot_][i] = (*roles_[i])->ptr;
   }
@@ -925,6 +929,7 @@
     dfl_probe_ = g.dfl_probe;
     dfl_used_ = g.dfl_used;
     vrows_ = g.vrows;
+    mtp_tier_ = g.mtp_tier;
     last_drafts_ = std::move(g.last_drafts);
     point_to(s);
     attn_in_ready_ = ffn_in_ready_ = false;

@@ -229,6 +229,36 @@ inline std::string today() {
   return b;
 }
 
+// The date a chat began with, kept while it goes on. The system message comes first and holds the date, so with the
+// clock's date on every request the first one after midnight shared nothing with the held conversation: 248,158 tokens
+// were read again (Andr010-lang's log, #239, 2026-12-24).
+// date_end: the tokens up to the date's end ("Current date: 2026-12-24."), 0 where there is none near the start; text:
+// theirs with the date blanked. piece(id): a token's text
+template <class Piece>
+size_t date_end(const std::vector<int>& ids, Piece&& piece, std::string& text) {
+  static const std::string kDate = "Current date: ";
+  text.clear();
+  for (size_t i = 0; i < ids.size() && i < 128; ++i) {
+    text += piece(ids[i]);
+    const size_t p = text.find(kDate);
+    if (p == std::string::npos || text.size() < p + kDate.size() + 11) continue;
+    text.replace(p + kDate.size(), 10, "YYYY-MM-DD");
+    return i + 1;
+  }
+  return 0;
+}
+// how many tokens prompt P shares with a held or saved conversation when P takes that one's date (0: they differ in
+// more than the date before its end); head: the tokens P then begins with, in place of as many of its own
+template <class Piece>
+size_t shared_but_date(const std::vector<int>& P, const std::vector<int>& held, Piece&& piece, size_t& head) {
+  std::string a, b;
+  head = date_end(P, piece, a);
+  if (!head || date_end(held, piece, b) != head || a != b) return 0;
+  size_t n = head;
+  while (n < P.size() && n < held.size() && P[n] == held[n]) ++n;
+  return n;
+}
+
 struct Options {
   bool add_generation_prompt = true;
   // false: the prompt opens the answer to the user, "<|start|>assistant to=user<|message|>" (the template has no

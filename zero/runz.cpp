@@ -974,6 +974,21 @@ static int run_snap_test(Engine& eng, const std::vector<int>& toks, bool split) 
     printf("rewind to %d after %d other tokens %s; the next %d tokens' logits %s\n", a, std::min(mid, 64),
            ok ? "ok" : "FAILED", tail, same ? "bit-identical" : "DIFFER");
     all = all && same;
+    // (two snapshots, as the server's: the user turn's, then a later one; back to the later, then to the earlier)
+    eng.reset();
+    feed(toks.data(), a);
+    eng.snapshot(2);
+    feed(other.data(), mid);
+    eng.snapshot(0);
+    feed(other.data(), mid);
+    const bool late = eng.restore(0) && eng.pos == a + mid, early = late && eng.restore(2) && eng.pos == a;
+    const std::vector<float> g2 = early ? feed(toks.data() + a, tail) : std::vector<float>();
+    const bool same2 = early && g2.size() == want.size() && memcmp(g2.data(), want.data(), g2.size() * 4) == 0;
+    printf("two snapshots at %d and %d: back to the later %s, then to the earlier %s; the next %d tokens' logits %s\n",
+           a, a + mid, late ? "ok" : "FAILED", early ? "ok" : "FAILED", tail, same2 ? "bit-identical" : "DIFFER");
+    all = all && same2;
+    eng.drop_snapshot(0);
+    eng.drop_snapshot(2);
   }
   // Flash Next verification embeds directly: forward() after restore would hide stale host PLE IDs.
   // Fixed draft IDs keep this independent of the drafter's predictions; every vocabulary logit is compared.

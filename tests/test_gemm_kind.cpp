@@ -51,8 +51,11 @@ int main() {
   def("B60 (1,280 threads): R 4 for every type", d(K::Xe2HPG, 1280).moe_hc_rl_gu_any);
   def("B70 (2,048 threads): not", !d(K::Xe2HPG, 2048).moe_hc_rl_gu_any && d(K::Xe2HPG, 2048).moe_hc_rl_gu_1p == 4);
   def("B-series, threads not known: not", !d(K::Xe2HPG, 0).moe_hc_rl_gu_any);
-  def("precise expert forms start at 1,280 threads",
-      d(K::Xe2HPG, 1024).moe_hc_gr_gu_2p == 0 && d(K::Xe2HPG, 1024).moe_hc_rl_dn == 0 &&
+  def("a B50's (1,024 threads) one-token rows: 8 gate / up in two passes, 2 groups down",
+      d(K::Xe2HPG, 1024).moe_hc_gr_gu_2p == 8 && d(K::Xe2HPG, 1024).moe_hc_rl_dn == 2 &&
+          !d(K::XeHPG, 1024).moe_hc_gr_gu_2p && !d(K::XeHPG, 1024).moe_hc_rl_dn);
+  def("precise expert forms of 4 start at 1,280 threads",
+      d(K::Xe2HPG, 1152).moe_hc_gr_gu_2p == 0 && d(K::Xe2HPG, 1152).moe_hc_rl_dn == 0 &&
           d(K::Xe2HPG, 1280).moe_hc_gr_gu_2p == 4 && d(K::Xe2HPG, 1280).moe_hc_rl_dn == 4 &&
           d(K::Xe2HPG, 2048).moe_hc_gr_gu_2p == 4 && d(K::Xe2HPG, 2048).moe_hc_rl_dn == 4);
   def("the precise one-token rows of 8 down, 2 groups gate / up: 1,280 threads only",

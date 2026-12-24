@@ -44,6 +44,7 @@ class HttpResponse {
   // set the handler's server-sent events do (sse_begin then writes nothing; the tap writes its own stream).
   std::function<void(int status, const std::string& body)> on_send;
   std::function<bool(const std::string& data)> on_event;
+  std::function<bool(const std::string& text)> on_comment;  // (with on_event: its comments, e.g. the prompt's progress)
   // further header lines for send() (each ending in \r\n), e.g. Content-Disposition for a download
   std::string extra;
   // every reply: the browser takes Content-Type as given (a JSON or text reply is never run as a script or page);
@@ -158,7 +159,9 @@ class HttpResponse {
     streaming_ = true;
   }
   bool sse_event(const std::string& data) { return on_event ? on_event(data) : raw("data: " + data + "\n\n"); }
-  bool sse_comment(const std::string& text) { return on_event ? ok_ : raw(": " + text + "\n\n"); }
+  bool sse_comment(const std::string& text) {
+    return on_event ? (on_comment ? on_comment(text) : ok_) : raw(": " + text + "\n\n");
+  }
   void sse_end() { done_ = true; }
   bool streaming() const { return streaming_; }
   // a response with no socket of its own (an inner request, e.g. one OCR page): asked whether the outer client left

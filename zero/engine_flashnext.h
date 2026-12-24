@@ -181,6 +181,20 @@
     static const int e = getenv("ARC_HC_UP1_QUANT") ? atoi(getenv("ARC_HC_UP1_QUANT")) : -1;
     return e >= 0 ? e != 0 : gemm_defaults().hc_up1_quant;
   }
+  // ARC_HC_DEC=0..3, else GpuDefaults::hc_dec: bit 1 stream-per-WG hc_down1 (-DHC_KS4, bit for bit with HC_KS=8),
+  // bit 2 fast hc_up1 (-DHC_UP_OPT, bit for bit: stream-0 prefetch, idle-thread coalesced combine, single xs read,
+  // 16-lane parallel UPQ, weight-once multi-row); 3 both
+  int hc_dec_mode() const {
+    static const char* s = getenv("ARC_HC_DEC");
+    static const int e = [] {
+      if (!s) return -1;
+      const int v = atoi(s);
+      if (v >= 0 && v <= 3) return v;
+      zlog::eprintf("inferzero: ARC_HC_DEC=%s not supported (0..3): the default\n", s);
+      return -1;
+    }();
+    return e >= 0 ? e : gemm_defaults().hc_dec;
+  }
   void hc_mix(cl_mem normw, const GpuWeight& down, const GpuWeight& up, int T, int Mp, int act32, int r0, int want = -1,
               int cmb_ld = -1) {
     const int E = hp.n_embd, HC = hp.hc_n, W = hp.hce(), LD = down.N, LR = hp.hc_lr, KP = hc_lr_pad();
@@ -230,12 +244,34 @@
       //  same int8 rows, scales and sums. Per-32 scales only (one token's), and not with H8's float copy)
       const bool upq = T == 1 && act32 == 1 && h8f_defs_.empty() && E % 32 == 0 && hc_up1_quant();
       // (a verification pass's hc_up1 without the shape: its local array sized to KP anyway, -DHC_SKPC; bit for bit)
-      const bool ushp = T == 1 || urt == 2;
+      const int dec = hc_dec_mode();
+      const bool q_dn = down.type == GGML_Q8_0 || down.type == kHcQ8S;
+      const bool q_up = up.type == GGML_Q8_0 || up.type == kHcQ8S;
+      // (-DHC_KS4: 1 full stream/WG (grid y = HC = 4), SLM T * E * 4 <= 32 KiB so every GPU fits >= 2 WGs/core)
+      const bool ks4 = (dec & 1) != 0 && !shp.empty() && q_dn && HC == 4 && E % 512 == 0 && T * E * 4 <= 32768;
+      // (-DHC_UP_OPT: fast Q8/Q8S hc_up1 for KP == LR == 256, both 1-token and 2..8-row verification)
+      const bool up_opt = (dec & 2) != 0 && !shp.empty() && q_up && KP == 256 && LR == 256 &&
+                          (T > 1 || !upq || (HC == 4 && n <= 384));
+      if (dec > 0) {
+        static std::once_flag dec_once;
+        std::call_once(dec_once, [&] {
+          if (ks4 || up_opt)
+            zlog::eprintf("inferzero: HC mixers' fast decode forms (ARC_HC_DEC=%d):%s%s\n", dec,
+                          ks4 ? " hc_down1 (-DHC_KS4)" : "", up_opt ? " hc_up1 (-DHC_UP_OPT)" : "");
+          else
+            zlog::eprintf("inferzero: ARC_HC_DEC=%d not taken for this shape/type (E=%d HC=%d LR=%d KP=%d T=%d)\n",
+                          dec, E, HC, LR, KP, T);
+        });
+      }
+      const bool tail_on = tail && !ks4;
+      const bool wahead_on = wahead && !ks4;
+      const bool ushp = T == 1 || urt == 2 || up_opt;
       const std::string skpc = !ushp ? " -DHC_SKPC=" + std::to_string((KP + 255) / 256 * 256) : std::string();
-      const std::string udefs = rt + hc_weight_defs(up) + upn + (ushp ? shp : skpc) + cmbd + (upq ? " -DHC_UPQ" : "");
+      const std::string udefs = rt + hc_weight_defs(up) + (up_opt ? std::string() : upn) + (ushp ? shp : skpc) + cmbd +
+                                (upq ? " -DHC_UPQ" : "") + (up_opt ? " -DHC_UP_OPT" : "");
       const std::string d1 = rt + hc_weight_defs(down) + (rinv_pre ? " -DHC_RINV" : "") + shp + cmbd +
-                             (tail ? " -DHC_TAIL=" + std::to_string(n - 16) : std::string()) +
-                             (wahead ? " -DHC_WAHEAD" : "");
+                             (tail_on ? " -DHC_TAIL=" + std::to_string(n - 16) : std::string()) +
+                             (wahead_on ? " -DHC_WAHEAD" : "") + (ks4 ? " -DHC_KS4" : "");
       cl_kernel k1 = shp.empty() ? kernel("ops", d1, "hc_down1") : kernel_soft("ops", d1, "hc_down1");
       cl_kernel k2 = shp.empty() || !k1 ? nullptr : kernel_soft("ops", udefs, "hc_up1");
       if (!shp.empty() && (!k1 || !k2)) {  // (the forms without the shape, this mixer again: nothing launched yet)
@@ -251,7 +287,7 @@
         int off = hp.hc_lr;
         set_args(k1, 10, hco_, hc_lo_, off, hc_cw_);
       }
-      size_t g1[2] = {(size_t)256 * ((n + 15) / 16 - (tail ? 1 : 0)), 8}, l1[2] = {256, 1};  // (8 K slices: HC_KS)
+      size_t g1[2] = {(size_t)256 * ((n + 15) / 16 - (tail_on ? 1 : 0)), ks4 ? (size_t)HC : 8}, l1[2] = {256, 1};
       // (each launch's bytes for --prof-gen's rate, every array counted once: the weights, the residual rows and the
       //  norm's weights read, the partial sums written / read, the mixed rows and the block input's int8 rows written;
       //  with the combine inside, the block output read too and the streams written by hc_up1)
