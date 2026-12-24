@@ -10,8 +10,6 @@
   rest the whole context. Thinking at two strengths, tool calls, every weight type, one GPU or several. Text only. Its
   DSpark drafter drafts up to 7 tokens a step with `--mtp`, found next to the model or given with `--dflash FILE`. The
   launchers offer the Q4_K_M file with the drafter (`spark`, 4.8 GB).
-  rest the whole context. Thinking at two strengths, tool calls, every weight type, one GPU or several. Text only. The
-  launchers offer the Q4_K_M file (`spark`, 3.5 GB).
 - **Qwen4's default mode can read prompts faster, opt-in** (`ARC_MOE_TILE_TWO=1`, catduckgnaf's PR #301). Its experts
   run in two passes, and both now fit in one launch that reads the weights once. A 4K prompt with UD-IQ2_XXS is 7 %
   faster on a Pro B50; with UD-IQ4_XS 5 % on a B580. No extra GPU memory. Off on every GPU kind for now.
