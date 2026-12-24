@@ -216,7 +216,9 @@
   // (the attention's and the DeltaNet's projections, roles 0-6; from 1,024 columns and rows of 2,048 values, so the
   //  tile's six measured shapes and the DeltaNet gate's 4,096 x 2,048 between them, not 512 x 2,048, 2,048 x 512 or
   //  384 x 2,304, where it gained little; from the preset's chunk length, ARC_140T_MIN)
+  // (ARC_H8_W2: not ssm_out, role 2, which stays on its two-pass GEMM: the most added KL on code for little speed)
   bool h8p_take(const GpuWeight& w, int Mp) const {
+    if (w.role == 2 && h8_w2()) return false;
     return h8p_ && xw_ && !w.wq && w.role >= 0 && w.role <= 6 && w.N >= 1024 && w.K >= 2048 && Mp >= p140_min(false) &&
            Mp % 32 == 0 && xw_takes_n(w.N);
   }

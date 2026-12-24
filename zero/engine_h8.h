@@ -74,7 +74,7 @@
   void h8_w2_reserve() {
     if (!h8_w2()) return;
     for (int r = 0; r <= 6; ++r)
-      if (stage_need_q_[r] >= (size_t)1024 * 2048) stage_r_[r] = buf(stage_r_bytes_[r] = h8_res_bytes(r));
+      if (r != 2 && stage_need_q_[r] >= (size_t)1024 * 2048) stage_r_[r] = buf(stage_r_bytes_[r] = h8_res_bytes(r));
   }
   cl_mem h8_res_plane(const GpuWeight& w) {
     const size_t need = std::max(h8_res_bytes(w.role), (size_t)w.N * w.K + (size_t)w.N * 4);
@@ -649,7 +649,7 @@
       void flip() { std::swap(e->h8_aq_, e->h8_aq2_); std::swap(e->h8_asc_, e->h8_asc2_); }
     } sw(this);
     h8_matmul1(name, w, Mp, C, ldc, c_off, 1, act32);
-    if (h8_w2()) {  // (the value plane again, on the weight's residual)
+    if (h8_w2() && !w.wq) {  // (the value plane again, on the weight's residual; a resident weight has no such plane)
       sw.flip();
       h8_w2_pass_ = true;
       h8_matmul1(name, w, Mp, C, ldc, c_off, 1, act32);
@@ -678,7 +678,6 @@
     const int wb = pw ? xw_wgl_b(w, Mp) : 0;
     const int order = h8_prepare(w, wq, hh, wb > 1 ? wb : pw ? 1 : 0);
     if (h8_w2_pass_) {
-      if (w.wq) throw std::logic_error("ARC_H8_W2: a resident weight");
       wq = stage_r_[w.role], hh = from(stage_r_[w.role], (size_t)w.N * w.K);
     }
     int pack = (xw_pack_a(Mp, w.K) ? 1 : 0) | (pw ? 2 : 0) | (order > 1 ? 8 : 0);
