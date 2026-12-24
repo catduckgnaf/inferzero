@@ -149,9 +149,17 @@ between two GPUs per chunk or token.
   35B-A3B UD-IQ4_XS, precise and fast, cuts 20 / 20, 39 / 1 and 37 / 3; the contributor's runs added three stages,
   `serverz --slots 2` and saved states. Two A770s, one on a PCIe 3.0 x4 slot: generation 16.9 tok/s with the tensor
   split, 42.0 with the layer split (the contributor's numbers).
+- **Gemma 4 (2026-12-23), every size:** the logits are one GPU's bit for bit. The tensor split still refuses it.
+  - **Where it can be cut:** E2B / E4B's last layers read the K / V of the two layers before them, and the drafter
+    reads those of the last sliding and the last global layer, so these stay together on the last stage
+    (`zero/mgpu/pp_cut.h`). E4B's last stage starts at layer 22 of 42 or before it.
+  - **The cut itself:** in a pass of up to 8 rows, a layer's last norm and the next layer's input norm are one launch,
+    whose last bits differ from the two apart. Both stages run that launch (`Engine::pp_enter`).
+  - **E2B / E4B:** each stage makes the per-layer inputs from the tokens itself; only the rows pass between GPUs.
+  - **The drafter** (`--mtp`, `mtp-*.gguf`) loads on the last stage, and every stage verifies its drafts.
 - **Not yet:**
   - saved prompts and sessions in the server (as with the tensor split);
-  - Gemma, Inkling 2 and DeepSeek;
+  - DeepSeek;
   - a `--ctx` above the largest that fits, with host RAM as the second tier (the experts first, then dense weights);
     CPU experts per stage by its cache share or link (QUEUE, the layer split's memory plan);
   - the hand-off GPU to GPU (it goes through host memory now, ~20 KB a token for the 27B);
@@ -210,6 +218,38 @@ path / 0.0040 token by token, against 0.0056 on one GPU.
 All GPUs compute the same float sum, so their residual streams stay identical. Host memory is used because Arc B60s on
 Windows have no peer access to each other: `mgpu_probe` on 4× B60 showed every direct copy failing, and copies through
 host memory taking ~16 µs for 20 KB.
+
+### GPUs of different kinds: a dma-buf (`mgpu_probe`, 2026-12-23)
+
+On Linux each GPU kind has a Level Zero driver of its own (a B580, an A770 and an iGPU are three), and peer access
+exists only within one driver. Two cards of different kinds can still share memory as a dma-buf: one exports a
+buffer, the other's driver imports it and copies to and from it. The kernel then either maps the first card's VRAM
+for the second (P2PDMA) or moves the buffer to system memory, where both reach it over their links (bounced).
+`mgpu_probe` measures this for every ordered pair of GPUs on different drivers: whether the import works, the
+256 MiB read and write through it, the same copy through host memory, and which of the two paths the kernel took.
+It tells the paths apart by the exporting card's own read of the buffer after the other used it: VRAM speed means
+the buffer stayed (P2PDMA); the link's speed means it moved. P2PDMA needs `CONFIG_PCI_P2PDMA=y` (next section) and
+usually `iommu=pt` on the kernel's command line. The engine does not use this path: the tensor split takes GPUs of
+one kind (one driver), and the layer split passes its activations through host memory.
+
+```
+./mgpu_probe        # the last table: "GPUs of different drivers, through a dma-buf"
+```
+
+Measured on a B580, an A770 and a Core Ultra 5 245K's iGPU (kernel 7.3.8, all three on the `xe` driver,
+`iommu=pt`, compute runtime 26.44, 2026-12-23):
+
+| A imports B's buffer | import | A reads | A writes | via host | B's own read after |
+|---|---|---|---|---|---|
+| B580 from the A770, A770 from the B580 | refused by A's driver | | | | |
+| B580 from the iGPU | works | 12.9 GB/s | 11.3 | 10.1 | 47.9 (system memory) |
+| A770 from the iGPU | works | 5.5 | 5.7 | 4.9 | 48.0 (system memory) |
+| the iGPU from the B580 or the A770 | refused by the iGPU's driver | | | | |
+
+So on that stack two discrete cards of different kinds share no memory at all, P2PDMA or bounced: a buffer in a
+card's VRAM is not imported by another driver. Only the iGPU's buffers, which are system memory, can be shared, at
+the discrete card's link speed, no faster than copying through host memory. The layer split's host path stays the
+way for mixed cards. The probe ran with no GPU timeouts or resets in the kernel log.
 
 ### Sums straight between GPUs (`ARC_TP_P2P`, 2026-11-14)
 
@@ -1071,7 +1111,7 @@ Other failsafes:
   (`--budget 10`); then no decode per prompt chunk. The default budget stays 9 GB, as the context then shrinks.
 - **Host memory of the sums:** `2 x N x chunk x n_embd x 4` bytes of pinned host memory, outside `--budget` (the 27B
   over 4 GPUs: 671 MB at chunk 4096, 1.3 GB at 8192): a larger `--chunk` doubles it.
-- **`serverz`:** a model that cannot be split (Gemma 4, e.g. for transcripts) or a split that fails to
+- **`serverz`:** a model that cannot be split by tensors (Gemma 4, e.g. for transcripts) or a split that fails to
   load is loaded on one GPU instead, with a line in the log. A shard that runs out of GPU or host memory while it
   is made counts as such a failure (`zrt::oom_throws`: its allocation throws instead of ending the process).
   `ARC_TP_OOM=r` (tests) fails shard r's first allocation of 256 MB or more.

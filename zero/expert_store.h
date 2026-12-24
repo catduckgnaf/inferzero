@@ -245,11 +245,20 @@ struct ExpertStore {
   static constexpr uint64_t kAlign = 4096;
 
   // matrix i (0 gate, 1 up, 2 down) of a layer's experts: its tensor and the rows of one expert it takes (Gemma 4
-  // keeps gate and up in one tensor, ffn_gate_up_exps: per expert the gate rows, then the up rows)
+  // keeps gate and up in one tensor, ffn_gate_up_exps: per expert the gate rows, then the up rows; some
+  // models' experts have no gate: a gate of zero rows, typed as the up matrix, so a record is its up and down rows)
   struct Src {
     const GgufTensor* t;
     uint64_t row0, rows, per;  // first row and rows of the matrix within an expert's `per` rows of the tensor
   };
+  static bool no_gate(const GgufFile& f, const std::string& p) {
+    return !f.find(p + "ffn_gate_exps.weight") && !f.find(p + "ffn_gate_up_exps.weight") &&
+           f.find(p + "ffn_up_exps.weight");
+  }
+  // (block p has routed experts: the engine's, a split's and a package's list of the expert file's layers)
+  static bool has_experts(const GgufFile& f, const std::string& p) {
+    return f.find(p + "ffn_gate_exps.weight") || f.find(p + "ffn_gate_up_exps.weight") || no_gate(f, p);
+  }
   static Src src(const GgufFile& f, const std::string& p, int i) {
     static const char* names[3] = {"gate", "up", "down"};
     if (i < 2 && !f.find(p + "ffn_gate_exps.weight") && f.find(p + "ffn_gate_up_exps.weight")) {
@@ -258,9 +267,10 @@ struct ExpertStore {
       const uint64_t r = t.dims[1] / 2;
       return {&t, i ? r : 0, r, t.dims[1]};
     }
-    const GgufTensor& t = f.get(p + "ffn_" + names[i] + "_exps.weight");
+    const bool none = i == 0 && no_gate(f, p);
+    const GgufTensor& t = f.get(p + "ffn_" + names[none ? 1 : i] + "_exps.weight");
     if (t.dims.size() < 2) throw std::runtime_error("unexpected tensor shape: " + p + "ffn_" + names[i] + "_exps.weight");
-    return {&t, 0, t.dims[1], t.dims[1]};
+    return {&t, 0, none ? 0 : t.dims[1], t.dims[1]};
   }
 
   ~ExpertStore() {
@@ -385,6 +395,10 @@ struct ExpertStore {
   //  the expert file. Empty for every other model: their files keep their names)
   std::string fp_extra;
   static bool is_float_type(uint32_t t) { return t == GGML_BF16 || t == GGML_F16 || t == GGML_F32; }
+  // the down matrix's rows an expert in a record, zeros past the file's (0: the file's): a model kept at a padded
+  // width
+  uint32_t down_rows = 0;
+  static uint64_t rec_rows(uint64_t rows, int i, uint32_t down) { return i == 2 && down > rows ? down : rows; }
   uint32_t rec_type(uint32_t t) const { return float_to_q8 && is_float_type(t) ? (uint32_t)GGML_Q8_0 : t; }
   // The expert file's layout for a GGUF's MoE layers (n_expert set): each layer's record (its three matrices' rows in
   // the record's type, padded, rounded to kAlign) and place, and the file's size. Nothing is read or written:
@@ -402,7 +416,7 @@ struct ExpertStore {
         L.type[i] = rec_type(t.type);  // (the record's type: the source's, or Q8_0 for a float one, float_to_q8)
         // (a 32-value block type whose rows are not whole superblocks, Flash Next's K = 640 and Gemma 4 26B's 704
         // down rows, is padded with zero blocks to padded_k: quants.h pad_small_block_rows)
-        const uint64_t rows = m.rows, nsb = (uint64_t)padded_k((int)t.dims[0]) / 256;
+        const uint64_t rows = rec_rows(m.rows, i, down_rows), nsb = (uint64_t)padded_k((int)t.dims[0]) / 256;
         L.part[i] = rows * nsb * (uint64_t)raw_padded_sb_bytes(L.type[i]);
         sum += L.part[i];
       }
@@ -428,6 +442,7 @@ struct ExpertStore {
     mix(name.data(), name.size());
     mix(&kVersion, 4);
     if (float_to_q8) mix("float experts as Q8_0", 21);
+    if (down_rows) mix(&down_rows, 4);
     if (!fp_extra.empty()) mix(fp_extra.data(), fp_extra.size());
     char hex[17];
     snprintf(hex, sizeof hex, "%016llx", (unsigned long long)fp);
@@ -1126,7 +1141,7 @@ struct ExpertStore {
       for (int e0 = 0; e0 < n_expert; e0 += G) {
         XBuildStopGuard::check("the expert file " + path, out.keep);
         const int ne = std::min(G, n_expert - e0);
-        memset(buf, 0, (size_t)ne * L.rec);
+        memset(buf, 0, (size_t)ne * L.rec);  // (also the rows down_rows adds)
         // where matrix i's rows are read from: the mapping from row 0, or this batch's copy from row lo_row[i]
         const uint8_t* base[3] = {t[0]->data, t[1]->data, t[2]->data};
         uint64_t lo_row[3] = {0, 0, 0};
@@ -1148,6 +1163,7 @@ struct ExpertStore {
           for (int i = 0; i < 3; ++i) {
             const uint32_t ty = L.type[i];
             const size_t sbb = gguf_sb_bytes(ty), bp = raw_padded_sb_bytes(ty);
+            const size_t row_b = (size_t)padded_k((int)t[i]->dims[0]) / 256 * bp;
             if (t[i]->type != ty) {  // (float_to_q8: a float source written as Q8_0 rows, row by row)
               const int K = (int)t[i]->dims[0], rows = (int)m[i].rows;
               const size_t row1 = (size_t)(e0 + j) * m[i].per + m[i].row0 - lo_row[i];
@@ -1167,7 +1183,7 @@ struct ExpertStore {
               dst += L.part[i];
               continue;
             }
-            const size_t nsb = L.part[i] / bp;  // superblocks of one expert matrix
+            const size_t nsb = (size_t)m[i].rows * (row_b / bp);  // superblocks of one expert matrix
             const int K = (int)t[i]->dims[0], rows = (int)m[i].rows;
             // the expert's first row of this matrix, counted from the first row `base[i]` holds
             const size_t row1 = (size_t)(e0 + j) * m[i].per + m[i].row0 - lo_row[i];

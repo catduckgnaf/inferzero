@@ -732,7 +732,10 @@ static std::string find_dflash(const std::string& model, bool* on_request) {
     fs::path best;
     bool best_q8 = false, best_named = false;
     fs::file_time_type best_t{};
-    for (const auto& f : dir_list(fs::path(model).parent_path())) {
+    std::vector<fs::directory_entry> beside = dir_list(fs::path(model).parent_path());
+    // (or in a folder "dflash" beside it: Unsloth moved Glimmer's there, #288)
+    for (const auto& f : dir_list(fs::path(model).parent_path() / "dflash")) beside.push_back(f);
+    for (const auto& f : beside) {
       const std::string fn = lower_ascii(f.path().filename().string());
       if (f.path().extension() != ".gguf" || fn.find("dflash") == std::string::npos || !f.is_regular_file(ec))
         continue;

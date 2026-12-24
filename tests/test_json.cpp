@@ -89,6 +89,33 @@ int main() {
     check("maxItems 0: only []", c0.check("[]") == jcon::DONE && c0.check("[1") == jcon::FAIL);
   }
   {
+    // (the sweep of 2026-12-24: enum numbers that start alike, $refs, a chain of two-branch $refs)
+    auto mk = [](const std::string& t) { Json j; Json::try_parse(t, j); return j; };
+    auto res = [&](const std::string& sc, const std::string& s) { return jcon::Checker(mk(sc), false).check(s); };
+    const std::string en = R"({"type":"object","properties":{"n":{"enum":[1,2,10,11,12,null]}},"required":["n"]})";
+    check("enum numbers: 12 after 1", res(en, "{\"n\":12}") == jcon::DONE && res(en, "{\"n\":1}") == jcon::DONE);
+    check("enum numbers: 1 open, 13 and 122 refused", res(en, "{\"n\":1") == jcon::PARTIAL &&
+          res(en, "{\"n\":13") == jcon::FAIL && res(en, "{\"n\":122") == jcon::FAIL);
+    check("enum: null beside numbers", res(en, "{\"n\":null}") == jcon::DONE);
+    const std::string rf = R"({"$defs":{"a/b":{"type":"integer"}},"type":"object","properties":{
+      "x":{"$ref":"#/$defs/a~1b"},"y":{"$ref":"#/properties/x"},"z":{"$ref":"#/$defs/none"}}})";
+    check("$ref: an escaped name", res(rf, "{\"x\":5}") == jcon::DONE && res(rf, "{\"x\":\"a") == jcon::FAIL);
+    check("$ref: to a property", res(rf, "{\"y\":5}") == jcon::DONE && res(rf, "{\"y\":\"a") == jcon::FAIL);
+    check("$ref: to nothing, any value (not the root's)", res(rf, "{\"z\":\"a\"}") == jcon::DONE);
+    const char* self = R"({"type":"object","properties":{"c":{"$ref":"#"}},"additionalProperties":false})";
+    check("$ref: # is the root", res(self, "{\"c\":{\"c\":{}}}") == jcon::DONE &&
+          res(self, "{\"c\":{\"d") == jcon::FAIL);
+    std::string chain = R"({"$defs":{)";
+    for (int k = 0; k < 28; ++k)
+      chain += "\"d" + std::to_string(k) + "\":{\"anyOf\":[{\"$ref\":\"#/$defs/d" + std::to_string(k + 1) +
+               "\"},{\"$ref\":\"#/$defs/d" + std::to_string(k + 1) + "\"}]},";
+    chain += R"("d28":{"type":"integer"}},"$ref":"#/$defs/d0"})";
+    const auto t0 = std::chrono::steady_clock::now();
+    const jcon::Res rc = res(chain, "\"a");
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    check("a chain of 28 two-branch $refs in under 1 s", rc == jcon::FAIL && ms < 1000);
+  }
+  {
     // (#144: minLength / maxLength in code points of the decoded string, pattern as an anchored prefix match, and the
     //  400 for a keyword the output cannot be held to)
     auto mk = [](const char* t) { Json j; Json::try_parse(t, j); return j; };

@@ -31,7 +31,7 @@
       const std::string p = "blk." + std::to_string(il) + ".";
       // (an MTP head from a file of its own is not in the model's expert file: its experts are pinned, pin_mtp_experts)
       if (il == hp.n_layer && (mtp_ext_ || mtp_pin_)) continue;
-      if (f_.find(p + "ffn_gate_exps.weight") || f_.find(p + "ffn_gate_up_exps.weight")) pre[il] = p;
+      if (ExpertStore::has_experts(f_, p)) pre[il] = p;
     }
     return pre;
   }
@@ -242,12 +242,12 @@
         for (const char* n : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight", "ffn_gate_up_exps.weight"}) {
           const GgufTensor* t = f_.find(p + n);
           // (Inkling 2: its BF16 experts written as Q8_0 records, ExpertStore::float_to_q8, docs/inkling2.md I1.7)
-          if (t && !is_w8_type(t->type) && !(hp.inkling && ExpertStore::is_float_type(t->type)))
+          if (t && !is_w8_type(t->type) && !(float_experts_q8() && ExpertStore::is_float_type(t->type)))
             throw std::runtime_error("unsupported expert tensor " + t->name + " (" + ggml_type_name(t->type) +
                                      "): the experts run in a quantized type only (Q8_0 is close to the unquantized model)");
         }
       }
-    xc_->st.float_to_q8 = hp.inkling;
+    xc_->st.float_to_q8 = float_experts_q8();
     // (Qwen4 with --mtp-model: its own block's layer left out above, so an expert file of its own, ExpertStore::fp_extra)
     if (mtp_own_) xc_->st.fp_extra = "the MTP head of " + std::filesystem::path(mtp_file_->path).filename().string();
     xc_->st.open_or_build(f_, path_, pre, hp.n_expert);
@@ -599,7 +599,7 @@
   // and the floor a dry load counts, expert_floor_bytes)
   void plan_cache_layout(XCache& x) {
     x.st.n_expert = hp.n_expert;
-    x.st.float_to_q8 = hp.inkling;
+    x.st.float_to_q8 = float_experts_q8();
     x.st.layout(f_, expert_prefixes());
     const std::vector<char> keep = expert_keep();
     x.plan(hp.n_layer + 1, hp.n_expert, xstage_records(), keep.empty() ? nullptr : &keep);
@@ -1345,6 +1345,37 @@
     size_t gws[2] = {(size_t)NN, (size_t)nsb}, lws[2] = {lx, 1};
     run("decode_w8", k, 2, gws, lws);
   }
+  // (float experts, BF16 / F16 / F32, written as Q8_0 records: ExpertStore::float_to_q8. Inkling 2's, and those in a
+  //  latent space)
+  bool float_experts_q8() const { return hp.inkling || hp.n_embd_exp > 0; }
+  // layer L's standard experts (hp.moe_std): their types, and their rows on the GPU unless they are streamed
+  void load_experts(Layer& L, const std::string& p) {
+    const char* names[3] = {"gate", "up", "down"};
+    const int E = hp.exp_embd();
+    const uint64_t per_expert = (uint64_t)hp.n_ff_exp * E;  // weights of one expert matrix
+    for (int i = hp.expert_gate() ? 0 : 1; i < 3; ++i) {
+      const GgufTensor& t = f_.get(p + "ffn_" + names[i] + "_exps.weight");
+      const uint32_t type = float_experts_q8() && stream_ && ExpertStore::is_float_type(t.type) ? (uint32_t)GGML_Q8_0
+                                                                                                : t.type;
+      const uint64_t K = t.dims.empty() ? 0 : t.dims[0];  // (the shape tested below before anything else of it)
+      if (t.dims.size() != 3 || t.dims[2] != (uint64_t)hp.n_expert || t.nelements() != per_expert * hp.n_expert ||
+          K != (i == 2 ? (uint64_t)hp.n_ff_exp : (uint64_t)E) ||
+          // (every 32-value block type: rows padded with zero blocks as for Gemma 4 26B's (pad_small_block_rows, the
+          //  expert file and pin_mtp_experts alike). Flash Next's MTP head files have Q4_0 or Q8_0 experts; Q8_0 was
+          //  refused here, "unexpected expert tensor blk.48.ffn_down_exps.weight" (gee456, issue #31, 2026-11-17))
+          (K % 256 && !is_per32_type(type)))
+        throw std::runtime_error("unexpected expert tensor " + t.name);
+      if (!is_w8_type(type))
+        throw std::runtime_error("unsupported expert tensor " + t.name + " (" + ggml_type_name(t.type) + ")");
+      if (K % 256 && !stream_) throw std::runtime_error("this model runs with expert streaming only");
+      if (!stream_) L.ex_q[i] = upload_padded(t.type, t.data, t.nbytes);
+      else
+        stream_bytes_ += t.dims[1] * t.dims[2] * (padded_k((int)K) / 256) * raw_padded_sb_bytes(type);
+      L.ex_type[i] = type;
+    }
+    if (!hp.expert_gate()) L.ex_type[0] = L.ex_type[1];  // (no gate matrix: the plan's type rules read up's)
+    if (L.ex_type[0] != L.ex_type[1]) throw std::runtime_error("MoE: gate and up experts of different types");
+  }
 
   void load_moe(Layer& L, const std::string& p) {
     const int E = hp.n_embd, NR = hp.router_rows();
@@ -1434,7 +1465,8 @@
         L.router = view(0, NR, weight_role(p + "ffn_gate_inp.weight"));
         L.gate_sh = view(NRP, Fs, weight_role(p + "ffn_gate_shexp.weight"));
         L.up_sh = view(NRP + Fs, Fs, weight_role(p + "ffn_up_shexp.weight"));
-        // (ARC_MT_STACK=1: the shared expert's gate | up stacked for BF16-router layers; zero stage/weight bytes)
+        // (the shared expert's gate | up stacked for BF16-router layers: one token's GEMV, and 2-8 rows' with
+        //  ARC_MT_STACK=1; zero stage/weight bytes)
         if (L.router_bf16) L.gu_sh = view(NRP, 2 * Fs, kRoles - 1, false);
       } else {
         L.router = make_weight(GGML_Q8_0, q8.data(), q8.size(), NR, E, weight_role(p + "ffn_gate_inp.weight"));
@@ -1446,27 +1478,7 @@
     }
     const char* names[3] = {"gate", "up", "down"};
     const uint64_t per_expert = (uint64_t)hp.n_ff_exp * E;  // weights of one expert matrix
-    if (hp.moe_std) {
-      for (int i = 0; i < 3; ++i) {
-        const GgufTensor& t = f_.get(p + "ffn_" + names[i] + "_exps.weight");
-        const uint64_t K = t.dims.empty() ? 0 : t.dims[0];  // (the shape tested below before anything else of it)
-        if (t.dims.size() != 3 || t.dims[2] != (uint64_t)hp.n_expert || t.nelements() != per_expert * hp.n_expert ||
-            K != (i == 2 ? (uint64_t)hp.n_ff_exp : (uint64_t)E) ||
-            // (every 32-value block type: rows padded with zero blocks as for Gemma 4 26B's (pad_small_block_rows, the
-            //  expert file and pin_mtp_experts alike). Flash Next's MTP head files have Q4_0 or Q8_0 experts; Q8_0 was
-            //  refused here, "unexpected expert tensor blk.48.ffn_down_exps.weight" (gee456, issue #31, 2026-11-17))
-            (K % 256 && !is_per32_type(t.type)))
-          throw std::runtime_error("unexpected expert tensor " + t.name);
-        if (!is_w8_type(t.type))
-          throw std::runtime_error("unsupported expert tensor " + t.name + " (" + ggml_type_name(t.type) + ")");
-        if (K % 256 && !stream_) throw std::runtime_error("this model runs with expert streaming only");
-        if (!stream_) L.ex_q[i] = upload_padded(t.type, t.data, t.nbytes);
-        else stream_bytes_ += t.dims[1] * t.dims[2] * (padded_k((int)K) / 256) * raw_padded_sb_bytes(t.type);
-        L.ex_type[i] = t.type;
-      }
-      if (L.ex_type[0] != L.ex_type[1]) throw std::runtime_error("MoE: gate and up experts of different types");
-      return;
-    }
+    if (hp.moe_std) return load_experts(L, p);
     for (int i = 0; i < 3; ++i) {
       const GgufTensor& q = f_.get(p + "ffn_" + names[i] + "_exps.weight");
       const GgufTensor& s = f_.get(p + "ffn_" + names[i] + "_exps.scale");
@@ -1550,7 +1562,7 @@
             ggml_type_name(li.type[0]));
   }
 
-  // Gemma 4 26B-A4B experts of layer L (see layer_gemma_ffn): router rows padded to router_rows() (zeros past the
+  // Gemma 4 26B-A4B experts of layer L (see gemma_experts): router rows padded to router_rows() (zeros past the
   // experts), the norms and scales, the experts (streamed: the expert file; else gate / up taken apart from
   // ffn_gate_up_exps, the down rows padded to whole superblocks)
   void load_moe_gemma(Layer& L, const std::string& p) {
@@ -1613,9 +1625,36 @@
     if (L.ex_type[0] != L.ex_type[1]) throw std::runtime_error("MoE: gate and up experts of different types");
   }
 
+  // The K / V caches of a layer of the shared attention (layer_attn), empty
+  void alloc_kv(Layer& L) {
+    // (a layer's rows: the context's, or its ring's, att_cap: Muse Glimmer's sliding layers)
+    const size_t cap = (size_t)att_cap(L.att, ctx), kvb = (size_t)hp.n_head_kv * cap * hp.head_dim * 2;
+    // int8 attention: K/V int8 in 16-key blocks + scales (Qwen: SB = 1, Qwen4 KV8: 4; sb_opt);
+    // f32 attention: f16 K/V rows
+    const size_t kvi = opt.attn_int8 ? kvb : 64;
+    const size_t scb = opt.attn_int8 ? (size_t)hp.n_head_kv * cap * kv8_sb(hp.head_dim) * 4 : 64;
+    const size_t ringb = (size_t)hp.n_head_kv * (size_t)kv8_ring() * hp.head_dim * 2;
+    const size_t kcb = opt.attn_int8 ? (ringb ? ringb : 64) : kvb;
+    L.kc = buf(kcb);
+    L.vc = buf(kcb);
+    // (ARC_KV_V4R: V in 4 bits, half of K's bytes; zeros are its empty nibbles, read with a zero scale)
+    const size_t vqb = kv_v4r() ? kvi / 4 : kvi / 2;
+    L.kq = buf(kvi / 2);
+    L.vq = buf(vqb);
+    L.ksc = buf(scb);
+    L.vsc = buf(scb);
+    for (cl_mem m : {L.kc, L.vc}) fill(m, kcb);
+    fill(L.kq, kvi / 2);
+    fill(L.vq, vqb);
+    for (cl_mem m : {L.ksc, L.vsc}) fill(m, scb);
+    if (kv_v4w()) {  // (ARC_KV_V4R_WIN: the recent keys' int8 V; zeros are empty tags)
+      L.vwin = buf(v4w_bytes());
+      fill(L.vwin, v4w_bytes());
+    }
+  }
   void load_attn(Layer& L, const std::string& p) {
     {
-      // (Qwen3 dense: q, k, v as one stack, its output rows [q | k | v] as layer_qwen3_attn lays them out; L.wk / L.wv
+      // (Qwen3 dense: q, k, v as one stack, its output rows [q | k | v] as layer_float_attn lays them out; L.wk / L.wv
       //  stay empty. Qwen3-ASR, one token at 2048 of context: q + k + v 0.166 -> 0.139 ms a layer, gate + up (load_weights)
       //  0.437 -> 0.414; generation 23.8 -> 25.1 tok/s, the 2:34 recording's 507 tokens 19.97 -> 19.56 s (mean of 3); logits
       //  bit-identical)
@@ -1634,7 +1673,8 @@
         }
         L.wo = load_w(p + "attn_output.weight");
         expect(L.wo, hp.n_embd, -1, p + "attn_output.weight");
-        if (hp.attn_gate_sep) {  // (the output gate a matrix of its own, after q | k | v in layer_attn's rows)
+        // (the output gate a matrix of its own, after q | k | v in layer_attn's rows)
+        if (hp.attn_gate == gemm::AttnGate::Own) {
           L.wg = load_w(p + "attn_gate.weight");
           expect(L.wg, hp.n_head * hp.head_dim, hp.n_embd, p + "attn_gate.weight");
         }
@@ -1643,8 +1683,9 @@
           expect(L.wk, -1, hp.n_embd, p + "attn_k.weight");
           expect(L.wv, -1, hp.n_embd, p + "attn_v.weight");
         }
-        L.q_norm = load_f32(p + "attn_q_norm.weight");
-        L.k_norm = load_f32(p + "attn_k_norm.weight");
+        // (q and k as projected, Hparams::qk_norm false: a buffer for the prep's arguments, never read)
+        L.q_norm = hp.qk_norm ? load_f32(p + "attn_q_norm.weight") : L.attn_norm;
+        L.k_norm = hp.qk_norm ? load_f32(p + "attn_k_norm.weight") : L.attn_norm;
         if (hp.qwen3) {  // (float attention: f32 K / f16 V rows [kv head][ctx][hd], no int8 copy; see q2_init)
           const size_t kvb = (size_t)hp.n_head_kv * ctx * hp.head_dim;
           L.nkv = hp.n_head_kv;
@@ -1661,30 +1702,7 @@
           fill(L.vc, kvb * 2);
           return;
         }
-        // (a layer's rows: the context's, or its ring's, att_cap: Muse Glimmer's sliding layers)
-        const size_t cap = (size_t)att_cap(L.att, ctx), kvb = (size_t)hp.n_head_kv * cap * hp.head_dim * 2;
-        // int8 attention: K/V int8 in 16-key blocks + scales (Qwen: SB = 1, Qwen4 KV8: 4; sb_opt);
-        // f32 attention: f16 K/V rows
-        const size_t kvi = opt.attn_int8 ? kvb : 64;
-        const size_t scb = opt.attn_int8 ? (size_t)hp.n_head_kv * cap * kv8_sb(hp.head_dim) * 4 : 64;
-        const size_t ringb = (size_t)hp.n_head_kv * (size_t)kv8_ring() * hp.head_dim * 2;
-        const size_t kcb = opt.attn_int8 ? (ringb ? ringb : 64) : kvb;
-        L.kc = buf(kcb);
-        L.vc = buf(kcb);
-        // (ARC_KV_V4R: V in 4 bits, half of K's bytes; zeros are its empty nibbles, read with a zero scale)
-        const size_t vqb = kv_v4r() ? kvi / 4 : kvi / 2;
-        L.kq = buf(kvi / 2);
-        L.vq = buf(vqb);
-        L.ksc = buf(scb);
-        L.vsc = buf(scb);
-        for (cl_mem m : {L.kc, L.vc}) fill(m, kcb);
-        fill(L.kq, kvi / 2);
-        fill(L.vq, vqb);
-        for (cl_mem m : {L.ksc, L.vsc}) fill(m, scb);
-        if (kv_v4w()) {  // (ARC_KV_V4R_WIN: the recent keys' int8 V; zeros are empty tags)
-          L.vwin = buf(v4w_bytes());
-          fill(L.vwin, v4w_bytes());
-        }
+        alloc_kv(L);
       }
     }
     if ((hp.hc || hp.qsa_own) && L.il < (int)hp.qsa_ratio.size() && hp.qsa_ratio[L.il] > 0) {

@@ -24,7 +24,8 @@
 // per matrix input, so the shards' parts still sum to the product. ARC_H8_HB=256 / 512: smaller blocks (tests).
 
   bool h8_ = false;
-  std::string h8_src_, x8_src_, rot_src_, mxw8_src_, hcx_src_;  // (mxw8: zero/kernels/moe_xw8.cl, ARC_MOE_XW8)
+  // (mxw8: zero/kernels/moe_xw8.cl, ARC_MOE_XW8; f32x: zero/kernels/f32_x.cl, ARC_F32_XMX)
+  std::string h8_src_, x8_src_, rot_src_, mxw8_src_, hcx_src_, f32x_src_;
   cl_mem h8_aq_ = nullptr, h8_asc_ = nullptr;   // (one GEMM input rotated: int8 [M][K], per-256 scales [K / 256][M])
   cl_mem stage_hh_[kRoles] = {};                // (the H8 scales of the weight staged per role)
   bool stage_h8_[kRoles] = {};                  // (the staged weight is in its rotated H8 form, not W8: the 140T preset mixes both)
@@ -81,14 +82,15 @@
     // (never with the NPU: its shares copy a weight (N.gate = L.gate) over the same buffers, so the in-place conversion
     //  ran twice on the shared rows, and the NPU read its own rows as W8 after they had become H8; kernel audit 2026-11-03)
     // (p140_: the Arc 140T preset; h8_auto_: the default on discrete cards for Qwen dense models; zero/xe2/engine_xe2.h)
-    h8_ = (h8_env() || p140_ || h8_auto_ || h8_dp4a_ || h8p_) && !q2mm_ && !npu_wanted();
+    h8_ = (h8_env() || p140_ || h8_auto_ || h8_dp4a_ || h8p_) && !q2mm_ && h8_model_ok() && !npu_wanted();
     if (h8_ && h8_float()) {
       h8f_off_ = (size_t)max_chunk * aq_max_k();
       h8f_defs_ = " -DH8F=" + std::to_string(h8f_off_);
     }
-    if (h8_env() && q2mm_ && !opt.dry)
-      zlog::eprintf("inferzero: ARC_H8 is not for a two-pass model: its prompt GEMMs stay as they are\n");
-    if (h8_env() && !q2mm_ && npu_wanted() && !opt.dry)
+    if (h8_env() && (q2mm_ || !h8_model_ok()) && !opt.dry)
+      zlog::eprintf("inferzero: ARC_H8 is not for %s: its prompt GEMMs stay as they are\n",
+                    q2mm_ ? "a two-pass model" : "Gemma 4 or Qwen3 dense");
+    if (h8_env() && !q2mm_ && h8_model_ok() && npu_wanted() && !opt.dry)
       zlog::eprintf("inferzero: ARC_H8 is off with ARC_NPU (both convert the same weights)\n");
     // (H8 is this GPU's default, and the NPU turns it off: a B390's 27B 4K prompt 628 tok/s alone, 194-330 with the
     //  NPU at every share from 0.12 to 0.5; gee456, issue #31, 2026-11-18)

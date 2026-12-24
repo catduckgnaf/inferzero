@@ -95,7 +95,8 @@ class VisionInkling2 : public ImageGridEncoder {
     const int K0 = 3 * patch * patch, Mp = (N + 127) / 128 * 128;
     e_.encoder_room((Mp > cap_ ? (size_t)(Mp - cap_) * row_bytes(f_) : 0) + (loaded_ ? 0 : weight_bytes(f_)), "image",
                     !loaded_);
-    load();
+    const zrt::OomThrows oom;  // (no GPU memory: this request's error; it ended the server before 2026-12-24)
+    load_whole([&] { load(); });
     const ImageRGB r = W == im.w && H == im.h ? im : img::resize_bicubic(im, W, H);
     reserve(Mp);
     // patches in the projector's order (2x2 groups side by side), each as (channel, row, column), and the class token
@@ -176,6 +177,10 @@ class VisionInkling2 : public ImageGridEncoder {
     for (size_t i = 0; i < E; ++i)
       o[i] = (1 - fy) * ((1 - fx) * a[i] + fx * b[i]) + fy * ((1 - fx) * c[i] + fx * d[i]);
   }
+  void drop_load() override {
+    drop_layers();
+    drop({&patch_w_, &mm1_, &mm2_}, {&pre_w_, &pre_b_, &zero_});
+  }
   void load() {
     if (loaded_) return;
     patch_w_ = f16("v.patch_embd.weight");
@@ -201,6 +206,7 @@ class VisionInkling2 : public ImageGridEncoder {
   void reserve(int Mp) {
     if (Mp <= cap_) return;
     const size_t E = n_embd, F = std::max<size_t>({3 * E, (size_t)n_ff, (size_t)mm1_.N}), K0 = 3 * patch * patch;
+    cap_ = 0;  // (none held until all are made: a smaller picture after a failed one took freed buffers)
     for (cl_mem* m : {&bin_, &badd_, &bpos_, &x_, &hn_, &h_, &o_, &q_, &k_, &v_}) e_.free_buf(*m);
     bin_ = e_.buf((size_t)Mp * K0 * 4);
     badd_ = e_.buf((size_t)Mp * E * 4);

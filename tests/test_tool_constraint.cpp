@@ -129,6 +129,26 @@ int main(int argc, char** argv) {
   std::shuffle(order_b.begin(), order_b.end(), rng);
 
   long long mismatches = 0, verdicts = 0;
+  // (the sweep of 2026-12-24, no reference: a parameter that is a $ref had no rule at all)
+  {
+    const Json rt = Json::parse(R"JSON([{"type":"function","function":{"name":"add","parameters":{"type":"object",
+      "$defs":{"Item":{"type":"object","properties":{"qty":{"type":"integer"},"sub":{"$ref":"#/$defs/Kind"}},
+        "required":["qty"],"additionalProperties":false},"Kind":{"type":"string","enum":["a","b"]}},
+      "properties":{"item":{"$ref":"#/$defs/Item"},"kind":{"$ref":"#/$defs/Kind"},
+        "n":{"type":"integer","enum":[1,10,12]}}}}}])JSON");
+    tcon::QwenCall c(rt);
+    tcon::GemmaCall g(rt);
+    const std::string pre = "\n<function=add>\n<parameter=", end = "\n</parameter>\n</function>\n</tool_call>";
+    const std::pair<std::string, bool> t[] = {
+        {"item>\n{\"qty\": 2, \"sub\": \"b\"}", true}, {"item>\n{\"qty\": \"two\"}", false},
+        {"item>\n{\"qty\": 2, \"sub\": \"c\"}", false}, {"kind>\nb", true}, {"kind>\nc", false},
+        {"n>\n12", true}, {"n>\n11", false}};
+    for (const auto& [v, ok] : t)
+      if ((c.check(pre + v + end) == tcon::DONE) != ok)
+        ++mismatches, printf("MISMATCH qwen $ref / enum: %s\n", v.c_str());
+    if (g.check("call:add{n:12}<tool_call|>") != tcon::DONE || g.check("call:add{n:11}<tool_call|>") != tcon::FAIL)
+      ++mismatches, printf("MISMATCH gemma enum numbers\n");
+  }
   for (const Case& cs : cases()) {
     const std::vector<int> ids = tok.encode(cs.call, true);
     std::vector<std::string> prefixes;  // the call after 0, 1, ... tokens

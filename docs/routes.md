@@ -41,6 +41,7 @@ its row's status column changes (old default, both, new default, old deleted), w
 | `gdn_ahead.cl` | `gdn_state` | Phase 2 | the DeltaNet chain, stays its own kernel | golden; XMX forms: contributors | new default on the B-series (ARC_GDN_AHEAD=0: old) |
 | `gdn_x.cl` | `gdn_chunk_x` | Phase 2 | the DeltaNet chain, stays its own kernel | golden; XMX forms: contributors | old default |
 | `gdn_x.cl` | `gdn_chunk_x8` | Phase 2 | the DeltaNet chain, stays its own kernel | golden; XMX forms: contributors | old default |
+| `f32_x.cl` | `gemm_f32_x` | Phase 2 (the Qwen4 pilot, its blocks) | the `f32_small` strategy of a prompt chunk on XMX, 16 and 8 lanes: each f32 value as two BF16 halves (`strategies/f32.h`, `ARC_F32_XMX`) | its first-use check against `gemv_bf16`, Qwen4's KL | the default on the B-series, opt-in elsewhere |
 | `gemm.cl` | `gemm` | Phase 1 wraps; Phase 2 (27B pilot) | dense GEMM strategies (`tile_dp4a`, `tile_xmx16`), the W8 / H8 GEMM forms | golden (laptop: DP4a, H8 on the 4B / 9B), gemm_check; XMX: contributors | old default |
 | `gemm_x16.cl` | `act_half` | Phase 2 | `tile_f16` (or deleted if it never beats int8); `act_half` its prologue | contributors (140T) | old default |
 | `gemm_x16.cl` | `gemm_x16` | Phase 2 | `tile_f16` (or deleted if it never beats int8); `act_half` its prologue | contributors (140T) | old default |
@@ -64,7 +65,7 @@ its row's status column changes (old default, both, new default, old deleted), w
 | `moe.cl` | `moe_gelu_mul` | item 7 | ExpertTiles prologue / epilogue: routing, scan, scatter, combine (every MoE model and the TP shards use them) | golden 35B / Inkling, test_route | old default |
 | `moe.cl` | `moe_quant` | item 7 | ExpertTiles prologue / epilogue: routing, scan, scatter, combine (every MoE model and the TP shards use them) | golden 35B / Inkling, test_route | old default |
 | `moe.cl` | `moe_route` | item 7 | ExpertTiles prologue / epilogue: routing, scan, scatter, combine (every MoE model and the TP shards use them) | golden 35B / Inkling, test_route | old default |
-| `moe.cl` | `moe_route1` | item 7 | ExpertTiles prologue / epilogue: routing, scan, scatter, combine (every MoE model and the TP shards use them) | golden 35B / Inkling, test_route | old default |
+| `moe.cl` | `moe_route1` | item 7 | ExpertTiles prologue / epilogue: routing, scan, scatter, combine (every MoE model and the TP shards use them); its body also runs in the router's own launch, `ARC_MOE_ROUTE_EPI` (`-DMROUTE` of `gemv` / `gemv_v` / `gemv_bf16` / `ink_mm_f32_sg`) | golden 35B / Inkling, test_route | old default |
 | `moe.cl` | `moe_scan` | item 7 | ExpertTiles prologue / epilogue: routing, scan, scatter, combine (every MoE model and the TP shards use them) | golden 35B / Inkling, test_route | old default |
 | `moe.cl` | `moe_scatter` | item 7 | ExpertTiles prologue / epilogue: routing, scan, scatter, combine (every MoE model and the TP shards use them) | golden 35B / Inkling, test_route | old default |
 | `moe_xw8.cl` | `moe_xw8` | item 7 (8-lane XMX: the 140T, Alchemist) | ExpertTiles strategy, the experts' wide tile | contributors (A770, 140T) | old default |

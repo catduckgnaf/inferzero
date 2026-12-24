@@ -17,7 +17,7 @@ encoders. The queue entry is item 9 of [plan-2026-11-30.md](plan-2026-11-30.md).
 | the same, GSQ experts | **no** | **no** | yes | yes | yes | **no** (no streaming either) | images | yes |
 | Flash Next | yes | **no** | **partial** (precise mode: turns) | MTP, DFlash2, copy | **partial** (none in precise mode) | yes | images | yes |
 | Qwen3 dense | **no** | untested | yes | **none** | yes | n/a | **deepstack VL refused** | **partial**, not in the catalog |
-| Gemma 4 (dense, 26B MoE, E2B / E4B) | **no** | **no** | yes | own drafter, copy; DFlash2 refused | yes | **no** (26B) | images, audio | yes |
+| Gemma 4 (dense, 26B MoE, E2B / E4B) | **no** | yes | yes | own drafter, copy; DFlash2 refused | yes | **no** (26B) | images, audio | yes |
 | DeepSeek-V4.1 | yes | **no** | **refused** | **refused** | yes (own layout) | yes | **refused** | **no template**, not in the catalog |
 | Inkling 2 Mini | **refused** | **refused** | **one** | **MTP / DFlash2 refused**, DSpark; copy unreachable | **no disk sessions** | **no** | **refused** | yes |
 
@@ -120,7 +120,8 @@ are moved onto it bit for bit. Checkpoint, as design-shared-gemm 2a: the 27B's t
 sessions run through the generic runners with the same logits, from less code.
 
 **C. Each model onto the contract, by users affected:**
-1. Gemma 4 (every size): tensor parallel and the layer split, its drafter on splits; CPU experts for the 26B.
+1. Gemma 4 (every size): tensor parallel (the layer split and its drafter there since 2026-12-23); CPU experts for the
+   26B.
 2. Inkling 2: both splits (item 7's addition), slots, disk sessions, MTP / DFlash2 where a file has them, CPU
    experts.
 3. The split features for every model: drafting, images and sessions on `--gpus` / `--split layer`.

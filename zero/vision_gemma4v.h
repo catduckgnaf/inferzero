@@ -101,7 +101,8 @@ class VisionGemma4V : public GemmaImageEncoder, public Encoder {
     int W, H;
     n_tok = plan(im.w, im.h, W, H);
     e_.encoder_room(bytes_to_add((W / patch * (H / patch) + 127) / 128 * 128), "image", !loaded_);
-    load();
+    const zrt::OomThrows oom;  // (no GPU memory: this request's error; it ended the server before 2026-12-24)
+    load_whole([&] { load(); });
     const ImageRGB r = img::resize_bicubic(im, W, H);
     const int px = W / patch, py = H / patch, N = px * py, E = n_embd, K0 = 3 * patch * patch;
     if (px > pos_size || py > pos_size) throw std::runtime_error("image too large for the position table");
@@ -196,6 +197,10 @@ class VisionGemma4V : public GemmaImageEncoder, public Encoder {
     return b;
   }
   bool int8() const { return e_.q2mm_ && !(getenv("ARC_VIT_F32") && atoi(getenv("ARC_VIT_F32")) != 0); }
+  void drop_load() override {
+    drop_layers();
+    drop({&patch_w_, &proj_}, {&ones_, &std_bias_, &std_scale_});
+  }
   void load() {
     if (loaded_) return;
     i8_ = int8();
@@ -223,6 +228,8 @@ class VisionGemma4V : public GemmaImageEncoder, public Encoder {
     const int Mq = (n_tok + 127) / 128 * 128;
     if (Mp <= cap_ && Mq <= cap_tok_) return;
     const size_t E = n_embd, F = n_ff, K0 = 3 * patch * patch, R = std::max({Mp, Mq, cap_, cap_tok_});
+    const int cap = std::max(cap_, Mp), cap_tok = std::max(cap_tok_, Mq);
+    cap_ = cap_tok_ = 0;  // (none held until all are made: a smaller picture after a failed one took freed buffers)
     for (cl_mem* m : {&bin_, &badd_, &bpos_, &x_, &hn_, &h_, &g_, &t_, &o_, &q_, &k_, &v_}) e_.free_buf(*m);
     bin_ = e_.buf(R * K0 * 4);
     badd_ = e_.buf(R * E * 4);
@@ -236,7 +243,7 @@ class VisionGemma4V : public GemmaImageEncoder, public Encoder {
     q_ = e_.buf(R * E * 2 + 64);  // (+64: the 16-lane vit_attn_rows reads a block past the last row, head 72)
     k_ = e_.buf(R * E * 2 + 64);
     v_ = e_.buf(R * E * 2 + 64);
-    cap_ = std::max(cap_, Mp);
-    cap_tok_ = std::max(cap_tok_, Mq);
+    cap_ = cap;
+    cap_tok_ = cap_tok;
   }
 };

@@ -30,8 +30,12 @@
   }
   bool hc_flat_on() const {
     const int env = hc_flat_env();
-    return (env >= 0 ? env == 1 : hc_cfuse_on()) && hc_shape_ok();
+    return (env >= 0 ? env == 1 : hc_cfuse_on()) && hc_shape_ok() && !hc_flat_failed_;
   }
+  // (a single-token or verification mixer with the shape as constants that failed to build: the B60's driver on
+  //  Qwen4 UD-IQ4_XS, 3 rows, "IGC: Internal Compiler Error" (#270). The flat layout off from then on, for every
+  //  mixer: the forms without the shape, the same sums)
+  bool hc_flat_failed_ = false;
   static bool hc_cfuse_on() {
     static const bool on = !getenv("ARC_HC_CFUSE") || atoi(getenv("ARC_HC_CFUSE")) != 0;
     return on;
@@ -39,8 +43,8 @@
   // (whether hc_mix may take the combine before it: one row, the fused path's shape, and nothing reading the streams
   //  between (the debug rows off))
   bool hc_cfuse_ok(int T) const {
-    return hc_cfuse_on() && hc_flat_env() != 0 && T == 1 && hc_shape_ok() && hp.hce() <= 10240 &&
-           hc_lr_pad() <= 1024;
+    return hc_cfuse_on() && hc_flat_env() != 0 && !hc_flat_failed_ && T == 1 && hc_shape_ok() &&
+           hp.hce() <= 10240 && hc_lr_pad() <= 1024;
   }
   // ARC_HC_CNORM=1 / 0, else the kind's on Qwen4 (gemm::GpuDefaults::hc_cnorm; Flash Next only with =1: not run
   // there yet, and the fused norm has no check at run time; 2026-12-15): a prompt chunk's combine done inside the next
@@ -84,14 +88,58 @@
   }
   bool hc_ctake_ok(int T) const { return hc_cfuse_ok(T) || hc_cnorm_ok(T); }
   // ARC_HC_LFUSE (2026-12-09, default on, =0 off): a layer's FFN combine left to the next layer's attention mixer
-  // (run_layer): hc_pend_ld_ its row stride (-1: none), hc_pend_il_ its layer. hc_lfuse_seq_ is false in the chunked
-  // prompt loop, where other chunks' layers run between a layer and the next one of the same rows
+  // (run_layer): hc_pend_ld_ its row stride (-1: none), hc_pend_il_ its layer. hc_lfuse_seq_ is false for a chunk of
+  // the layer-major prompt loop that has no rows of its own (HcChunks): other chunks' layers run between a layer and
+  // the next one of the same rows
   int hc_pend_ld_ = -1, hc_pend_il_ = -1;
   bool hc_lfuse_seq_ = true;
+  // The layer-major prompt loop's chunks each with a block output (hco_) and mixer output (hc_lo_) of their own, so
+  // that ARC_HC_LFUSE holds there too (2026-12-24): a chunk's FFN combine waits for its next layer while the other
+  // chunks' layers run, and is done inside that mixer's norm (hc_cnorm) instead of hc_combine + hc_norm.
+  // Bit for bit. No memory of its own: the rows lie in the residual buffers that idle during the loop, the engine's own
+  // x_ and the segment's views past its last chunk, three chunks' in each. The last chunk keeps the engine's buffers
+  // where every other one has rows of its own; a chunk without any combines at once, as before. ARC_HC_LFUSE=0: off,
+  // ARC_HC_LFUSE=1: only outside this loop
+  struct HcChunks {
+    struct Rows { cl_mem out, lo; int ld = -1, il = -1; };
+    Engine& e;
+    const cl_mem out0, lo0;
+    std::vector<Rows> rows;
+    size_t cur = 0;
+    // (free_x: the engine's own x_; nch: the segment's chunks)
+    HcChunks(Engine& en, cl_mem free_x, int nch, bool on) : e(en), out0(en.hco_), lo0(en.hc_lo_) {
+      e.hc_lfuse_seq_ = nch <= 1;
+      if (!on || nch <= 1 || hc_lfuse_env() < 2 || !e.hp.hc || e.tp_on() || !e.hc_cnorm_ok(e.max_chunk)) return;
+      const size_t a = 4096, M = e.max_chunk, ob = (M * e.hp.n_embd * 4 + a - 1) / a * a,
+                   lb = (e.hc_lo_->size + a - 1) / a * a;
+      std::vector<cl_mem> room{free_x};
+      for (size_t v = nch; v < e.x_views_.size(); ++v) room.push_back(e.x_views_[v]);
+      for (cl_mem r : room)
+        for (size_t o = 0; o + ob + lb <= r->size && (int)rows.size() < nch - 1; o += ob + lb)
+          rows.push_back({e.from(r, o), e.from(r, o + ob)});
+      const bool all = (int)rows.size() == nch - 1;
+      rows.resize(nch, {nullptr, nullptr});
+      if (all) rows.back() = {out0, lo0};
+    }
+    // (chunk c's rows in place for its part of a layer)
+    void enter(size_t c) {
+      if (rows.empty()) return;
+      rows[cur].ld = e.hc_pend_ld_, rows[cur].il = e.hc_pend_il_;
+      const Rows& r = rows[cur = c];
+      e.hc_pend_ld_ = r.ld, e.hc_pend_il_ = r.il;
+      e.hc_lfuse_seq_ = r.out != nullptr;
+      e.hco_ = r.out ? r.out : out0, e.hc_lo_ = r.lo ? r.lo : lo0;
+    }
+    void end() { e.hco_ = out0, e.hc_lo_ = lo0, e.hc_lfuse_seq_ = true, e.hc_pend_ld_ = -1, rows.clear(); }
+    ~HcChunks() { end(); }
+  };
+  static int hc_lfuse_env() {
+    static const int v = getenv("ARC_HC_LFUSE") ? atoi(getenv("ARC_HC_LFUSE")) : 2;
+    return v;
+  }
   bool hc_lfuse_ok(const Layer& L, int T) const {
-    static const bool on = !getenv("ARC_HC_LFUSE") || atoi(getenv("ARC_HC_LFUSE")) != 0;
-    return on && hc_lfuse_seq_ && hc_ctake_ok(T) && &L != &layers_.back() && L.il + 1 != hp.ple_layer &&
-           (&L + 1)->il == L.il + 1;
+    return hc_lfuse_env() != 0 && hc_lfuse_seq_ && hc_ctake_ok(T) && &L != &layers_.back() &&
+           L.il + 1 != hp.ple_layer && (&L + 1)->il == L.il + 1;
   }
   std::string hc_shape_defs(int N) const {
     if (!hc_flat_on()) return std::string();
@@ -168,21 +216,6 @@
       static const int wa_env = getenv("ARC_HC_DOWN_AHEAD") ? (atoi(getenv("ARC_HC_DOWN_AHEAD")) != 0 ? 1 : 0) : -1;
       const bool wahead = (wa_env >= 0 ? wa_env == 1 : gemm_defaults().hc_down_ahead) && !shp.empty() &&
                           down.type != GGML_F32 && down.type != GGML_BF16;
-      cl_kernel k1 = kernel("ops", rt + hc_weight_defs(down) + (rinv_pre ? " -DHC_RINV" : "") + shp + cmbd +
-                                       (tail ? " -DHC_TAIL=" + std::to_string(n - 16) : std::string()) +
-                                       (wahead ? " -DHC_WAHEAD" : ""), "hc_down1");
-      set_args(k1, 0, x_, rr, normw, e, hc, eps, down.raw, n, hc_xn_, hc_rinv_);
-      if (cmb) {  // (the combine's operands, after hc_down1's 10 arguments: hc_combine's but its ld, one row)
-        int off = hp.hc_lr;
-        set_args(k1, 10, hco_, hc_lo_, off, hc_cw_);
-      }
-      size_t g1[2] = {(size_t)256 * ((n + 15) / 16 - (tail ? 1 : 0)), 8}, l1[2] = {256, 1};  // (8 K slices: HC_KS)
-      // (each launch's bytes for --prof-gen's rate, every array counted once: the weights, the residual rows and the
-      //  norm's weights read, the partial sums written / read, the mixed rows and the block input's int8 rows written;
-      //  with the combine inside, the block output read too and the streams written by hc_up1)
-      const uint64_t res_b = (uint64_t)4 * W * T, nw_b = (uint64_t)4 * W, part_b = (uint64_t)4 * 8 * n * T;
-      launch_bytes(raw_bytes(down) + res_b + nw_b + part_b + (cmb ? (uint64_t)4 * E : 0));
-      run("hc_down1", k1, 2, g1, l1);
       // (ARC_HC_UPN, 2026-12-07: hc_up1 with every stream's row loaded before the reductions, -DHC_UPN; bit for bit.
       //  Single tokens only: with 8 rows and Q8S its HC x 8 sums spill on mtl / dg2-g10 (60 scratch messages, ocloc
       //  26.24); the verification passes keep the other form, the same sums. On by default since 2026-12-07 with
@@ -200,7 +233,32 @@
       const bool ushp = T == 1 || urt == 2;
       const std::string skpc = !ushp ? " -DHC_SKPC=" + std::to_string((KP + 255) / 256 * 256) : std::string();
       const std::string udefs = rt + hc_weight_defs(up) + upn + (ushp ? shp : skpc) + cmbd + (upq ? " -DHC_UPQ" : "");
-      cl_kernel k2 = kernel("ops", udefs, "hc_up1");
+      const std::string d1 = rt + hc_weight_defs(down) + (rinv_pre ? " -DHC_RINV" : "") + shp + cmbd +
+                             (tail ? " -DHC_TAIL=" + std::to_string(n - 16) : std::string()) +
+                             (wahead ? " -DHC_WAHEAD" : "");
+      cl_kernel k1 = shp.empty() ? kernel("ops", d1, "hc_down1") : kernel_soft("ops", d1, "hc_down1");
+      cl_kernel k2 = shp.empty() || !k1 ? nullptr : kernel_soft("ops", udefs, "hc_up1");
+      if (!shp.empty() && (!k1 || !k2)) {  // (the forms without the shape, this mixer again: nothing launched yet)
+        hc_flat_failed_ = true;
+        LOG_WRN("inferzero: a mixer with its shape as build constants failed to build (%s, %d rows): the forms "
+                "without it from now on, the same results (ARC_HC_FLAT=0 does so from the start)\n",
+                k1 ? "hc_up1" : "hc_down1", T);
+        hc_mix(normw, down, up, T, Mp, act32, r0, -1, cmb_ld);
+        return;
+      }
+      set_args(k1, 0, x_, rr, normw, e, hc, eps, down.raw, n, hc_xn_, hc_rinv_);
+      if (cmb) {  // (the combine's operands, after hc_down1's 10 arguments: hc_combine's but its ld, one row)
+        int off = hp.hc_lr;
+        set_args(k1, 10, hco_, hc_lo_, off, hc_cw_);
+      }
+      size_t g1[2] = {(size_t)256 * ((n + 15) / 16 - (tail ? 1 : 0)), 8}, l1[2] = {256, 1};  // (8 K slices: HC_KS)
+      // (each launch's bytes for --prof-gen's rate, every array counted once: the weights, the residual rows and the
+      //  norm's weights read, the partial sums written / read, the mixed rows and the block input's int8 rows written;
+      //  with the combine inside, the block output read too and the streams written by hc_up1)
+      const uint64_t res_b = (uint64_t)4 * W * T, nw_b = (uint64_t)4 * W, part_b = (uint64_t)4 * 8 * n * T;
+      launch_bytes(raw_bytes(down) + res_b + nw_b + part_b + (cmb ? (uint64_t)4 * E : 0));
+      run("hc_down1", k1, 2, g1, l1);
+      if (!k2) k2 = kernel("ops", udefs, "hc_up1");
       set_args(k2, 0, x_, rr, normw, hc_rinv_, hc_xn_, n, hc_lo_, lr, kp, e, hc, up.raw, hco_);
       if (cmb) set_args(k2, 13, hc_cw_);  // (the streams' combine weights, hc_down1 wrote them)
       if (upq) {
@@ -242,6 +300,13 @@
     if (w8) {
       ux_state = &hc_upmix_state_[hc_upmix_key(up, ux, ux.res)];
       kx = ux.tm && *ux_state >= 0 ? hc_upmix_kernel(up, ux) : nullptr;
+      if (ux.tm && !kx && (ux.xmx8 || ux.rows2d)) {  // (that form does not build: the one without it)
+        (ux.xmx8 ? hc_upmix_x8_failed_ : hc_upmix_2d_failed_) = true;
+        ux = plan_hc_upmix(up, KP, Mp);
+        ux.res = ux.tm && hc_cnorm_ok(T) && r0 == 0 && hc_upmix_state_[hc_upmix_key(up, ux, true)] >= 0;
+        ux_state = &hc_upmix_state_[hc_upmix_key(up, ux, ux.res)];
+        kx = ux.tm && *ux_state >= 0 ? hc_upmix_kernel(up, ux) : nullptr;
+      }
       if (ux.tm && !kx) *ux_state = -1;
     }
     std::optional<zrt::LaunchReal> real_;  // (the first use's check, for real under runz --spill-dry: zero/clrt.h)
@@ -334,15 +399,19 @@
           linear("hc_down", down, Mp, hc_lo_, LD, 0, pass, false);
         }
       };
-      // (ARC_HC_DOWN2: both passes in one launch, where the norm made the residual's rows: gemm/strategies/mixer.h)
-      const int dform = nres && npass == 2 ? hc_down2_form(down, Mp) : 0;
+      // (ARC_HC_DOWN2: both passes in one launch, where the norm made the residual's rows or q2mm_ laid out both;
+      //  under q2mm_ && !q2_off_, npass is 1 because linear() runs both passes internally)
+      const bool q2 = q2mm_ && !q2_off_;
+      const int dform = (nres && npass == 2) || q2 ? hc_down2_form(down, Mp) : 0;
       int* dstate = dform ? &hc_down2_state_[dform] : nullptr;
       cl_kernel kd = dform && *dstate >= 0 ? hc_down2_kernel(dform) : nullptr;
       if (dform && !kd) *dstate = -1;
       if (kd) {
         std::optional<zrt::LaunchReal> dreal;  // (the first use's check, for real under runz --spill-dry)
         if (!*dstate) dreal.emplace();
-        hc_down2(kd, dform, down, Mp, aq_, asc_, hc_gate_, from(hc_gate_, gq), hc_lo_, LD);
+        const cl_mem a1 = q2 ? from(aq_, q2_aq_) : hc_gate_;
+        const cl_mem s1 = q2 ? from(asc_, q2_sc_) : from(hc_gate_, gq);
+        hc_down2(kd, dform, down, Mp, aq_, asc_, a1, s1, hc_lo_, LD);
         if (!*dstate) hc_down2_first_use(dform, Mp, hc_lo_, LD, down_two);
       } else {
         down_two();

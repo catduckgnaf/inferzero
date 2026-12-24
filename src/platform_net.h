@@ -19,6 +19,7 @@
 #else
 #include <arpa/inet.h>
 #include <cerrno>
+#include <ifaddrs.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -27,6 +28,7 @@
 #include <sys/time.h>
 #include <unistd.h>
 #endif
+#include <cstring>
 
 namespace plat {
 
@@ -138,6 +140,47 @@ inline bool sock_name(socket_t s, sockaddr_storage& sa) {
 #endif
   return getsockname(s, (sockaddr*)&sa, &sl) == 0;
 }
+// An address of this computer, a public one of its own included (true too when that cannot be found out: the web tools
+// then refuse it). Windows: only an own address can be bound, nothing is sent; Linux: the interfaces' list (a bind
+// could succeed for any address there, ip_nonlocal_bind)
+inline bool own_addr(const sockaddr* sa) {
+  sockaddr_in v4{};
+  if (sa->sa_family == AF_INET6) {  // (an IPv4 address in its IPv6 form: that IPv4 address)
+    static const unsigned char v4map[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+    const unsigned char* b = ((const sockaddr_in6*)sa)->sin6_addr.s6_addr;
+    if (memcmp(b, v4map, 12) == 0) {
+      v4.sin_family = AF_INET;
+      memcpy(&v4.sin_addr, b + 12, 4);
+      sa = (const sockaddr*)&v4;
+    }
+  }
+  if (sa->sa_family != AF_INET && sa->sa_family != AF_INET6) return false;
+#ifdef _WIN32
+  sockaddr_storage a{};
+  const int n = sa->sa_family == AF_INET ? (int)sizeof(sockaddr_in) : (int)sizeof(sockaddr_in6);
+  memcpy(&a, sa, (size_t)n);
+  if (a.ss_family == AF_INET) ((sockaddr_in*)&a)->sin_port = 0;
+  else ((sockaddr_in6*)&a)->sin6_port = 0;
+  const SOCKET s = socket(a.ss_family, SOCK_DGRAM, IPPROTO_UDP);
+  if (s == INVALID_SOCKET) return WSAGetLastError() != WSAEAFNOSUPPORT;  // (no IPv6 here: no own IPv6 address either)
+  const bool own = bind(s, (const sockaddr*)&a, n) == 0 || WSAGetLastError() != WSAEADDRNOTAVAIL;
+  closesocket(s);
+  return own;
+#else
+  ifaddrs* all = nullptr;
+  if (getifaddrs(&all) != 0) return true;
+  bool own = false;
+  for (const ifaddrs* i = all; i && !own; i = i->ifa_next) {
+    if (!i->ifa_addr || i->ifa_addr->sa_family != sa->sa_family) continue;
+    own = sa->sa_family == AF_INET
+              ? memcmp(&((const sockaddr_in*)i->ifa_addr)->sin_addr, &((const sockaddr_in*)sa)->sin_addr, 4) == 0
+              : memcmp(&((const sockaddr_in6*)i->ifa_addr)->sin6_addr, &((const sockaddr_in6*)sa)->sin6_addr, 16) == 0;
+  }
+  freeifaddrs(all);
+  return own;
+#endif
+}
+
 // Waits up to ms for a or b to be readable (the web_view proxy's two ends): > 0 with ra / rb set, 0 when the time
 // passed, < 0 on an error. Windows: select, as the proxy called it; Linux: poll (select's FD_SETSIZE limit).
 inline int sock_wait_read2(socket_t a, socket_t b, int ms, bool& ra, bool& rb) {

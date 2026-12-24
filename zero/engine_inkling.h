@@ -820,8 +820,11 @@
       }
       linear_f32(name, [&] {
         if (sg && m.K >= 256) {
-          cl_kernel ks = ink_k("ink_mm_f32_sg");
+          // (the router's one token with the experts' routing in its epilogue: ink_layer, gemv.h MRouteEpi)
+          const bool mr = mroute_.armed && T == 1;
+          cl_kernel ks = ink_k("ink_mm_f32_sg", mr ? " -DMROUTE" + mroute_.defs : std::string());
           set_args(ks, 0, m.f, x, y, m.N, m.K, T);
+          if (mr) mroute_args(ks, 6, mroute_.il);
           size_t gws[1] = {((size_t)m.N * T * 16 + 63) / 64 * 64}, lws[1] = {64};
           run(name, ks, 1, gws, lws);
           return;
@@ -1519,7 +1522,13 @@
     if (ink_fast_moe_) ink_rmsnorm_q(ink_xm_, E, L.fn, ink_xm_, T, Mp);
     else ink_rmsnorm(ink_xm_, E, L.fn, ink_xm_, T);
     ink_dump("xm", ip, ink_xm_, (size_t)T * E, T);
+    // (ARC_MOE_ROUTE_EPI: one token's routing in the router's launch; layer_moe below then skips moe_route)
+    if (ink_fast_moe_ && T == 1 && !gc_rl_) {
+      mroute_arm(layers_[ip], ink_route_defs());
+      mroute_.il = layers_[ip].il;
+    }
     ink_mm("ink_router", L.router, ink_xm_, ink_rl_, T, Mp);
+    mroute_.armed = false;
     ink_dump("rl", ip, ink_rl_, (size_t)T * hp.n_expert, T);
     if (ink_fast_moe_) {
       // (I1.7 step 4: the engine's shared MoE path, streamed experts and all: the input quantized per 32 into aq_ /

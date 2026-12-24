@@ -25,7 +25,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
-#include <utility>
 #include <vector>
 
 namespace {
@@ -35,23 +34,7 @@ using namespace tiny_gguf;
 const int E = 256, NL = 6, H = 8, HKV = 2, D = 128, FF = 1024, SWA = 16, NV = 512;
 const std::vector<int64_t> SWA_PATTERN = {1, 1, 0, 1, 1, 0};
 double g_init = 1.0;                // (--scale S)
-uint32_t g_mats_type = kNoType;     // (--mats-type T)
-// (--tensor-type SUBSTR=T, in order, the last match wins)
-std::vector<std::pair<std::string, uint32_t>> g_tensor_types;
-
-// (--mats-type T: a 2D matrix of type T where its rows are whole blocks of it; the norms stay F32)
-uint32_t glimmer_type(const std::string& name, uint32_t type, const std::vector<uint64_t>& shape) {
-  if (type == GGML_F32 || shape.size() != 2) return type;
-  auto fits = [&](uint32_t t) {
-    int blk = 0, bytes = 0;
-    ggml_block_info(t, blk, bytes);
-    return blk > 0 && shape.back() % (uint64_t)blk == 0;
-  };
-  if (g_mats_type != kNoType && fits(g_mats_type)) type = g_mats_type;
-  for (const auto& tt : g_tensor_types)
-    if (name.find(tt.first) != std::string::npos && fits(tt.second)) type = tt.second;
-  return type;
-}
+MatTypes g_types;                   // (--mats-type T, --tensor-type SUBSTR=T)
 
 }  // namespace
 
@@ -69,30 +52,19 @@ int main(int argc, char** argv) {
     if (a == "--seed" && i + 1 < argc) seed = strtoull(argv[++i], nullptr, 10);
     else if (a == "--scale" && i + 1 < argc) g_init = std::max(0.01, atof(argv[++i]));
     else if (a == "--byte-vocab") byte_vocab = true;
-    else if (a == "--mats-type" && i + 1 < argc) {
-      g_mats_type = type_by_name(argv[++i]);
-      if (g_mats_type == kNoType) {
-        LOG_ERR("--mats-type: a GGUF type name (q4_k, iq2_xxs, mxfp4, f16, ...)\n");
-        return 2;
-      }
-    } else if (a == "--tensor-type" && i + 1 < argc) {
-      const std::string v = argv[++i];
-      const size_t eq = v.find('=');
-      const uint32_t t = eq == std::string::npos ? kNoType : type_by_name(v.substr(eq + 1));
-      if (t == kNoType || eq == 0) {
-        LOG_ERR("--tensor-type: SUBSTR=T, T a GGUF type name\n");
-        return 2;
-      }
-      g_tensor_types.push_back({v.substr(0, eq), t});
-    } else {
-      LOG_ERR("make_tiny_glimmer: unknown option %s\n", a.c_str());
+    else {
+      std::string err;
+      if (!g_types.option(a, i + 1 < argc ? argv[i + 1] : nullptr, err)) err = "unknown option " + a;
+      else ++i;
+      if (err.empty()) continue;
+      LOG_ERR("make_tiny_glimmer: %s\n", err.c_str());
       return 2;
     }
   }
   try {
     Rng rng(seed);
     Model w;
-    w.retype = glimmer_type;
+    w.retype = [](const std::string& n, uint32_t t, const std::vector<uint64_t>& s) { return g_types.type(n, t, s); };
     const std::string p = "muse-glimmer.";
     auto mat = [&](int n_out, int n_in, double scale = 1.0) {  // [n_out][n_in], outputs of about unit size
       F v((size_t)n_out * n_in);
@@ -169,9 +141,9 @@ int main(int argc, char** argv) {
       w.tensor(b + "post_ffw_norm.weight", normw(E), F32, S{uE});
     }
     w.write(out);
-    const bool mt = g_mats_type != kNoType;
+    const bool mt = g_types.all != kNoType;
     printf("%s: %d layers, n_embd %d, %d q / %d kv heads of %d, FFN %d, vocabulary %d%s%s\n", out.c_str(), NL, E, H,
-           HKV, D, FF, NV, mt ? ", matrices " : "", mt ? ggml_type_name(g_mats_type) : "");
+           HKV, D, FF, NV, mt ? ", matrices " : "", mt ? ggml_type_name(g_types.all) : "");
   } catch (const std::exception& e) {
     LOG_ERR("make_tiny_glimmer: %s\n", e.what());
     return 1;

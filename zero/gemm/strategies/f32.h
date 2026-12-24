@@ -29,12 +29,15 @@ void run_f32(const char* name, const gemm::F32In& a) {
 // up to 8 rows (one token: enough sub-groups to keep the reads going; 4 rows gave a router only 68), 4 x 4 beyond (a
 // router's 4K prompt 744 -> 229 ms). The PLE block's rows up to 8 through gemv_bf16 (one read of the rows for all;
 // hc_gemm_f32's 16-row tiles made a generated token ~5 % slower on the laptop), the tiles beyond
-gemm::Plan plan_f32(const gemm::F32In& a) const {
+gemm::Plan plan_f32(const gemm::F32In& a) {
   gemm::Plan p;
   p.route = gemm::Route::F32;
   p.shape = gemm::shape_of(a.T);
   gemm::F32Params& f = p.f32;
-  if (a.T >= a.tiles_from) {
+  if (a.T > 8 && !a.lo_in && a.K % 16 == 0 && (a.wtype == GGML_F32 || a.wtype == GGML_BF16) && f32x_ok()) {
+    f.form = 2, f.lanes = f32x_lanes(), f.tm = f32x_tm();
+    p.why = "gemm_f32_x";
+  } else if (a.T >= a.tiles_from) {
     f.form = 1;
     p.why = "hc_gemm_f32 tiles";
     // (rows a work-group, HCF_ROWS: each output is one work-item's sum in the same order at any value, so more rows
@@ -60,13 +63,19 @@ gemm::Plan plan_f32(const gemm::F32In& a) const {
   return p;
 }
 void mm_f32(const char* name, const gemm::F32In& a, const gemm::F32Params& f) {
+  if (f.form == 2) return mm_f32_x(name, a, f);
   if (f.form == 1) return hc_gemm_f32(a.in, a.ld_in, a.K, a.lo_in, a.w, a.wtype, a.N, a.C, a.ldc, a.Mp, f.rows, f.nb);
   if (a.ld_in != a.K || a.lo_in)
     throw std::logic_error(std::string("gemv_bf16 ") + name + ": an input stride other than K, or silu inputs");
+  // (the experts' routing in the epilogue, gemv.h MRouteEpi)
+  const bool mr = mroute_.armed && f.rt == 1 && f.tt == 1 && a.T == 1;
   cl_kernel k = kernel("ops", "-DRT=" + std::to_string(f.rt) + " -DTT=" + std::to_string(f.tt) +
-                                  (a.wtype == GGML_F32 ? " -DW_F32" : ""), "gemv_bf16");
+                                  (a.wtype == GGML_F32 ? " -DW_F32" : "") +
+                                  (mr ? " -DMROUTE" + mroute_.defs : std::string()),
+                       "gemv_bf16");
   int K = a.K, N = a.N, nt = a.T, ld = a.ldc;
   set_args(k, 0, a.in, K, a.w, N, nt, a.C, ld);
+  if (mr) mroute_args(k, 7);
   size_t gws[2] = {(size_t)16 * ((N + f.rt - 1) / f.rt), (size_t)(a.T + f.tt - 1) / f.tt}, lws[2] = {16, 1};
   run(name, k, 2, gws, lws);
 }
@@ -92,4 +101,71 @@ void hc_gemm_f32(cl_mem in, int ld_in, int K, int lo_in, cl_mem w, int wtype, in
   launch_flops((uint64_t)N * K * raw_sb_bytes((uint32_t)wtype) / 256 + (uint64_t)Mp * K * 4 + (uint64_t)Mp * N * 4,
                2ull * Mp * N * K);
   run("hc_gemm_f32", k, 2, gws, lws);
+}
+// The prompt chunk's f32 products on XMX (kernels/f32_x.cl): each f32 value as two BF16 halves through DPAS, f32 sums.
+// Not bit for bit: a sum differs from gemv_bf16's by about its own rounding. ARC_F32_XMX=1 on (16 or 8 lanes, the
+// GPU's), unset the kind's default (GpuDefaults::f32_xmx); =2 / =3 emulated at 16 / 8 lanes, on any GPU (tests).
+// ARC_F32_XMX_TM: tokens a sub-group, 8 / 16 / 32 / 64; unset 16 at 16 lanes, 8 at 8 (the fastest on a B580, an A770)
+int f32x_mode() const {
+  static const int env = getenv("ARC_F32_XMX") ? atoi(getenv("ARC_F32_XMX")) : -1;
+  if (env >= 0) return env;
+  return gemm_defaults().f32_xmx && cl_.xmx ? 1 : 0;
+}
+int f32x_lanes() const { return f32x_mode() == 3 || (f32x_mode() == 1 && cl_.sg8) ? 8 : 16; }
+int f32x_tm() const {
+  static const int v = getenv("ARC_F32_XMX_TM") ? atoi(getenv("ARC_F32_XMX_TM")) : 0;
+  return v == 8 || v == 16 || v == 32 || v == 64 ? v : f32x_lanes() == 8 ? 8 : 16;
+}
+void mm_f32_x(const char* name, const gemm::F32In& a, const gemm::F32Params& f) {
+  const bool emu = f32x_mode() >= 2;
+  cl_kernel k = kernel("f32x", std::string(emu ? "-cl-intel-256-GRF-per-thread -DBF_EMU " : "") + "-DLN=" +
+                                   std::to_string(f.lanes) + " -DTM=" + std::to_string(f.tm) +
+                                   (a.wtype == GGML_F32 ? " -DW_F32" : ""), "gemm_f32_x");
+  int ldx = a.ld_in, K = a.K, N = a.N, T = a.T, ldo = a.ldc;
+  set_args(k, 0, a.in, ldx, K, a.w, N, T, a.C, ldo);
+  size_t g[2] = {(size_t)(N + f.lanes - 1) / f.lanes * f.lanes, (size_t)(T + f.tm - 1) / f.tm};
+  size_t l[2] = {(size_t)f.lanes, 1};
+  launch_flops((uint64_t)N * K * (a.wtype == GGML_F32 ? 4 : 2) + (uint64_t)T * (K + N) * 4, 2ull * T * N * K, true);
+  run(name, k, 2, g, l);
+}
+// gemm_f32_x may run here: wanted, and its first-use check against gemv_bf16 passed (once a device)
+bool f32x_ok() {
+  if (!f32x_mode() || (f32x_mode() == 1 && !cl_.xmx)) return false;
+  static std::mutex mu;
+  static std::map<std::string, bool> known;
+  std::lock_guard<std::mutex> g(mu);
+  const std::string key = cl_.device_id + "|" + std::to_string(f32x_lanes());
+  auto it = known.find(key);
+  if (it == known.end()) it = known.emplace(key, f32x_check()).first;
+  return it->second;
+}
+// Random rows of very different sizes, one of zeros, a chunk that ends inside a tile, a count of columns off the lanes;
+// f32 rows, then BF16's
+bool f32x_check() {
+  const int K = 512, N = 41, n = 75, M = 80, ldc = 48;
+  uint32_t seed = 71993;
+  const auto rnd = [&] { return (float)((seed = seed * 1664525u + 1013904223u) >> 8) / 8388608.0f - 1.0f; };
+  std::vector<float> A((size_t)M * K), W((size_t)N * K);
+  std::vector<uint16_t> B((size_t)N * K);
+  for (int m = 0; m < M; ++m)
+    for (int k = 0; k < K; ++k) A[(size_t)m * K + k] = m == 7 ? 0.0f : rnd() * std::ldexp(1.0f, m % 40 - 20);
+  for (size_t i = 0; i < W.size(); ++i) {
+    W[i] = rnd() * 0.125f;
+    uint32_t u;
+    memcpy(&u, &W[i], 4);
+    B[i] = (uint16_t)(u >> 16);
+  }
+  const std::vector<float> C((size_t)M * ldc, 1.0f);
+  gemm::F32In a;
+  a.ld_in = K, a.K = K, a.N = N, a.ldc = ldc, a.T = n, a.Mp = M;
+  cl_mem wf = nullptr, wb = nullptr;
+  return enc_x_check("the prompt's f32 products", "gemm_f32_x", "gemv_bf16", C, ldc, n, 0, 2,
+                     [&](int round, bool x, cl_mem out, const auto& mk) {
+    if (!a.in) a.in = mk(A.data(), A.size() * 4), wf = mk(W.data(), W.size() * 4), wb = mk(B.data(), B.size() * 2);
+    a.w = round ? wb : wf, a.wtype = round ? GGML_BF16 : GGML_F32, a.C = out;
+    gemm::F32Params f;
+    f.rt = f.tt = 4;
+    if (x) f.form = 2, f.lanes = f32x_lanes(), f.tm = f32x_tm();
+    mm_f32("gemm_f32_check", a, f);
+  });
 }

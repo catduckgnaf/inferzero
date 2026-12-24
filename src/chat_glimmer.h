@@ -62,18 +62,20 @@ inline bool truthy(const Json& v) { return inkling::truthy(v); }
 // render_content: a string through esc(); parts: a picture <|patch|>, a video <|video|>, text through esc()
 inline std::string content(const Json& c) {
   if (c.is_string()) return esc(c.as_string());
-  std::string out;
+  std::string out, run;  // (run: the text parts in a row, through esc() as one, so no token forms where two meet)
   if (!c.is_array()) return out;
+  const auto flush = [&] { out += esc(run), run.clear(); };
   for (const Json& p : c.items()) {
     if (p.is_string()) {  // (a bare string part: text, as chat::content_text takes it; the template has none)
-      out += esc(p.as_string());
+      run += p.as_string();
       continue;
     }
     const std::string ty = p["type"].str();
-    if (ty == "image" || ty == "input_image" || ty == "image_url") out += kImageToken;
-    else if (ty == "video" || ty == "input_video" || ty == "video_url") out += "<|video|>";
-    else if (ty == "text" || ty == "input_text" || ty == "output_text") out += esc(p["text"].str());
+    if (ty == "image" || ty == "input_image" || ty == "image_url") flush(), out += kImageToken;
+    else if (ty == "video" || ty == "input_video" || ty == "video_url") flush(), out += "<|video|>";
+    else if (ty == "text" || ty == "input_text" || ty == "output_text") run += p["text"].str();
   }
+  flush();
   return out;
 }
 

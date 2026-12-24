@@ -125,6 +125,11 @@ inline bool public_addr(const sockaddr* sa) {
   return false;
 }
 
+// An address the web tools may connect to: a public one that is not this computer's own. Otherwise a web page could
+// send the model to http://<own public address>:8090/v1/chats on a server that listens to the network (--host 0.0.0.0):
+// many computers have such an address with IPv6
+inline bool fetchable(const sockaddr* sa) { return public_addr(sa) && !plat::own_addr(sa); }
+
 // A host name as DNS knows it: an internationalized one (münchen.de) in its ASCII form (xn--mnchen-3ya.de), so the
 // name checked, the name connected to and the name Edge opens are one (self audit R4); "" when it has no such form
 inline std::string ascii_host(const std::string& h) {
@@ -158,7 +163,7 @@ inline std::string check_host(const std::string& host_in) {
   if (getaddrinfo(host.c_str(), nullptr, &hints, &res) != 0 || !res) return "cannot resolve " + host;
   std::string e;
   for (addrinfo* a = res; a && e.empty(); a = a->ai_next)
-    if (!public_addr(a->ai_addr)) e = "local or private address refused (" + host + ")";
+    if (!fetchable(a->ai_addr)) e = "local or private address refused (" + host + ")";
   freeaddrinfo(res);
   return e;
 }
@@ -357,7 +362,7 @@ inline int curl_open_socket(void* user, int /*purpose*/, curlm::curl_sockaddr* a
   // (libcurl passes its whole address, 28 bytes for IPv6 (checked: ::ffff:127.0.0.1 arrives whole); one shorter than
   //  its family's form is refused rather than judged from bytes it does not hold)
   const size_t need = a->family == AF_INET6 ? sizeof(sockaddr_in6) : a->family == AF_INET ? sizeof(sockaddr_in) : 0;
-  if (!need || a->addrlen < need || !public_addr(&a->addr)) {
+  if (!need || a->addrlen < need || !fetchable(&a->addr)) {
     h.refused = true;
     return curlm::SOCKET_BAD;
   }
@@ -569,7 +574,8 @@ inline Page get(std::string url, size_t max_bytes = 4u << 20, int timeout_ms = 1
       // address for check_host and a local one now, DNS rebinding, gets nothing back)
       WINHTTP_CONNECTION_INFO ci{};
       DWORD cn = sizeof ci;
-      if (!WinHttpQueryOption(rq, WINHTTP_OPTION_CONNECTION_INFO, &ci, &cn) || !public_addr((const sockaddr*)&ci.RemoteAddress)) {
+      if (!WinHttpQueryOption(rq, WINHTTP_OPTION_CONNECTION_INFO, &ci, &cn) ||
+          !fetchable((const sockaddr*)&ci.RemoteAddress)) {
         p.error = "local or private address refused (" + h8 + ", at connection)";
         WinHttpCloseHandle(rq), WinHttpCloseHandle(con);
         break;
@@ -736,13 +742,15 @@ inline std::string strip_tags(const std::string& s) {
 // entities still in it); "" when the tag has none
 inline std::string attr_of(const std::string& html, const std::string& lo, size_t ts, size_t te, const char* name) {
   const std::string key = std::string(name) + "=";
-  for (size_t k = lo.find(key, ts); k != std::string::npos && k < te; k = lo.find(key, k + 1)) {
+  // (inside the tag only: searched to the page's end, a page of a million tags without the attribute took hours)
+  const std::string_view tag(lo.data(), std::min(te, lo.size()));
+  for (size_t k = tag.find(key, ts); k != std::string_view::npos; k = tag.find(key, k + 1)) {
     if (!isspace((unsigned char)lo[k - 1])) continue;  // ("data-href=" is not "href=")
     size_t v = k + key.size();
     if (v >= te) return {};
     if (lo[v] == '"' || lo[v] == '\'') {
-      const size_t q = lo.find(lo[v], v + 1);
-      return q == std::string::npos || q > te ? std::string() : html.substr(v + 1, q - v - 1);
+      const size_t q = tag.find(lo[v], v + 1);
+      return q == std::string_view::npos ? std::string() : html.substr(v + 1, q - v - 1);
     }
     size_t e = v;
     while (e < te && !isspace((unsigned char)lo[e]) && lo[e] != '>') ++e;

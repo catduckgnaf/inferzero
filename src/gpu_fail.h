@@ -219,6 +219,10 @@ inline bool probe_allowed(const std::map<std::string, std::string>& kv, bool lin
 }
 // the start's verdict after a probe (pure): cleared only where a probe was allowed and passed
 inline bool probe_clears(bool allowed, bool probe_ok) { return allowed && probe_ok; }
+// (the marker's card is not among this process's GPUs: hidden by ZE_AFFINITY_MASK, so this process cannot touch it and
+//  goes on with its own; an A770's marker refused the B580 beside it, 2026-12-24. Without a mask the card is gone from
+//  the computer after its fault: refused as before)
+inline bool marker_elsewhere(bool card_found, const char* mask) { return !card_found && mask && *mask; }
 constexpr bool kLinux =
 #ifdef _WIN32
     false;
@@ -252,6 +256,16 @@ inline void probe_done(bool ok, const char* why = "did not run correctly") {
   if (!kv["log"].empty()) LOG_ERR("inferzero: the log of that run: %s\n", kv["log"].c_str());
   fflush(stderr);
   _Exit(Hang);
+}
+// the marker names a card this process does not see (marker_elsewhere): a warning, and the marker stays for that card
+inline void probe_skipped() {
+  std::map<std::string, std::string>& kv = pending_probe;
+  LOG_WRN("inferzero: the GPU %s is not one of this process's (ZE_AFFINITY_MASK): going on without it; "
+          "its marker stays\n",
+          kv["pci"].c_str());
+  const std::string kept = on_marker_cleared ? on_marker_cleared() : std::string();
+  if (!kept.empty()) LOG_WRN("inferzero: the log of the run before is kept as %s\n", kept.c_str());
+  kv.clear();
 }
 // Before a program starts the GPU: a marker from this boot ends it with code 3 (ARC_IGNORE_HANG=1: a warning only),
 // but one a probe may decide (probe_allowed: pending_probe set, the runtime probes the card next); one from an older

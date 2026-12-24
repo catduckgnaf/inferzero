@@ -25,7 +25,7 @@
   }
   void gemma_draft_layer(DraftLayer& D, int P) {
     const int E = d_E_, F = d_F_, nh = d_nh_, hd = D.hd;
-    Layer& TL = layers_[D.swa ? hp.n_layer - 2 : hp.n_layer - 1];
+    Layer& TL = layers_[(D.swa ? hp.n_layer - 2 : hp.n_layer - 1) - pp_lo()];
     const int nkv = TL.nkv, hpg = nh / nkv;
     rmsnorm_quant(d_x_, 0, D.attn_norm, E, 16, 1, 1);
     linear("draft", D.wq, 16, big_, nh * hd, 0, 0, true);
@@ -855,7 +855,7 @@
     //  a softcap in its GEMV, as head_nocap. The selector's probabilities then come from the N rows' sums; a token
     //  outside them is never drafted, the verification reads every row: the text is unchanged. Andr010-lang's B60,
     //  Muse Glimmer, #239: the whole head, 759 MB, read for every pass)
-    const GpuWeight head_nocap = lm_head_;
+    const GpuWeight head_nocap = lm_head_.unplanned();
     const bool dh = draft_head_on() && !split;
     const GpuWeight& hw = dh ? draft_head_ : hp.softcap > 0.0f ? head_nocap : lm_head_;
     const int nh = std::min(nd, std::max(1, max_drafts)), nl = dh ? draft_head_.N : n_logits();
@@ -1235,7 +1235,11 @@
   int mtp_block_drafts() const {
     return hp.gemma ? (hp.moe ? 3 : 2) : hp.hc ? 3 : hp.moe ? 5 : hp.n_embd >= 5120 ? 7 : hp.n_embd <= 2560 ? 3 : 2;
   }
-  int max_drafts() const { return gemma_mtp_ ? 3 : std::clamp(opt.mtp_drafts, 2, kMaxDrafts); }
+  // (Gemma 4's drafter: 3, also on a layer split's earlier stages, which verify what the last one drafted: opt.mtp is
+  //  set there only when the last stage has the drafter, PpEngine::stage_options. Copy drafting alone: --mtp-drafts)
+  int max_drafts() const {
+    return gemma_mtp_ || (hp.gemma && opt.mtp && !pp_last()) ? 3 : std::clamp(opt.mtp_drafts, 2, kMaxDrafts);
+  }
   // The MTP block's KV rows of the pending accepted drafts and of `tok`, as its own drafts would write them, when
   // another drafter (DFlash2, copy drafting) drafts this step: the block attends to every position once it drafts again
   // (without the rows: stale memory)
@@ -1405,11 +1409,11 @@
     ring_guard(T);  // (Gemma: a snapshot's rings' window, see Engine::forward)
     if (pp_first()) embed(toks.data(), T, 16);
     else {  // (a layer split's later stage: the stage before's rows, as forward)
-      pp_load(0, T, 16, x_);
+      pp_enter(toks.data(), 0, T, 16);
       if (has_ple()) ple_embed_tokens(toks.data(), T);
     }
     if (dfl_) dfl_window(pos, T);
-    spec_ = !gemma_mtp_;
+    spec_ = !hp.gemma;  // (a layer split's stage without the drafter too)
     for (auto& L : layers_) run_layer(L, T, 16);
     fail_point();
     spec_ = false;

@@ -123,7 +123,8 @@ class VisionGlimmer : public ImageGridEncoder {
     const int px = gw * kMerge, py = gh * kMerge, N = px * py, E = n_embd, K0 = k0();
     const int Mp = (N + 127) / 128 * 128;
     e_.encoder_room(bytes_to_add(Mp), "image", !loaded_);
-    load();
+    const zrt::OomThrows oom;  // (no GPU memory: this request's error; it ended the server before 2026-12-24)
+    load_whole([&] { load(); });
     const ImageRGB r = W == im.w && H == im.h ? im : img::resize_lanczos(im, W, H);
     reserve(Mp);
     // the rows' order: windows of side x side patches from the top left, in each its 2x2 groups row by row, in each
@@ -254,6 +255,10 @@ class VisionGlimmer : public ImageGridEncoder {
     for (size_t i = 0; i < E; ++i)
       o[i] = (1 - fy) * ((1 - fx) * a[i] + fx * b[i]) + fy * ((1 - fx) * c[i] + fx * d[i]);
   }
+  void drop_load() override {
+    drop_layers();
+    drop({&patch_w_, &mm0_, &mm1_, &mm2_}, {&pre_w_, &pre_b_, &post_w_, &post_b_, &zero_});
+  }
   void load() {
     if (loaded_) return;
     i8_ = int8();
@@ -298,6 +303,7 @@ class VisionGlimmer : public ImageGridEncoder {
     if (Mp <= cap_) return;
     const size_t E = n_embd, F = std::max<size_t>({3 * E, (size_t)n_ff, (size_t)mm0_.N, (size_t)n_out}),
                  K0 = k0();
+    cap_ = 0;  // (none held until all are made: a smaller picture or clip after a failed one took freed buffers)
     for (cl_mem* m : {&bin_, &badd_, &bpos_, &x_, &hn_, &h_, &o_, &q_, &k_, &v_}) e_.free_buf(*m);
     bin_ = e_.buf((size_t)Mp * K0 * 4);
     badd_ = e_.buf((size_t)Mp * E * 4);

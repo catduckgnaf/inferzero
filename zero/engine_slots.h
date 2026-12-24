@@ -52,8 +52,7 @@
   // Qwen KV bytes per position and kv head: K and V int8 + their scales
   size_t kv_pos_bytes() const {
     if (!opt.attn_int8) return 4 * (size_t)hp.head_dim;  // (--attn-f32: f16 K and V rows, load_attn's kc / vc)
-    // (Qwen3 dense / Nanbeige: f16 (or f32) K and f16 V rows only)
-    if (hp.qwen3 || (hp.nanbeige && frows_)) return (size_t)(kc_bytes() + 2) * hp.head_dim;
+    if (hp.qwen3) return (size_t)(kc_bytes() + 2) * hp.head_dim;  // (Qwen3 dense: f16 (or f32) K and f16 V rows only)
     if (kv_v4r()) return (size_t)hp.head_dim + hp.head_dim / 2 + 8;  // (ARC_KV_V4R: V in 4 bits, load_attn)
     return 2 * (size_t)hp.head_dim + 2 * (size_t)kv8_sb(hp.head_dim) * 4;
   }
@@ -117,6 +116,8 @@
       for (const Layer& L : layers_)
         if (!hp.recurrent(L.il) && !tp_att_idle_) ++nl, rows += (size_t)att_cap(L.att, c);
       n += rows * hp.n_head_kv * kv_pos_bytes() + nl * v4w_bytes();  // (+ ARC_KV_V4R_WIN's window)
+      // (a tensor split's MTP block, on GPU 0, keeps the whole model's kv-heads; the layers hold this shard's)
+      if (mtp_block_ && mtp_g_nkv_ > hp.n_head_kv) n += (size_t)c * (mtp_g_nkv_ - hp.n_head_kv) * kv_pos_bytes();
       n += (size_t)stage_qsa_count() * qsa_blocks(c) * hp.qsa_dim * 4;  // QSA pooled keys
     }
     return n;
@@ -350,8 +351,15 @@
   // The first position rewind() accepts (swa_rings): the sliding-window rings must still hold the n_swa positions before it.
   int rewind_floor() const {
     if (att_rings()) return att_floor();  // (the shared attention's rings, engine_rings.h)
-    return hp.swa_rings ? std::max({0, written_hi_ - swa_cap_ + hp.n_swa, swa_lo_ > 0 ? swa_lo_ + hp.n_swa : 0}) : 0;
+    if (!hp.swa_rings) return 0;
+    const int full = written_hi_ > swa_cap_ ? written_hi_ - swa_cap_ + hp.n_swa : 0;  // (nothing overwritten: 0)
+    return std::max(full, swa_lo_ > 0 ? swa_lo_ + hp.n_swa : 0);
   }
+  // The first position the sliding layers read for a query at P, and whether the rings have lost it. A window that
+  // reaches before position 0 starts at 0: counted from P - n_swa until 2026-12-23, so a rewind below n_swa was
+  // refused while every slot was still there (the 12B with a context under its 7,168-row ring: every one)
+  int swa_window_lo(int P) const { return std::max(0, P - hp.n_swa); }
+  bool swa_window_gone(int P) const { return written_hi_ - swa_cap_ > swa_window_lo(P); }
 
   // A recurrent-state snapshot kept in host memory (no GPU memory): the server takes it where every conversation
   // of a client shares the prompt (the end of the system prompt), so a new conversation resumes there.
@@ -670,7 +678,7 @@
     const int Mp = 16;
     if (pp_first()) embed(toks.data(), B, Mp);
     else {
-      pp_load(0, B, Mp, x_);  // (a layer split's later stage: the stage before's rows, zero/mgpu/engine_pp.h)
+      pp_enter(toks.data(), 0, B, Mp);  // (a layer split's later stage: the stage before's rows, zero/mgpu/engine_pp.h)
       if (has_ple()) ple_embed(toks.data(), B);
     }
     // (DFlash2: every row's features go to the first accumulator; each slot's ring takes its row below)
@@ -790,8 +798,11 @@
     const int B = (int)slots.size();
     int R = 0;
     for (const auto& r : rows) R += (int)r.size();
-    if (!batch_verify_ok() || B < 1 || B != (int)rows.size() || R > batch_verify_rows() ||
-        (dfl_ && R > dfl_vrows_rows_))
+    // (a tensor split: every shard's pass at once, as verify(); the other shards hold no MTP block, so only shard 0
+    //  asks batch_verify_ok)
+    TP_MIRROR_ROWS(verify_batch(slots, rows), TpMirror::kBatch, R);
+    if ((opt.tp_rank > 0 ? !batch_ok() : !batch_verify_ok()) || B < 1 || B != (int)rows.size() ||
+        R > batch_verify_rows() || (dfl_ && R > dfl_vrows_rows_))
       throw std::runtime_error("verify_batch: not for this model or too many rows");
     std::vector<int> n(B);
     for (int b = 0; b < B; ++b) {
@@ -839,7 +850,7 @@
       if (mtp_block_ && hp.hc) {  // (Flash Next's MTP head reads the rows' residual streams, QUEUE F34)
         const size_t W4 = mtp_hw() * 4;
         CL_CHECK(clEnqueueCopyBuffer(cl_.queue, x_, hver_, (size_t)q.row * W4, 0, (size_t)q.n * W4, 0, nullptr, nullptr));
-      } else {
+      } else if (hver_) {  // (a tensor split's other shards hold no MTP block: none kept)
         float eps = hp.eps;
         int E = hp.n_embd, M = Mp, nn = q.n, r0 = q.row, wh = 1, a32 = 1;
         set_args(k_rmsnorm_, 0, x_, r0, out_norm_, E, M, nn, eps, aq_, asc_, absum_, hver_, wh, a32);

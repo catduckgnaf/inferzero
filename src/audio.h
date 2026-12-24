@@ -187,8 +187,8 @@ struct WavFormat {
   int fmt = 0, ch = 0, bits = 0, rate = 0;
   uint64_t data = 0, len = 0;  // the data chunk: offset, bytes
 };
-// the RIFF/WAVE chunks read through `at(offset, dst, n)` (bytes read): false when it is not a WAV file; throws on an
-// unsupported WAV encoding
+// the RIFF/WAVE chunks read through `at(offset, dst, n)` (bytes read): false when it is not a WAV file of PCM or
+// float32 samples; throws on a broken one
 inline bool wav_format(const std::function<size_t(uint64_t, void*, size_t)>& at, uint64_t size, WavFormat& w) {
   uint8_t h[12];
   if (at(0, h, 12) < 12 || memcmp(h, "RIFF", 4) || memcmp(h + 8, "WAVE", 4)) return false;
@@ -211,7 +211,7 @@ inline bool wav_format(const std::function<size_t(uint64_t, void*, size_t)>& at,
       if (w.ch <= 0 || w.rate <= 0) throw std::runtime_error("wav: data before fmt");
       if (w.ch > 64) throw std::runtime_error("wav: more than 64 channels");
       if (!((w.fmt == 1 && (w.bits == 8 || w.bits == 16 || w.bits == 24 || w.bits == 32)) || (w.fmt == 3 && w.bits == 32)))
-        throw std::runtime_error("wav: unsupported encoding (PCM 8/16/24/32-bit or float32 expected)");
+        return false;  // (mu-law, A-law, ADPCM...: Media Foundation's or ffmpeg's to decode, as another format)
       w.data = body;
       // (a size at the 32-bit field's end: a recording past 4 GB, whose header cannot hold its size; its data runs to
       //  the end of the file)
@@ -231,7 +231,13 @@ inline void wav_mono(const WavFormat& w, const uint8_t* d, size_t frames, std::v
     for (int c = 0; c < ch; ++c) {
       const uint8_t* s = d + (i * ch + c) * bps;
       float v;
-      if (w.fmt == 3) memcpy(&v, s, 4);
+      if (w.fmt == 3) {
+        uint32_t u;
+        memcpy(&u, s, 4);
+        memcpy(&v, &u, 4);
+        // (one Inf or NaN sample made the whole recording's spectrogram Inf; by its bits: fast math drops isfinite)
+        v = (u & 0x7F800000u) == 0x7F800000u ? 0.0f : std::clamp(v, -1e6f, 1e6f);
+      }
       else if (w.bits == 8) v = ((int)s[0] - 128) / 128.0f;
       else if (w.bits == 16) v = (int16_t)(s[0] | s[1] << 8) / 32768.0f;
       else if (w.bits == 24) v = (float)((int32_t)((uint32_t)s[0] << 8 | (uint32_t)s[1] << 16 | (uint32_t)s[2] << 24) >> 8) / 8388608.0f;

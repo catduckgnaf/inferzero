@@ -40,6 +40,15 @@ function Get-HfLocalPath([string]$snap, [string]$f) {
   if (-not $full.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { throw "$f leaves the cache folder" }
   return $full
 }
+# A file of the repository's list $tree by its path, or, when it was moved to another folder (Unsloth moved Muse
+# Glimmer's drafter, #287), the one file there with its name; nothing when there is none or more than one
+function Find-HfFile($tree, [string]$f) {
+  $e = $tree | Where-Object { $_.path -eq $f } | Select-Object -First 1
+  if ($e) { return $e }
+  $leaf = ($f -split "/")[-1]
+  $same = @($tree | Where-Object { $_.type -eq "file" -and ($_.path -split "/")[-1] -ceq $leaf })
+  if ($same.Count -eq 1) { return $same[0] }
+}
 # downloads $Files of $Repo (paths as the repository lists them, e.g. IQ3_S/x.gguf) and returns the snapshot folder
 # (-Revision: a commit to take instead of the newest)
 function Get-HfFiles([string]$Repo, [string[]]$Files, [string]$Hub = (Get-HfHub), [string]$Revision = "main") {
@@ -73,7 +82,7 @@ function Get-HfFiles([string]$Repo, [string[]]$Files, [string]$Hub = (Get-HfHub)
   # (the room the downloads need, against the drive's free space: a 558 GB model that stops at 90 % helps nobody)
   $need = [int64]0
   foreach ($f in $Files) {
-    $e = $tree | Where-Object { $_.path -eq $f } | Select-Object -First 1
+    $e = Find-HfFile $tree $f
     if (-not $e) { continue }
     $dst = Get-HfLocalPath $snap $f
     $have = if (Test-Path $dst) { (Get-Item $dst).Length } elseif (Test-Path "$dst.part") { (Get-Item "$dst.part").Length } else { 0 }
@@ -101,8 +110,9 @@ function Get-HfFiles([string]$Repo, [string[]]$Files, [string]$Hub = (Get-HfHub)
     if ($need -gt 0) { Write-Host ("    {0:N1} GB to download ({1} {2:N1} GB free)" -f ($need / 1e9), $where, ($free / 1e9)) }
   }
   foreach ($f in $Files) {
-    $e = $tree | Where-Object { $_.path -eq $f } | Select-Object -First 1
+    $e = Find-HfFile $tree $f
     if (-not $e) { throw "$Repo has no file $f" }
+    if ($e.path -ne $f) { Write-Host "    $f is at $($e.path) in the repository now" }
     $dst = Get-HfLocalPath $snap $f
     New-Item -ItemType Directory -Force (Split-Path $dst) | Out-Null
     $size = [int64]$e.size
@@ -136,7 +146,7 @@ function Get-HfFiles([string]$Repo, [string[]]$Files, [string]$Hub = (Get-HfHub)
           # (a speed limit: $env:ARC_HF_RATE in curl's form, e.g. 5M = 5 MiB/s; the launcher's Downloads dialog sets it)
           if ($env:ARC_HF_RATE -match '^\d+[KkMmGg]?$') { $a += @("--limit-rate", $env:ARC_HF_RATE) }
           if ($token) { $a += @("-H", "Authorization: Bearer $token") }
-          & $curl @a "https://huggingface.co/$Repo/resolve/$sha/$f"
+          & $curl @a "https://huggingface.co/$Repo/resolve/$sha/$($e.path)"
           $code = $LASTEXITCODE
           if ($code -eq 0) { break }
           # (22: --fail's HTTP error, such as a 401 / 404: trying again does not help)

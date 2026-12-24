@@ -260,7 +260,7 @@ inline Result make_package(const std::string& source, int n_layer_hint = 0) {
   std::vector<std::string> pre(n_layer + 1);
   for (int il = 0; il <= n_layer; ++il) {
     const std::string p = "blk." + std::to_string(il) + ".";
-    if (src.find(p + "ffn_gate_exps.weight") || src.find(p + "ffn_gate_up_exps.weight")) pre[il] = p;
+    if (ExpertStore::has_experts(src, p)) pre[il] = p;
   }
   // ---- 1. the package GGUF: all metadata + every non-expert tensor; the experts as virtual tensors
   std::vector<const GgufTensor*> keep;

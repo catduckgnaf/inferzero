@@ -1,4 +1,4 @@
-// The tiny synthetic models' shared parts (tools/make_tiny_inkling2.cpp, tools/make_tiny_glimmer.cpp): random numbers,
+// The tiny synthetic models' shared parts (tools/make_tiny_inkling2.cpp, _glimmer.cpp, _gemma4.cpp): random numbers,
 // an encoder for every GGUF type the engine reads (real quantizers for Q4_K / Q6_K / IQ4_XS / Q8_0 / IQ4_NL / NVFP4,
 // random codes at the block's rms for the others), and the GGUF writer. Moved out of make_tiny_inkling2 on 2026-12-21,
 // its files byte for byte the same.
@@ -13,6 +13,7 @@
 #include <functional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace tiny_gguf {
@@ -402,6 +403,42 @@ inline std::vector<uint8_t> encode(const F& x, uint32_t type) {
   }
   return o;
 }
+
+// (--mats-type T and --tensor-type SUBSTR=T, a maker's own types: a 2D matrix of type T where its rows are whole blocks
+//  of it; experts: a MoE tensor's 3D matrices too, for the types an expert kernel reads. The norms stay F32)
+struct MatTypes {
+  uint32_t all = kNoType;                                 // (--mats-type)
+  std::vector<std::pair<std::string, uint32_t>> by_name;  // (--tensor-type, in order, the last match wins)
+  bool experts = false;
+  // one command-line option and its value; false: not one of these two. err: what was wrong with the value
+  bool option(const std::string& a, const char* val, std::string& err) {
+    if (!val || (a != "--mats-type" && a != "--tensor-type")) return false;
+    const std::string v = val;
+    if (a == "--mats-type") {
+      all = type_by_name(v);
+      if (all == kNoType) err = "--mats-type: a GGUF type name (q4_k, iq2_xxs, mxfp4, f16, ...)";
+      return true;
+    }
+    const size_t eq = v.find('=');
+    const uint32_t t = eq == std::string::npos ? kNoType : type_by_name(v.substr(eq + 1));
+    if (t == kNoType || eq == 0) err = "--tensor-type: SUBSTR=T, T a GGUF type name";
+    else by_name.push_back({v.substr(0, eq), t});
+    return true;
+  }
+  uint32_t type(const std::string& name, uint32_t t, const std::vector<uint64_t>& shape) const {
+    const bool exps = experts && shape.size() == 3;
+    if (t == GGML_F32 || (shape.size() != 2 && !exps)) return t;
+    auto fits = [&](uint32_t x) {
+      int blk = 0, bytes = 0;
+      ggml_block_info(x, blk, bytes);
+      return blk > 0 && shape.back() % (uint64_t)blk == 0 && (!exps || blk > 1);
+    };
+    if (all != kNoType && fits(all)) t = all;
+    for (const auto& n : by_name)
+      if (name.find(n.first) != std::string::npos && fits(n.second)) t = n.second;
+    return t;
+  }
+};
 
 struct Kv { std::string key; uint32_t t, et; GgufValue v; };
 struct Tensor {

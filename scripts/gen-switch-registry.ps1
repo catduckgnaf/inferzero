@@ -102,6 +102,7 @@ $rules = @(
   @('^(WH_GEMV|WH_Q2|WH_ARSG|WH_RB|WH_FT)', 'the encoders (vision, audio, speech)', 'yes'),
   @('^(VIT_F32|VIT_Q2|VIT_XMX|VIT_ATTN_XMX|ASR_Q2)', 'the encoders (vision, audio, speech)', 'yes'),
   @('^(ASR_|WH_|VIT_|VIS_|MEDIA_)', 'the encoders (vision, audio, speech)', 'no'),
+  @('^F32_XMX', 'the prompt GEMMs', 'yes'),
   @('^(FN_|HC_|HCF_|QSA)', 'a model''s own path: Flash Next', 'yes'),
   @('^(G4_)', 'a model''s own path: Gemma 4', 'yes'),
   @('^(DS_)', 'a model''s own path: DeepSeek-V4.1', 'yes'),
@@ -152,7 +153,8 @@ $overrides = @{
   # (engine settings outside the GEMM layer)
   DFL_GAPMAX = $reg; ECOQOS = $reg; VIT_F32 = $reg; WH_Q2 = $reg; XPF_MIN = $reg; XWARM = $reg; DS_KV32 = $reg
   G4_KF16 = $reg; Q3_KF32 = $reg  # (memory: server_catalog.h's estimate key reads them)
-  G4_ATT8 = $reg; G4_ONE = $reg; G4_Q2MM = $reg; Q3_Q2 = $reg  # (an accuracy mode; engine_sessions.h's estimate reads them)
+  G4_ATT8 = $reg; G4_Q2MM = $reg  # (an accuracy mode; engine_sessions.h's estimate reads them)
+  G4_ONE = $hid; Q3_Q2 = $hid  # (one pass on a two-pass model, for a KL bisect: zero/gemm/accuracy.h)
   FN_AB32 = $reg; FN_HCBF16 = $reg; HC_Q8EXACT = $reg; FN_RT32 = $reg; HC_F32 = $reg; HEAD_Q = $reg; HEAD_Q4 = $reg; ASR_Q2 = $reg
   VIT_Q2 = $reg; W8_MINS = $reg; INK_RESIDENT = $reg; NPU_DOWN = $reg; NPU_MIN = $reg; NPU_QKV = $reg; NPU_SHARE = $reg
   XCPU_THREADS = $reg; XDEEP_MIN = $reg; XSPLIT = $reg; XALL = $reg; ARG_CACHE = $reg; TP_OVERLAP = $reg
@@ -262,7 +264,7 @@ $overrides["HC_RINV"] = ("the default since 2026-12-07 with HC_UPN (bit for bit;
 $overrides["HC_UPMIX"] = "the default on Xe-LPG, the 140T, Alchemist and the B-series since 2026-12-15, on Xe3-LPG " +
   "since 2026-12-16, Lunar Lake since 2026-12-22 (a 130V +9 % fast, #128) " +
   "(bit for bit; the laptop +6.8 % fast pp4096, with ARC_HC_CNORM a B390 +25 %, " +
-  "a 140T +14.6 %, a B580 +10.8 %, an A770 +4.1 %), =0 off; " +
+  "a 140T +14.6 %, a B580 +10.8 %, an A770 +4.1 %; 8 tokens on Alchemist since 2026-12-23, #125), =0 off; " +
   "=1 elsewhere to try, then the default where it wins"
 $overrides["HC_CNORM"] = "the default for Qwen4 on Xe-LPG, the 140T, Alchemist and the B-series since 2026-12-15, " +
   "on Xe3-LPG since 2026-12-16, where hc_upmix reads the streams (bit for bit; the laptop +12 % fast " +
@@ -270,15 +272,17 @@ $overrides["HC_CNORM"] = "the default for Qwen4 on Xe-LPG, the 140T, Alchemist a
   "=1 elsewhere to try, then the default where it wins"
 $overrides["HC_FLAT"] = "opt-in everywhere (bit for bit): the B60 to measure (hc_down1 / hc_up1 per launch), then the default where it wins"
 $overrides["HC_CFUSE"] = "the default since 2026-12-08 (bit for bit, single tokens; a B60 +1.3 %, Xe-LPG +5 %); =0 off"
-$overrides["HC_LFUSE"] = "the default since 2026-12-09 (bit for bit, single tokens: the FFN combine inside the next layer's mixer, one launch fewer a layer); =0 off; the owners' --prof-gen A B B A decide per kind"
+$overrides["HC_LFUSE"] = "the default since 2026-12-09, and for a layer-major prompt's chunks since 2026-12-24 " +
+  "(bit for bit: the FFN combine inside the next layer's mixer, one launch fewer a layer); =1 one token only, =0 off"
 $overrides["HC_DOWN_WAVE"] = ("the default on the B-series above 1,280 threads since 2026-12-13 (bit for bit, " +
   "single tokens; a B70 +1.1 %), =0 off; =1 elsewhere to try")
 $overrides["SPILL_REBUILD"] = "the default since 2026-12-09 (bit for bit: a kernel built at 128 registers that the driver says spills is built again at 256 and that build used, one log line; a kernel that still spills, or was built at 256, then takes its narrower form where zrt::narrow_form lists one, gemm QTYPE 101 -DTP=8 first; not on Xe-LP for the 256 step, under --spill-scan, or where ARC_GRF decides); =0 off; =2 a test: every kernel taken as spilling and both steps used where they build, the logits equal to =0's"
 # (phase2/gv-words: plain IQ3_S's GEMV decode reading words, 16-lane GPUs only, opt-in until a B70 / B60 measures it)
 $overrides["GV_WORDS"] = "opt-in (16-lane GPUs only, bit for bit): the B70 / B60 / B390 to measure (bench\gemv_probe.ps1's words row)"
 # (phase2/gv-sgnmask: the codebook types' sign masks from a local table in gemv_v / gemv_mt_v, opt-in until measured)
-$overrides["HC_CNORM_VEC"] = "on on Xe-LPG (the laptop's 125H, Qwen4 4K prompt fast +8.6 %, bit for bit) and the " +
-  "B-series since 2026-12-22 (a Pro B60's hc_cnorm -49 %, TTFT -4.3 %, #121), opt-in on the other kinds"
+$overrides["HC_CNORM_VEC"] = "on on Xe-LPG (the laptop's 125H, Qwen4 4K prompt fast +8.6 %, bit for bit), the " +
+  "B-series since 2026-12-22 (a Pro B60's hc_cnorm -49 %, TTFT -4.3 %, #121) and Alchemist since 2026-12-23 " +
+  "(#125), opt-in on the other kinds"
 $overrides["HC_CNORM_ILP"] = "opt-in everywhere (bit for bit, the norm's sums of all streams in one loop; the laptop " +
   "already at ~95 % of its bandwidth, a little slower): the B70 / B60 to measure hc_cnorm, then the default where " +
   "it wins"
@@ -286,11 +290,15 @@ $overrides["HC_CNORM_SLM"] = "opt-in everywhere (bit for bit, with HC_CNORM_VEC;
   "B70 / B60 to measure hc_cnorm, then the default where it wins"
 $overrides["HC_UPMIX_AHEAD"] = "opt-in everywhere (bit for bit, hc_upmix's stream rows read before its products): " +
   "the B70 / B60 to measure, then the default where it wins"
+$overrides["HC_UPMIX_2D"] = "the default on the B-series since 2026-12-23 (bit for bit, hc_upmix's activation rows " +
+  "in 2D block reads on 16-lane XMX, 128 registers: 8 tokens fast, 16 precise; =0 off), opt-in on Lunar / Panther Lake"
+$overrides["HC_UPMIX_X8"] = "the default on Alchemist since 2026-12-23 (#284, bit for bit, hc_upmix on 8-lane int8 " +
+  "DPAS, 128 registers: 8 tokens fast Q8S/Q4S, 16 precise/Q8_0; =0 off, =2 emulates on 8-lane GPUs without XMX), " +
+  "opt-in elsewhere"
 $overrides["HC_DOWN_AHEAD"] = "opt-in everywhere (bit for bit, one token's and a verification pass's hc_down1 with " +
   "its weights read first; the laptop 13 % slower): the B70 / B60 to measure, then the default where it wins"
-$overrides["HC_DOWN2"] = "opt-in everywhere (bit for bit, hc_down's two int8 passes in one launch; =2 its XMX form " +
-  "emulated, tests): the B70 / B60 to measure, then the default where it wins; the 140T measured it slower (hc_down " +
-  "+32 % time, #127): off there"
+$overrides["HC_DOWN2"] = "the default on Alchemist since 2026-12-23 (#284, 8-lane XMX, bit for bit; =0 off), " +
+  "opt-in elsewhere (=2 16-lane XMX emulated, =3 8-lane XMX emulated, tests; the 140T DP4a was slower, #127)"
 $overrides["GDN_ROWS"] = "opt-in everywhere (bit for bit, 4 rows a sub-group): the B70 / B60 to measure at 4K / 16K, " +
   "then the default where it wins"
 $overrides["MOE_T1_AHEAD"] = "the default on Xe-LPG since 2026-12-19 (bit for bit: one token's expert gate / up " +
@@ -352,6 +360,13 @@ $overrides["QWEN_PS"] = "alias of ARC_ATTN_PLAN's ps keys (a one-line note); ret
 $overrides["ATTN_FX_WG"] = "alias of ARC_ATTN_PLAN's nt= / nh= (a one-line note); retire after a release"
 $overrides["ATTN_FA_GQ"] = "alias of ARC_ATTN_PLAN's gq= (a one-line note); retire after a release"
 $overrides["MOE_DN_QIN"] = "alias of ARC_MOE_PLAN's qin= (a one-line note); retire after a release"
+$overrides["MOE_ROUTE_EPI"] = "the experts' routing in the router's own launch (bit for bit): " +
+  "the default on Alchemist since 2026-12-24; =1 on, =0 off"
+$overrides["F32_XMX"] = "KL-checked, not bit for bit: a prompt chunk's f32 products (Qwen4's precise router, its " +
+  "PLE block) on XMX in BF16 halves: the default on the B-series since 2026-12-24; =1 on, =0 off; =2 / =3 " +
+  "emulated, tests"
+$overrides["F32_XMX_TM"] = "ARC_F32_XMX's tokens a sub-group, 8 / 16 / 32 / 64: unset 16 at 16 lanes, " +
+  "8 at 8; for tuning"
 # (Phase 1's gate: the model files' products through the shared layer, bit for bit either way; deleted at Phase 4)
 $overrides["GEMM_SHARED"] = "retire at Phase 4 (the shared layer's gate, design 6.0a point 2)"
 foreach ($k in @("INK_ATTN_PP", "INK_ATTN_PP_TT")) { $overrides[$k] = $item7 }  # (fix/ink-attn-pp-r)

@@ -174,9 +174,14 @@ struct ClRt {
   }
 };
 
+// (a missing file throws: many kernel files are read at their first use, inside a request, where an exit would end the
+//  server)
 inline std::string read_file(const std::string& path) {
   std::ifstream f(path, std::ios::binary);
-  if (!f) { zlog::eprintf("cannot open %s\n", path.c_str()); exit(1); }
+  if (!f) {
+    zlog::eprintf("cannot open %s\n", path.c_str());
+    throw std::runtime_error("cannot open " + path);
+  }
   std::stringstream ss;
   ss << f.rdbuf();
   return ss.str();

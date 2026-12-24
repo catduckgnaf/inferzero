@@ -4,7 +4,8 @@
 // (engine_qwen.h layer_attn / qsa_attention / qsa_float_attention, engine.h attn_decode_rows, the XMX forms' set-up in
 // zero/xe2/engine_xe2.h) only read it. A plain header without the runtime, so tests/test_attn_plan.cpp checks it
 // against the expressions it replaced on any PC. Today's values on every kind, so the same kernels, options and
-// launches as before, bit for bit. Gemma 4's own attention (engine_gemma.h) and Inkling's (ink_attn) do not read it.
+// launches as before, bit for bit. The float attention of Gemma 4 and
+// Qwen3 dense has a plan of its own (float_attn.h); Inkling's attention (ink_attn) reads neither.
 //
 // ARC_ATTN_PLAN="route,key=value,...": the plan's values by hand, for sweeps (bench) and owners' tests. Every part is
 // optional; a key set here wins over the older switches below. Route (prompt chunks of a plain causal int8 attention):
@@ -38,6 +39,7 @@
 #pragma once
 #include "kind_defaults.h"
 #include <algorithm>
+#include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -57,9 +59,12 @@ enum class AttnRoute : int {
 // The prep of a layer_attn model's q / K / V rows (the norms, RoPE, int8 copies, the cache), both attn_prep: Fixed, its
 // Qwen3.5 form (256-dim heads, NEOX on the first n_rot dims, V4R, M-RoPE, ARC_ROPE_TAB, every route), or Sized, built
 // for the model's heads (-DPREP_HD: any head size a multiple of 64; -DROPE_NORM: consecutive pairs; n_rot 0 in a
-// layer without RoPE; -DPREP_RING: K / V in a ring; -DGATE_SEP: the output gate a matrix of its own), whose routes
-// are attn_q8 and the decode kernels
+// layer without RoPE; -DPREP_RING: K / V in a ring; -DGATE_SEP: the output gate a matrix of its own; -DGATE_NONE: no
+// gate; -DNO_QKNORM: q and k as projected), whose routes are attn_q8 and the decode kernels
 enum class AttnPrep : int { Fixed, Sized };
+// The output gate, a sigmoid factor of the attention's output: Joined, its values beside q's in the file's q matrix
+// (Qwen3.5: q | gate per head); Own, a matrix of its own (Muse Glimmer); None (Nanbeige4.3)
+enum class AttnGate : int { Joined, Own, None };
 // A layer's attention as the model's header describes it (Hparams::attn_layers, Layer::att): a sliding window of
 // `window` keys (a query at p sees p - window + 1 .. p; 0: every key before it), its K / V in a ring (key p at slot
 // p % cap, the cap the window and a prompt chunk: Engine::att_cap) rather than a row a position, RoPE or not. Muse
@@ -143,16 +148,18 @@ struct AttnIn {
   bool integrated = false;  // an iGPU
   int hpg = 1;              // q heads a kv head
   int hd = 256;             // the head's dims (attn_ps: 256 only)
+  int slm = 0;              // the GPU's local memory a work-group, bytes (zrt::slm_bytes); 0: not known, not checked
   int fx_hd = 256;          // attn_fx's head dims (hp.qwen3 ? head_dim : 256, as attnfx_defs)
   bool inkling = false;     // Inkling 2 (the plan's ink_gq; the Qwen routes are not read)
   bool qwen4 = false;       // Qwen4 (attn_fxq's KL was checked on it alone: the kind's qfx)
   bool gemma = false;       // Gemma 4 (attn_ps off; the plan's hs is not read for Gemma, attn_hs keeps its rule)
-  bool qwen3 = false;       // Qwen3 dense (its own float route, layer_qwen3_attn: the prep is not read)
+  bool qwen3 = false;       // Qwen3 dense (the float route, layer_float_attn: the prep is not read)
   bool rope_norm = false;   // RoPE on consecutive pairs (LLAMA_ROPE_TYPE_NORM: Muse Glimmer), not NEOX's halves
   bool nope = false;        // some layers without RoPE (Muse Glimmer's full-attention layers)
   bool window = false;      // some layers with a sliding window (AttnLayer::window: attn_q8 and the decode take it)
   bool ring = false;        // ... their K / V in a ring (AttnLayer::ring: attn_prep -DPREP_RING)
-  bool gate_sep = false;    // the output gate a matrix of its own, not interleaved with q (Muse Glimmer)
+  AttnGate gate = AttnGate::Joined;  // the output gate's form
+  bool qk_norm = true;      // q and k RMS-normed per head
 #ifdef _WIN32
   bool os_linux = false;    // Linux (a kind's fa_gq_linux; the driver differs by OS)
 #else
@@ -169,6 +176,7 @@ struct AttnPlan {
   // attn_q8 / attn_q8x (and the QSA prompt form): q heads a sub-group, sub-groups a token, tokens a work-group;
   // a work-group is 16 x nsp x tpw work-items (512 by default)
   int hs = 1, nsp = 1, tpw = 32;
+  bool hs_set = false, tpw_set = false;  // (taken from ARC_ATTN_PLAN: the engine's note where a cache overrides them)
   // attn_q8 on DP4a (the Qwen routes, the QSA form included): K's SLM tile read as uint4 (-DQ8_K4, bit for bit)
   bool k4 = false;
   // attn_ps for chunks ending past ps_from; pns 0: never
@@ -258,6 +266,12 @@ inline bool attn_pow2(int v) { return v > 0 && (v & (v - 1)) == 0; }
 // tpw=32, 2026-12-05). The backstop of the plan; the built kernel's own limit is read before its first launch
 // (zero/gemm/strategies/attn.h attn_q8_kernel / attn_ps_kernel)
 inline constexpr int kAttnWg256 = 512;
+// The local memory of a work-group, bytes, as the kernels declare it (2026-12-23: neither was checked, and a hand-set
+// shape past the GPU's limit failed at the build or the launch). attn_ps: K's and V's 16-key tile, and the partial
+// scores sp[row groups][pns][rows a sub-group][16] of 4 bytes, which is 64 x q heads x tokens x pns whatever phg and
+// ptt. attn_fx16: q in f16, short8 qsl[nt x nh][hd / 16][16]. The variant runner (bench) prunes by the same two
+inline long attn_ps_slm(int hd, int hpg, int pns, int ptpw) { return 32L * hd + 64L * hpg * ptpw * pns; }
+inline long attn_fx16_slm(int hd, int nt, int nh) { return 16L * 16 * (hd / 16) * nt * nh; }
 
 // The plan for one engine. notes: what was set by hand and what was left out (said once by the engine)
 inline AttnPlan plan_attention(const AttnIn& in, const AttnEnv& env, std::string* notes = nullptr) {
@@ -319,14 +333,14 @@ inline AttnPlan plan_attention(const AttnIn& in, const AttnEnv& env, std::string
   // ---- attn_q8: hs, nsp, tpw
   p.hs = attn_hs_q8(hpg);
   if (hs.set) {
-    if (hs.v >= 1 && hpg % hs.v == 0 && attn_pow2(hpg / hs.v) && hpg / hs.v <= 32) p.hs = hs.v;
+    if (hs.v >= 1 && hpg % hs.v == 0 && attn_pow2(hpg / hs.v) && hpg / hs.v <= 32) p.hs = hs.v, p.hs_set = true;
     else note("hs=" + std::to_string(hs.v) + " left out: it must divide " + std::to_string(hpg) + " q heads into a power of two of sub-groups, at most 32");
   }
   p.nsp = hpg / p.hs;
   p.tpw = 32 / p.nsp;
   if (tpw.set) {
     const int lsz = 16 * p.nsp * tpw.v;
-    if (tpw.v >= 1 && attn_pow2(lsz) && lsz <= kAttnWg256) p.tpw = tpw.v;
+    if (tpw.v >= 1 && attn_pow2(lsz) && lsz <= kAttnWg256) p.tpw = tpw.v, p.tpw_set = true;
     else note("tpw=" + std::to_string(tpw.v) + " left out: 16 x " + std::to_string(p.nsp) + " sub-groups x tpw must be a power of two up to " + std::to_string(kAttnWg256) + " (the 256-register file)");
   }
   // (k4 from 4 q heads a sub-group: with 3 (the 27B) the K4 form spilled 416 bytes on the laptop's driver and 384 with
@@ -364,6 +378,11 @@ inline AttnPlan plan_attention(const AttnIn& in, const AttnEnv& env, std::string
         note("attn_ps left out: its work-group " + std::to_string(lsz) + " is past " + std::to_string(kAttnWg256) + " (the 256-register file)");
         p.ps_pns = 0;
       }
+    }
+    if (p.ps_pns && in.slm > 0 && attn_ps_slm(in.hd, hpg, p.ps_pns, p.ps_tpw) > in.slm) {
+      note("attn_ps left out: its local memory " + std::to_string(attn_ps_slm(in.hd, hpg, p.ps_pns, p.ps_tpw)) +
+           " bytes is past this GPU's " + std::to_string(in.slm));
+      p.ps_pns = 0;
     }
   } else if (pns.set || env.qwen_ps_set) {
     note("attn_ps left out: 256-dim Qwen heads only");
@@ -418,7 +437,7 @@ inline AttnPlan plan_attention(const AttnIn& in, const AttnEnv& env, std::string
   //      built for the head size, both with the window; attn_ps (256 dims) and the XMX forms (not checked at other
   //      sizes; attn_fx without a window) left out. Gemma 4, Inkling 2 and Qwen3 dense have their own: not read
   if (!in.gemma && !in.inkling && !in.qwen3 &&
-      (in.hd != 256 || in.rope_norm || in.nope || in.window || in.ring || in.gate_sep)) {
+      (in.hd != 256 || in.rope_norm || in.nope || in.window || in.ring || in.gate != AttnGate::Joined || !in.qk_norm)) {
     p.prep = AttnPrep::Sized;
     if (p.route_set && p.route != AttnRoute::Q8)
       note(std::string("route ") + attn_route_name(p.route) +
@@ -471,8 +490,10 @@ inline AttnPlan plan_attention(const AttnIn& in, const AttnEnv& env, std::string
       note("rows left out: tile takes one row a sub-group");
       p.ink_rows = 1;
     }
+    // (said for a tile set by hand only: Alchemist's default of 3 without XMX comes down to 1 in silence, as a
+    //  default lowered to 2 does; it printed this line on an A770 run without XMX, tests/test_attn_plan, 2026-12-23)
     if (p.ink_tile == 2 && !reg64) {
-      note("tile=2 taken as 1: no block prefetch on this GPU");
+      if (tile.set) note("tile=2 taken as 1: no block prefetch on this GPU");
       p.ink_tile = 1;
     }
     // (more than 3 queries on 32-byte registers spill even at 256: one key at a time spills less. The 125H, pp4096, 3
@@ -513,7 +534,9 @@ inline AttnPlan plan_attention(const AttnIn& in, const AttnEnv& env, std::string
 
   // ---- up to 8 rows
   p.dec_sg = dsg.set ? std::clamp(dsg.v, 1, 512) : env.dec_sg_set ? std::clamp(env.dec_sg, 1, 512) : k.dec_sg;  // (at most 512: apart_ holds that many splits a row)
-  p.dec_smax = dsmax.set ? (std::max(1, dsmax.v) + 15) / 16 * 16 : env.dec_smax_set ? (std::max(1, env.dec_smax) + 15) / 16 * 16 : k.dec_smax;
+  // (a power of two, 16 or more: the split halves down from it and must stay whole tiles of 16 keys)
+  const auto pow2_16 = [](int v) { return (int)std::bit_ceil((unsigned)std::clamp(v, 16, 1 << 20)); };
+  p.dec_smax = dsmax.set ? pow2_16(dsmax.v) : env.dec_smax_set ? pow2_16(env.dec_smax) : k.dec_smax;
   p.dec_grf128 = dgrf.set ? dgrf.v == 128 : env.dec_grf128;
   p.dec_kw8 = kw8.set ? kw8.v != 0 : env.dec_kw8;
   p.ds = ds.set ? ds.v : env.ds;

@@ -210,6 +210,8 @@ llama.cpp ran on the same card minutes later, while our marker asked for a resta
   `/sys/class/drm/card*/device/tile0/gt0/engines/ccs*/job_timeout_ms` (root can raise it). A kernel that runs longer
   is reset as a hang. A very long prompt chunk on a slow card can reach it; inferzero's own wait limit
   (`ARC_GPU_WAIT_S`) is separate.
+- **A card hidden by `ZE_AFFINITY_MASK`** cannot be probed: the program warns, goes on with its own cards, and the
+  marker stays (`marker_elsewhere`). Without a mask, a card that is no longer there refuses the start.
 - **With several GPUs:** the marker names the card whose wait failed (its `pci=`), so the probe tests that card,
   whichever GPU 0 is.
 

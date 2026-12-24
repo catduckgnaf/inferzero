@@ -298,6 +298,22 @@ int main() {
     bool refused = false;
     try { audio::decode_16k(many, 0); } catch (const std::exception& e) { refused = strstr(e.what(), "channels") != nullptr; }
     check("WAV of 65,535 channels: refused", refused);
+    std::vector<uint8_t> law = b;
+    law[20] = 7;  // (mu-law: another decoder's)
+    auto lat = [&](uint64_t o, void* d, size_t n) -> size_t {
+      if (o >= law.size()) return 0;
+      n = (size_t)std::min<uint64_t>(n, law.size() - o);
+      memcpy(d, law.data() + o, n);
+      return n;
+    };
+    audio::WavFormat lw;
+    check("WAV of mu-law: left to the system's decoder", !audio::wav_format(lat, law.size(), lw));
+    audio::WavFormat fw;
+    fw.fmt = 3; fw.bits = 32; fw.ch = 1; fw.rate = 16000;
+    const uint32_t odd[4] = {0x7F800000u, 0xFF800000u, 0x7FC00000u, 0x3F000000u};  // (Inf, -Inf, NaN, 0.5)
+    std::vector<float> fm;
+    audio::wav_mono(fw, (const uint8_t*)odd, 4, fm);
+    check("WAV float32: Inf and NaN samples are silence", fm == std::vector<float>{0, 0, 0, 0.5f});
     std::vector<uint8_t> big = b;
     big[40] = 0xF0; big[41] = 0xFF; big[42] = 0xFF; big[43] = 0xFF;
     big[4] = 0xFF; big[5] = 0xFF; big[6] = 0xFF; big[7] = 0xFF;

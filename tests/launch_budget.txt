@@ -64,6 +64,11 @@ Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf	Intel(R) Arc(TM) Graphics 0x7d55	774
 Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) Graphics 0x7d55	886	261	1822	-	2 3 1 8 7	17445696	16312595008	2820
 # The 245K iGPU (0x7d67), Qwen4 UD-IQ4_XS: its 512 chunk 2,048 -> 2,050 (2026-12-23). The count varies by 2 between runs
 # of the same build (hc_combine 0 or 2): 2,048 twice (the row's run, one later), 2,050 in ten (main, a92db8cb, c2958db3).
+# 2026-12-23: the A770's Qwen4 chunk 2,110 -> 2,030 launches and 6,005,613,056 -> 5,116,944,896 activation bytes: the
+# mixers' down projection takes both int8 passes in one launch (#289). The 9B's B580 chunk 725 -> 708, measured again.
+# The A770's host time of the MoE models, raised on purpose: 510 -> 1,470 (Qwen3.6), 750 -> 2,230 (Qwen4), 1,240 ->
+# 3,090 (Inkling), measured on main. The old rows are older than this card's move from i915 to the xe driver, where a
+# MoE model's kernels are sent one by one (ARC_BATCH=0), which is the likely cause and is faster there.
 Qwen3.5-4B-UD-Q4_K_XL.gguf	Intel(R) Graphics 0x7d67	426	161	538	-	2 3 1 8 7	7119680	3740218176	2350
 Qwen3.5-9B-UD-Q4_K_XL.gguf	Intel(R) Graphics 0x7d67	426	161	538	-	2 3 1 8 7	9081344	4945033728	2330
 Qwen3.6-35B-A3B-UD-IQ4_XS.gguf	Intel(R) Graphics 0x7d67	592	241	1232	-	2 3 1 4 6 8 7	4492544	1989357824	53560
@@ -72,16 +77,16 @@ Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf	Intel(R) Graphics 0x7d67	774	403	205
 Inkling-2-Mini-UD-IQ4_XS.gguf	Intel(R) Graphics 0x7d67	1307	385	2341	-	1 2 3 4 6 8 7	3977216	2231389984	226650
 Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf	Intel(R) Graphics 0x7d67	886	261	1822	-	2 3 1 8 7	17445696	16312595008	4970
 Qwen3.5-4B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	427	161	522	-	2 3 1 8 7	7119680	1833907008	700
-Qwen3.5-9B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	427	161	725	-	2 3 1 8 7	9081344	2378119680	720
-Qwen3.6-35B-A3B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	633	241	1292	-	2 3 1 4 6 8 7	4492544	1989357824	1080
+Qwen3.5-9B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	427	161	708	-	2 3 1 8 7	9081344	2378119680	720
+Qwen3.6-35B-A3B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	633	241	1292	-	2 3 1 4 6 8 7	4477184	1989357824	1080
 Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	827	321	1542	-	2 3 1 8 7	22700544	6209617536	1730
-Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	816	403	2050	-	2 3 1 4 6 8 7	9093632	6005613056	1450
+Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	816	403	2050	-	2 3 1 4 6 8 7	8970752	6005613056	1450
 Inkling-2-Mini-UD-IQ4_XS.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	1307	385	3140	-	1 2 3 4 6 8 7	3977216	2231389984	2270
 Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	961	261	1950	-	2 3 1 8 7	17445696	9534337600	2280
 Qwen3.5-4B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) A770 Graphics 0x56a0	427	161	841	-	2 3 1 8 7	7119680	1833907008	520
 Qwen3.5-9B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) A770 Graphics 0x56a0	427	161	841	-	2 3 1 8 7	9081344	2378119680	520
-Qwen3.6-35B-A3B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) A770 Graphics 0x56a0	633	241	1232	-	2 3 1 4 6 8 7	4492544	1989357824	510
+Qwen3.6-35B-A3B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) A770 Graphics 0x56a0	553	241	1232	-	2 3 1 4 6 8 7	4477184	1989357824	1470
 Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf	Intel(R) Arc(TM) A770 Graphics 0x56a0	838	321	1517	-	2 3 1 8 7	22700544	6209617536	1090
-Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf	Intel(R) Arc(TM) A770 Graphics 0x56a0	816	403	2110	-	2 3 1 4 6 8 7	9093632	6005613056	750
-Inkling-2-Mini-UD-IQ4_XS.gguf	Intel(R) Arc(TM) A770 Graphics 0x56a0	1267	385	3140	-	1 2 3 4 6 8 7	3977216	2231389984	1240
+Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf	Intel(R) Arc(TM) A770 Graphics 0x56a0	736	403	2030	-	2 3 1 4 6 8 7	8970752	5116944896	2230
+Inkling-2-Mini-UD-IQ4_XS.gguf	Intel(R) Arc(TM) A770 Graphics 0x56a0	1219	385	3140	-	1 2 3 4 6 8 7	3977216	2231389984	3090
 Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) A770 Graphics 0x56a0	886	261	1770	-	2 3 1 8 7	17445696	9534337600	1070

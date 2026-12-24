@@ -17,40 +17,103 @@ How every item here is handed in. What helps most is a finding that moves a numb
   row). Its row goes in `docs/before-after.md` and the CHANGELOG, and the B60 / B70 stay as they are unless their
   owners measured them too.
 
-## 1. Qwen4 35B-A3B on one B50: find what holds it back ⏳
+**The work since 2026-12-24 is speed**, for every model on the shared design and for the speech, picture and audio
+encoders. Gemma 4 is finished by the project itself
+([docs/gemma4-shared-design.md](docs/gemma4-shared-design.md)).
 
-**Targets** (one card, fast mode, `--bench-pp 4096`; generation after `bench/prompts/qwen-prose-3584.ids.txt`):
+**The target is 100 % efficiency (the user, 2026-12-24):** every kernel at 100 % of what holds it back on that card, the
+measured memory bandwidth or the XMX peak, and no time lost between launches. The numbers below are what that means
+for a model, or a step on the way to it.
 
-| | target | why this number | today (owners' runs) |
-|---|---|---|---|
-| prompt 4K | **3,200 tok/s** | the B60's 4,000 scaled by Xe cores (16 / 20) and clock, less for the B50's 70 W | 1,322-1,324 (UD-IQ4_XS, 2026.12.15.01); 1,052-1,064 (UD-IQ2_XXS, a PCIe 3.0 x2 guest) |
-| plain generation | **52 tok/s** | the B60's 105 scaled by memory bandwidth (224 / 456 GB/s) | 43.3-43.6 (UD-IQ4_XS); 48.35 (UD-IQ2_XXS, x2 link) |
-| code with MTP | **74 tok/s** | the B70's 200 scaled by memory bandwidth (224 / 608 GB/s) | – |
+**Accuracy comes first: no speed is worth a KL past the limit.** 0.015 on average against the f32 reference (speech
+models 0.01; the fast mode of Qwen4 and Flash Next about 0.05 on code), over hundreds of positions of prose and of
+code, the largest value posted too.
 
-The targets follow the card's measured bandwidth once step (a) has it.
+## 1. Qwen4 35B-A3B on one B50 🔄
 
-**The file:** the largest Qwen4 quant whose experts all stay on the card with a 32K context
-(`bin/serverz -m MODEL --plan-for 16 --kind b60 --ctx 32768`, the B-series kind at 16 GiB, prints the expert cache's share; it must say 100 %).
-UD-IQ4_XS's 16.25 GiB of experts do not fit a 16 GB card, so its numbers above include experts read over PCIe.
+**Targets** (one card, UD-IQ2_XXS with every expert on the GPU, no drafter, the release's defaults):
 
-**Steps** (the job posted on #124, comment 7935466891):
-1. (a) The card's bandwidth and peak: `bin/gpu_bench` (no model), so the targets rest on this card's numbers.
-2. (b) Which kernels take the time: `--bench-pp 4096 --prof` and the `--prof-gen` run, in fast mode and in the
-   default mode, newest release, no `ARC_*` set.
-3. (c) Every setting alone, from the defaults: `bench/gpu_sweep.sh --moe-model QWEN4 --phases MA`, then
-   `--phases A --attn-dec --moe-dec`, then `--grf --grf-models QWEN4`, and `bin/pp_kit hc --rows 1,2,3,4,5,6,7,8`
-   for the hyper-connection mixers.
-4. (d) The winners (2 % or more on their own) in turns, A B B A, at 4K, 16K and generation; then all of them
-   together; logits checked.
-5. (e) Where a kernel is still far from the card's bandwidth or peak after (d): a kernel PR for it, one kernel a PR,
-   with the profile before and after.
+| | today (2026.12.23.01-02, #124) | target |
+|---|---|---|
+| fast, prompt 4K | 1,643-1,704 tok/s | **3,200**, then 100 % |
+| fast, prompt 16K | 1,387-1,571 | **2,900** |
+| fast, generation | 61-63 | **107** (100 %) |
+| default, prompt 4K | 813-829 | **1,600** |
+| default, prompt 16K | 727-739 | **1,450** |
+| default, generation | 47.6-47.9 | **107** (100 %) |
 
-**Done when** the three targets are met on one B50 with the release's defaults, or each kernel's remaining gap is
-explained by a measurement (its bytes or operations against the card's peak).
+Where they come from (calculated, not measured):
+- **Generation:** a fast-mode token reads 2,023 MB of weights. At this card's measured 217 GB/s, 100 % is 107 tok/s;
+  today it is 58 %. The default mode reads the same weights, so its limit is the same as long as its two passes share
+  one read.
+- **The prompt:** 3,200 is about twice today's speed, the first step. A B580 runs the same file at 3,326-3,397, and the
+  B50 has half its bandwidth and gets half its speed. So the B50's prompt is held back by memory, and the target needs
+  kernels that move fewer bytes a token, not only faster arithmetic: each expert weight read once, no second write of
+  decoded weights. After that, 100 % of the bandwidth or of the XMX peak, kernel by kernel.
+
+**The largest gaps** in the 2026-12-23 profile: in the prompt `moe_gateup` (20 % of the time at 8 % of the XMX peak),
+`hc_upmix` (11 % at 7 %) and `moe_down` (10 % at 8 %); in generation `moe_gateup` (54 % of the bandwidth), `hc_down1`
+(58 %), `moe_down` (38 %), `hc_up1` (62 %) and the routers (76 %). The settings sweep found little more, so the gain is
+in the kernels: their form, or two of them in one launch. One kernel a pull request, with the profile before and after.
+
+**Done when** the targets are met with the release's defaults, or each kernel's remaining gap is explained by a
+measurement (its bytes or operations against the card's peak).
+
+## 1b. Cheaper arithmetic for the XMX units ⏳
+
+Next to item 1 (the user, 2026-12-24): look for **a new way to compute the products**, one that needs less work or fewer
+bytes for the same answer and keeps the XMX units busier. Not another tile or work-group sweep: a different form of
+the arithmetic itself. A large step is what we are after, so an unusual idea is welcome.
+
+**What holds the XMX back today:** mostly not the multiplications.
+- On the B50 the experts' products run at about 8 % of the XMX peak, and memory holds the prompt back.
+- One `dpas.8x8` keeps the unit busy about 8 cycles, and a thread issues one instruction at a time. Our kernels
+  need 2.5 to 12.4 instructions per DPAS ([docs/xe2-tuning.md](docs/xe2-tuning.md) section 16): decoding the weights,
+  scales, loads.
+
+So a form wins if it **moves fewer bytes**, or needs **fewer instructions around each DPAS**, or needs **fewer DPAS**.
+
+**Ideas to start from** (none measured on a GPU; better ones of your own come first):
+1. **Weights kept narrow up to the DPAS.** The weights are 2 to 4 bits, but we widen them to int8 first. OpenCL C can pass
+   4-bit operands: ocloc 26.40 makes one `dpas.8x8` of each form below, for the B-series and the 140V at 16 lanes and
+   Alchemist at 8 (compiled on 2026-12-24, **not run**: the speed is the first thing to measure).
+
+   | Builtin | Operands | Products a lane |
+   |---|---|---|
+   | `intel_sub_group_i8_u8_matrix_mad_k32` (today's) | int8 x uint8 | 32 |
+   | `intel_sub_group_i8_u4_matrix_mad_k32` | int8 x uint4 | 32: no more products, but half the weight bytes and no widening |
+   | `intel_sub_group_i4_i4_matrix_mad_k64` | int4 x int4 | 64 |
+
+   The middle one suits weights whose codes are plain 4-bit numbers (Q4_K), with a repack at load, and gives the same
+   sums bit for bit. IQ4's 16 values are a table and NVFP4's reach +/-12, so those need decoding first; the rotated form
+   (`ARC_H8`) has no 4-bit codes left.
+2. **Activations in 4-bit digits.** An int8 activation is two 4-bit digits. If idea 1 holds, 4-bit weights times two
+   digits cost the same DPAS time as int8 today, with half the weight bytes in the registers. The default mode's two int8
+   passes could become three digits (12 bits): about 1.5 passes instead of 2. That one changes the logits, so its KL
+   decides.
+3. **Fewer multiplications:** one level of Strassen or Winograd on the tiles saves one product in eight. Sums of
+   4-bit weights still fit int8 exactly; the activations need one more bit. The extra additions must cost less than
+   what is saved.
+4. **Scales out of the inner loop:** one scale a column and token, so the sums stay in the DPAS accumulators. The
+   rotated form (`ARC_H8`) does this and its rotations cost most of the gain; a cheaper way to the same end is open.
+
+**Tried already:** a byte-pair lookup table for IQ4_XS (slower, twice), and the planar IQ3_S layout (slower on the B65
+and the B70).
+
+**How:**
+1. **On paper first:** bytes, DPAS and other instructions per 1,000 products, for today's kernel and for the idea.
+2. **Then a small probe** in `bench/` (`bench/xw_peak.cpp` is a base), on a B50, against today's form with the same weights.
+3. **Then the engine**, only for a form that wins there: in the shared layer, behind a switch.
+
+**Limits:** every expert the model picks is computed, and routing stays as it is. KL within the limits above. No more
+VRAM by default.
+
+**Done when** each idea has its count and its probe's numbers, and the winners are pull requests. A negative result
+with its reason is worth posting too.
 
 ## 2. Muse Glimmer 1.5 30B on two B50s ⏳
 
-After item 1. Glimmer is a dense 28B (UD-IQ4_XS 15.7 GB), so on 16 GB cards it runs split by tensors
+Glimmer is a dense 28B (UD-IQ4_XS 15.7 GB), so on 16 GB cards it runs split by tensors
 (`--gpus 2`, up to 4). It drafts with its DFlash2 file and follows every Qwen dense switch and route
 (`zero/gemm/strategies/`: whatever Qwen measured faster on the B-series applies to Glimmer too).
 
@@ -65,83 +128,39 @@ into the shared layer: no Glimmer-only kernel where a Qwen one exists.
 
 **Done when** both targets are met on two B50s, or each gap is explained by a measurement.
 
-## 3. Gemma 4 on the shared design, with every feature, and its open bugs fixed ⏳
+## 3. Every other model on the shared layer ⏳
 
-After item 2. Gemma 4 (E2B, E4B, 12B, 26B-A4B MoE, 31B; Google's QAT Q4_0 files and the others users run) still runs
-on code of its own (`zero/engine_gemma.h`, `engine_load_gemma.h`, its own attention and fusions), from before the
-shared layer. It moves onto the shared design, as Muse Glimmer was built: **no Gemma-only path where shared code
-exists, and what it needs that the shared layer lacks is added to the shared layer** (the sliding-window rings, the
-RoPE skip and the logit softcap are already there from Glimmer: `engine_rings.h`, the attention plan
-`zero/gemm/attn_plan.h`). When a part moves, its old Gemma code is deleted.
+Qwen3.8 27B, Qwen3.6 35B-A3B, Qwen3.5 4B / 9B, Inkling 2 Mini, Gemma 4 (every size). Most of what items 1 and 2 find
+applies here through the shared layer, so each change is timed on one other model as well. The same targets for all:
+- **generation without a drafter:** 100 % of the card's measured bandwidth, `tok/s = 217 GB/s / bytes read a token`
+  (`runz` prints the bytes a token);
+- **the prompt:** each kernel that takes 5 % or more of the time at 100 % of the XMX peak, or of the bandwidth where
+  memory holds it back; 40 % of the peak is the first step.
 
-**Every feature, on every size** ([docs/design-model-parity.md](docs/design-model-parity.md) has Gemma 4's row; the
-"no"s become "yes"):
-- **the products** on the shared GEMM layer (`zero/gemm/`): the planner's routes per GPU kind, DP4a and XMX; H8 in
-  its float form where it passes KL (today `h8_float()` / `h8_auto_wanted()` leave Gemma out);
-- **the attention** on the shared plan: global and sliding layers, its head sizes, scaling and softcap, the XMX
-  prompt attention (`attnx_wanted()` excludes Gemma today), the decode split;
-- **the 26B's experts** on the shared expert strategy (`strategies/expert.h`), its fused gate / up included; the
-  expert cache, the RAM tier and `ARC_XCPU` (CPU experts), as for Qwen;
-- **PLE** (E2B / E4B) on the shared f32 strategy (`strategies/f32.h`);
-- **both splits**, by tensors and by layers, on 2, 3 and 4 GPUs (today a split loads Gemma on one GPU), its drafter
-  on both splits;
-- **slots** (batched decoding), snapshots, rewinds, saved conversations and prompt checkpoints over the rings, the
-  server's prefix cache, bit for bit (`--slots-check`, `--snap-test`, `--ckpt-check`);
-- **images and audio** on the shared encoder (`zero/encoder.h`) and on XMX where the card has it;
-- **the server:** its chat format, thinking, tool calls; the 140T preset (`p140_wanted()` refuses Gemma today);
-  `--ctx auto` and `--plan-for` on the shared memory plan;
-- **every weight type** it ships in, checked on a small synthetic Gemma 4 (as `tools/make_tiny_glimmer` does for
-  Glimmer) where no real file is at hand.
+## 4. Whisper, Qwen3-ASR, and the picture and audio encoders ⏳
 
-**Its open bugs, fixed in the move. The first one comes first, before any other part moves:**
+No B50 has timed these yet, so the first step is the baseline: Whisper large-v3, Qwen3-ASR 1.7B, and the picture
+encoders of Qwen4, Qwen3.8, Glimmer, Inkling 2 and Gemma 4 at full size (~1,100 image tokens) and at ~300. Then:
+- **target: half of the baseline's time**, with the products and the attention on XMX; reset once the baseline is in;
+- **speech:** KL below 0.01 and the same transcript; **pictures:** the encoder's rows against its f32 form, and the KL
+  of the answer;
+- **where the code goes:** the encoders' shared forms, `zero/gemm/strategies/f16.h` and `vit_attn.h`. Whisper is moved
+  onto the shared design by the project first; until that is merged, only its baseline and profile are useful.
 
-0. **On XMX cards Gemma 4's KL goes past 0.015.** This is the main bug. What is known:
-   - Gemma 4 is a "two int8 passes" model (`q2_init()`, `zero/engine.h`): one int8 rounding of its activations is too
-     coarse. Measured on the 12B against f32, 480 tokens: two passes 0.00001, one pass 0.064, H8 0.155
-     (docs/before-after.md, 2026-11-16). E2B / E4B run one pass on purpose (0.0010 measured).
-   - So the likely cause is a route on XMX cards that rounds Gemma's activations once: an XMX tile or GEMV without its
-     second pass, H8 or another one-pass form picked up by a kind's default, the XMX attention, or f16 where it was
-     never KL-checked. The shared design says the planner must refuse any route below a model's class
-     (docs/design-shared-gemm.md, "H8 is never a candidate for a two-pass model"); Gemma's own code predates that check.
+## 5. What each win means on the other B-series cards ⏳
 
-   **Find it:**
-   1. Reproduce on your B50: `tools/ref_forward` (the f32 reference, `REF_ALL`) and `runz --kl-ref` over hundreds of
-      positions on the 12B, the 26B and E4B; the default against `ARC_NO_XMX=1`. Post both KLs, max and mean, and the
-      share of positions whose top token differs.
-   2. Bisect by switch, one at a time from the default: `ARC_NO_XMX=1`, `ARC_ATTN_XMX=0`, `ARC_H8=0`, `ARC_G4_Q2MM=1`
-      (E4B), and the kind's other XMX defaults (`ARC_GEMM_PLAN=1` prints the route each product took). The switch that
-      brings the KL back names the route.
-   3. Then the product: `ARC_CHECK_ROUTES=1` and the gemm check (`zero/gemm_check.h`) compare a route with its exact
-      form, layer by layer. Find the first product whose output is off by more than two passes' rounding.
+With every change of items 1-4, a short note in the pull request:
+1. **What held the kernel back on the B50:** memory, arithmetic, or the launches, from the profile.
+2. **What you expect on the B580, B60 and B70, and why.** The B50, B60 and B580 are one die (BMG-G21): 16, 20 and 20
+   Xe cores, 224, 456 and 456 GB/s. The B70 is the larger one: 32 Xe cores, 608 GB/s. So a win from fewer bytes should
+   shrink on a card with more bandwidth a core, and a win from fewer launches should grow with a card's speed.
+3. **Which of its settings depend on the card** (work-groups by thread count, tiles, reads ahead), and what you would
+   set there.
+4. **One command** an owner can run to check it. The project times the B580 itself; #121 and #122 have the B60 and B70.
 
-   **Fix it on the shared layer:** a two-pass form of that XMX route (each pass exact, so the pair matches the DP4a
-   two-pass numbers), or `tile_f16` if Gemma's own KL run places f16 there. And the class check in the planner, so no
-   default, preset or switch can give a two-pass model a one-pass route again, with a test that tries.
+## 6. The draft PRs of #262 ⏸️
 
-   **Done when** every Gemma 4 size is <= 0.015 against f32 (two-pass models near today's DP4a 0.00001) on the B50 and
-   on at least one other XMX kind an owner runs (B60 / B70 / A770 / 140T), and the DP4a path is bit for bit unchanged.
-1. With `--slots 2` or more a batched pass does not raise the slot's `written_hi`, so after long batched generations
-   `rewind()` can take a position whose window the rings already overwrote (QUEUE.md, the Gemma 4 slots row). The
-   shared rings set it (`att_wrote`); on the shared design it comes right by itself, and a test shows it.
-2. The fused `add_norm_quant` differs from `add_rmsnorm` + `rmsnorm_quant` in the last bits (two A770s: err 0.00164 at
-   5120 x 5120). On the shared layer the fused form must equal the unfused chain bit for bit, or be dropped.
-3. Looping output from the 26B at 19.5K tokens on a 140T (#84): compared with llama.cpp on the same token ids; fixed
-   if ours differs from it.
-4. "Gemma forgets after tool calls" (users): the logits after a tool result with the restored ring snapshot against a
-   fresh pass over the same text, bit for bit. A difference is a ring restore bug; none means it is the sliding
-   window itself, and the docs say so.
-
-**Checks:** KL against the f32 reference (`tools/ref_forward.cpp`) <= 0.015, token by token over hundreds of
-positions, for each size; where a part moves without meaning to change anything, the logits before and after bit for
-bit; the launch budget (`tests/test_launch_budget`) not over. Speed in turns, A B B A, on your B50s and a second card
-kind if an owner runs it; Gemma 4 should be no slower than today on any card where it runs today.
-
-**Done when** Gemma 4's row in the parity table has no "no", the five bugs above are closed with their tests, and its
-own code is gone.
-
-## 4. The draft PRs of #262, in this order ⏸️
-
-Held until items 1 and 2 are done. Each one reopened (or opened again on current main) only with its numbers:
+Held until items 1 and 2 are done, in this order. Each one opened again on current main, only with its numbers:
 
 1. **#263 + #268, batched MTP decoding and verification for Qwen4** (several slots drafting at once). Needs
    `runz --bench-batch 4` bit for bit against each slot alone, in fast and default mode, and the 4-slot total A B B A.
@@ -152,11 +171,11 @@ Held until items 1 and 2 are done. Each one reopened (or opened again on current
    cache's share per GPU before and after (`--plan-for --gpus 4`), and generation with 4 slots A B B A.
 3. **#266, overlapping the split prompt's sums.** Opt-in first; 16K prefill off / on A B B A on 4 cards, 4K as the
    control, bit for bit.
-4. **#265** is replaced by item 5 below.
+4. **#265** is replaced by item 7 below.
 
-## 5. KV streaming: one design for every GPU ⏳
+## 7. KV streaming: one design for every GPU ⏸️
 
-After item 4's first PR, or earlier as design and measurement only (steps 1-2). The base is
+After item 6's first PR, or earlier as design and measurement only (steps 1-2). The base is
 [docs/design-kv-streaming.md](docs/design-kv-streaming.md); this item widens it so that **one** form serves every
 GPU kind, not the B-series alone.
 

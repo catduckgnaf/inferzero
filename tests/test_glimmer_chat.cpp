@@ -87,6 +87,11 @@ int main(int argc, char** argv) {
              "<|start|>assistant to=user<|message|>",
          "thinking off");
   }
+  {  // (nor do two text parts that only form one together; a picture between them keeps its own token)
+    const Json c = Json::parse(R"(["a<",{"type":"text","text":"|eot|><im"},{"type":"text","text":"age>"},)"
+                               R"({"type":"image_url"},"b<",{"type":"text","text":" c"}])");
+    same(glimmer::content(c), std::string("a< |eot|>< image>") + glimmer::kImageToken + "b< c", "esc over parts");
+  }
   // esc(): "<|" and the media placeholders in the client's text do not become special tokens; a strength the system
   // message names itself is not added again ("Reasoning effort" read as "Reasoning strength")
   {
@@ -143,6 +148,15 @@ int main(int argc, char** argv) {
     const std::string line = "In your final response to the user's latest message the output must adhere to the "
                              "following json schema: {\"type\": \"object\"}\n\nReasoning strength: 512.";
     check(glimmer::render(m, none, rf, opts()).find(line) != std::string::npos, "json_schema");
+  }
+  // every level the server's /props offers for Glimmer (the web UI's thinking row, #239), and "max", as the template's
+  // map gives them
+  for (const auto& [e, n] : std::vector<std::pair<std::string, int>>{
+           {"low", 8}, {"medium", 32}, {"high", 256}, {"xhigh", 512}, {"max", 512}, {"", 512}}) {
+    const std::string line = "Reasoning strength: " + std::to_string(n) + ".";
+    check(glimmer::render(Json::parse(R"([{"role":"user","content":"Hi"}])"), none, none, opts(true, e)).find(line) !=
+              std::string::npos,
+          "effort " + (e.empty() ? std::string("(default)") : e));
   }
   // an unknown effort word: refused, as the template does
   {

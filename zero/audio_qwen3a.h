@@ -81,7 +81,8 @@ class AudioQwen3A : public GemmaAudioEncoder, public Encoder {
   // 16 kHz samples -> n_tok x n_out embeddings.
   std::vector<float> encode(const std::vector<float>& s0, int& n_tok) override {
     if (!loaded_) e_.encoder_room(gpu_bytes(f_), "audio", true);
-    load();
+    const zrt::OomThrows oom;  // (no GPU memory: this request's error; it ended the server before 2026-12-24)
+    load_whole([&] { load(); });
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<float> s = s0;
     if (s.size() < 8000) s.resize(8000, 0.0f);  // (Qwen3-ASR: clips under 0.5 s zero-padded to it)
@@ -135,6 +136,11 @@ class AudioQwen3A : public GemmaAudioEncoder, public Encoder {
     e_.run("q3a_heads", k, 2, g, nullptr);
   }
 
+  void drop_load() override {
+    drop_layers();
+    drop({&c2_, &c3_, &cout_, &mm1_, &mm2_},
+         {&c2b_, &c3b_, &pos_, &post_w_, &post_b_, &mm1b_, &mm2b_, &a1_, &im_, &a2_, &a3_});
+  }
   void load() {
     if (loaded_) return;
     i8_ = int8_on();
@@ -170,6 +176,7 @@ class AudioQwen3A : public GemmaAudioEncoder, public Encoder {
   void reserve(int Mp) {  // token rows of a group (grown as needed: the smaller set released first)
     if (Mp <= cap_) return;
     const size_t E = n_embd;
+    cap_ = 0;  // (none held until all are made: a smaller picture or clip after a failed one took freed buffers)
     for (cl_mem* m : {&tmap_, &tpos_, &g_, &x_, &hn_, &h_, &o_, &q_, &k_, &v_}) e_.free_buf(*m);
     tmap_ = e_.buf((size_t)Mp * 4);
     tpos_ = e_.buf((size_t)Mp * 4);

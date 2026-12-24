@@ -42,6 +42,33 @@ int main() {
   puts("test_platform_read: all passed");
 }
 #else
+// Windows: a read that the file's end cuts short is a failure, as on Linux (the expert file, zero/expert_store.h)
+#include "../src/platform.h"
 #include <cstdio>
-int main() { puts("test_platform_read: Linux-only check skipped"); }
+#include <cstring>
+int main() {
+  char dir[MAX_PATH], path[MAX_PATH];
+  if (!GetTempPathA(MAX_PATH, dir) || !GetTempFileNameA(dir, "izr", 0, path)) return 1;
+  static char expected[16384];
+  for (size_t i = 0; i < sizeof expected; ++i) expected[i] = (char)(i * 7 + i / 4096);
+  FILE* f = fopen(path, "wb");
+  if (!f || fwrite(expected, 1, sizeof expected, f) != sizeof expected) return 2;
+  fclose(f);
+  char* buf = (char*)VirtualAlloc(nullptr, 16384, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+  int rc = 0;
+  {
+    plat::AsyncFile file;
+    const auto read = [&](uint32_t n, uint64_t off) {
+      const int s = 0;
+      return file.start(s, buf, n, off) && file.wait_any(&s, 1) == 0 && file.finish(s);
+    };
+    if (file.open(path, 2)) rc = 4;
+    else if (!read(8192, 4096) || memcmp(buf, expected + 4096, 8192)) rc = 5;
+    else if (read(8192, 12288)) rc = 6;  // (4 KB there, 8 asked for)
+    else if (!read(4096, 12288) || memcmp(buf, expected + 12288, 4096)) rc = 7;
+  }
+  DeleteFileA(path);
+  puts(rc ? "test_platform_read: FAILED" : "test_platform_read: all passed");
+  return rc;
+}
 #endif

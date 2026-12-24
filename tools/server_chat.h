@@ -1261,9 +1261,10 @@
     }
     Json msg = Json::object();
     msg.set("role", "assistant");
-    const std::string reasoning = parser.reasoning_text(text);
+    const std::string reasoning = chat::whole_utf8(parser.reasoning_text(text));
     // (an OCR model's OTSL tables as Markdown ones, tools/server_ocr.h)
-    const std::string content = ocr_ ? otsl_to_md(parser.content_text(text)) : parser.content_text(text);
+    const std::string whole = chat::whole_utf8(parser.content_text(text));
+    const std::string content = ocr_ ? otsl_to_md(whole) : whole;
     msg.set("content", content.empty() && tc_json.size() ? Json() : Json(content));
     if (!reasoning.empty()) msg.set("reasoning_content", reasoning);
     if (tc_json.size()) msg.set("tool_calls", tc_json);

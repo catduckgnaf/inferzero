@@ -100,7 +100,8 @@ class VisionQwen3VL : public ImageGridEncoder {
     int W, H;
     n_tok = plan(im.w, im.h, W, H);
     e_.encoder_room(bytes_to_add((W / patch * (H / patch) + 127) / 128 * 128), "image", !loaded_);
-    load();
+    const zrt::OomThrows oom;  // (no GPU memory: this request's error; it ended the server before 2026-12-24)
+    load_whole([&] { load(); });
     const ImageRGB r = img::resize_bicubic(im, W, H);
     const int px = W / patch, py = H / patch, N = px * py, E = n_embd, K0 = 3 * patch * patch;
     gw = px / 2;
@@ -204,6 +205,10 @@ class VisionQwen3VL : public ImageGridEncoder {
     if (e_.q2mm_) return false;  // (two int8 passes of the engine's own: see load)
     return getenv("ARC_VIT_Q2") ? atoi(getenv("ARC_VIT_Q2")) != 0 : !e_.hp.moe && !e_.hp.hc;
   }
+  void drop_load() override {
+    drop_layers();
+    drop({&patch_w_, &mm0_, &mm2_}, {&post_w_, &post_b_, &mm0_b_, &mm2_b_});
+  }
   void load() {
     if (loaded_) return;
     i8_ = int8();
@@ -240,6 +245,7 @@ class VisionQwen3VL : public ImageGridEncoder {
   void reserve(int Mp) {
     if (Mp <= cap_) return;
     const size_t E = n_embd, F = std::max<size_t>(std::max<size_t>(3 * E, n_ff), mm0_.N), K0 = 3 * patch * patch;
+    cap_ = 0;  // (none held until all are made: a smaller picture or clip after a failed one took freed buffers)
     for (cl_mem* m : {&bin_, &badd_, &bpos_, &x_, &hn_, &h_, &o_, &q_, &k_, &v_}) e_.free_buf(*m);
     bin_ = e_.buf((size_t)Mp * K0 * 4);
     badd_ = e_.buf((size_t)Mp * E * 4);

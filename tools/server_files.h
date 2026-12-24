@@ -241,6 +241,33 @@ inline std::string hex64(uint64_t h) {
   return b;
 }
 
+// The one of `ids` that `id` is a slip of: a model copying a file's 16 hex digits may drop, add or change one or two
+// (Muse Glimmer wrote 15 of them, #239). Empty when none, or more than one, is within two edits. Ids are 64-bit
+// hashes: two files' ids that near each other do not happen by chance
+inline std::string near_id(const std::string& id, const std::vector<std::string>& ids) {
+  if (id.size() < 14 || id.size() > 18) return "";
+  for (unsigned char c : id)
+    if (!isxdigit(c)) return "";
+  std::string found;
+  for (const std::string& x : ids) {
+    std::vector<int> d(x.size() + 1);  // (the edit distance, a row at a time)
+    for (size_t j = 0; j <= x.size(); ++j) d[j] = (int)j;
+    for (size_t i = 1; i <= id.size(); ++i) {
+      int diag = d[0];
+      d[0] = (int)i;
+      for (size_t j = 1; j <= x.size(); ++j) {
+        const int up = d[j];
+        d[j] = std::min({up + 1, d[j - 1] + 1, diag + (tolower((unsigned char)id[i - 1]) != x[j - 1])});
+        diag = up;
+      }
+    }
+    if (d[x.size()] > 2) continue;
+    if (!found.empty() && found != x) return "";
+    found = x;
+  }
+  return found;
+}
+
 // FNV-1a over bytes that arrive in parts: a file's id
 struct Fnv {
   uint64_t h = 1469598103934665603ull;

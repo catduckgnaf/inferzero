@@ -2,7 +2,8 @@
 // class is the same text), not a header of its own: the Gemma 4 weights (load_weights_gemma4).
 
   void load_weights_gemma4() {
-    layers_.resize(hp.n_layer);
+    const int lb = pp_lo(), le = pp_hi();  // (a layer split's stage: its layers only, as load_weights)
+    layers_.resize(le - lb);
     cl_mem rope_ff = f_.find("rope_freqs.weight") ? load_f32("rope_freqs.weight") : nullptr;
     // sliding-window layers keep a ring of the last n_swa + chunk (+ room to rewind an agent's reply) positions. The
     // layers that share another layer's KV (E2B / E4B) read its ring later in the same pass over the same key range,
@@ -17,8 +18,8 @@
       ple_model_proj_ = load_w("per_layer_model_proj.weight");
       ple_proj_norm_ = load_f32("per_layer_proj_norm.weight");
     }
-    for (int il = 0; il < hp.n_layer; ++il) {
-      Layer& L = layers_[il];
+    for (int il = lb; il < le; ++il) {
+      Layer& L = layers_[il - lb];
       L.il = il;
       const std::string p = "blk." + std::to_string(il) + ".";
       L.swa = hp.swa[il] != 0;
@@ -26,9 +27,9 @@
       L.hd = L.swa ? hp.hd_swa : hp.hd_full;
       L.cap = L.swa ? swa_cap_ : ctx;
       L.attn_norm = load_f32(p + "attn_norm.weight");
-      L.post_attn = load_f32(p + "post_attention_norm.weight");
-      L.ffn_norm = load_f32(p + "ffn_norm.weight");
-      L.post_ffw = load_f32(p + "post_ffw_norm.weight");
+      L.attn_out_norm = load_f32(p + "post_attention_norm.weight");
+      L.post_norm = load_f32(p + "ffn_norm.weight");
+      L.ffn_out_norm = load_f32(p + "post_ffw_norm.weight");
       L.wq = load_w(p + "attn_q.weight");
       if (il >= hp.n_layer_kv) L.kv_src = hp.n_layer_kv - (L.swa ? 2 : 1);  // llama.cpp's KV reuse rule
       if (L.kv_src < 0) {
@@ -48,7 +49,10 @@
         L.out_scale = v;
       }
       if (L.kv_src >= 0) {
-        const Layer& S = layers_[L.kv_src];
+        if (L.kv_src < lb)  // (PpEngine::cut keeps them together; a stage's range given by hand)
+          throw std::runtime_error("Gemma 4: layer " + std::to_string(il) + " reads layer " + std::to_string(L.kv_src) +
+                                   "'s K / V, which another GPU holds");
+        const Layer& S = layers_[L.kv_src - lb];
         if (S.hd != L.hd || S.nkv != L.nkv || S.swa != L.swa) throw std::runtime_error("Gemma 4: incompatible shared KV layer");
         L.kq = S.kq; L.vq = S.vq; L.ksc = S.ksc; L.vsc = S.vsc; L.cap = S.cap;
         L.kc = S.kc; L.vc = S.vc;
@@ -85,7 +89,8 @@
       if (hp.moe) load_moe_gemma(L, p);
       clFinish(cl_.queue);
     }
-    if (opt.mtp) {
+    if (!pp_last()) pp_next_norm_ = load_f32("blk." + std::to_string(le) + ".attn_norm.weight");  // (pp_enter)
+    if (opt.mtp && opt.mtp_block && pp_last()) {  // (a layer split: the drafter with the head)
       std::string dpath = opt.mtp_model;
       // (the server's --mtp-model, given for another model, mtp_model_soft: not this model's drafter -> the one next
       //  to the model, as without it; runz keeps the drafter loader's own error)
@@ -182,8 +187,10 @@
     d_base_swa_ = (float)d.get_float(a + ".rope.freq_base_swa", 1e4);
     const auto* pat = d.get_ints(a + ".attention.sliding_window_pattern");
     const int Ls = hp.n_layer - 2, Lg = hp.n_layer - 1;  // main layers whose KV the drafter reads (llama.cpp rule)
+    if (Ls < pp_lo()) throw std::runtime_error("Gemma 4 drafter: the model's last two layers are on two GPUs");
+    const Layer &Ks = layers_[Ls - pp_lo()], &Kg = layers_[Lg - pp_lo()];
     if (a != "gemma4-assistant" || I("embedding_length_out") != hp.n_embd || d_nh_ <= 0 ||
-        d_nh_ % layers_[Ls].nkv || d_nh_ % layers_[Lg].nkv || d_swa_ > hp.n_swa || !pat || (int)pat->size() < nl ||
+        d_nh_ % Ks.nkv || d_nh_ % Kg.nkv || d_swa_ > hp.n_swa || !pat || (int)pat->size() < nl ||
         d_E_ % 256 || d_F_ % 256 || !hp.swa[Ls] || hp.swa[Lg])
       throw std::runtime_error("unsupported Gemma 4 drafter " + path);
     d_pre_ = gemv_weight(d, "nextn.pre_projection.weight");
@@ -212,7 +219,7 @@
         const GgufTensor& t = d.get(p + "layer_output_scale.weight");
         dequant_row(t.type, t.data, 1, &D.out_scale);
       }
-      if (D.wq.N != d_nh_ * D.hd || D.hd != layers_[D.swa ? Ls : Lg].hd)
+      if (D.wq.N != d_nh_ * D.hd || D.hd != (D.swa ? Ks : Kg).hd)
         throw std::runtime_error("Gemma 4 drafter: attention shape differs from the main model");
     }
     has_mtp = gemma_mtp_ = true;

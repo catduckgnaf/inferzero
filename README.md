@@ -58,7 +58,11 @@ several cards (`--gpus N`). See [Discrete GPUs](#discrete-arc-gpus-experimental)
 
 **Linux** (Ubuntu 24.04 or newer): download `inferzero-<version>-linux-x64.tar.gz` from the same release, unpack it, and
 run `./zero-launcher.sh` (a terminal menu that downloads a model and starts the headless server). It needs Intel's GPU
-runtime and nothing else (bash, curl): [docs/install.md](docs/install.md#linux). A `Dockerfile`, a `compose.yaml` (run
+runtime and nothing else (bash, curl): [docs/install.md](docs/install.md#linux). An A-series card or a Meteor Lake /
+Arrow Lake iGPU should run on Linux's `xe` kernel driver, not the older `i915` it starts on by default: generation is
+much slower on `i915` (an A770 29-33 against 55 tok/s, an Arrow Lake iGPU 4.7 against 16.3 on our test machine, with
+a newer kernel and runtime in the same step); the same page says how to check and switch.
+A `Dockerfile`, a `compose.yaml` (run
 on Unraid with an Arc B580 and with Arc Pro B50s) and a Kubernetes file (not tested yet) are in [docker/](docker).
 
 On Windows:
@@ -245,8 +249,8 @@ One model can be split over several GPUs (`runz` / `serverz --gpus N`):
 - by layers (`--split layer`): each GPU holds a range of layers, for slow links or cards of different kinds.
 
 A GPU that hangs makes the request fail and `/health` answer 503 with `"status": "error"`; the server itself stays
-up, and new chat requests get a 503 at once, before anything streams (2026.12.20.02, #242). A model that cannot be
-split (Gemma 4) loads on one GPU; Inkling 2 splits both ways.
+up, and new chat requests get a 503 at once, before anything streams (2026.12.20.02, #242). Gemma 4 splits
+by layers only (with the tensor split it loads on one GPU); Inkling 2 splits both ways.
 Images and MTP drafting work on a split model; DFlash2 drafting is off there.
 
 How to measure on such a card, and every switch: [docs/xe2-tuning.md](docs/xe2-tuning.md). The split model and

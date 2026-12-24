@@ -228,16 +228,17 @@ int main(int argc, char** argv) {
   // cache's plus rope_shift. Its float rows (f32_attn: q f32, K / V f16) and its int8 ones (q; K / V in the 16-key
   // blocks), at the position or with -DPREP_RING at slot pos % ctx (positions past a ring of 64); one or two scales a
   // row (SB); the blocks of slots not written stay zero. With -DGATE_SEP the gate is a matrix of its own: q's rows
-  // without it (the row q | k | v | gate)
+  // without it (the row q | k | v | gate); with -DGATE_NONE and -DNO_QKNORM (Nanbeige4.3) q | k | v and q, k as they
+  // come (their norms' weights must not be read: they stay random here)
   for (int HD : {128, 256}) {
     for (int ring = 0; ring < 2; ++ring) {
-      for (int form = 0; form < 4; ++form) {  // (SB 2 / 1, then the same with a gate of its own)
+      for (int form = 0; form < 6; ++form) {  // (SB 2 / 1, the same with a gate of its own, and with no gate or norms)
         const int sb = form % 2 ? 1 : 2, gs = form / 2;
         const int Mr = 4, pos0 = 100, rs = 3, cap = ring ? 64 : 128, ldq = (2 * nh + 2 * nkv) * HD;
         const size_t qs = gs ? HD : 2 * HD, kvoff = (size_t)nh * qs;
         cl_program pr = cl.build(src, "-cl-std=CL3.0 -cl-mad-enable -DSB=" + std::to_string(sb) + " -DPREP_HD=" +
                                           std::to_string(HD) + " -DROPE_NORM" + (ring ? " -DPREP_RING" : "") +
-                                          (gs ? " -DGATE_SEP" : ""));
+                                          (gs == 2 ? " -DGATE_NONE -DNO_QKNORM" : gs ? " -DGATE_SEP" : ""));
         for (int rope : {1, 0}) {
           const float eps = 1e-6f, ts = std::pow(10000.0f, -2.0f / HD), q_scale = 1.0f / std::sqrt((float)HD);
           std::vector<float> qkv((size_t)Mr * ldq), qn(HD), kn(HD);
@@ -285,7 +286,7 @@ int main(int argc, char** argv) {
             for (int d = 0; d < HD; ++d) ss += (double)x[d] * x[d];
             const double r = 1.0 / std::sqrt(ss / HD + eps);
             std::vector<double> y(HD);
-            for (int d = 0; d < HD; ++d) y[d] = x[d] * r * w[d];
+            for (int d = 0; d < HD; ++d) y[d] = gs == 2 ? x[d] : x[d] * r * w[d];
             out = y;
             if (rope)
               for (int i = 0; i < HD / 2; ++i) {
@@ -358,7 +359,8 @@ int main(int argc, char** argv) {
           const bool ok = eq < 1e-5 && ek < 1e-3 && ev == 0.0 && i8_bad == 0 && stray == 0;
           printf("attn_prep PREP_HD %d NORM %-4s SB %d %-8s %-8s q rel err %.2e, k %.2e, v %.2e, int8 %d off, %d stray "
                  "%s\n",
-                 HD, ring ? "ring" : "flat", sb, gs ? "gate own" : "q|gate", rope ? "RoPE" : "no RoPE", eq, ek, ev,
+                 HD, ring ? "ring" : "flat", sb, gs == 2 ? "no gate" : gs ? "gate own" : "q|gate",
+                 rope ? "RoPE" : "no RoPE", eq, ek, ev,
                  i8_bad, stray, ok ? "OK" : "FAIL");
           fails += !ok;
         }
@@ -411,6 +413,37 @@ int main(int argc, char** argv) {
     for (int b = 0; b < 3; ++b) ok = ok && out[0][b] == out[1][b] && out[2][b] == out[1][b];
     printf("attn_gate_quant GATE_HD 128 act32 %d, interleaved and a gate of its own: %s\n", act32,
            ok ? "byte for byte the 256-dim build's, OK" : "FAIL");
+    fails += !ok;
+  }
+  // attn_gate_quant -DGATE_NONE (no output gate, Nanbeige4.3): the attention's output only quantized. Against a gate of
+  // its own whose values are all 40 (1 + exp(-40) is 1 in f32): byte for byte
+  for (int act32 = 0; act32 < 2; ++act32) {
+    const int K = nh * 128, M = 6, Mv = 5;
+    std::vector<float> att((size_t)M * K), g40((size_t)M * K, 40.0f);
+    for (auto& x : att) x = nd(rng);
+    cl_mem batt = cl.buffer(CL_MEM_READ_ONLY, att.size() * 4, att.data());
+    cl_mem bg = cl.buffer(CL_MEM_READ_ONLY, g40.size() * 4, g40.data());
+    std::vector<uint8_t> out[2][3];
+    for (int v = 0; v < 2; ++v) {
+      cl_program pr = cl.build(src, std::string("-cl-std=CL3.0 -cl-mad-enable -DGATE_HD=128") +
+                                        (v ? " -DGATE_NONE" : " -DGATE_SEP"));
+      cl_kernel k = cl.kernel(pr, "attn_gate_quant");
+      std::vector<uint8_t> z((size_t)M * K * 4, 0);
+      cl_mem bs[3];
+      for (cl_mem& b : bs) b = cl.buffer(CL_MEM_READ_WRITE, z.size(), z.data());
+      int ld = K, KK = K, MM = M, MV = Mv, a32 = act32;
+      set_args(k, 0, batt, bg, ld, KK, MM, MV, bs[0], bs[1], bs[2], a32);
+      size_t gws[2] = {256, (size_t)M}, lws[2] = {256, 1};
+      CL_CHECK(clEnqueueNDRangeKernel(cl.queue, k, 2, nullptr, gws, lws, 0, nullptr, nullptr));
+      for (int b = 0; b < 3; ++b) {
+        out[v][b].resize(z.size());
+        CL_CHECK(clEnqueueReadBuffer(cl.queue, bs[b], CL_TRUE, 0, z.size(), out[v][b].data(), 0, nullptr, nullptr));
+      }
+    }
+    size_t nz = 0;
+    for (uint8_t c : out[0][0]) nz += c != 0;
+    const bool ok = nz > (size_t)Mv * K / 2 && out[0][0] == out[1][0] && out[0][1] == out[1][1] && out[0][2] == out[1][2];
+    printf("attn_gate_quant GATE_NONE act32 %d: %s\n", act32, ok ? "byte for byte an open gate's, OK" : "FAIL");
     fails += !ok;
   }
   // The int8 attention over a ring (the shared attention's ring layers, Muse Glimmer: Engine::att_cap, 2026-12-19):

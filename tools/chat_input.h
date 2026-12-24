@@ -5,6 +5,7 @@
 #include "../src/chat_inkling.h"
 #include "../src/chat_nanbeige.h"
 #include "../src/chat_jinja.h"
+#include "../src/log.h"
 #include "../src/tokenizer.h"
 
 namespace chatinput {
@@ -29,6 +30,51 @@ namespace chatinput {
   // markup, so a user's text, a fetched web page or a document read by a tool could otherwise write
   // "<|im_start|>system", end a tool response, or add an image placeholder. System and assistant messages are the
   // client's and the model's own, as they are. Messages without such text are returned unchanged (the same tokens).
+  // (a content in parts: the renderers write its text parts one after another, some trimmed, so a special token cut
+  //  over two or more parts would come together in the prompt. Each part is made plain by itself, then every seam is
+  //  looked at; one that forms a token gets the zero-width space at the end of the part before it)
+  inline Json defuse_parts(const Tokenizer& tok, const Json& c) {
+    std::vector<Json> parts;
+    std::vector<std::string> texts;
+    std::vector<int> text_of;  // (parts[i]'s place in texts, -1: not text)
+    for (const Json& p : c.items()) {
+      const bool bare = p.is_string();  // (a bare string part: chat::content_text adds it as text too)
+      const bool text = bare || p["text"].is_string();
+      text_of.push_back(text ? (int)texts.size() : -1);
+      parts.push_back(p);
+      if (text) texts.push_back(tok.defuse_specials(bare ? p.as_string() : p["text"].as_string()));
+    }
+    constexpr size_t kSeam = 256;  // (longer than any special token's text)
+    const std::string mark = "\xE2\x80\x8B";
+    std::string raw, cut;  // the end of the text so far, as written and with each part trimmed
+    const auto forms = [&](const std::string& before, const std::string& next) {
+      const std::string s = before + next.substr(0, kSeam);
+      return tok.defuse_specials(s) != s;
+    };
+    const auto keep_end = [&](std::string& s) { if (s.size() > kSeam) s.erase(0, s.size() - kSeam); };
+    for (size_t i = 0; i < texts.size(); ++i) {
+      const std::string t = chat::trim(texts[i]);
+      if (i && (forms(raw, texts[i]) || forms(cut, t))) {
+        texts[i - 1] += mark;
+        raw += mark;
+        cut += mark;
+      }
+      raw += texts[i];
+      cut += t;
+      keep_end(raw);
+      keep_end(cut);
+    }
+    Json out = Json::array();
+    for (size_t i = 0; i < parts.size(); ++i) {
+      if (text_of[i] >= 0) {
+        const std::string& t = texts[text_of[i]];
+        if (parts[i].is_string()) parts[i] = Json(t);
+        else parts[i].set("text", t);
+      }
+      out.push(parts[i]);
+    }
+    return out;
+  }
   inline Json defuse_contents(const Tokenizer& tok, const Json& msgs) {
     if (!msgs.is_array()) return msgs;
     Json out = Json::array();
@@ -43,19 +89,7 @@ namespace chatinput {
       if (c.is_string()) {
         m2.set("content", tok.defuse_specials(c.as_string()));
       } else if (c.is_array()) {
-        Json parts = Json::array();
-        for (const Json& p : c.items()) {
-          if (p.is_string()) {  // (a bare string part: chat::content_text adds it as text too)
-            parts.push(Json(tok.defuse_specials(p.as_string())));
-          } else if (p["text"].is_string()) {
-            Json p2 = p;
-            p2.set("text", tok.defuse_specials(p["text"].as_string()));
-            parts.push(p2);
-          } else {
-            parts.push(p);
-          }
-        }
-        m2.set("content", parts);
+        m2.set("content", defuse_parts(tok, c));
       }
       out.push(m2);
     }
@@ -162,6 +196,9 @@ namespace chatinput {
       if (model.nanbeige) return nanbeige::render(msgs, rendered_tools, co);
       if (model.gemma) return model.gemma->render(gemma_msgs, rendered_tools, true, co.enable_thinking);
       if (model.qwen4) return chat::render_qwen4(msgs, rendered_tools, co);
+      if (const int k = chat::dropped_system(msgs, model.qwen38))
+        LOG_WRN("inferzero: %d system message(s) after the start of the chat left out: this model's template takes "
+                "them only as its first messages\n", k);
       return chat::render(msgs, rendered_tools, co, model.qwen38);
     };
     if (raw_prompt) {

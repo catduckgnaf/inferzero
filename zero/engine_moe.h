@@ -14,6 +14,10 @@
     // (Inkling 2, I1.7 step 4: ink_layer has quantized the MoE input into aq_ / asc_ and computed the f32 router into
     //  ink_rl_ (stride NE); no shared expert; the combine goes into ink_mo_. engine_inkling.h)
     const bool ink = hp.inkling;
+    // (experts in a latent space, Hparams::n_embd_exp: as Inkling 2's, their input quantized and
+    //  the router's f32 logits made by the caller, in rl_ (stride NE); the shared expert the caller's too; the sum of
+    //  the experts into lat_)
+    const bool lat = hp.n_embd_exp > 0;
     // (ARC_MOE_SEG's third step: the launches up to the experts' gate / up ran in its first step, and the gate / up
     //  in its second; only the plan and the kernels' options are made again here, zero/engine_moe_seg.h)
     const bool pre = moe_seg_part_ != 2;
@@ -26,17 +30,25 @@
     //  ARC_ZE_UNORDERED nothing changes. Opened before the f32 router, else after the router's input norm below, which
     //  writes aq_. Ended after gate / up)
     const bool rt_stack = T == 1 && L.rgu.raw;
-    const bool rt_grp = pre && T <= 8 && T == cur_T_ && !ink && !g4 && !hp.ds41 && Fs > 0 && one_gemv(T) &&
+    const bool rt_grp = pre && T <= 8 && T == cur_T_ && !ink && !lat && !g4 && !hp.ds41 && Fs > 0 && one_gemv(T) &&
                         (rt_stack ? L.router_bf16 && group_w(L.rgu)
                                   : group_w(L.gate_sh) && group_w(L.up_sh) && (L.router_bf16 || group_w(L.router)));
     std::optional<zrt::LaunchGroup> lg_rt;
+    // (ARC_MOE_ROUTE_EPI: one token's routing in the router's launch, gemm/strategies/gemv.h MRouteEpi: softmax models
+    //  with a shared expert here, Inkling's router in ink_layer; the routing below otherwise. Disarmed on every exit.
+    //  Not for latent experts: their caller ran the router before this, so no launch here is the router's)
+    struct MRouteArm {
+      MRouteEpi& m;
+      ~MRouteArm() { m = {}; }
+    } mr_arm{mroute_};
+    if (pre && T == 1 && moe_route_epi_on() && !g4 && !ink && !lat && !hp.ds41 && !gc_rl_ && Fs > 0) mroute_arm(L);
     auto rt_open = [&] {
       if (rt_grp && !lg_rt) lg_rt.emplace(std::initializer_list<cl_mem>{hco_, aq_, asc_, absum_, tabs_});
     };
     // (opened before the f32 router only on the HC models, whose block input (hco_, aq_) the mixer made: no norm
     //  below then. A BF16 router with a plain norm would open after that norm, at rt_open below, #230 review)
     if (L.router_bf16 && hp.hc) rt_open();
-    if (ink || !pre) {
+    if (ink || lat || !pre) {
     } else if (g4) {  // (the router in f32: its input normed into gmoe_, free until the experts' sum)
       {
         float eps = hp.eps;
@@ -71,6 +83,7 @@
       a.in = hco_, a.ld_in = E, a.K = E, a.w = L.router_bf16, a.wtype = L.router_w32 ? (int)GGML_F32 : (int)GGML_BF16;
       a.N = NR, a.C = rl_, a.ldc = NR, a.T = T, a.Mp = Mp, a.tiles_from = INT_MAX;
       linear_f32("gemm_router", a);
+      mroute_.armed = false;  // (taken or not: the shared expert's launches below are not the router's)
     } else if (!hp.hc && !hp.ds41) {  // (DeepSeek-V4.1: ds_collapse wrote the input, f32 in hco_ and int8 in aq_)
       rmsnorm_quant(x_, 0, L.post_norm, E, Mp, T, 1);
     }
@@ -81,13 +94,20 @@
     const int fused = cur_T_ > 8 && !q2mm_ && !h8_q2() && !hp.ds41 ? 1 : 0;  // (ARC_H8_Q2: two passes, no fused epilogue)
     // (the shared expert's gate / up: a kept chunk's in its set in ARC_MOE_SEG's third step)
     cl_mem rl = ink ? ink_rl_ : rl_, gu = !pre && moe_set_ ? moe_set_->big : big_;
-    const int ldl = ink ? hp.n_expert : NR;  // (the router rows' stride: Inkling's f32 logits have no gate column)
-    if (g4 || ink || !pre) {
-      // (done above; Inkling: by ink_layer; ARC_MOE_SEG's third step: in its first)
+    const int ldl = ink || lat ? hp.n_expert : NR;  // (the router rows' stride: f32 logits, no gate column)
+    if (g4 || ink || lat || !pre) {
+      // (done above; Inkling: ink_layer; latent experts: their caller; ARC_MOE_SEG's third step: in its first)
     } else if (tp_sh_split_ && Fs == 0) {
       if (!L.router_bf16) linear("gemm_router", L.router, Mp, rl_, NR, 0, 0, true);
+      mroute_.armed = false;
+    } else if (T == 1 && L.rgu.raw && L.router_bf16 && L.gu_sh.raw) {
+      // (the router ran in f32 above: the stack's gate / up rows alone. Until 2026-12-24 this launch computed the int8
+      //  router's rows too, a quarter of them, and nothing read them)
+      linear("gemm_router_sh", L.gu_sh, Mp, rgu_gu_, 0, 0, 0, true);
+      gu = rgu_gu_;
     } else if (T == 1 && L.rgu.raw) {
       linear("gemm_router_sh", L.rgu, Mp, rgu_out_, 0, 0, 0, true);
+      mroute_.armed = false;
       rl = L.router_bf16 ? rl_ : rgu_out_;
       gu = rgu_gu_;
     } else if (!fused && !L.router_bf16 && plan_mt_stack(L.rgu, Mp)) {
@@ -101,10 +121,12 @@
       linear("gemm_gu_sh", L.gu_sh, Mp, big_, 2 * Fs, 0, 0, true);
     } else if (fused) {
       if (!L.router_bf16) linear("gemm_router", L.router, Mp, rl_, NR, 0, 0, true);
+      mroute_.armed = false;
       linear("gemm_gate_sh", L.gate_sh, Mp, big_, Fs, 0, 0, true);
       linear("gemm_up_sh", L.up_sh, Mp, big_, Fs, 0, 2, true);
     } else {
       if (!L.router_bf16) linear("gemm_router", L.router, Mp, rl_, NR, 0, 0, true);
+      mroute_.armed = false;
       linear("gemm_gate_sh", L.gate_sh, Mp, big_, 2 * Fs, 0, 0, true);
       linear("gemm_up_sh", L.up_sh, Mp, big_, 2 * Fs, Fs, 0, true);
     }
@@ -122,6 +144,7 @@
     //  forms, ExpertParams::gu_rows_part; the whole layer keeps the plan's)
     gemm::ExpertParams ex_part = ex;
     ex_part.gu_rows = ex.gu_rows_part, ex_part.gu_rl = ex.gu_rl_part, ex_part.dn_rl = ex.dn_rl_part;
+    ex_part.dn_rows = std::min(ex.dn_rows, ex.dn_rows_part);
     auto ex_for = [&](int ne) -> const gemm::ExpertParams& { return ne < NU || xs_warm_ ? ex_part : ex; };
     const bool q2f = ex.q2f, q2g = ex.q2g;
     const int tm = ex.tm, n = ex.n;
@@ -129,14 +152,16 @@
                              " -DNU=" + std::to_string(NU) + " -DTM=" + std::to_string(tm) +
                              (Fp != F ? " -DFV=" + std::to_string(F) : std::string()) + (g4 ? " -DESCALE" : "") +
                              (hp.ds41 ? " -DROUTE_DS -DRSCALE=" + flt_def(ds_.wscale) : std::string()) +
-                             (ink ? ink_route_defs() : std::string());
-    if (!pre) {
+                             (ink ? ink_route_defs() : std::string()) +
+                             (lat ? " -DROUTE_SIG -DRSCALE=" + flt_def(hp.expert_scale) : std::string());
+    if (!pre || mroute_.ran) {  // (routed: an earlier step, or in the router's launch)
     } else if (T == 1 && !q2g) {  // one token: its NU experts are the tiles
       cl_kernel k = kernel("moe", defs, "moe_route1");
       set_args(k, 0, rl, sgate_, mtiles_, stok_, swt_, minv_);
       if (g4) set_args(k, 6, L.escale);
       if (hp.ds41) set_args(k, 6, dsl_[L.il].ebias);
       if (ink) set_args(k, 6, ink_esc_dn(L.il), ink_ebias(L.il));  // (-DESCALE then -DROUTE_SIG's bias)
+      if (lat) set_args(k, 6, L.ebias);
       size_t g1 = 16, l1 = 16;
       run("moe_route", k, 1, &g1, &l1);
       if (tp_moe()) tp_moe_tiles1();  // (multi-GPU: this GPU's experts' tiles only, zero/mgpu/engine_tp_shard.h)
@@ -147,6 +172,7 @@
         if (g4) set_args(k, 7, L.escale);
         if (hp.ds41) set_args(k, 7, dsl_[L.il].ebias);
         if (ink) set_args(k, 7, ink_esc_dn(L.il), ink_ebias(L.il));
+        if (lat) set_args(k, 7, L.ebias);
         size_t gws[2] = {16, (size_t)T}, lws[2] = {16, 1};
         run("moe_route", k, 2, gws, lws);
       }
@@ -226,8 +252,10 @@
     if (hp.moe_std && T == 1) {  // (weight bytes read: the token's NU experts, gate + up + down)
       // (multi-GPU: this GPU's share of them on average, its part of the experts)
       const double share = tp_moe() ? (double)(tpe_.second - tpe_.first) / hp.n_expert : 1.0;
-      for (int i = 0; i < 3; ++i)
-        rd_bytes += (uint64_t)(share * NU * (i == 2 ? E : F) * ((i == 2 ? F : E) / 256) * gguf_sb_bytes(L.ex_type[i]));
+      const int Ex = hp.exp_embd();
+      for (int i = hp.expert_gate() ? 0 : 1; i < 3; ++i)
+        rd_bytes += (uint64_t)(share * NU * (i == 2 ? Ex : F) * ((i == 2 ? F : Ex) / 256) *
+                               gguf_sb_bytes(L.ex_type[i]));
     }
     // the per-tile kernels' expert table: the layer's row in host memory, or its copy on the GPU for the missed experts
     // of a split token (ARC_XSPLIT_TAB below)
@@ -237,6 +265,8 @@
       // (ex.q2dn_mins: the per-16 sums too, msum_, the residual's slots_ x Fp / 16 shorts on, for the down's min term)
       cl_kernel k = kernel("moe", defs + (q2_ && q2mm_ ? " -DQ2M=" + std::to_string(q2m_hq_) + " -DQ2MS=" + std::to_string(q2m_sc_ / 4)
                                              : std::string()) +
+                                      // (the gate-less experts' activation)
+                                      (hp.ffn_relu2 ? hp.relu2_plain ? " -DMOE_RELU2=2" : " -DMOE_RELU2" : "") +
                                       (ex.q2dn_mins ? " -DMSUM=" + std::to_string((size_t)slots_ * (Fp / 16))
                                                     : std::string()),
                        "moe_quant");
@@ -485,7 +515,7 @@
       return;
     }
     // (ARC_MOE_GU_SWQ: the shared expert's swiglu_quant in the gate / up launch, expert.h swq_plan)
-    const SwqOut swq = pre && xgpu && !g4 && !ink ? swq_plan(exs, ex.gu, T, Mp, Fs, fused) : SwqOut{};
+    const SwqOut swq = pre && xgpu && !g4 && !ink && !lat ? swq_plan(exs, ex.gu, T, Mp, Fs, fused) : SwqOut{};
     bool swq_ran = false;  // (the gate / up launch took it: its build can fail, then swiglu_quant below)
     // (the experts' gate / up and down through the shared layer, on the plan's routes: zero/gemm/strategies/expert.h)
     if (pre) experts("moe_gateup", ep, ex.gu, [&] {
@@ -503,7 +533,7 @@
     if (xgpu) quant_h();
     std::optional<zrt::LaunchGroup> lg_dn;  // (the two downs' group, below)
     // shared expert down: its quantized input replaces the FFN input in aq_ (the expert GEMM above has read it)
-    if (!g4 && !ink && Fs > 0) {  // (Inkling: no shared expert; empty shared-expert shards skip the whole path)
+    if (!g4 && !ink && !lat && Fs > 0) {  // (Inkling: no shared expert; empty shared-expert shards skip the whole path)
       int a32 = 1, gelu = 0;
       if (!swq_ran) {
         set_args(k_swiglu_, 0, gu, Fs, Mp, T, aq_, asc_, absum_, a32, fused, gelu);
@@ -556,12 +586,15 @@
       // (the output read as zero by the kernel itself (z), not zeroed by a launch before it: a launch less a MoE layer,
       //  bit for bit (2026-12-03; a zero_k each layer before, design-step-waits.md step 1). Gemma 4 waits for its
       //  rebuild on the shared layer)
-      const int z = ink ? 3 : (hp.hc || hp.ds41) ? 1 : 0;
+      const int z = ink || lat ? 3 : (hp.hc || hp.ds41) ? 1 : 0;
+      int Ex = hp.exp_embd();
       if (g4) fill(gmoe_, (size_t)T * E * 4);    // (Gemma 4: the experts' sum alone; msh_ stays zero)
       // (Inkling: the experts' sum alone into ink_mo_; it is also the shared expert's input, read as 0 (z bit 2) times
       //  the zero gate, so no stale buffer enters the sum)
-      set_args(k, 0, ink ? ink_mo_ : g4 ? gmoe_ : hp.hc || hp.ds41 ? hco_ : x_, ink ? ink_mo_ : msh_, sgate_, my_, minv_, E, z);
-      size_t gws[2] = {((size_t)E + 255) / 256 * 256, (size_t)T}, lws[2] = {256, 1};  // (moe_combine checks c < N)
+      const cl_mem own = ink ? ink_mo_ : lat ? lat_ : nullptr;  // (the experts' sum alone)
+      set_args(k, 0, own ? own : g4 ? gmoe_ : hp.hc || hp.ds41 ? hco_ : x_, own ? own : msh_, sgate_, my_, minv_, Ex,
+               z);
+      size_t gws[2] = {((size_t)Ex + 255) / 256 * 256, (size_t)T}, lws[2] = {256, 1};  // (moe_combine checks c < N)
       run("moe_combine", k, 2, gws, lws);
     }
     if (!xmiss.empty()) {  // (the CPU's experts into the cache in the background, for the next tokens)

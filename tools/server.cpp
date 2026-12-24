@@ -313,7 +313,7 @@ class Server {
     //  false drops it)
     q4_ = e.hp.qwen4;
     glim_ = e.hp.arch == "muse-glimmer";
-    nanbeige_ = e.hp.nanbeige;
+    nanbeige_ = e.hp.arch == "nanbeige";
     q38_ = !q4_ && !glim_ && !nanbeige_ &&
            g.get_str("tokenizer.chat_template").find("reasoning_effort") != std::string::npos;
     can_preserve_ = q4_ || nanbeige_ ||
@@ -523,12 +523,17 @@ class Server {
       r.set("mtp_drafts", eng_.opt.mtp_drafts);
       {  // (the web UI's controls follow the model: its thinking switch, Qwen3.8's effort levels, the GGUF's sampling)
         const std::string& tpl = eng_.gguf().get_str("tokenizer.chat_template");
-        r.set("thinking", tpl.empty() || tpl.find("enable_thinking") != std::string::npos);
+        // (Muse Glimmer: its template has no enable_thinking but a reasoning strength, and its renderer
+        //  (src/chat_glimmer.h) a switch of its own: shown with its four levels. Without it the web UI hid the row and
+        //  sent every message with thinking off, so Glimmer never reasoned there (casteng, #239))
+        r.set("thinking", glim_ || tpl.empty() || tpl.find("enable_thinking") != std::string::npos);
         Json eff = Json::array();
         if (q38_)
           for (const char* e : {"low", "medium", "xhigh"}) eff.push(e);
         if (q4_)
           for (const char* e : {"low", "high", "xhigh"}) eff.push(e);
+        if (glim_)
+          for (const char* e : {"low", "medium", "high", "xhigh"}) eff.push(e);
         r.set("reasoning_effort", eff);
         Json smp = Json::object();
         smp.set("temperature", (double)defaults_.temperature);
@@ -1622,7 +1627,8 @@ static int server_main(int argc, char** argv) {
             "                        RAM), nothing loaded: the context, the GPU's memory, the expert cache and its\n"
             "                        pools, the RAM tier. --kind: b70, b60, b580, a770, 140t, 140v, b390, xe-lpg\n"
             "                        (default this GPU); --ram: a card's system RAM (default this computer's);\n"
-            "                        --plan-ram: the RAM the GPUs may map (default half the RAM, as Windows does);\n"
+            "                        --plan-ram: for a discrete card, the RAM it may map (default half the RAM, as\n"
+            "                        Windows does); it changes this plan only, not a start;\n"
             "                        --trace: an expert trace (ARC_XTRACE) replayed through each cache; other\n"
             "                        options as for a start (docs/plan-for.md)\n"
             "  -m, --model FILE      model GGUF; an mmproj-* image projector and an mtp-* drafter next to it are found\n"
@@ -1666,9 +1672,9 @@ static int server_main(int argc, char** argv) {
             "  --split tensor|layer  with --gpus: tensor (the default) splits each layer's matrices over the GPUs (fast on\n"
             "                        matching, well-linked cards); layer gives each GPU a range of the layers (the last\n"
             "                        ones on GPU 0), for a model one card cannot hold, at about one card's speed (Qwen\n"
-            "                        dense, standard MoE such as the 35B-A3B, Qwen4, Flash Next and Inkling 2; not\n"
-            "                        Gemma or DeepSeek; chat with --slots, as the tensor split). Gemma 4 runs on one\n"
-            "                        GPU either way\n"
+            "                        dense, standard MoE such as the 35B-A3B, Qwen4, Flash Next, Inkling 2 and\n"
+            "                        Gemma 4, which splits this way only; not DeepSeek; chat with --slots, as the\n"
+            "                        tensor split)\n"
             "  --tensor-split a,b,.. with --split layer: each GPU's share of the layers (GPU 0's first; default equal)\n"
             "  --slots N             hold N conversations at once (1..8, default 1), each with its own KV cache and states\n"
             "                        of --ctx tokens (auto: the context that fits N of them; MoE with experts on the\n"
@@ -1757,6 +1763,8 @@ static int server_main(int argc, char** argv) {
             "  Alchemist cards (A770, A750, A580) take the Arc 140T preset: XMX and H8 on weights decoded just in time\n"
             "  (ARC_140T=0: off), a tile per prompt GEMM shape on one GPU (ARC_GEMM_XW_SHAPE=0: one tile) and the\n"
             "  32-token tiles' reads one step ahead (ARC_GEMM_XW_DB=0: off)\n"
+            "  A token's kernels go to the GPU in recorded lists where that is faster, by GPU and Linux driver\n"
+            "  (ARC_BATCH=64: on, 0: off; not ARC_NO_BATCH, which is about requests in several --slots)\n"
             "  --kernels DIR         kernel folder (default zero/kernels, looked for in the program's parent folder,\n"
             "                        next to the program, then the current folder)\n"
             "  --webui DIR           web UI folder (default webui, looked for the same way)\n"

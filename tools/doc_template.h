@@ -49,9 +49,19 @@ inline bool next_elem(const std::string& x, const std::string& tag, size_t from,
   int depth = 0;
   for (size_t q = p; q < x.size();) {
     const size_t o = x.find(open, q), c = x.find(close, q);
-    if (c == std::string::npos) return false;
+    if (c == std::string::npos && (o == std::string::npos || depth > 0)) return false;
     if (o != std::string::npos && o < c) {
-      if (is_open(o)) ++depth;
+      if (is_open(o)) {
+        // (<w:p .../>, an empty paragraph as Word writes one: no close tag follows, so it swallowed the next one)
+        const size_t gt = x.find('>', o);
+        if (gt == std::string::npos) return false;
+        if (x[gt - 1] != '/') {
+          ++depth;
+        } else if (depth == 0) {
+          s = {p, gt + 1};
+          return true;
+        }
+      }
       q = o + open.size();
     } else {
       if (--depth == 0) {

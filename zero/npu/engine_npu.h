@@ -449,8 +449,8 @@ ze_graph_handle_t npu_graph_gu16(int Mp) {
 }
 
 // Gemma 4's FFN matmuls of a prompt chunk with the NPU's shares (gate / up and down in f16), after its norm; false:
-// not here (layer_gemma_ffn's own). The GPU's share keeps its two int8 passes (q2mm_); the rest of the FFN (the 26B's
-// experts, the norms) follows in layer_gemma_ffn.
+// not here (layer_ffn's own). The GPU's share keeps its two int8 passes (q2mm_); the rest of the FFN (the 26B's
+// experts, the norms) follows in ffn_out.
 bool npu_gemma_ffn(Layer& L, int T, int Mp, int a_in) {
   if (!npu_ || !hp.gemma || cur_T_ <= 8 || Mp < npu_min_ || (size_t)L.il >= npu_layers_.size() ||
       (!npu_layers_[L.il].on && !npu_layers_[L.il].down.on))
@@ -462,7 +462,7 @@ bool npu_gemma_ffn(Layer& L, int T, int Mp, int a_in) {
     {  // (the FFN norm's rows as f16: x_ is still the norm's input)
       int K = E, mv = T;
       float eps = hp.eps;
-      set_args(npu_norm16_, 0, x_, L.ffn_norm, K, mv, eps, npu_ga16_);
+      set_args(npu_norm16_, 0, x_, L.post_norm, K, mv, eps, npu_ga16_);
       size_t gws[1] = {(size_t)Mp * 256}, lws[1] = {256};
       run("npu_norm16", npu_norm16_, 1, gws, lws);
     }

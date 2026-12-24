@@ -741,6 +741,186 @@ static int run_tp_spill_scan(const std::string& model, const EngineOptions& eo, 
   return 0;
 }
 
+// --slots-check: two conversations in two slots against each alone (a tensor split: shard 0 driven as the server's
+// engine, its calls mirrored on every shard)
+static int run_slots_check(Engine& eng, const std::vector<int>& toks, int n_gen) {
+  // conversation A = the first half of the prompt, B = the second half; each prompt fed in two calls, then n_gen
+  // greedy tokens one by one, then (when the engine drafts) n_gen more with drafts. Alone: one after the other in
+  // slot 0; interleaved: A in slot 0, B in slot 1, every call alternating; batched (dense / MoE Qwen): the one-by-one
+  // tokens of both slots in one pass (forward_batch), then the drafted ones alternating. The FNV hash of every
+  // logits row read is compared.
+  if (toks.size() < 8) { zlog::eprintf("--slots-check needs a prompt of at least 8 tokens\n"); return 1; }
+  eng.add_slots(2);
+  if (eng.slot_count() < 2) {  // (Inkling 2: one slot, as the server keeps it; engine_slots.h add_slots)
+    printf("slots check: skipped, this model holds one conversation slot (the server's too)\n");
+    return 0;
+  }
+  {  // (--ctx auto counts with slot_bytes(): it must not count less than a slot takes)
+    const bool ok = eng.slot_real_bytes_ <= eng.slot_est_bytes_ + eng.slot_est_bytes_ / 100;
+    printf("slot bytes: %zu real, %zu counted: %s\n", eng.slot_real_bytes_, eng.slot_est_bytes_, ok ? "OK" : "MISMATCH");
+    if (!ok) return 1;
+  }
+  const int V = eng.hp.n_vocab, n_all = eng.has_mtp ? 2 * n_gen : n_gen;
+  // (drafts per step: as many as two slots' rows fit one batched pass, in every run)
+  const int nd = std::max(1, std::min(eng.opt.mtp_drafts, eng.batch_verify_rows() / 2 - 1));
+  auto fnv = [](const float* p, size_t n) {
+    uint64_t h = 1469598103934665603ull;
+    const uint8_t* b = (const uint8_t*)p;
+    for (size_t i = 0; i < n * 4; ++i) h = (h ^ b[i]) * 1099511628211ull;
+    return h;
+  };
+  auto argmax = [&](const float* p) { return (int)(std::max_element(p, p + V) - p); };
+  struct Conv {
+    std::vector<int> P, out;
+    std::vector<uint64_t> h;
+    std::vector<float> lg;
+    int stage = 0;
+  };
+  // one call of a conversation: prompt part 1, prompt part 2, a token, or a verification pass with drafts
+  auto step = [&](Conv& c) {
+    const int half = (int)c.P.size() / 2;
+    if (c.stage == 0) {
+      eng.reset();
+      eng.reset_drafter_choice();
+      c.lg = eng.forward(c.P.data(), half);
+      c.h.push_back(fnv(c.lg.data(), V));
+    } else if (c.stage == 1) {
+      c.lg = eng.forward(c.P.data() + half, (int)c.P.size() - half);
+      c.h.push_back(fnv(c.lg.data(), V));
+    } else {
+      const int t = argmax(c.lg.data());
+      c.out.push_back(t);
+      if ((int)c.out.size() > n_gen) {
+        const std::vector<int> d = eng.mtp_draft(t, nd);
+        const std::vector<float>& lv = eng.verify(t, d);
+        size_t acc = 0;
+        while (acc < d.size() && argmax(&lv[acc * V]) == d[acc]) ++acc;
+        for (size_t k = 0; k <= acc; ++k) c.h.push_back(fnv(&lv[k * V], V));
+        eng.verify_done((int)acc);
+        c.out.insert(c.out.end(), d.begin(), d.begin() + acc);
+        c.lg.assign(lv.begin() + acc * V, lv.begin() + (acc + 1) * V);
+      } else {
+        c.lg = eng.forward(&t, 1);
+        c.h.push_back(fnv(c.lg.data(), V));
+      }
+    }
+    ++c.stage;
+  };
+  auto done = [&](const Conv& c) { return c.stage >= 2 && (int)c.out.size() >= n_all; };
+  const int mid = (int)toks.size() / 2;
+  Conv a1, b1, a2, b2, a3, b3;
+  a1.P = a2.P = a3.P = std::vector<int>(toks.begin(), toks.begin() + mid);
+  b1.P = b2.P = b3.P = std::vector<int>(toks.begin() + mid, toks.end());
+  for (Conv* c : {&a1, &b1})
+    while (!done(*c)) step(*c);
+  while (!done(a2) || !done(b2)) {
+    if (!done(a2)) { eng.bind(0); step(a2); }
+    if (!done(b2)) { eng.bind(1); step(b2); }
+  }
+  const bool batched = eng.batch_ok();
+  // (two slots' tokens with a draft each: 4 rows, as the server asks; a model of 2 drafts with 2 slots has 3)
+  const bool batched_verify = eng.batch_verify_ok() && eng.batch_verify_rows() >= 4;
+  if (batched) {
+    for (int k = 0; k < 2; ++k) {
+      eng.bind(0); step(a3);
+      eng.bind(1); step(b3);
+    }
+    while ((int)a3.out.size() < n_gen || (int)b3.out.size() < n_gen) {  // (both the same number of plain tokens)
+      const int ta = argmax(a3.lg.data()), tb = argmax(b3.lg.data());
+      const std::vector<float>& lv = eng.forward_batch({0, 1}, {ta, tb});
+      for (int r = 0; r < 2; ++r) {
+        Conv& c = r ? b3 : a3;
+        c.out.push_back(r ? tb : ta);
+        c.lg.assign(lv.begin() + (size_t)r * V, lv.begin() + (size_t)(r + 1) * V);
+        c.h.push_back(fnv(c.lg.data(), V));
+        ++c.stage;
+      }
+    }
+    // then the drafted steps of both slots verified in one pass (verify_batch), each settled in its slot
+    while (batched_verify && !done(a3) && !done(b3)) {
+      std::vector<std::vector<int>> rows;
+      for (int r = 0; r < 2; ++r) {
+        Conv& c = r ? b3 : a3;
+        const int t = argmax(c.lg.data());
+        c.out.push_back(t);
+        eng.bind(r);
+        std::vector<int> row{t};
+        for (int d : eng.mtp_draft(t, nd)) row.push_back(d);
+        rows.push_back(row);
+      }
+      const std::vector<float> lv = eng.verify_batch({0, 1}, rows);
+      size_t r0 = 0;
+      for (int r = 0; r < 2; ++r) {
+        Conv& c = r ? b3 : a3;
+        const std::vector<int> d(rows[r].begin() + 1, rows[r].end());
+        size_t acc = 0;
+        while (acc < d.size() && argmax(&lv[(r0 + acc) * V]) == d[acc]) ++acc;
+        for (size_t k = 0; k <= acc; ++k) c.h.push_back(fnv(&lv[(r0 + k) * V], V));
+        eng.bind(r);
+        eng.verify_done((int)acc);
+        c.out.insert(c.out.end(), d.begin(), d.begin() + acc);
+        c.lg.assign(lv.begin() + (r0 + acc) * V, lv.begin() + (r0 + acc + 1) * V);
+        ++c.stage;
+        r0 += rows[r].size();
+      }
+    }
+    while (!done(a3) || !done(b3)) {
+      if (!done(a3)) { eng.bind(0); step(a3); }
+      if (!done(b3)) { eng.bind(1); step(b3); }
+    }
+  }
+  eng.bind(0);
+  bool ok = true;
+  auto cmp = [&](const Conv* x, const Conv* y, const char* name) {
+    size_t same = 0;
+    while (same < x->h.size() && same < y->h.size() && x->h[same] == y->h[same]) ++same;
+    const bool eq = same == x->h.size() && same == y->h.size() && x->out == y->out;
+    ok = ok && eq;
+    printf("%s: %zu prompt tokens, %zu generated, %zu logits rows: %s", name, x->P.size(), x->out.size(), x->h.size(),
+           eq ? "bit-identical\n" : "DIFFERENT");
+    if (!eq) printf(" (first difference at row %zu of %zu / %zu)\n", same, x->h.size(), y->h.size());
+  };
+  cmp(&a1, &a2, "conversation A interleaved");
+  cmp(&b1, &b2, "conversation B interleaved");
+  if (batched) {
+    cmp(&a1, &a3, "conversation A batched");
+    cmp(&b1, &b3, "conversation B batched");
+    // misuse: refused before anything changes (and the slots work afterwards)
+    auto refused = [&](const char* what, auto&& call) {
+      bool threw = false;
+      try { call(); } catch (const std::exception&) { threw = true; }
+      ok = ok && threw;
+      printf("refused %s: %s\n", what, threw ? "yes" : "NO");
+    };
+    const int t0 = argmax(a3.lg.data());
+    refused("a slot out of range", [&] { eng.forward_batch({0, 2}, {t0, t0}); });
+    refused("a negative slot", [&] { eng.forward_batch({-1, 0}, {t0, t0}); });
+    refused("a slot twice", [&] { eng.forward_batch({0, 0}, {t0, t0}); });
+    refused("bind out of range", [&] { eng.bind(2); });
+    if (batched_verify) {  // a verification pass not settled: no batch over that slot until verify_done
+      eng.bind(0);
+      std::vector<int> row{t0};
+      for (int d : eng.mtp_draft(t0, nd)) row.push_back(d);
+      eng.bind(1);
+      const int tb = argmax(b3.lg.data());
+      std::vector<int> rowb{tb};
+      for (int d : eng.mtp_draft(tb, nd)) rowb.push_back(d);
+      eng.verify_batch({0, 1}, {row, rowb});
+      refused("a batch over unsettled drafts", [&] { eng.forward_batch({0, 1}, {t0, tb}); });
+      for (int r = 0; r < 2; ++r) {
+        eng.bind(r);
+        eng.verify_done(0);
+      }
+      bool works = true;
+      try { eng.forward_batch({0, 1}, {t0, tb}); } catch (const std::exception&) { works = false; }
+      ok = ok && works;
+      printf("batch after the drafts were settled: %s\n", works ? "ok" : "FAILED");
+    }
+  }
+  printf("slots check: %s\n", ok ? "passed" : "FAILED");
+  return ok ? 0 : 2;
+}
+
 // --snap-test (DeepSeek-V4.1, or any model with snapshots; Gemma: the device snapshot only, as the server): the prompt
 // to an odd position a, a snapshot (the device one, then the host one), an even number of other tokens fed past it,
 // at least a window's worth (they overwrite every window-ring slot, the pending compressor rows, the token history),
@@ -1493,6 +1673,45 @@ static int run_main(int argc, char** argv) {
     else if (!a.empty() && a[0] != '-' && text_prompt.empty()) text_prompt = a;  // PROMPT (special tokens parsed)
     else { zlog::eprintf("unknown option %s (--help: the options)\n", a.c_str()); return 1; }
   }
+  // (a check that a mode would leave out is refused before anything loads: each of these ended with code 0 and nothing
+  //  checked, 2026-12-24)
+  {
+    const bool layers = gpus > 1 && split_mode == "layer";
+    if (gpus > 1) {
+      const std::pair<bool, const char*> one[] = {
+          {!ppl_file.empty(), "--perplexity"}, {ckpt_check, "--ckpt-check"}, {sample_check, "--sample-check"},
+          {ring_snap_test, "--ring-snap-test"}, {feed_step > 0, "--feed-step"},
+          {layers && !kl_ref.empty(), "--kl-ref"}, {layers && kl_decode, "--kl-decode"},
+          {layers && slots_check, "--slots-check"}, {layers && bench_batch > 1, "--bench-batch"}};
+      for (const auto& [on, name] : one)
+        if (on) {
+          zlog::eprintf("%s does not run on a model split %s\n", name, layers ? "by layers" : "over GPUs");
+          return 1;
+        }
+    }
+    if (!dump_logits.empty()) {
+      // (a split model's --bench-pp and KL run write them; one GPU's do not)
+      const std::pair<bool, const char*> silent[] = {
+          {gpus == 1 && bench_pp > 0, "--bench-pp"}, {gpus == 1 && kl_decode, "--kl-decode"},
+          {bench_batch > 1, "--bench-batch"}, {!ppl_file.empty(), "--perplexity"}, {ckpt_check, "--ckpt-check"},
+          {sample_check, "--sample-check"}, {ring_snap_test, "--ring-snap-test"}, {snap_test, "--snap-test"},
+          {slots_check, "--slots-check"}};
+      for (const auto& [on, name] : silent)
+        if (on) {
+          zlog::eprintf("--dump-logits: %s writes no logits; give the prompt alone (--text-file)\n", name);
+          return 1;
+        }
+      // (an old file of that name is emptied first: a run that fails must not leave it to be compared)
+      FILE* fo = fopen(dump_logits.c_str(), "wb");
+      if (!fo) { zlog::eprintf("--dump-logits: cannot write %s\n", dump_logits.c_str()); return 1; }
+      fclose(fo);
+    }
+    for (const std::string& f : {kl_ref, ppl_kl})
+      if (!f.empty() && !std::ifstream(f, std::ios::binary)) {
+        zlog::eprintf("cannot read the reference %s\n", f.c_str());
+        return 1;
+      }
+  }
   std::vector<int> toks = parse_ids(tokens_arg);
   // (zero/kernels as serverz finds it (src/find_dir.h): the program's own folder first (bin/.., then bin), the current
   //  folder last. A runz started from another folder read zero/kernels of that folder, or found none; the drafting
@@ -1663,6 +1882,12 @@ static int run_main(int argc, char** argv) {
       TpEngine tp(model, eo, gpus);
       tp.serve();
       return run_snap_test(tp.shard(0), toks, true);
+    }
+    if (slots_check) {
+      eo.slots = 2;
+      TpEngine tp(model, eo, gpus);
+      tp.serve();
+      return run_slots_check(tp.shard(0), toks, n_gen);
     }
     if (bench_batch > 1) eo.slots = std::min(bench_batch, Engine::kMaxSlots);  // (a split model's slots: made at load)
     return run_tp(model, eo, gpus, toks, n_gen, bench_pp, dump_logits, show, kl_ref, bench_batch, prof || prof_gen, prof_gen, must_fit);
@@ -1955,7 +2180,35 @@ static int run_main(int argc, char** argv) {
            "restore %.1f ms)\n", a, mid, rew ? "worked (test not valid)" : "refused", ok ? "ok" : "FAILED", tail,
            same ? "bit-identical" : "DIFFER", below ? "ACCEPTED (stale slots)" : "refused", snap_ms, before,
            host / 1048576.0, mid, mid_ms, rest_ms);
-    return same && !below && before == 0 && host > 0 ? 0 : 1;
+    // batched passes (--slots) raise the bound the rings can go back to as single ones do: slot 0 past the rings'
+    // reach, then K batched steps with slot 1. A rewind lower than the K rows they took must be refused; one to the
+    // lowest position left gives the logits of the same rewind before those steps, bit for bit
+    const int K = 32, p = eng.ring_cap() + 500;
+    eng.add_slots(2);
+    if (!eng.batch_ok()) {
+      printf("ring rewind after batched steps: no batched decoding for this model, skipped\n");
+      return same && !below && before == 0 && host > 0 ? 0 : 1;
+    }
+    eng.bind(1);
+    eng.reset();
+    feed(0, 16);
+    eng.bind(0);
+    eng.reset();
+    feed(0, p);
+    const int f0 = eng.rewind_floor(), f = f0 + K;
+    const std::vector<float> ref = eng.rewind(f) ? feed(f, f + tail) : std::vector<float>();
+    eng.reset();
+    feed(0, p);
+    for (int k = 0; k < K; ++k) eng.forward_batch({0, 1}, {toks[k], toks[k + 1]});
+    const int f1 = eng.rewind_floor();
+    const bool stale = eng.rewind(f - 1);
+    const std::vector<float> after = eng.rewind(f) ? feed(f, f + tail) : std::vector<float>();
+    const bool same_b = !ref.empty() && ref.size() == after.size() &&
+                        memcmp(ref.data(), after.data(), ref.size() * 4) == 0;
+    printf("ring rewind after %d batched steps at %d: the lowest position %d -> %d (%s), one below it %s; %d tokens' "
+           "logits from it %s\n", K, p, f0, f1, f1 == f ? "right" : "WRONG",
+           stale ? "ACCEPTED (stale slots)" : "refused", tail, same_b ? "bit-identical" : "DIFFER");
+    return same && !below && before == 0 && host > 0 && f1 == f && !stale && same_b ? 0 : 1;
   }
   if (snap_test) return run_snap_test(eng, toks, false);  // (--snap-test: run_snap_test, above)
   if (bench_batch > 1) {  // batched decoding (forward_batch) over 1..N slots holding the prompt, against one slot alone
@@ -1963,6 +2216,7 @@ static int run_main(int argc, char** argv) {
     if ((int)toks.size() < NS + 8) { zlog::eprintf("--bench-batch %d: the prompt needs at least %d tokens\n", NS, NS + 8); return 1; }
     eng.add_slots(NS);
     if (!eng.batch_ok()) { zlog::eprintf("--bench-batch: no batched decoding for this model\n"); return 1; }
+    bool tops_same = true;
     {  // (2026-11-19) the check the split model's form has: K greedy steps of every slot in one pass against each
        // slot alone, logits compared bit for bit; where they differ, the largest difference and the top tokens
       const int K = 8;
@@ -2005,6 +2259,7 @@ static int run_main(int argc, char** argv) {
           top_same += tk[s] == argmax(a, 0, V);
         }
       }
+      tops_same = top_same == NS * K;
       if (!diff_rows)
         printf("batched vs each slot alone, %d slots x %d steps: logits bit-identical\n", NS, K);
       else
@@ -2096,7 +2351,7 @@ static int run_main(int argc, char** argv) {
         printf("B %d with %d drafts each: %.1f ms per step of every slot in turn, %.1f ms batched: %.2fx\n", B, nd, alt, bat,
                alt / bat);
       }
-    return 0;
+    return tops_same ? 0 : 1;  // (another token than the slot alone: a failure; rounding in the logits is only said)
   }
   if (sample_check) {
     // docs/design-step-waits.md step 5: every generated row (n_gen one-token steps, then with --mtp n_gen verify
@@ -2401,181 +2656,7 @@ static int run_main(int argc, char** argv) {
            eng.ckpt_one_bytes(), eng.prompt_seg_len(), mc, bad || inside == 0 ? "FAILED" : "byte for byte equal");
     return bad || inside == 0 ? 1 : 0;
   }
-  if (slots_check) {
-    // conversation A = the first half of the prompt, B = the second half; each prompt fed in two calls, then n_gen
-    // greedy tokens one by one, then (when the engine drafts) n_gen more with drafts. Alone: one after the other in
-    // slot 0; interleaved: A in slot 0, B in slot 1, every call alternating; batched (dense / MoE Qwen): the one-by-one
-    // tokens of both slots in one pass (forward_batch), then the drafted ones alternating. The FNV hash of every
-    // logits row read is compared.
-    if (toks.size() < 8) { zlog::eprintf("--slots-check needs a prompt of at least 8 tokens\n"); return 1; }
-    eng.add_slots(2);
-    if (eng.slot_count() < 2) {  // (Inkling 2: one slot, as the server keeps it; engine_slots.h add_slots)
-      printf("slots check: skipped, this model holds one conversation slot (the server's too)\n");
-      return 0;
-    }
-    {  // (--ctx auto counts with slot_bytes(): it must not count less than a slot takes)
-      const bool ok = eng.slot_real_bytes_ <= eng.slot_est_bytes_ + eng.slot_est_bytes_ / 100;
-      printf("slot bytes: %zu real, %zu counted: %s\n", eng.slot_real_bytes_, eng.slot_est_bytes_, ok ? "OK" : "MISMATCH");
-      if (!ok) return 1;
-    }
-    const int V = eng.hp.n_vocab, n_all = eng.has_mtp ? 2 * n_gen : n_gen;
-    // (drafts per step: as many as two slots' rows fit one batched pass, in every run)
-    const int nd = std::max(1, std::min(eng.opt.mtp_drafts, eng.batch_verify_rows() / 2 - 1));
-    auto fnv = [](const float* p, size_t n) {
-      uint64_t h = 1469598103934665603ull;
-      const uint8_t* b = (const uint8_t*)p;
-      for (size_t i = 0; i < n * 4; ++i) h = (h ^ b[i]) * 1099511628211ull;
-      return h;
-    };
-    auto argmax = [&](const float* p) { return (int)(std::max_element(p, p + V) - p); };
-    struct Conv {
-      std::vector<int> P, out;
-      std::vector<uint64_t> h;
-      std::vector<float> lg;
-      int stage = 0;
-    };
-    // one call of a conversation: prompt part 1, prompt part 2, a token, or a verification pass with drafts
-    auto step = [&](Conv& c) {
-      const int half = (int)c.P.size() / 2;
-      if (c.stage == 0) {
-        eng.reset();
-        eng.reset_drafter_choice();
-        c.lg = eng.forward(c.P.data(), half);
-        c.h.push_back(fnv(c.lg.data(), V));
-      } else if (c.stage == 1) {
-        c.lg = eng.forward(c.P.data() + half, (int)c.P.size() - half);
-        c.h.push_back(fnv(c.lg.data(), V));
-      } else {
-        const int t = argmax(c.lg.data());
-        c.out.push_back(t);
-        if ((int)c.out.size() > n_gen) {
-          const std::vector<int> d = eng.mtp_draft(t, nd);
-          const std::vector<float>& lv = eng.verify(t, d);
-          size_t acc = 0;
-          while (acc < d.size() && argmax(&lv[acc * V]) == d[acc]) ++acc;
-          for (size_t k = 0; k <= acc; ++k) c.h.push_back(fnv(&lv[k * V], V));
-          eng.verify_done((int)acc);
-          c.out.insert(c.out.end(), d.begin(), d.begin() + acc);
-          c.lg.assign(lv.begin() + acc * V, lv.begin() + (acc + 1) * V);
-        } else {
-          c.lg = eng.forward(&t, 1);
-          c.h.push_back(fnv(c.lg.data(), V));
-        }
-      }
-      ++c.stage;
-    };
-    auto done = [&](const Conv& c) { return c.stage >= 2 && (int)c.out.size() >= n_all; };
-    const int mid = (int)toks.size() / 2;
-    Conv a1, b1, a2, b2, a3, b3;
-    a1.P = a2.P = a3.P = std::vector<int>(toks.begin(), toks.begin() + mid);
-    b1.P = b2.P = b3.P = std::vector<int>(toks.begin() + mid, toks.end());
-    for (Conv* c : {&a1, &b1})
-      while (!done(*c)) step(*c);
-    while (!done(a2) || !done(b2)) {
-      if (!done(a2)) { eng.bind(0); step(a2); }
-      if (!done(b2)) { eng.bind(1); step(b2); }
-    }
-    const bool batched = eng.batch_ok();
-    if (batched) {
-      for (int k = 0; k < 2; ++k) {
-        eng.bind(0); step(a3);
-        eng.bind(1); step(b3);
-      }
-      while ((int)a3.out.size() < n_gen || (int)b3.out.size() < n_gen) {  // (both the same number of plain tokens)
-        const int ta = argmax(a3.lg.data()), tb = argmax(b3.lg.data());
-        const std::vector<float>& lv = eng.forward_batch({0, 1}, {ta, tb});
-        for (int r = 0; r < 2; ++r) {
-          Conv& c = r ? b3 : a3;
-          c.out.push_back(r ? tb : ta);
-          c.lg.assign(lv.begin() + (size_t)r * V, lv.begin() + (size_t)(r + 1) * V);
-          c.h.push_back(fnv(c.lg.data(), V));
-          ++c.stage;
-        }
-      }
-      // then the drafted steps of both slots verified in one pass (verify_batch), each settled in its slot
-      while (eng.batch_verify_ok() && !done(a3) && !done(b3)) {
-        std::vector<std::vector<int>> rows;
-        for (int r = 0; r < 2; ++r) {
-          Conv& c = r ? b3 : a3;
-          const int t = argmax(c.lg.data());
-          c.out.push_back(t);
-          eng.bind(r);
-          std::vector<int> row{t};
-          for (int d : eng.mtp_draft(t, nd)) row.push_back(d);
-          rows.push_back(row);
-        }
-        const std::vector<float> lv = eng.verify_batch({0, 1}, rows);
-        size_t r0 = 0;
-        for (int r = 0; r < 2; ++r) {
-          Conv& c = r ? b3 : a3;
-          const std::vector<int> d(rows[r].begin() + 1, rows[r].end());
-          size_t acc = 0;
-          while (acc < d.size() && argmax(&lv[(r0 + acc) * V]) == d[acc]) ++acc;
-          for (size_t k = 0; k <= acc; ++k) c.h.push_back(fnv(&lv[(r0 + k) * V], V));
-          eng.bind(r);
-          eng.verify_done((int)acc);
-          c.out.insert(c.out.end(), d.begin(), d.begin() + acc);
-          c.lg.assign(lv.begin() + (r0 + acc) * V, lv.begin() + (r0 + acc + 1) * V);
-          ++c.stage;
-          r0 += rows[r].size();
-        }
-      }
-      while (!done(a3) || !done(b3)) {
-        if (!done(a3)) { eng.bind(0); step(a3); }
-        if (!done(b3)) { eng.bind(1); step(b3); }
-      }
-    }
-    eng.bind(0);
-    bool ok = true;
-    auto cmp = [&](const Conv* x, const Conv* y, const char* name) {
-      size_t same = 0;
-      while (same < x->h.size() && same < y->h.size() && x->h[same] == y->h[same]) ++same;
-      const bool eq = same == x->h.size() && same == y->h.size() && x->out == y->out;
-      ok = ok && eq;
-      printf("%s: %zu prompt tokens, %zu generated, %zu logits rows: %s", name, x->P.size(), x->out.size(), x->h.size(),
-             eq ? "bit-identical\n" : "DIFFERENT");
-      if (!eq) printf(" (first difference at row %zu of %zu / %zu)\n", same, x->h.size(), y->h.size());
-    };
-    cmp(&a1, &a2, "conversation A interleaved");
-    cmp(&b1, &b2, "conversation B interleaved");
-    if (batched) {
-      cmp(&a1, &a3, "conversation A batched");
-      cmp(&b1, &b3, "conversation B batched");
-      // misuse: refused before anything changes (and the slots work afterwards)
-      auto refused = [&](const char* what, auto&& call) {
-        bool threw = false;
-        try { call(); } catch (const std::exception&) { threw = true; }
-        ok = ok && threw;
-        printf("refused %s: %s\n", what, threw ? "yes" : "NO");
-      };
-      const int t0 = argmax(a3.lg.data());
-      refused("a slot out of range", [&] { eng.forward_batch({0, 2}, {t0, t0}); });
-      refused("a negative slot", [&] { eng.forward_batch({-1, 0}, {t0, t0}); });
-      refused("a slot twice", [&] { eng.forward_batch({0, 0}, {t0, t0}); });
-      refused("bind out of range", [&] { eng.bind(2); });
-      if (eng.batch_verify_ok()) {  // a verification pass not settled: no batch over that slot until verify_done
-        eng.bind(0);
-        std::vector<int> row{t0};
-        for (int d : eng.mtp_draft(t0, nd)) row.push_back(d);
-        eng.bind(1);
-        const int tb = argmax(b3.lg.data());
-        std::vector<int> rowb{tb};
-        for (int d : eng.mtp_draft(tb, nd)) rowb.push_back(d);
-        eng.verify_batch({0, 1}, {row, rowb});
-        refused("a batch over unsettled drafts", [&] { eng.forward_batch({0, 1}, {t0, tb}); });
-        for (int r = 0; r < 2; ++r) {
-          eng.bind(r);
-          eng.verify_done(0);
-        }
-        bool works = true;
-        try { eng.forward_batch({0, 1}, {t0, tb}); } catch (const std::exception&) { works = false; }
-        ok = ok && works;
-        printf("batch after the drafts were settled: %s\n", works ? "ok" : "FAILED");
-      }
-    }
-    printf("slots check: %s\n", ok ? "passed" : "FAILED");
-    return ok ? 0 : 2;
-  }
+  if (slots_check) return run_slots_check(eng, toks, n_gen);
 
   if (!ppl_file.empty()) {
     // Perplexity like llama-perplexity: split the tokenized text into ppl_ctx chunks, evaluate each from an
@@ -3019,9 +3100,13 @@ static int run_main(int argc, char** argv) {
         printf("\n--kl-ref: the reference starts at position %zu, but only positions %zu.. are left to read (the last "
                "%s); give ARC_KL_FROM=%zu and a reference of those positions (ref_forward with REF_ALL_FROM=%zu)",
                kl_from, kl_c0, feed_step > 0 ? "--feed-step piece's last chunk" : "prompt chunk", kl_c0, kl_c0);
+        printf("\n");
+        return 1;  // (nothing compared: it went on and ended with code 0)
       } else {
         printf("\n--kl-ref: %s holds %zu floats, not one position (%zu) or positions %zu..%zu (%zu)", kl_ref.c_str(),
                ref.size(), V, kl_from, toks.size() - 1, V * (toks.size() - kl_from));
+        printf("\n");
+        return 1;
       }
     }
     eng.profile = prof_gen;

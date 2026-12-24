@@ -73,6 +73,15 @@
           <li>Run <code>./zero-launcher.sh --check</code> to see what the system has and lacks, then <code>./zero-launcher.sh</code>: a menu in the terminal.</li>
           <li>Pick a model; it downloads it and starts the server. Open the address it shows in your browser.</li>
         </ol>
+        <p class="note"><b>Use the <code>xe</code> kernel driver, not <code>i915</code>.</b> A-series cards (A770,
+          A750, A580, A380) and Meteor Lake / Arrow Lake iGPUs start on Linux's older <code>i915</code> driver, and
+          generation is much slower there: on our test machine an A770 went from 29-33 to 55 tok/s and an Arrow Lake
+          iGPU from 4.7 to 16.3 after the move to <code>xe</code> (with a newer kernel and compute runtime in the same
+          step). Check with <code>lspci -k | grep -A3 -Ei 'vga|display'</code>; to switch, add
+          <code>i915.force_probe=!ID xe.force_probe=ID</code> (your GPU's ID from <code>lspci -nn</code>, for example
+          <code>56a0</code> for an A770) to the kernel command line and restart: <a
+          href="https://github.com/rizagp/inferzero/blob/main/docs/install.md#linux">the steps, and how to go
+          back</a>. Battlemage cards, Lunar Lake and Panther Lake use <code>xe</code> already.</p>
         <p class="note">Battlemage cards (B580, Pro B60 / B70) and Arrow Lake H need a newer compute runtime than Ubuntu 24.04 ships: <a href="https://github.com/rizagp/inferzero/blob/main/docs/install.md#linux">install and build</a> says how. If the server hangs at startup on a card with no monitor (often one passed through to a VM), the same page has the two kernel settings that fixed it (<a href="https://github.com/rizagp/inferzero/issues/148">#148</a>).</p>
       </div>
     </div>

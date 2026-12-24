@@ -194,7 +194,7 @@ class Proxy {
     hints.ai_socktype = SOCK_STREAM;
     if (getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &res) != 0 || !res) { why = "cannot resolve " + host; return plat::kNoSocket; }
     for (addrinfo* a = res; a; a = a->ai_next)
-      if (!webt::public_addr(a->ai_addr)) {
+      if (!webt::fetchable(a->ai_addr)) {
         freeaddrinfo(res);
         why = "local or private address refused (" + host + ")";
         return plat::kNoSocket;

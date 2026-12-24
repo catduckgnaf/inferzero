@@ -158,7 +158,7 @@ bool f16x_check() {
     for (int c = 0; c < ldc; ++c) C[(size_t)m * ldc + c] = m == 7 ? 1.0f : std::ldexp(rnd(), m % 40 - 20);
   gemm::F16In a;
   a.lda = K, a.K = K, a.N = N, a.ldc = ldc, a.c_off = off, a.M = M, a.n = n;
-  return enc_x_check("f16 products", "vit_gemm_x", "vit_gemm_f16", C, ldc, n, off, 2,
+  return enc_x_check("the encoders' f16 products", "vit_gemm_x", "vit_gemm_f16", C, ldc, n, off, 2,
                      [&](int round, bool x, cl_mem out, const auto& mk) {
     if (!a.A) {
       a.A = mk(A.data(), A.size() * 4), a.w = mk(W.data(), W.size() * 2);
@@ -169,7 +169,8 @@ bool f16x_check() {
     mm_f16("vit_gemm_check", a, f);
   });
 }
-// The first-use check of an encoder's XMX kernel (kern) against the one it replaces (base): launch(round, x, out, mk)
+// The first-use check of an encoder's (or f32.h's) XMX kernel (kern) against the one it replaces (base):
+// launch(round, x, out, mk)
 // runs either (x: kern) into out, which starts as C ([rows][ldc]); mk makes a buffer freed with the check. Each of the
 // first n rows may differ by 0.5 % of its size from column off on; everything else must hold the same bits. One log
 // line either way; false: keep base
@@ -216,10 +217,10 @@ bool enc_x_check(const char* what, const char* kern, const char* base, const std
   for (cl_mem& m : bufs) free_buf(m);
   const bool ok = err.empty() && worst < 5e-3;
   if (ok)
-    LOG_INF("inferzero: the encoders' %s on XMX (%s, %d lanes): within %.1e of a row's size of %s\n", what, kern,
-            f16x_lanes(), worst, base);
+    LOG_INF("inferzero: %s on XMX (%s, %d lanes): within %.1e of a row's size of %s\n", what, kern,
+            cl_.sg8 ? 8 : 16, worst, base);
   else
-    zlog::eprintf("inferzero: the encoders' %s on XMX (%s) %s: %s kept (please report)\n", what, kern,
+    zlog::eprintf("inferzero: %s on XMX (%s) %s: %s kept (please report)\n", what, kern,
                   err.empty() ? ("differ by " + std::to_string(worst) + " of a row's size").c_str()
                               : ("do not run (" + err + ")").c_str(), base);
   return ok;

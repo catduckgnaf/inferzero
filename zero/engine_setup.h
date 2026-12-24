@@ -278,6 +278,8 @@
     };
     hp.gemma = true;
     hp.swa_rings = true;
+    hp.post_norms = true;  // (at the file's eps)
+    hp.geglu = true;
     // the float attention's K rows in f16 instead of f32 (as Qwen3 dense has them; ARC_G4_KF16=0: f32 as before
     // 2026-11-11): half the K memory, so more context. The same speed on the laptop (its prompt attention is bound by
     // instructions, not bytes); KL against f32 as before: 20 tokens 12B 0.00000, E4B 0.00395 (0.00389), 26B 0.01013
@@ -292,7 +294,7 @@
     hp.hd_swa = I("attention.key_length_swa", hp.hd_full);
     hp.head_dim = std::max(hp.hd_full, hp.hd_swa);
     hp.n_swa = I("attention.sliding_window", 0);
-    hp.eps = (float)f_.get_float(a + ".attention.layer_norm_rms_epsilon", 1e-6);
+    hp.post_eps = hp.eps = (float)f_.get_float(a + ".attention.layer_norm_rms_epsilon", 1e-6);
     hp.rope_base = (float)f_.get_float(a + ".rope.freq_base", 1e6);
     hp.rope_base_swa = (float)f_.get_float(a + ".rope.freq_base_swa", 1e4);
     hp.softcap = (float)f_.get_float(a + ".final_logit_softcapping", 0.0);
@@ -377,7 +379,7 @@
   // is as before
   bool kv_v4r() const {
     static const bool on = getenv("ARC_KV_V4R") && atoi(getenv("ARC_KV_V4R")) != 0;
-    return on && opt.attn_int8 && !hp.gemma && !hp.swa_rings && !hp.qwen3 && !hp.ds41 && !hp.inkling && !hp.nanbeige &&
+    return on && opt.attn_int8 && !hp.gemma && !hp.swa_rings && !hp.qwen3 && !hp.ds41 && !hp.inkling &&
            hp.head_dim == 256 && kv8_sb(hp.head_dim) == 1;
   }
   std::string v4r_opt() const { return kv_v4r() ? " -DV4R" + v4w_opt() : ""; }
@@ -461,16 +463,9 @@
     }
     size_t raw = 0, w8 = 0;
     double raw_s = 0, w8_s = 0;  // (a split model: this shard's part, tp_weight_share in zero/mgpu/engine_tp_shard.h)
-    const int lb = std::max(0, opt.pp_begin), le = opt.pp_end < 0 ? hp.n_layer : std::min(opt.pp_end, hp.n_layer);
     for (auto& t : f_.tensors) {
       int il = -1;
-      const int nl_w = hp.nanbeige ? hp.n_layer_phys : hp.n_layer;
-      if (t.dims.size() != 2 || sscanf(t.name.c_str(), "blk.%d.", &il) != 1 || il >= nl_w) continue;
-      if (hp.nanbeige && (lb > 0 || le < hp.n_layer)) {
-        bool used = false;
-        for (int j = lb; j < le && !used; ++j) used = (j % hp.n_layer_phys) == il;
-        if (!used) continue;
-      }
+      if (t.dims.size() != 2 || sscanf(t.name.c_str(), "blk.%d.", &il) != 1 || il >= hp.n_layer) continue;
       raw += (size_t)stored_bytes(t);  // (Q4_1 / Q5_0 / Q8_1 at their Q8_0 size on the card, #88)
       w8 += (size_t)t.dims[0] * t.dims[1] * 41 / 40;
       if (tp_on()) {
@@ -549,6 +544,32 @@
     return swq_src_;
   }
   std::string swq_src_;
+  // (-DMROUTE, ARC_MOE_ROUTE_EPI: moe.cl's mroute block, moe_route1's body and its epilogue, in front of the router's
+  //  kernel, so the routing is moe_route1's own code)
+  const std::string& mroute_src() {
+    if (mroute_src_.empty()) {
+      const size_t a = moe_src_.find("// ---- mroute begin"), b = moe_src_.find("// ---- mroute end");
+      if (a == std::string::npos || b == std::string::npos || b < a)
+        throw std::runtime_error("moe.cl: the mroute block's begin / end lines were not found");
+      mroute_src_ = moe_src_.substr(a, b - a);
+    }
+    return mroute_src_;
+  }
+  std::string mroute_src_;
+  // a build that may fail, null then: the caller takes another form (a compiler error on one form, #270)
+  cl_kernel kernel_soft(const std::string& which, const std::string& defs, const char* name) {
+    struct Soft {
+      bool& f;
+      bool was;
+      ~Soft() { f = was; }
+    } soft{cl_.soft_fail, cl_.soft_fail};
+    cl_.soft_fail = true;
+    try {
+      return kernel(which, defs, name);
+    } catch (const std::exception&) {
+      return nullptr;
+    }
+  }
   cl_kernel kernel(const std::string& which, const std::string& defs, const char* name) {
     const std::string key = which + defs + "|" + name;
     auto it = kcache_.find(key);
@@ -604,6 +625,10 @@
       if (hcx_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/hc_x.cl");
       hcx_src_ = tile_src() + hcx_src_;
     }
+    if (which == "f32x" && f32x_src_.empty()) {  // (the f32 products of a prompt chunk on XMX, gemm/strategies/f32.h)
+      f32x_src_ = read_file(opt.kernel_dir + "/f32_x.cl");
+      if (f32x_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/f32_x.cl");
+    }
     if (which == "vitx" && vitx_src_.empty()) {  // (the encoders' f16 product on XMX, gemm/strategies/f16.h)
       vitx_src_ = read_file(opt.kernel_dir + "/vit_x.cl");
       if (vitx_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/vit_x.cl");
@@ -650,6 +675,7 @@
                              : which == "inkx" ? inkx_src_ : which == "inkx8" ? inkx8_src_
                              : which == "xw" ? xw_src_ : which == "xw8" ? xw8_src_
                              : which == "mxw8" ? mxw8_src_ : which == "gdna" ? gdna_src_ : which == "hcx" ? hcx_src_
+                             : which == "f32x" ? f32x_src_
                              : ops_.for_kernel(name);
     // (the H8 rotation, kernels/rot.cl, in front of the kernels that use it: h8.cl's, decode.cl's h8r_decode and
     //  ops.cl's rmsnorm_h8r)
@@ -663,6 +689,7 @@
     const bool gconv = which == "decode" && defs.find("-DGDN_CONV") != std::string::npos;
     // (-DGU_SWQ: the swq block in front, with the ops kernels' two-pass offsets, as swiglu_quant is built)
     const bool gswq = which == "decode" && defs.find("-DGU_SWQ") != std::string::npos;
+    const bool mrt = defs.find("-DMROUTE") != std::string::npos;  // (the routing in the router's launch, moe.cl)
     const bool q2_in = which == "ops" || which == "attnx" || (gswq && defs.find("-DQ2_AQ=") == std::string::npos);
     const std::string q2d = q2_in ? q2_defs_ : std::string();
     // (ARC_MOE_XEMU: the expert tiles' XMX form with the DPAS emulated, gemm.cl -DTILE_EMU: the shared tile functions
@@ -671,6 +698,7 @@
     auto p = cl_.build(rot     ? rot_src_ + "\n" + src
                        : gconv ? gdn_conv_src() + "\n" + src
                        : gswq  ? swq_src() + "\n" + src
+                       : mrt   ? mroute_src() + "\n" + src
                        : temu  ? tile_src() + src
                                : src,
                        "-cl-std=CL3.0 -cl-mad-enable " + defs + q2d +

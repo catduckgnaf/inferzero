@@ -96,11 +96,13 @@ __kernel void rope_table_q(__global float* rt, int n_half, int pos0, float theta
 // -DPREP_RING: K / V at slot pos % ctx, a ring of ctx positions (a layer with a window)
 // -DGATE_SEP: the output gate is a matrix of its own (Muse Glimmer: its quant type differs from q's in the files), so
 // the row is q (nh * n) | k | v, the gate after them, read by attn_gate_quant -DGATE_SEP
+// -DGATE_NONE: no output gate (Nanbeige4.3), the row q | k | v; attn_gate_quant only quantizes the output
+// -DNO_QKNORM: q and k as projected, not RMS-normed (Nanbeige4.3; qn and kn are not read)
 #ifndef PREP_HD
 #define PREP_HD 256
 #endif
 #define PREP_VPL (PREP_HD / 16)
-#ifdef GATE_SEP
+#if defined(GATE_SEP) || defined(GATE_NONE)
 #define PREP_QS PREP_HD
 #else
 #define PREP_QS (2 * PREP_HD)  // (q's stride a head: q | gate interleaved)
@@ -141,6 +143,10 @@ __kernel void attn_prep(__global const float* qkv, int ldq, int nh, int nkv, __g
   __global const float* src = isq ? row + hs * PREP_QS : row + nh * PREP_QS + (hs - nh) * PREP_HD;
   __global const float* nw = isq ? qn : kn;
   float v[PREP_VPL];
+#ifdef NO_QKNORM
+#pragma unroll
+  for (int i = 0; i < PREP_VPL; ++i) v[i] = src[PREP_VPL * lane + i];
+#else
   float ss = 0.0f;
 #pragma unroll
   for (int i = 0; i < PREP_VPL; ++i) {
@@ -151,6 +157,7 @@ __kernel void attn_prep(__global const float* qkv, int ldq, int nh, int nkv, __g
   const float r = rsqrt(ss / (float)PREP_HD + eps);
 #pragma unroll
   for (int i = 0; i < PREP_VPL; ++i) v[i] *= r * nw[PREP_VPL * lane + i];
+#endif
 
 #ifdef ROPE_NORM
   // (pair i = (PREP_VPL * lane + j) / 2: dims 2i and 2i + 1, both in this lane)
@@ -687,7 +694,8 @@ __kernel void qsa_fa_combine(__global const float* parts, int nh, int nsplits, _
 #endif
 // -DGATE_HD=n: heads of n dims (the attention plan's sized prep, Muse Glimmer's 128; 256 when not given): head h's
 // gate at h * 2n + n in its q | gate row; a superblock of 256 may then span several heads. -DGATE_SEP: the gate a
-// matrix of its own, qkv pointing at its first column (row stride ldq): head h's gate at h * n
+// matrix of its own, qkv pointing at its first column (row stride ldq): head h's gate at h * n. -DGATE_NONE: no gate,
+// qkv is not read
 #ifndef GATE_HD
 #define GATE_HD 256
 #endif
@@ -712,12 +720,19 @@ __kernel void attn_gate_quant(__global const float* att, __global const float* q
     const int base = s * 256 + 16 * lane, h = base / GATE_HD, d = base % GATE_HD;
     float v[16];
     if (valid) {  // (the row flag tested once, vector loads; the same arithmetic)
+#ifdef GATE_NONE
+      const float16 aa = vload16(0, att + (size_t)m * K + base);
+      GATE_ATT(av, aa, d)
+#pragma unroll
+      for (int i = 0; i < 16; ++i) v[i] = av[i];
+#else
       const float16 ga = vload16(0, GATE_ROW(qkv + (size_t)m * ldq, h, d)),
                     aa = vload16(0, att + (size_t)m * K + base);
       const float gv[16] = {ga.s0, ga.s1, ga.s2, ga.s3, ga.s4, ga.s5, ga.s6, ga.s7, ga.s8, ga.s9, ga.sa, ga.sb, ga.sc, ga.sd, ga.se, ga.sf};
       GATE_ATT(av, aa, d)
 #pragma unroll
       for (int i = 0; i < 16; ++i) v[i] = av[i] / (1.0f + exp(-gv[i]));
+#endif
     } else {
 #pragma unroll
       for (int i = 0; i < 16; ++i) v[i] = 0.0f;

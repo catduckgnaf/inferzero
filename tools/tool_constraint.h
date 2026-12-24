@@ -97,6 +97,7 @@ class GemmaCall : public ToolCon {
     if (i >= s.size()) return prefix ? PARTIAL : FAIL;
     if (!params) return FAIL;
     root_ = params;
+    alts_.start();
     r = value(*params, s, i, 0, true);
     if (r != DONE) return r;
     r = literal(s, i, kClose);  // then the call ends
@@ -105,15 +106,11 @@ class GemmaCall : public ToolCon {
 
  private:
   mutable const Json* root_ = nullptr;
+  mutable jcon::AltMemo alts_;
 
   const Json& resolve(const Json& sc) const {
     const std::string ref = sc["$ref"].str();
-    if (ref.empty() || !root_) return sc;
-    for (const char* pre : {"#/$defs/", "#/definitions/"}) {
-      const std::string p = pre;
-      if (ref.compare(0, p.size(), p) == 0) return (*root_)[p.substr(2, p.size() - 3)][ref.substr(p.size())];
-    }
-    return *root_;
+    return ref.empty() || !root_ ? sc : jcon::ref_target(*root_, ref);
   }
 
   Res value(const Json& sc0, const std::string& s, size_t& i, int depth, bool top = false) const {
@@ -121,15 +118,18 @@ class GemmaCall : public ToolCon {
     const Json& sc = resolve(sc0);
     for (const char* k : {"anyOf", "oneOf"}) {
       if (!sc[k].is_array()) continue;
+      const jcon::AltMemo::Key key{&sc, i, depth};
       Res best = FAIL;
+      if (alts_.get(key, best, i)) return best;
       size_t bi = i;
       for (const Json& br : sc[k].items()) {
         size_t j = i;
         const Res r = value(br, s, j, depth + 1);
-        if (r == DONE) { i = j; return DONE; }
+        if (r == DONE) { best = DONE; bi = j; break; }
         if (r == PARTIAL && best == FAIL) { best = PARTIAL; bi = j; }
       }
       i = bi;
+      alts_.put(key, best, i);
       return best;
     }
     if (i >= s.size()) return PARTIAL;
@@ -139,14 +139,7 @@ class GemmaCall : public ToolCon {
       std::vector<std::string> opts;
       if (sc.has("const")) opts.push_back(text_of(sc["const"]));
       for (const Json& e : sc["enum"].items()) opts.push_back(text_of(e));
-      const std::string rest = s.substr(i);
-      bool partial = false;
-      for (const std::string& o : opts) {
-        if (rest.compare(0, o.size(), o) == 0) { i += o.size(); return DONE; }
-        if (o.compare(0, rest.size(), rest) == 0) partial = true;
-      }
-      if (partial) { i = s.size(); return PARTIAL; }
-      return FAIL;
+      return jcon::one_of(opts, s, i);
     }
     const char c = s[i];
     if (c == '<') return has_type(sc, "string") ? string(s, i) : FAIL;
@@ -356,7 +349,11 @@ class QwenCall : public ToolCon {
       const size_t bad = s.find("<parameter=", i);
       if (bad != std::string::npos && (e == std::string::npos || bad < e)) return FAIL;
       static const Json any = Json::object();
-      const Json& vs = props[key].is_null() ? (addl.is_object() ? addl : any) : props[key];
+      // (a $ref followed first, to its type and enum: a parameter that is one, pydantic's nested models, had no
+      //  "type" here and took any text)
+      const Json* at = props[key].is_null() ? (addl.is_object() ? &addl : &any) : &props[key];
+      for (int hop = 0; hop < 8 && at->has("$ref"); ++hop) at = &jcon::ref_target(*params, (*at)["$ref"].str());
+      const Json& vs = *at;
       const bool is_str = vs["type"].is_string() && vs["type"].str() == "string";
       // a string with an enum: one of its values, raw text as any string here (it was any text: list_files'
       // scope "this chat" passed, and the server took it as "all")
@@ -382,7 +379,7 @@ class QwenCall : public ToolCon {
         std::string v = s.substr(i);
         const size_t n = v.size(), tail_max = kend.size() + 1;
         static const std::string closing = "\n" + kend;
-        jcon::Checker& ck = checker(vs);
+        jcon::Checker& ck = checker(vs, params);
         // (the call so far: the value's text without the characters a cut below may take off is in every text
         //  checked until the next step)
         if (priming_) ck.set_prefix(n > tail_max ? v.substr(0, n - tail_max) : std::string());
@@ -401,7 +398,7 @@ class QwenCall : public ToolCon {
       // (checked as a value that has ended: a number at the text's end is PARTIAL to jcon, "12" may become "123", which
       //  refused every token after an integer's </parameter> to the call's end, each draw a scan of the whole
       //  vocabulary: 7 tokens of every read_file with a section, Qwen 3.5 4B's tool calls at ~14 tok/s instead of ~18)
-      if (!is_str && vs.has("type") && checker(vs).check(v + "\n") != DONE) return FAIL;
+      if (!is_str && vs.has("type") && checker(vs, params).check(v + "\n") != DONE) return FAIL;
       i = e + kend.size();
       if (live && i <= base_) {
         at_.i = i;
@@ -423,9 +420,9 @@ class QwenCall : public ToolCon {
   mutable At at_;
   // a parameter's checker, made once (it was made, schema copied, for every check)
   mutable std::unordered_map<const Json*, std::unique_ptr<jcon::Checker>> checkers_;
-  jcon::Checker& checker(const Json& vs) const {
+  jcon::Checker& checker(const Json& vs, const Json* params) const {
     auto it = checkers_.find(&vs);
-    if (it == checkers_.end()) it = checkers_.emplace(&vs, std::make_unique<jcon::Checker>(vs, false)).first;
+    if (it == checkers_.end()) it = checkers_.emplace(&vs, std::make_unique<jcon::Checker>(vs, false, params)).first;
     return *it->second;
   }
   static void skip_ws(const std::string& s, size_t& i) {

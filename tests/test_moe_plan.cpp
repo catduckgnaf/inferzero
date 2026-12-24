@@ -30,9 +30,9 @@ int main() {
     const gemm::Kind kind = (gemm::Kind)ki;
     const std::string kn = "kind " + std::to_string(ki);
     std::string notes;
-    // (the defaults: the kind's entry; qin on Xe-LPG only since 2026-12-11, off on every other kind)
+    // (the defaults: the kind's entry; qin on Xe-LPG since 2026-12-11 and Alchemist since 2026-12-24, off elsewhere)
     const gemm::MoePlan d = gemm::plan_moe(kind, env_of(nullptr), &notes);
-    const bool q0 = kind == gemm::Kind::XeLPG;
+    const bool q0 = kind == gemm::Kind::XeLPG || kind == gemm::Kind::XeHPG;
     check(d.qin == gemm::kind_entry(kind).moe.qin && d.qin == q0 && notes.empty(), kn + ": qin's default");
     const std::string tail = " slab 0 slab_gu 16 slab_dn 4 slab_min 96";
     check(gemm::moe_plan_text(d) == (q0 ? "qin 1 wave 0" : "qin 0 wave 0") + tail, kn + ": the plan's line");

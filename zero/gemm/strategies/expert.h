@@ -119,7 +119,7 @@ gemm::Plan plan_experts(const Layer& L, int T) {
   // (the HC models' one token in two passes, the precise mode: the kind's own rows, GpuDefaults::moe_hc_gr_gu_2p)
   const bool hc1 = hp.hc && tm == 1;
   x.gu_rows = gr_gu_e ? gr_gu_e : hc1 && q2_ && gd.moe_hc_gr_gu_2p ? gd.moe_hc_gr_gu_2p : gd.moe_gr_gu;
-  const int gr_dn = gr_dn_e ? gr_dn_e : gd.moe_gr_dn;
+  const int gr_dn = gr_dn_e ? gr_dn_e : hc1 && q2_ && gd.moe_hc_gr_dn_2p ? gd.moe_hc_gr_dn_2p : gd.moe_gr_dn;
   x.dn_rows = T == 1 ? gr_dn : T <= 8 ? gr_dn_s : 1;
   // (one token: R groups of those rows a sub-group in turn, so a work-group stages its decode tables once for R times
   //  the rows; bit-identical. Qwen3.6 35B on the 125H, moe_bench, 40 layers: gate / up R 1 / 2 / 4 / 8 151 / 141 / 140
@@ -136,7 +136,9 @@ gemm::Plan plan_experts(const Layer& L, int T) {
            t == GGML_IQ3_XXS || t == GGML_IQ3_S;
   };
   const bool rl_gu_type = gd.moe_hc_rl_gu_any || (codebook(L.ex_type[0]) && codebook(L.ex_type[1]));
-  const int rl_gu_d = hc1 && !q2_ && gd.moe_hc_rl_gu_1p && rl_gu_type ? gd.moe_hc_rl_gu_1p : gd.moe_rl_gu;
+  const int rl_gu_d = hc1 && !q2_ && gd.moe_hc_rl_gu_1p && rl_gu_type ? gd.moe_hc_rl_gu_1p
+                      : hc1 && q2_ && gd.moe_hc_rl_gu_2p              ? gd.moe_hc_rl_gu_2p
+                                                                      : gd.moe_rl_gu;
   const int rl_dn_d = hc1 && gd.moe_hc_rl_dn ? gd.moe_hc_rl_dn : gd.moe_rl_dn;
   x.gu_rl = tm == 1 ? (rl_gu_e ? rl_gu_e : rl_gu_d) : 1;
   // (one token, ARC_MOE_T1_AHEAD=0 / 1, else the kind's GpuDefaults::moe_t1_ahead; bit-identical: gate / up's
@@ -160,6 +162,7 @@ gemm::Plan plan_experts(const Layer& L, int T) {
   //  with the split, 277 with ARC_XSPLIT=0, tg256 37.1 / 57.2 tok/s; the split's launches of 1-7 experts ran a
   //  quarter of the sub-groups with R 4)
   x.gu_rows_part = gr_gu_e ? gr_gu_e : gd.moe_gr_gu;
+  x.dn_rows_part = T == 1 && !gr_dn_e ? std::min(x.dn_rows, gd.moe_gr_dn) : x.dn_rows;
   x.gu_rl_part = tm == 1 ? (rl_gu_e ? rl_gu_e : gd.moe_rl_gu) : 1;
   x.dn_rl_part = tm == 1 && L.ex_type[2] != GGML_NVFP4 ? (rl_dn_e ? rl_dn_e : gd.moe_rl_dn) : 1;
   // standard experts, chunks of >= gemm_min tokens: decode + int8 GEMM (moe_gemm). Decoding all experts costs ~1 s
@@ -428,10 +431,12 @@ gemm::Plan plan_experts(const Layer& L, int T) {
   //  docs/before-after.md for its numbers)
   {
     const gemm::MoePlan& mp = moe_plan();
-    x.dn_qin = mp.qin && tm == 1 && x.dn == gemm::Route::ExpertSmall && !x.q2dn && hp.n_ff_exp_pad == hp.n_ff_exp;
+    x.dn_qin = mp.qin && tm == 1 && x.dn == gemm::Route::ExpertSmall && !x.q2dn && hp.n_ff_exp_pad == hp.n_ff_exp &&
+               !hp.ffn_relu2;
     // (asked for but not on this layer's one-token form: said once a reason, so an owner's log shows it)
     if (mp.qin && tm == 1 && !x.dn_qin)
       moe_plan_skip("qin 1 (not on " + std::string(x.dn != gemm::Route::ExpertSmall ? "this down route"
+                                                    : hp.ffn_relu2                 ? "gate-less experts"
                                                     : x.q2dn                       ? "the down through decode + GEMM"
                                                                                    : "padded expert rows") + ")");
     // (its register file and rows, from ocloc 26.40 on mtl-h / arl-h / dg2-g10 / bmg-g21 / bmg-g31, every down type, TM 1,
@@ -456,7 +461,7 @@ gemm::Plan plan_experts(const Layer& L, int T) {
   //  known (a thread holds half the sub-groups at 256). Not where ARC_MOE_RL_GU / _DN is set, nor NVFP4's down
   //  rows. Bit for bit: each row's sum is its own whatever the grouping)
   if (tm == 1 && moe_plan().wave) {
-    const int thr = (int)zrt::hw_threads(), En = hp.n_embd, nt = (int)x.max_tiles;
+    const int thr = (int)zrt::hw_threads(), En = hp.exp_embd(), nt = (int)x.max_tiles;
     if (!rl_gu_e)
       x.gu_rl = gemm::wave_rl((F + x.gu_rows - 1) / x.gu_rows, nt, x.gu_grf256 ? thr / 2 : thr, x.gu_rl);
     if (!rl_dn_e && L.ex_type[2] != GGML_NVFP4)
@@ -621,13 +626,13 @@ SwqOut swq_plan(const gemm::ExpertParams& x, gemm::Route gu, int T, int Mp, int 
 bool mm_expert_small_gu(const Layer& L, const gemm::ExpertParams& x, int T, int Mp, cl_mem tiles, cl_mem xtab,
                         const SwqOut* sq = nullptr, cl_mem gu = nullptr, int Fs = 0) {
   SwqOut swq = sq ? *sq : SwqOut();
-  const int E = hp.n_embd, F = hp.n_ff_exp, Fp = hp.n_ff_exp_pad, NU = hp.n_expert_used, tm = x.tm;
+  const int E = hp.exp_embd(), F = hp.n_ff_exp, Fp = hp.n_ff_exp_pad, NU = hp.n_expert_used, tm = x.tm;
   const bool ink = hp.inkling;
   const int grows = x.gu_rows;
   // (tried 2026-11-05: the tile's activations loaded once per step into local memory for the work-group's 16
   //  rows, two work-group barriers a step: bit-identical but gate / up 6.2 -> 9.6 s of a Flash Next 4K prompt)
   const std::string hld = (Fp != F ? " -DHLD=" + std::to_string(Fp) : std::string()) + (hp.gemma ? " -DMOE_GELU" : "") +
-                          (ink ? ink_situ_defs() : std::string());
+                          (hp.expert_gate() ? "" : " -DMOE_NOGATE") + (ink ? ink_situ_defs() : std::string());
   const std::string gopts = std::string(x.gu_grf256 ? kGrf256 : "") + "-DMOE_Q -DQT=" + std::to_string(L.ex_type[0]) +
                             " -DGROWS=" + std::to_string(grows) + " -DTM=" + std::to_string(tm) +
                             (x.gu_rl > 1 ? " -DGU_RL=" + std::to_string(x.gu_rl) : std::string()) + expert_xdefs(x) + hld +
@@ -698,7 +703,7 @@ bool mm_expert_small_gu(const Layer& L, const gemm::ExpertParams& x, int T, int 
 }
 // ExpertSmall, down: decode.cl moe_down_q over the tiles in `tiles`, routing-weighted into my_
 void mm_expert_small_dn(const Layer& L, const gemm::ExpertParams& x, int T, cl_mem tiles, cl_mem xtab) {
-  const int E = hp.n_embd, F = hp.n_ff_exp, Fp = hp.n_ff_exp_pad, NU = hp.n_expert_used, tm = x.tm;
+  const int E = hp.exp_embd(), F = hp.n_ff_exp, Fp = hp.n_ff_exp_pad, NU = hp.n_expert_used, tm = x.tm;
   const int grows = x.dn_rows;
   cl_kernel k = kernel("decode", std::string(x.dn_grf256 ? kGrf256 : "") + "-DMOE_Q -DQT=" + std::to_string(L.ex_type[2]) +
                                      " -DGROWS=" + std::to_string(grows) + " -DTM=" + std::to_string(tm) +
@@ -801,7 +806,7 @@ bool moe_gemm_ok() const {
     return false;
   }
   for (const Layer& L : layers_)
-    if (!moe_gemm_gu_layer_ok(L)) return false;
+    if (hp.moe_layer(L.il) && !moe_gemm_gu_layer_ok(L)) return false;
   return true;
 }
 // The line at load for a one-pass model whose long prompt chunks run per tile because of its expert types: the types,
@@ -813,7 +818,7 @@ std::string moe_per_tile_line() const {
   int n = 0;
   bool q8_takes = true;
   for (const Layer& L : layers_) {
-    if (moe_gemm_layer_ok(L)) continue;
+    if (!hp.moe_layer(L.il) || moe_gemm_layer_ok(L)) continue;
     ++n;
     for (int i = 0; i < 3; ++i)
       if (!moe_gemm_part_ok(L, i)) {
@@ -911,9 +916,10 @@ bool moe_rg_layer_ok(const Layer& L) const {
 // into my_. All the chunk's tiles in one launch per matrix (work-groups past the tile count exit at once).
 // (ExpertRg: its tile work-groups and -DRG_IMUL from the plan)
 void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
-  const int E = hp.n_embd, F = hp.n_ff_exp, NE = hp.n_expert;
+  const int E = hp.exp_embd(), F = hp.n_ff_exp, NE = hp.n_expert;
+  const bool gate = hp.expert_gate();  // (without: up alone, stored as it is; moe_quant takes the activation)
   const std::string xd = xc_ ? " -DXCACHE" : "";
-  for (int i = part; i < (part == 0 ? 2 : 3); ++i) {
+  for (int i = part == 0 && !gate ? 1 : part; i < (part == 0 ? 2 : 3); ++i) {
     const std::string imul = x.rg_imul ? " -DRG_IMUL" : "";
     // (Inkling, I1.7 step 4: the up pass, which applies the activation, with situ and the gate-up scales)
     const bool ink_up = hp.inkling && i == 1;
@@ -936,7 +942,7 @@ void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
     const bool q2two = q2_ && q2mm_;
     const bool kq = L.ex_type[i] == GGML_Q4_K || L.ex_type[i] == GGML_Q5_K;
     const bool fold = q2two && fold_env && !(cl_.sg8 && !xdefs.empty()) && !kq;
-    const bool fold_mul = fold && i == 1 && !hp.gemma && !hp.inkling;
+    const bool fold_mul = fold && i == 1 && gate && !hp.gemma && !hp.inkling;
     const std::string fold_defs =
         fold ? " -DRG_Q2A=" + std::to_string(i == 2 ? q2m_hq_ : q2_aq_) +
                    " -DRG_Q2S=" + std::to_string((i == 2 ? q2m_sc_ : q2_sc_) / 4)
@@ -962,7 +968,7 @@ void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
     // (Flash Next: h rows of Fp = 768 for F = 640 values; the down projection's rows padded to Fp with zeros)
     const int Fp = hp.n_ff_exp_pad;
     int N = i == 2 ? E : F, K = i == 2 ? Fp : E, M = i == 2 ? slots_ : Mp, ldc = i == 2 ? E : Fp,
-        acc = i == 1 ? 2 : 0, ne = NE,
+        acc = i == 1 && gate ? 2 : 0, ne = NE,
         um = i == 2 ? 0 : 1, us = i == 2 ? 1 : 0;
     int kv = i == 2 ? F : K;
     // (two-pass mode: the matrix on the values, then on their residual, added; the up projection into mh2_ and
@@ -971,7 +977,7 @@ void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
     for (int ps = 0; ps < passes; ++ps) {
       cl_mem a = i == 2 ? (ps ? from(mhq_, q2m_hq_) : mhq_) : (ps ? from(aq_, q2_aq_) : aq_);
       cl_mem as = i == 2 ? (ps ? from(mhsc_, q2m_sc_) : mhsc_) : (ps ? from(asc_, q2_sc_) : asc_);
-      cl_mem c = i == 2 ? my_ : (q2two && i == 1 && !fold_mul ? mh2_ : mh_);
+      cl_mem c = i == 2 ? my_ : (q2two && i == 1 && gate && !fold_mul ? mh2_ : mh_);
       int ac = fold_mul ? 2 : q2two ? ps : acc;
       // (ARC_MOE_RG_XEMU, the DPAS emulated: a launch per 16 experts, tstart from the group's first entry, so a test's
       //  slow launch stays far below the driver's timeout; the laptop's GPU was reset in one whole-chunk emulated launch,
@@ -1008,7 +1014,7 @@ void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
         launch(kx && rgx_state_[rgx_key(L, i)] == 1 ? kx : k, c);
       }
     }
-    if (q2two && i == 1 && !fold_mul) {
+    if (q2two && i == 1 && gate && !fold_mul) {
       cl_kernel g = kernel("moe", "-DNE=" + std::to_string(NE) + " -DNU=" + std::to_string(hp.n_expert_used) + " -DTM=16" +
                                       (hp.gemma ? "" : " -DSILU"),  // (Flash Next's precise mode: silu(gate) * up)
                            "moe_gelu_mul");
@@ -1028,8 +1034,9 @@ void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
 //  decode, bit 2 their tiles, bit 4 the two-pass mode's silu(gate) x up; 7, the default, all of it)
 void moe_gemm(Layer& L, int part, int Mp, const gemm::ExpertParams& x, int only_i = -1, int only_e0 = -1,
               int what = 7) {
-  const int E = hp.n_embd, F = hp.n_ff_exp, NE = hp.n_expert, G = moe_group_, Fp = hp.n_ff_exp_pad;
-  for (int i = part; i < (part == 0 ? 2 : 3); ++i) {
+  const int E = hp.exp_embd(), F = hp.n_ff_exp, NE = hp.n_expert, G = moe_group_, Fp = hp.n_ff_exp_pad;
+  const bool gate = hp.expert_gate();  // (as moe_rg's)
+  for (int i = part == 0 && !gate ? 1 : part; i < (part == 0 ? 2 : 3); ++i) {
     if (only_i >= 0 && i != only_i) continue;
     // (Inkling's down: K = Fp, the padded rows as the per-tile down reads them; ARC_INK_MOE_GEMM only, other models'
     //  down projections take this path only where Fp == F)
@@ -1159,8 +1166,8 @@ void moe_gemm(Layer& L, int part, int Mp, const gemm::ExpertParams& x, int only_
         cl_mem a = i == 2 ? (ps ? from(mhq_, q2m_hq_) : mhq_) : ps ? from(aq_, aq2) : aq_;
         cl_mem as = i == 2 ? (ps ? from(mhsc_, q2m_sc_) : mhsc_) : ps ? from(asc_, sc2) : asc_;
         cl_mem ab = dmin ? (ps ? from(msum_, (size_t)slots_ * (Fp / 16) * 2) : msum_) : absum_;
-        cl_mem c = i == 2 ? my_ : (x.q2gemm && i == 1 ? mh2_ : mh_);
-        int acc = x.q2gemm ? ps : i == 1 ? 2 : 0;
+        cl_mem c = i == 2 ? my_ : (x.q2gemm && i == 1 && gate ? mh2_ : mh_);
+        int acc = x.q2gemm ? ps : i == 1 && gate ? 2 : 0;
         // (one launch: the decoding tile (wi) or the plain one, into cc)
         auto launch = [&](bool wi, cl_mem cc) {
           cl_kernel k = wi ? kw : kp;
@@ -1213,7 +1220,7 @@ void moe_gemm(Layer& L, int part, int Mp, const gemm::ExpertParams& x, int only_
         }
       }
     }
-    if (x.q2gemm && i == 1 && (what & 4)) {
+    if (x.q2gemm && i == 1 && gate && (what & 4)) {
       cl_kernel g = kernel("moe", "-DNE=" + std::to_string(NE) + " -DNU=" + std::to_string(hp.n_expert_used) +
                                       " -DTM=16 -DSILU", "moe_gelu_mul");
       int ld = Fp, fv = F;

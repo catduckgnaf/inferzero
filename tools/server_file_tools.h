@@ -326,7 +326,13 @@ static void file_tools(const HttpRequest& rq, HttpResponse& rs, bool terminal, i
         if (!found || here) { i = x; found = true; }
         if (here) break;
       }
-      return found;
+      if (found) return true;
+      std::vector<std::string> ids;
+      for (const files::Info& x : st.list()) ids.push_back(x.id);
+      const std::string meant = files::near_id(id, ids);
+      if (meant.empty() || !st.get(meant, i)) return false;
+      LOG_INF("inferzero: no file %s, taken as %s, the one id that close\n", id.c_str(), meant.c_str());
+      return true;
     };
     if (rq.path == "/v1/tools/search_file") {
       const std::string query = a["query"].str();

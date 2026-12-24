@@ -19,6 +19,8 @@ enum class Kind : int {
   XeHPC,      // Data Center GPU Max
   Count
 };
+// The kernel driver Linux runs a GPU with (zrt::kmd_of, zero/clrt.h); Other: Windows, or a driver not known
+enum class Kmd : int { Other, I915, Xe };
 inline const char* kind_name(Kind k) {
   switch (k) {
     case Kind::XeLP: return "igpu-xe-lp";

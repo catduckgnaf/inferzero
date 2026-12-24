@@ -125,11 +125,12 @@
   // Xe-LPG only (zrt::xe_lpg: Meteor Lake, Arrow Lake-S), not Xe-LP (Iris Xe, UHD: #76, #77), unmeasured there and its
   // compiler spills H8's rotation (ocloc 26.40 tgllp: h8r_act at HB=1024 350 scratch messages, none on mtl; the
   // Researcher's audit, 2026-11-26). ARC_H8=0: off; ARC_H8=1 still forces H8 anywhere
+  bool h8_model_ok() const { return gemm::h8_model_ok(accuracy_model()); }  // (no Gemma 4, no Qwen3 dense)
   bool h8_dp4a_ = false;
   bool h8_dp4a_wanted() const {
     if (getenv("ARC_H8")) return false;  // (=0 off; =1 H8 as before, which is the same path)
-    if (cl_.xmx || !zrt::integrated() || !zrt::xe_lpg() || hp.moe || hp.gemma || hp.hc || hp.qwen3 || hp.nanbeige ||
-        hp.ds41 || hp.inkling || !h8_row())
+    if (cl_.xmx || !zrt::integrated() || !zrt::xe_lpg() || hp.moe || !h8_model_ok() || hp.hc || hp.ds41 ||
+        hp.inkling || !h8_row())
       return false;
     if (w8_resident) return true;
     const GgufTensor* g = f_.find("blk.0.ffn_gate.weight");
@@ -137,7 +138,7 @@
   }
   bool h8_auto_wanted() const {
     if (getenv("ARC_H8") && atoi(getenv("ARC_H8")) == 0) return false;
-    return cl_.xmx && !cl_.sg8 && !hp.moe && !hp.gemma && !hp.hc && !hp.qwen3 && !hp.nanbeige;
+    return cl_.xmx && !cl_.sg8 && !hp.moe && !hp.hc && h8_model_ok();
   }
   // the H8 GEMM's column groups: 4 with h8_auto_ on a discrete card (unless ARC_GEMM_CG is set), else tile_cg_for (the
   // B390's measured H8 run had 1: iGPUs keep it; audit 2026-11-17)
@@ -157,14 +158,14 @@
     //  The start-time checks still turn it off if its kernels differ or do not build)
     // (the models it was measured on: Qwen dense, as h8_auto_; not MoE, Gemma, Flash Next or Qwen3 dense, and not with
     //  ARC_H8_SB=1, whose staged form it does not track. Self audit 2026-11-08)
-    return (cl_.xmx || test) && cl_.sg8 && (!w8_resident || p140_res_) && !hp.moe && !hp.gemma && !hp.hc &&
-           !hp.qwen3 && !hp.nanbeige && h8_row();
+    return (cl_.xmx || test) && cl_.sg8 && (!w8_resident || p140_res_) && !hp.moe && !hp.hc && h8_model_ok() &&
+           h8_row();
   }
   // (the preset would apply but for the resident weights: the reason the log gives, hansong80's A770, issue #35)
   bool p140_off_resident() const {
     const char* e = getenv("ARC_140T");
-    return !(e && atoi(e) == 0) && cl_.xmx && cl_.sg8 && w8_resident && !p140_res_ && !hp.moe && !hp.gemma && !hp.hc &&
-           !hp.qwen3 && !hp.nanbeige && h8_row();
+    return !(e && atoi(e) == 0) && cl_.xmx && cl_.sg8 && w8_resident && !p140_res_ && !hp.moe && !hp.hc &&
+           h8_model_ok() && h8_row();
   }
   // ---- ARC_H8_DENSE=1 (2026-12-16; QUEUE, Qwen4 and Inkling 2 on the A770 and the B390, A1): the larger dense
   // products of a Qwen4 / Flash Next fast-mode or an Inkling 2 prompt in H8 on the 8-lane wide tile (gemm_xw8), on
@@ -448,6 +449,15 @@
   void attnx_init() {
     attn_q8x_on_ = false;
     if (!attnx_wanted()) return;
+    // (an int8 cache with several scales a row, Qwen4's precise mode: attn_x takes one scale a row, so attn_q8 by
+    //  design. Before 2026-12-23 the check was built anyway and its #error printed as "does not build here", which
+    //  read as a fault (#124, #128). Said only when the XMX form was asked for by hand)
+    if (kv8_sb(hp.head_dim) > 1) {
+      if (attn_plan().q8x == 1)
+        zlog::eprintf("inferzero: prompt attention on XMX takes one scale a row; this cache has %d (Qwen4's precise "
+                      "mode): attn_q8\n", kv8_sb(hp.head_dim));
+      return;
+    }
     static std::mutex mu;
     static std::map<std::string, bool> known;
     const std::string key = cl_.device_id + "|" + attnx_defs();
@@ -466,8 +476,7 @@
   bool attnx_check() {
     zrt::LaunchReal real_;  // (run for real under runz --spill-dry: zero/clrt.h)
     // one kv head, its q heads, 40 tokens at position 0 over a 48-slot cache: three tiles, the last one partial
-    const int hpg = hp.n_head / hp.n_head_kv, hd = (hp.qwen3 || hp.nanbeige) ? hp.head_dim : 256;
-    const int nh = hpg, M = 40, cap = 48;
+    const int hpg = hp.n_head / hp.n_head_kv, hd = hp.qwen3 ? hp.head_dim : 256, nh = hpg, M = 40, cap = 48;
     const int nbc = cap / 16, blk_u = 4 * hd, tpw = attn_tpw(), lsz = attn_lsz();
     // (with ARC_KV_V4R both forms are built with -DV4R and read the first half of vq as 4-bit blocks: the same random
     //  bytes on both sides, inside the buffer; the same for attnfx_check)
@@ -544,13 +553,13 @@
     // (an iGPU only where XMX passed its start-time checks, speed included (xmx_): one whose check kept DP4a runs the
     //  GPU's own defaults; audit 2026-11-17)
     const bool on = ap.fx < 0 ? ap.fx_kind && (!zrt::integrated() || xmx_) : ap.fx == 1;
-    const int hd = (hp.qwen3 || hp.nanbeige) ? hp.head_dim : 256;
+    const int hd = hp.qwen3 ? hp.head_dim : 256;
     const bool model = !hp.gemma && !hp.swa_rings && hd % 32 == 0 && hd <= 256 && !attn_q8_defs_.empty();
     if (cl_.sg8) return false;
     return on && cl_.xmx && model;
   }
   std::string attnfx_defs() const {
-    const int hd = (hp.qwen3 || hp.nanbeige) ? hp.head_dim : 256, hpg = hp.n_head / hp.n_head_kv;
+    const int hd = hp.qwen3 ? hp.head_dim : 256, hpg = hp.n_head / hp.n_head_kv;
     // (the prefetch, its distance, the register file and the query's reads: the attention plan's since 2026-12-05,
     //  zero/gemm/attn_plan.h; the kind's entry or ARC_ATTN_PLAN's keys pf / pfd / grf / qre, or the switches below)
     const gemm::AttnPlan& ap = attn_plan();
@@ -582,6 +591,9 @@
   const char* attnfx_name() const { return "attn_fx"; }
   void attnfx_init() {
     if (!attnfx_wanted()) return;
+    // (per-block scales, Qwen4's precise mode: the route never takes attn_fx there (engine_qwen.h), and its check
+    //  sized the K / V scales one a row, which that mode's attn_q8 read four a row from: past the buffers)
+    if (kv8_sb(hp.head_dim) > 1) return;
     // (32 sub-groups, every thread slot of an Xe-core with 256 registers; two q heads where the GQA ratio is even: a
     //  B70's 27B 16K prompt, attention 965 ms at 4 x 6, 772 at 5 x 6, 707 at 16 x 2, 710 at 32 x 1. The attention
     //  plan's nt / nh since 2026-12-05 (zero/gemm/attn_plan.h: the kind's entry, ARC_ATTN_PLAN's nt= / nh=, or their
@@ -650,8 +662,7 @@
   double attnfx_check(int qr = 0) {
     zrt::LaunchReal real_;  // (run for real under runz --spill-dry: attn_fxq's check comes at its first use)
     const char* name = qr ? "attn_fxq" : attnfx_name();
-    const int hpg = hp.n_head / hp.n_head_kv, hd = (hp.qwen3 || hp.nanbeige) ? hp.head_dim : 256;
-    const int nh = hpg, tpw = attn_tpw(), lsz = attn_lsz();
+    const int hpg = hp.n_head / hp.n_head_kv, hd = hp.qwen3 ? hp.head_dim : 256, nh = hpg, tpw = attn_tpw(), lsz = attn_lsz();
     const double tol = 2e-2;
     uint32_t seed = 4247;
     auto rnd = [&]() { seed = seed * 1664525u + 1013904223u; return seed; };

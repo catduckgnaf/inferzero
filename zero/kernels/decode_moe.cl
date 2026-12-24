@@ -147,6 +147,13 @@ inline float moe_term(uint8 a8, const uint* w, float d, float dmin, int sc0, int
 #undef GU_MC
 #define GU_MC TM
 #endif
+// (-DMOE_NOGATE: experts without a gate matrix: h the up projection as it is, its activation moe.cl
+//  moe_quant's; GU0 the first of the two matrices read)
+#ifdef MOE_NOGATE
+#define GU0 1
+#else
+#define GU0 0
+#endif
 #if defined(GU_TWO) && (TM % GU_MC != 0)
 #error GU_MC must divide TM
 #endif
@@ -253,15 +260,17 @@ __kernel void moe_gateup_q(__global const uchar* rg, __global const uchar* ru, i
         uint wg[8], wu[8];
         int gs0, gs1, us0, us1, gm0 = 0, gm1 = 0, um0 = 0, um1 = 0;
         float dg, du, gdmin = 0.0f, udmin = 0.0f;
+#ifndef MOE_NOGATE
         vblock(pg[r] + sbi * BBP, ib, kt, wg, &dg, &gdmin, &gs0, &gs1, &gm0, &gm1);
-#if GU_ORDER
+#endif
+#if GU_ORDER && !defined(MOE_NOGATE)
         ag[r][0] += sa * moe_term(a8, wg, dg, gdmin, gs0, gs1, gm0, gm1);
 #ifdef Q2F
         bg[r][0] += sr * moe_term(r8, wg, dg, gdmin, gs0, gs1, gm0, gm1);
 #endif
 #endif
         vblock(pu[r] + sbi * BBP, ib, kt, wu, &du, &udmin, &us0, &us1, &um0, &um1);
-#if !GU_ORDER
+#if !GU_ORDER && !defined(MOE_NOGATE)
         ag[r][0] += sa * moe_term(a8, wg, dg, gdmin, gs0, gs1, gm0, gm1);
 #ifdef Q2F
         bg[r][0] += sr * moe_term(r8, wg, dg, gdmin, gs0, gs1, gm0, gm1);
@@ -279,7 +288,7 @@ __kernel void moe_gateup_q(__global const uchar* rg, __global const uchar* ru, i
 #pragma unroll
   for (int r = 0; r < GROWS; ++r) gk[r] = 0.0f;
 #pragma unroll 1
-  for (int pp = 0; pp < 2 * (TM / GU_MC); ++pp) {
+  for (int pp = GU0 * (TM / GU_MC); pp < 2 * (TM / GU_MC); ++pp) {
     const int pass = pp / (TM / GU_MC), m0 = (pp % (TM / GU_MC)) * GU_MC;  // (gate's chunks of slots, then up's)
     if (m0 >= nr) continue;  // (uniform: a chunk past the tile's slots)
     __global const uchar* ew = pass ? eu : eg;
@@ -339,7 +348,9 @@ __kernel void moe_gateup_q(__global const uchar* rg, __global const uchar* ru, i
         } else {
           const float g = sub_group_broadcast(gk[r], m), u = s;
           const int n = n0 + r;
-#if defined(MOE_SITU)  // (as below)
+#if defined(MOE_NOGATE)
+          if (lane == 0 && n < F && m < nr) h[(size_t)(r0 + m) * HLD + n] = u;
+#elif defined(MOE_SITU)  // (as below)
           if (lane == 0 && n < F && m < nr) {
             const float es = esc_gu[e];
             h[(size_t)(r0 + m) * HLD + n] = situ_act(g * es, u * es);
@@ -372,12 +383,14 @@ __kernel void moe_gateup_q(__global const uchar* rg, __global const uchar* ru, i
 #ifdef MOE_VB
       {
         const int sbi = has ? sp + lane / 8 : sp;
+#ifndef MOE_NOGATE
         vblock(XR(eg, n, sbi), lane % 8, kt, wg, &dg, &gdmin, &gs0, &gs1, &gm0, &gm1);
+#endif
         vblock(XR(eu, n, sbi), lane % 8, kt, wu, &du, &udmin, &us0, &us1, &um0, &um1);
       }
 #else
 #pragma unroll
-      for (int gu = 0; gu < 2; ++gu) {
+      for (int gu = GU0; gu < 2; ++gu) {
         __global const uint* src = (__global const uint*)(gu ? XR(eu, n, sp) : XR(eg, n, sp));
 #pragma unroll
         for (int c = 0; c < WIN_CALLS; ++c) win[c * 16 + lane] = intel_sub_group_block_read(src + c * 16);
@@ -397,11 +410,15 @@ __kernel void moe_gateup_q(__global const uchar* rg, __global const uchar* ru, i
 #else
           const float sa = has ? asc[(size_t)b * M + tok] : 0.0f;
 #endif
+#ifndef MOE_NOGATE
           ag[r][m] += sa * moe_term(a8, wg, dg, gdmin, gs0, gs1, gm0, gm1);
+#endif
 #ifdef Q2F
           const uint8 r8 = has ? vload8(0, (__global const uint*)(aq + Q2_AQ + (size_t)tok * K + 32 * b)) : (uint8)0;
           const float sr = has ? asc[Q2_SC + (size_t)b * M + tok] : 0.0f;
+#ifndef MOE_NOGATE
           bg[r][m] += sr * moe_term(r8, wg, dg, gdmin, gs0, gs1, gm0, gm1);
+#endif
 #endif
           au[r][m] += sa * moe_term(a8, wu, du, udmin, us0, us1, um0, um1);
 #ifdef Q2F
@@ -424,7 +441,9 @@ __kernel void moe_gateup_q(__global const uchar* rg, __global const uchar* ru, i
       const float g = sub_group_reduce_add(ag[r][m]), u = sub_group_reduce_add(au[r][m]);
 #endif
       const int n = n0 + r;
-#if defined(MOE_SITU)  // (Inkling 2: the gate-up scale on both, then situ)
+#if defined(MOE_NOGATE)
+      if (lane == 0 && n < F && m < nr) h[(size_t)(r0 + m) * HLD + n] = u;
+#elif defined(MOE_SITU)  // (Inkling 2: the gate-up scale on both, then situ)
       if (lane == 0 && n < F && m < nr) {
         const float es = esc_gu[e];
         h[(size_t)(r0 + m) * HLD + n] = situ_act(g * es, u * es);

@@ -52,6 +52,12 @@ int main() {
   other["kind"] = "error";
   CHECK(!probe_allowed(other, true));
 
+  // the marker's card hidden by ZE_AFFINITY_MASK: this process goes on; not hidden, or gone without a mask: no
+  CHECK(gpufail::marker_elsewhere(false, "0"));
+  CHECK(!gpufail::marker_elsewhere(true, "0"));
+  CHECK(!gpufail::marker_elsewhere(false, nullptr));
+  CHECK(!gpufail::marker_elsewhere(false, ""));
+
   // the marker's bytes= (Engine::run stores each launch's bytes, 0 when unknown): written when known, absent when 0.
   // In a data folder of its own (ARC_DATA_DIR, set before the first app_dir call), never the user's marker
   namespace fs = std::filesystem;

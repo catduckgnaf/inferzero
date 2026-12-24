@@ -26,7 +26,7 @@ The GGUF conversion of [Qwen/Qwen3-ASR-1.7B](https://huggingface.co/Qwen/Qwen3-A
   stays inside windows of 8 chunks (104 tokens), so the encoder runs on groups of 16 windows one after the other;
   LayerNorm and the projector (GELU). f16 weights, f32 activations. About 60-100x real time.
 - **Text model** ([zero/engine.h](../zero/engine.h) `load_hparams_qwen3`, [zero/engine_qwen.h](../zero/engine_qwen.h)
-  `layer_qwen3_attn`): Qwen3 dense on the engine: q / k RMS norms and NEOX RoPE over the whole 128-dim head (M-RoPE
+  `layer_float_attn`): Qwen3 dense on the engine: q / k RMS norms and NEOX RoPE over the whole 128-dim head (M-RoPE
   with text and audio positions is plain RoPE), **float attention** (f32 queries and K, f16 V; `attn_fa_gh` for prompt
   chunks, the split `attn_fa_g` for single tokens) and **two-pass int8 matmul inputs**, as Gemma 4 12B / 26B.
 - **Transcription** ([zero/asr_qwen3.h](../zero/asr_qwen3.h)), as Qwen's `qwen_asr` package does it: the prompt
@@ -160,7 +160,7 @@ Notes from the runs:
 
 | File | What |
 |---|---|
-| zero/engine.h, zero/engine_qwen.h | the Qwen3 dense text model (`load_hparams_qwen3`, `layer_qwen3_attn`; q / k / v and gate / up stacked; f16 K rows, ops.cl -DK_F16) |
+| zero/engine.h, zero/engine_qwen.h | the Qwen3 dense text model (`load_hparams_qwen3`, `layer_float_attn`; q / k / v and gate / up stacked; f16 K rows, ops.cl -DK_F16) |
 | zero/audio_qwen3a.h, zero/kernels/asr.cl | the audio encoder |
 | zero/asr_qwen3.h | a transcription: prompt, decoding, output parsing, parts, model lookup |
 | tools/server_whisper_asr.h | Qwen3-ASR and Gemma 4 E4B inside the speech service (included in its class) |

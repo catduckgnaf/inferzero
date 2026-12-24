@@ -3,8 +3,9 @@
 // zero/gemm/attn_plan.h) is built once an engine from its GPU kind's entry and the switches (ARC_ATTN_PLAN, and the
 // older ones it aliases); the Qwen models' route functions read it: layer_attn / qsa_attention / qsa_float_attention
 // (engine_qwen.h), attn_decode_rows (engine.h), the XMX forms' set-up (zero/xe2/engine_xe2.h attnx_* / attnfx_*).
-// Today's values everywhere, so the same kernels, options and launches as before. Gemma 4's attention
-// (engine_gemma.h) and Inkling's (ink_attn) do not read it; attn_hs / attn_tpw keep Gemma's own rule.
+// Today's values everywhere, so the same kernels, options and launches as before. Gemma 4's and Qwen3
+// dense's float attention (attn_float.h) and Inkling's (ink_attn) do not read it; attn_hs / attn_tpw keep Gemma's
+// own rule.
 
 // (built again when the q heads per kv head change: load_hparams' shape check reads it before a split's tp_setup, and
 //  ARC_TP_ATT_QSPLIT=1 gives a shard fewer q heads per kv head than the model's: Qwen4 over 3, 4 of its 8. Planned for
@@ -22,12 +23,12 @@ const gemm::AttnPlan& attn_plan() const {
     gemm::AttnIn in;
     in.kind = gemm_kind(), in.dpas = cl_.xmx, in.integrated = zrt::integrated();
     in.hpg = hpg;
-    in.hd = hp.head_dim, in.fx_hd = (hp.qwen3 || hp.nanbeige) ? hp.head_dim : 256;
-    in.gemma = hp.gemma, in.inkling = hp.inkling;
+    in.slm = plan_dev_ ? (int)std::min<uint32_t>(zrt::slm_bytes(plan_dev_->dev), 1u << 30) : 0;
+    in.hd = hp.head_dim, in.fx_hd = hp.qwen3 ? hp.head_dim : 256, in.gemma = hp.gemma, in.inkling = hp.inkling;
     in.xmx16 = (cl_.xmx && !cl_.sg8) || (attn_xemu() && !attn_xemu8());
     in.xmx8 = (cl_.xmx && cl_.sg8) || attn_xemu8();
     in.qwen4 = hp.qwen4;
-    in.qwen3 = hp.qwen3 || hp.nanbeige, in.rope_norm = hp.rope_norm, in.gate_sep = hp.attn_gate_sep;
+    in.qwen3 = hp.qwen3, in.rope_norm = hp.rope_norm, in.qk_norm = hp.qk_norm, in.gate = hp.attn_gate;
     for (const gemm::AttnLayer& a : hp.attn_layers)
       in.nope = in.nope || !a.rope, in.window = in.window || a.window > 0, in.ring = in.ring || a.ring;
     const gemm::AttnEnv env = gemm::attn_env_read();
@@ -80,6 +81,20 @@ void attn_wg_drop(const char* key, const char* kern, int lsz, uint32_t limit) co
       zlog::eprintf("inferzero: ARC_ATTN_PLAN: %s left out: the driver refused %s's work-group %d\n", key, kern, lsz);
   }
 }
+// A cache with several scales a row (Qwen4's precise mode) runs attn_q8 at 2 q heads a sub-group at most (attn_hs) and
+// then at 32 / nsp tokens a work-group (attn_tpw): an hs or tpw set by hand that it does not take is said, once a
+// process (2026-12-23: tpw= without hs=1 or hs=2 was dropped without a word)
+void attn_sb_note() const {
+  const gemm::AttnPlan& ap = attn_plan();
+  if (kv8_sb(hp.head_dim) <= 1 || ap.hs <= 2 || !(ap.hs_set || ap.tpw_set)) return;
+  static std::atomic<bool> said{false};
+  if (said.exchange(true)) return;
+  const std::string a = ap.hs_set ? "hs=" + std::to_string(ap.hs) + " taken as 2" : std::string();
+  const std::string b =
+      ap.tpw_set ? "tpw=" + std::to_string(ap.tpw) + " left out (it is read with hs=1 or hs=2)" : std::string();
+  zlog::eprintf("inferzero: ARC_ATTN_PLAN: %s%s%s: this cache has %d scales a row, where attn_q8 spills past 2 q heads "
+                "a sub-group\n", a.c_str(), a.empty() || b.empty() ? "" : ", ", b.c_str(), kv8_sb(hp.head_dim));
+}
 // attn_q8 (and its sparse masks' form) built with the plan's tokens a work-group: opts(tpw) gives its build options.
 // A tpw whose work-group the built kernel cannot take goes back to the default, 32 / nsp (512 work-items)
 // (the plan's k4, K's tile read as uint4, joins the options of the Qwen routes only: Gemma's attn_q8 builds as before)
@@ -88,6 +103,7 @@ template <class F> cl_kernel attn_q8_kernel(F opts0) {
   auto opts = [&](int tpw) { return opts0(tpw) + k4; };
   cl_kernel k = kernel("ops", opts(attn_tpw()), "attn_q8");
   if (hp.gemma) return k;
+  attn_sb_note();
   uint32_t lim = 0;
   if (kernel_group_fits(k, (uint32_t)attn_lsz(), &lim)) return k;
   attn_wg_drop(("tpw=" + std::to_string(attn_tpw())).c_str(), "attn_q8", attn_lsz(), lim);
@@ -119,7 +135,7 @@ std::string attn_q8_opts(int tpw) const {
   const bool sized = attn_plan().prep == gemm::AttnPrep::Sized;
   return "-cl-intel-256-GRF-per-thread -DHPG=" + std::to_string(hp.n_head / hp.n_head_kv) + " -DHS=" +
          std::to_string(attn_hs()) + " -DTPW=" + std::to_string(tpw) + sb_opt(256) +
-         (hp.qwen3 || hp.nanbeige || sized ? " -DHD=" + std::to_string(hp.head_dim) : std::string()) + v4r_opt();
+         (hp.qwen3 || sized ? " -DHD=" + std::to_string(hp.head_dim) : std::string()) + v4r_opt();
 }
 // The q heads a KV head that k_attn_q8_ and k_attn_fx_ were built for, at the load (0 before). A split's MTP layer on
 // GPU 0 runs with the model's whole head counts (MtpDims, zero/mgpu/engine_tp_shard.h: Qwen4 35B 16 q / 2 KV heads

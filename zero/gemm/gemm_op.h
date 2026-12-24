@@ -10,6 +10,7 @@
 #include "kind.h"     // (Kind, kind_name, kind_of)
 #include "kind_defaults.h"  // (the per-kind entries: GpuDefaults, defaults_for)
 #include "attn_plan.h"      // (the attention strategy's plan: AttnPlan, plan_attention)
+#include "float_attn.h"     // (the float attention's forms: FloatAttn, plan_float_attn)
 #include "moe_plan.h"       // (the one-token MoE layer's keys: MoePlan, plan_moe)
 #include <atomic>
 #include <cstddef>
@@ -112,6 +113,7 @@ struct GemvParams {
   int pf = 0;           // the reads ahead: 0 none, 1 -DGEMV_DB, 2 -DGEMV_PF, 3 -DGEMV_DEEP (gemv_pf_kind)
   bool head = false;    // the output head: its softcap and argmax in the epilogue (-DSOFTCAP, -DHEAD_AMAX), no split-K
   bool ink_conv = false;  // Inkling 2's attention output: ink_conv1 and its add in the epilogue (-DINK_CONV)
+  bool mroute = false;    // the stacked router: the token's experts chosen in the epilogue (-DMROUTE, moe.cl)
   bool gdn_conv = false;  // a DeltaNet layer's stacked qkvz: gdn_conv and its state update in the epilogue (-DGDN_CONV)
 };
 // 2-8 rows' GEMV (gemv_mt / gemv_mt_v)
@@ -164,10 +166,12 @@ struct F32In {
   int tiles_from = 0;    // hc_gemm_f32's tiles from this many rows (0: always; a large value: never)
 };
 struct F32Params {
-  int form = 0;        // 0 gemv_bf16, 1 hc_gemm_f32
+  int form = 0;        // 0 gemv_bf16, 1 hc_gemm_f32, 2 gemm_f32_x (XMX)
   int rt = 1, tt = 1;  // gemv_bf16: rows and tokens a sub-group (-DRT, -DTT)
   int rows = 16;       // hc_gemm_f32: rows a work-group (-DHCF_ROWS, ARC_HCF_ROWS)
   int nb = 1;          // hc_gemm_f32: output columns a work-item (-DHCF_NB, ARC_HCF_NB)
+  int lanes = 16;      // gemm_f32_x: DPAS lanes (-DLN) and tokens a sub-group (-DTM)
+  int tm = 32;
 };
 
 // The f16 strategy's product (design 3.3 `f16_encoder`; zero/gemm/strategies/f16.h), the vision and audio encoders':
@@ -230,9 +234,9 @@ struct ExpertParams {
   int gu_rl = 1;             // one token: groups of those rows a sub-group takes in turn, gate / up (ARC_MOE_RL_GU) ...
   int dn_rl = 1;             // ... and down (ARC_MOE_RL_DN); the grid that many times smaller (-DGU_RL / -DDN_RL)
   // (a launch over fewer experts than the token's NU, the expert cache's split (ARC_XSPLIT: hits, then misses; or the
-  //  hits alone with ARC_XCPU): gu_rows / gu_rl / dn_rl without the kind's moe_hc_* rows, which measure faster only
-  //  over a whole layer's experts. Switches set by hand win as above; bit for bit either way)
-  int gu_rows_part = 1, gu_rl_part = 1, dn_rl_part = 1;
+  //  hits alone with ARC_XCPU): gu_rows / gu_rl / dn_rl / dn_rows without the kind's moe_hc_* rows, which measure
+  //  faster only over a whole layer's experts. Switches set by hand win as above; bit for bit either way)
+  int gu_rows_part = 1, gu_rl_part = 1, dn_rl_part = 1, dn_rows_part = 4;
   bool dn_qin = false;       // one token: the down kernel quantizes h itself, no moe_quant launch (ARC_MOE_DN_QIN)
   bool asct = false;         // the activation scales transposed first (prompt tiles, ARC_MOE_ASCT)
   bool t1_ahead = false;     // one token: gate / up's loop unrolled, Q4_K / Q5_K on vblock (ARC_MOE_T1_AHEAD)

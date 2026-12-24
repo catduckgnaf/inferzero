@@ -14,6 +14,16 @@
 inline float bf16f(ushort h) { return as_float((uint)h << 16); }
 // the four signed bytes q = code - 2 of inputs 4j .. 4j+3 of a code word (no borrows: every byte stays below 0x82)
 inline uint dec2(uint w, int j) { return (((w >> (2 * j)) & 0x03030303u) + 0x7E7E7E7Eu) ^ 0x80808080u; }
+// ---- mroute begin (up to "mroute end": also in front of the one-token router's kernel, gemv / gemv_v of
+// decode.cl and gemv_bf16 in ops_flashnext.cl, for their -DMROUTE form, the routing in the router's launch: the same
+// function, so the same choice; zero/engine_setup.h mroute_src)
+#ifndef SG
+#define SG 16
+#endif
+#ifdef MROUTE  // (as MR_NE / MR_NU: kernels of those files have parameters named NE and NU; undefined again below)
+#define NE MR_NE
+#define NU MR_NU
+#endif
 #ifdef ROUTE_DS  // (DeepSeek-V4.1: sqrt(softplus(g)), see moe_route)
 inline float ds_sp(float g) { return sqrt(g > 20.0f ? g + log1p(exp(-g)) : log1p(exp(g))); }
 #endif
@@ -21,16 +31,14 @@ inline float ds_sp(float g) { return sqrt(g > 20.0f ? g + log1p(exp(-g)) : log1p
 inline float sig_p(float g) { return 1.0f / (1.0f + exp(-g)); }
 #endif
 
-// One sub-group per token: softmax over the NE router logits, top NU (ties: lower expert), weights renormalized
-// over the selection; counts the tokens of every expert. Row t of `logits` holds the shared-expert gate logit at
-// column NE. grid (16, T), local (16, 1).
-__attribute__((intel_reqd_sub_group_size(SG)))
 // -DESCALE (Gemma 4): each chosen expert's weight times its scale (escale [NE]), after the normalization
 #ifdef ESCALE
 #define ESCALE_ARG , __global const float* escale
+#define ESCALE_PASS , escale
 #define ESCALE_MUL(e) * escale[e]
 #else
 #define ESCALE_ARG
+#define ESCALE_PASS
 #define ESCALE_MUL(e)
 #endif
 #if defined(ROUTE_DS) && defined(ROUTE_SIG)
@@ -38,6 +46,7 @@ __attribute__((intel_reqd_sub_group_size(SG)))
 #endif
 #ifdef ROUTE_DS  // (DeepSeek-V4.1: s = sqrt(softplus(logit)), chosen by s + bias, weights s / (sum + 1e-20) * RSCALE)
 #define ROUTE_ARG , __global const float* ebias
+#define ROUTE_PASS , ebias
 #define ROUTE_V(g, e) (ds_sp(g) + ebias[e])
 #define ROUTE_PK(gv, mx, lg, gi) ds_sp((lg)[gi])
 #define ROUTE_W(pk, sum) ((pk) / ((sum) + 1e-20f) * RSCALE)
@@ -48,12 +57,14 @@ __attribute__((intel_reqd_sub_group_size(SG)))
 //  ink_route's rule. No shared expert: SGATE 0. With -DESCALE the down projection's per-expert scale joins the weight,
 //  w x s_down[e], formed before the expert's output is scaled, as llama.cpp's w x (down x s). sig_p: at the top)
 #define ROUTE_ARG , __global const float* ebias
+#define ROUTE_PASS , ebias
 #define ROUTE_V(g, e) (sig_p(g) + ebias[e])
 #define ROUTE_PK(gv, mx, lg, gi) sig_p((lg)[gi])
 #define ROUTE_W(pk, sum) ((pk) / ((sum) + 1e-20f) * RSCALE)
 #define SGATE(lg) 0.0f
 #else
 #define ROUTE_ARG
+#define ROUTE_PASS
 #define ROUTE_V(g, e) (g)
 #define ROUTE_PK(gv, mx, lg, gi) ROUTE_P(gv, mx)
 #define ROUTE_W(pk, sum) ((pk) / (sum))
@@ -74,6 +85,100 @@ __attribute__((intel_reqd_sub_group_size(SG)))
 #if NU > 16
 #error "moe_route writes choice k from lane k of a 16-lane sub-group: at most 16 experts per token"
 #endif
+#ifdef MROUTE  // (read after other work-groups wrote them in the same launch)
+#define MR_LOGITS __global volatile const float*
+#else
+#define MR_LOGITS __global const float*
+#endif
+// moe_route1's body: one 16-lane sub-group
+inline void moe_route1_sg(MR_LOGITS logits, __global float* sgate, __global int* tiles, __global int* stok,
+                          __global float* swt, __global int* inv ESCALE_ARG ROUTE_ARG) {
+  const int l = get_sub_group_local_id();
+  float v[NEV];
+  float mx = -INFINITY;
+#pragma unroll
+  for (int i = 0; i < NEV; ++i) {
+    v[i] = ROUTE_LOAD(logits, i * SG + l);
+    mx = fmax(mx, v[i]);
+  }
+  mx = sub_group_reduce_max(mx);
+  int sel[NU];
+  float p[NU], sum = 0.0f;
+#pragma unroll
+  for (int k = 0; k < NU; ++k) {
+    float bv = -INFINITY;
+    int bi = NE;
+#pragma unroll
+    for (int i = 0; i < NEV; ++i)
+      if (v[i] > bv) { bv = v[i]; bi = i * SG + l; }
+    const float gv = sub_group_reduce_max(bv);
+    const int gi = sub_group_reduce_min(bv == gv ? bi : NE);
+#pragma unroll
+    for (int i = 0; i < NEV; ++i)
+      if (i * SG + l == gi) v[i] = -INFINITY;
+    sel[k] = min(gi, NE - 1);  // (as moe_route)
+    p[k] = ROUTE_PK(gv, mx, logits, sel[k]);
+    sum += p[k];
+  }
+#pragma unroll
+  for (int k = 0; k < NU; ++k)
+    if (l == k) {
+      tiles[1 + 3 * k] = sel[k];
+      tiles[2 + 3 * k] = k;
+      tiles[3 + 3 * k] = 1;
+      stok[k] = 0;
+      swt[k] = ROUTE_W(p[k], sum) ESCALE_MUL(sel[k]);
+      inv[k] = k;
+    }
+  if (l == 0) {
+    tiles[0] = NU;
+    sgate[0] = SGATE(logits);
+  }
+}
+#ifdef MROUTE
+// -DMROUTE (ARC_MOE_ROUTE_EPI, one generated token, 2026-12-24): moe_route1 in the epilogue of the launch that writes
+// the router's logits, one launch fewer a MoE layer. Each sub-group with logits among the first mr_rows rows (the NE
+// experts and, with a shared expert, its gate) counts in once its rows are stored, a device-scope release before; the
+// one that arrives last takes an acquire, sets the count back to 0 and routes. No sub-group waits for another. On the
+// memory model's side, the notes at ops_attn.cl's FA_FCOMB hold here too: lane 0 counts for its hardware thread.
+// lg: the logits (row n at lg[n]), r0: the sub-group's first row, rows: its rows
+#define MR_ARG , int mr_rows, __global int* mr_cnt, __global float* mr_sgate, __global int* mr_tiles, \
+                 __global int* mr_stok, __global float* mr_swt, __global int* mr_inv ESCALE_ARG ROUTE_ARG
+#define MR_EPI(lg, r0, rows)                                                                                    \
+  if ((r0) < mr_rows) {                                                                                         \
+    atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_device);                    \
+    sub_group_barrier(CLK_GLOBAL_MEM_FENCE);                                                                    \
+    int mr_last = 0;                                                                                            \
+    if (get_sub_group_local_id() == 0) mr_last = atomic_inc(mr_cnt) == (mr_rows + (rows) - 1) / (rows) - 1;     \
+    if (sub_group_broadcast(mr_last, 0)) {                                                                      \
+      atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_device);                  \
+      if (get_sub_group_local_id() == 0) *mr_cnt = 0;                                                           \
+      moe_route1_sg(lg, mr_sgate, mr_tiles, mr_stok, mr_swt, mr_inv ESCALE_PASS ROUTE_PASS);                    \
+    }                                                                                                           \
+  }
+#undef NE
+#undef NU
+#endif
+// ---- mroute end
+// (-DMOE_RELU2: experts without a gate matrix, h the up projection alone and their activation, ops.cl's
+//  relu2, taken where moe_quant reads it)
+#ifdef MOE_RELU2
+inline float MOE_ACT(float x) {
+#if MOE_RELU2 == 2  // (without the clamp)
+  const float r = fmax(x, 0.0f);
+#else
+  const float r = fmax(16.0f * tanh(x * 0.0625f), 0.0f);
+#endif
+  return r * r;
+}
+#else
+#define MOE_ACT(x) (x)
+#endif
+
+// One sub-group per token: softmax over the NE router logits, top NU (ties: lower expert), weights renormalized
+// over the selection; counts the tokens of every expert. Row t of `logits` holds the shared-expert gate logit at
+// column NE. grid (16, T), local (16, 1).
+__attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void moe_route(__global const float* logits, int ldl, int T, __global int* ids, __global float* wts,
                         __global float* sgate, __global int* counts ESCALE_ARG ROUTE_ARG) {
   const int t = get_group_id(1), l = get_sub_group_local_id();
@@ -120,47 +225,7 @@ __kernel void moe_route(__global const float* logits, int ldl, int T, __global i
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void moe_route1(__global const float* logits, __global float* sgate, __global int* tiles,
                          __global int* stok, __global float* swt, __global int* inv ESCALE_ARG ROUTE_ARG) {
-  const int l = get_sub_group_local_id();
-  float v[NEV];
-  float mx = -INFINITY;
-#pragma unroll
-  for (int i = 0; i < NEV; ++i) {
-    v[i] = ROUTE_LOAD(logits, i * SG + l);
-    mx = fmax(mx, v[i]);
-  }
-  mx = sub_group_reduce_max(mx);
-  int sel[NU];
-  float p[NU], sum = 0.0f;
-#pragma unroll
-  for (int k = 0; k < NU; ++k) {
-    float bv = -INFINITY;
-    int bi = NE;
-#pragma unroll
-    for (int i = 0; i < NEV; ++i)
-      if (v[i] > bv) { bv = v[i]; bi = i * SG + l; }
-    const float gv = sub_group_reduce_max(bv);
-    const int gi = sub_group_reduce_min(bv == gv ? bi : NE);
-#pragma unroll
-    for (int i = 0; i < NEV; ++i)
-      if (i * SG + l == gi) v[i] = -INFINITY;
-    sel[k] = min(gi, NE - 1);  // (as moe_route)
-    p[k] = ROUTE_PK(gv, mx, logits, sel[k]);
-    sum += p[k];
-  }
-#pragma unroll
-  for (int k = 0; k < NU; ++k)
-    if (l == k) {
-      tiles[1 + 3 * k] = sel[k];
-      tiles[2 + 3 * k] = k;
-      tiles[3 + 3 * k] = 1;
-      stok[k] = 0;
-      swt[k] = ROUTE_W(p[k], sum) ESCALE_MUL(sel[k]);
-      inv[k] = k;
-    }
-  if (l == 0) {
-    tiles[0] = NU;
-    sgate[0] = SGATE(logits);
-  }
+  moe_route1_sg(logits, sgate, tiles, stok, swt, inv ESCALE_PASS ROUTE_PASS);
 }
 
 // Slot offsets per expert (exclusive scan of the counts) and the tile list: tiles[0] = number of tiles, then
@@ -325,7 +390,7 @@ __kernel void moe_quant(__global const float* h, int F, int S, __global char* hq
   const int base = s * 256 + 16 * lane;
   float v[16];
 #pragma unroll
-  for (int i = 0; i < 16; ++i) v[i] = base + i < FV ? h[(size_t)r * F + base + i] : 0.0f;
+  for (int i = 0; i < 16; ++i) v[i] = base + i < FV ? MOE_ACT(h[(size_t)r * F + base + i]) : 0.0f;
   float amax = 0.0f;
 #pragma unroll
   for (int i = 0; i < 16; ++i) amax = fmax(amax, fabs(v[i]));

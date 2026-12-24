@@ -64,7 +64,13 @@ class AudioGemma4A : public GemmaAudioEncoder {
   // 16 kHz samples -> n_tok x n_out embeddings: 30-second clips encoded one after the other, tokens concatenated.
   std::vector<float> encode(const std::vector<float>& s, int& n_tok) override {
     if (!loaded_) e_.encoder_room(gpu_bytes(f_), "audio", true);
-    load();
+    const zrt::OomThrows oom;  // (no GPU memory: this request's error; it ended the server before 2026-12-24)
+    try {
+      load();
+    } catch (...) {
+      drop_load();
+      throw;
+    }
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<float> out;
     n_tok = 0;
@@ -237,6 +243,18 @@ class AudioGemma4A : public GemmaAudioEncoder {
     return out;
   }
 
+  // what a load that failed had made (its layers stayed before 2026-12-24, and the next load added its own to them)
+  void drop_load() {
+    for (Layer& l : L_) {
+      for (cl_mem* m : {&l.ff_norm, &l.ff_post, &l.ff_norm1, &l.ff_post1, &l.attn_pre, &l.attn_post, &l.pds, &l.prel,
+                        &l.conv_pre, &l.conv_dw, &l.conv_post, &l.ln2})
+        e_.free_buf(*m);
+      for (CW* w : {&l.ff_up, &l.ff_down, &l.ff_up1, &l.ff_down1, &l.q, &l.k, &l.v, &l.o, &l.pw1, &l.pw2})
+        e_.free_buf(w->w.w);
+    }
+    L_.clear();
+    for (cl_mem* m : {&inp_.w, &outp_.w, &mmp_.w, &outp_b_, &ones_}) e_.free_buf(*m);
+  }
   void load() {
     if (loaded_) return;
     c0w_ = host("a.conv1d.0.weight");
@@ -259,7 +277,7 @@ class AudioGemma4A : public GemmaAudioEncoder {
       }
     for (int il = 0; il < n_layer; ++il) {
       const std::string p = "a.blk." + std::to_string(il) + ".";
-      Layer l;
+      Layer& l = L_.emplace_back();  // (in the list at once: a load that fails here drops it too)
       l.ff_norm = f32(p + "ffn_norm.weight");
       l.ff_post = f32(p + "ffn_post_norm.weight");
       l.ff_norm1 = f32(p + "ffn_norm_1.weight");
@@ -300,7 +318,6 @@ class AudioGemma4A : public GemmaAudioEncoder {
           }
         l.prel = f32(pr);
       }
-      L_.push_back(l);
     }
     outp_ = f16("a.pre_encode.out.weight");
     outp_b_ = f32("a.pre_encode.out.bias");
@@ -319,6 +336,7 @@ class AudioGemma4A : public GemmaAudioEncoder {
   void reserve(int Mp) {  // (grown as needed: the smaller set released first)
     if (Mp <= cap_) return;
     const size_t E = n_embd, F = std::max<size_t>(n_ff, 3 * E), W = std::max<size_t>(outp_.N, n_out);
+    cap_ = 0;  // (none held until all are made: a smaller clip after a failed one took freed buffers)
     for (cl_mem* m : {&bin_, &x_, &hn_, &h_, &t_, &o_}) e_.free_buf(*m);
     bin_ = e_.buf((size_t)Mp * inp_.K * 4);
     x_ = e_.buf((size_t)Mp * E * 4);

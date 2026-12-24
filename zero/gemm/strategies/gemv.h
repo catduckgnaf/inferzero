@@ -435,6 +435,36 @@ struct InkConvEpi {
   float scale = 0.0f;
 };
 InkConvEpi ink_epi_;
+// One token's expert routing in the epilogue of the launch that writes the router's logits (ARC_MOE_ROUTE_EPI,
+// 2026-12-24; moe.cl's mroute block, -DMROUTE): layer_moe (Inkling: ink_layer) arms it around the router call with the
+// options moe_route1 is built with; the stacked router's GEMV (plan_gemv, mm_gemv) or the f32 router (mm_f32, ink_mm)
+// takes it where its plain form
+// runs and sets ran, and layer_moe then skips its moe_route launch. mr_cnt_: the count of finished sub-groups, back at
+// 0 after every launch
+struct MRouteEpi {
+  bool armed = false, ran = false;
+  std::string defs;  // (-DMR_NE, -DMR_NU and the model's routing options: moe_route1's)
+  int il = 0;        // (Inkling: the layer whose bias and scales the routing reads)
+};
+MRouteEpi mroute_;
+cl_mem mr_cnt_ = nullptr;
+// (one token on one GPU whose experts take moe_route1's one-slot tiles)
+void mroute_arm(const Layer& L, const std::string& more = "") {
+  if (!moe_route_epi_on() || tp_on() || plan_experts(L, 1).ex.q2g) return;
+  if (!mr_cnt_) {
+    const int z = 0;
+    mr_cnt_ = buf(sizeof z, &z);
+  }
+  mroute_ = {true, false,
+             " -DMR_NE=" + std::to_string(hp.n_expert) + " -DMR_NU=" + std::to_string(hp.n_expert_used) + more};
+}
+// the epilogue's arguments, after the kernel's own `first` ones (Inkling's logits have no gate row)
+void mroute_args(cl_kernel k, int first, int il = 0) {
+  set_args(k, first, hp.n_expert + (hp.inkling ? 0 : 1), mr_cnt_, sgate_, mtiles_, stok_, swt_, minv_);
+  if (hp.inkling) set_args(k, first + 7, ink_esc_dn(il), ink_ebias(il));
+  mroute_.ran = true;
+  mroute_.armed = false;
+}
 cl_mem gdn_cnt_ = nullptr;
 int gdn_cnt_n_ = 0;
 static bool gdn_conv_epi_on() {
@@ -472,6 +502,8 @@ void plan_gemv(const GpuWeight& w, gemm::GemvParams& g) const {
   //  IQ4_XS, 2026-12-05), not the head or host pieces, and a sub-group's rows within one group of 128. mm_gemv checks
   //  the work-group's rows at the launch)
   g.gdn_conv = gdn_epi_.armed && !q2mm_ && !g.head && g.split == 1 && 128 % g.srows == 0 && !w.host;
+  // (the experts' routing likewise, on the stacked router: the logits final after this launch)
+  g.mroute = mroute_.armed && !q2mm_ && !g.fused && !g.head && g.split == 1 && !w.host;
   // (Inkling's conv likewise: the plain form only, the rows written once by the launch)
   g.ink_conv = ink_epi_.armed && !q2mm_ && !g.fused && !g.head && g.split == 1 && !w.host;
   // (both read once: no string copied or switch read a call; before, they were read only when the kernel was built)
@@ -610,11 +642,13 @@ void mm_gemv(const char* name, const GpuWeight& w, const gemm::GemvParams& g, in
   const int fz = g.fused ? 1 : 0;
   const bool vk = g.vk;
   const int grows = g.srows, split = g.split;
-  if (!w.g1k[fz] || (g.gdn_conv && !w.g1kc) || (g.ink_conv && !w.g1ki)) {
+  if (!w.g1k[fz] || (g.gdn_conv && !w.g1kc) || (g.ink_conv && !w.g1ki) || (g.mroute && !w.g1kr)) {
     const std::string defs = gemv1_defs(w, g);
     if (!w.g1k[fz]) w.g1k[fz] = kernel("decode", defs, vk ? "gemv_v" : "gemv");
     // (the same kernel with the DeltaNet conv in its epilogue: gdn_epi_, decode.cl -DGDN_CONV)
     if (g.gdn_conv && !w.g1kc) w.g1kc = kernel("decode", defs + " -DGDN_CONV", vk ? "gemv_v" : "gemv");
+    // (with the experts' routing in its epilogue: mroute_, decode.cl -DMROUTE)
+    if (g.mroute && !w.g1kr) w.g1kr = kernel("decode", defs + " -DMROUTE" + mroute_.defs, vk ? "gemv_v" : "gemv");
     // (with Inkling's conv in its epilogue: ink_epi_, decode.cl -DINK_CONV)
     if (g.ink_conv && !w.g1ki) w.g1ki = kernel("decode", defs + " -DINK_CONV", vk ? "gemv_v" : "gemv");
   }
@@ -622,7 +656,7 @@ void mm_gemv(const char* name, const GpuWeight& w, const gemm::GemvParams& g, in
   rd_bytes += raw_bytes(w);
   if (q2_fuse_ && a > 1) throw std::logic_error(std::string("fused two-pass GEMV with an epilogue: ") + name);
   const bool iconv = g.ink_conv && c_off == 0 && a == 0 && N == ink_epi_.C_rows;
-  cl_kernel k = g.gdn_conv ? w.g1kc : iconv ? w.g1ki : w.g1k[fz];
+  cl_kernel k = g.gdn_conv ? w.g1kc : iconv ? w.g1ki : g.mroute ? w.g1kr : w.g1k[fz];
   q2_fused_ = q2_fuse_;
   // (a matrix in host memory, plan_tight: the GEMV in pieces of whole rows, each reading at most ARC_HOST_GEMV_MB
   //  (default 4) of host memory, so no launch reads over PCIe for long. #99, an Arc A380's 4B at a 131K context,
@@ -672,6 +706,7 @@ void mm_gemv(const char* name, const GpuWeight& w, const gemm::GemvParams& g, in
     // (--prof's bytes: gdn_conv's own, the history read and written, the taps, the qkv row read and the conv row written)
     conv_bytes = (uint64_t)e.C * (3 * 4 * 2 + 16 + 4 + 4);
   }
+  if (g.mroute) mroute_args(k, 11);  // (after gemv's 11 arguments: moe.cl MR_ARG)
   if (iconv) {  // (after gemv's 11 arguments: decode.cl INK_ARG)
     const InkConvEpi& e = ink_epi_;
     set_args(k, 11, e.cw, e.state, e.out, e.NC, e.scale, e.add);

@@ -411,7 +411,7 @@
       clFinish(cl_.queue);
       return;
     }
-    GpuWeight head = lm_head_;  // (not &lm_head_: head_defs adds no softcap)
+    GpuWeight head = lm_head_.unplanned();  // (not &lm_head_: head_defs adds no softcap)
     std::vector<float> wt((size_t)R * E);  // (hidden_out's columns as rows: [R][E]; the tensor is [E][R], R fastest)
     {
       const GgufTensor& t = dsp_f_->get("dspark_hidden_out.weight");

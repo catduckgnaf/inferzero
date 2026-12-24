@@ -294,7 +294,17 @@ It is an ops part in front of `ops_attn.cl` (`KernelParts::kOps`) and is put in 
 - Each kind's defaults are its entry's `KindAttn` (`zero/gemm/kind_defaults.h`); each kind's catalog lists the attention routes it can build (`AttnQ8`, `AttnPs`, `AttnFa`, `AttnDec` everywhere; `AttnQ8x`, `AttnFx` on 16-lane XMX).
 - `zero/gemm/strategies/attn.h` builds the plan once an engine; `layer_attn`, `qsa_attention`, `qsa_float_attention`, `attn_decode_rows` and the XMX forms' set-up read it. `ARC_GEMM_PLAN=1` prints a `gemm-layer plan: attention` line per route taken.
 - `ARC_ATTN_PLAN="route,key=value,..."` sets it by hand (the sweep tool's knob); `ARC_QWEN_PS`, `ARC_ATTN_FX_WG` and `ARC_ATTN_FA_GQ` are its aliases for a release.
-- Gemma 4's attention (`engine_gemma.h`) and Inkling's (`ink_attn`) do not read it yet: their families come onto the layer later.
+- Inkling's attention (`ink_attn`) does not read it yet: its family comes onto the layer later.
+- **The float attention (Gemma 4, Qwen3 dense).** Models whose KL needs more than the int8 attention's one rounding
+  share one float attention, `zero/gemm/strategies/attn_float.h` (f32 q, f16 or f32 K, f16 V, no int8). The model file
+  describes a layer (`FloatAttnLayer`: heads, the cache's rows, window, RoPE, how V is made, q's scale, whether it
+  writes K / V) and calls `float_attention` between its products. `gemm::plan_float_attn`
+  (`zero/gemm/float_attn.h`, a plain header) picks the form, build options and grid; `tests/test_float_attn.cpp`
+  checks it against the two attentions it replaced.
+- **Gemma 4's layers (after Qwen3 dense's).** They run `layer_float_attn` and `layer_ffn` with every other model's:
+  `Hparams::post_norms` (the output norms, as Muse Glimmer), `geglu`, and a layer's output scale. `engine_gemma.h` keeps
+  what no other model has: the attention's description, the 26B's experts beside the dense FFN, the per-layer
+  embeddings. Its two residual kernels stay until the fused one equals its chain (`post_norm_add`).
 - **The prep (2026-12-19, for Muse Glimmer).** The plan also names the form of `attn_prep`, the kernel that prepares
   q / K / V (`gemm::AttnPrep`):
   - `Fixed`, as Qwen3.5 has it: 256-dim heads with NEOX RoPE on their first 64 dims, and every route;

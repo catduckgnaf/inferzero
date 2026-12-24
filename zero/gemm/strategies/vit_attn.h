@@ -94,7 +94,7 @@ bool vit_attn_x_check(int hd) {
   gemm::VitAttnIn a;
   a.n = n, a.Mp = Mp, a.nh = nh, a.hd = hd;
   const std::vector<float> out((size_t)Mp * nh * hd, 1.0f);
-  return enc_x_check("attention", "vit_attn_x", "vit_attn_rows", out, nh * hd, n, 0, 1,
+  return enc_x_check("the encoders' attention", "vit_attn_x", "vit_attn_rows", out, nh * hd, n, 0, 1,
                      [&](int, bool x, cl_mem o, const auto& mk) {
     if (!a.q) a.q = mk(q.data(), q.size() * 2), a.k = mk(k.data(), k.size() * 2), a.v = mk(v.data(), v.size() * 2);
     a.out = o;

@@ -16,7 +16,7 @@ enum class Block {
   Attention,     // full attention, split by kv-head groups (or by q-head: ARC_TP_ATT_QSPLIT)
   InkAttention,  // Inkling 2's attention beside Attention's q / k / v / output: its gate, relative buckets, sinks,
                  // clips and K / V convolutions, by the same heads
-  AttnGate,      // the attention's output gate as a matrix of its own (Hparams::attn_gate_sep, Muse Glimmer), by q-head
+  AttnGate,      // the attention's output gate as a matrix of its own (gemm::AttnGate::Own, Muse Glimmer), by q-head
   SharedExpert,  // a MoE layer's shared expert, by its FFN columns where the split divides it
   DenseFfn,      // a dense model's FFN, by FFN columns
 };

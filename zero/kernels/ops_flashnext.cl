@@ -178,9 +178,14 @@ __kernel void hc_norm_quant(__global float* res, int r0, __global const float* w
 #ifndef TT
 #define TT 4
 #endif
+// (-DMROUTE, one row and one token a sub-group: the routing after the logits, moe.cl's mroute block in front)
+#ifndef MROUTE
+#define MR_ARG
+#define MR_EPI(lg, r0, rows)
+#endif
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void gemv_bf16(__global const float* x, int K, __global const GW_T* w, int N, int T, __global float* out,
-                        int ldo) {
+                        int ldo MR_ARG) {
   const int n0 = get_global_id(0) / 16 * RT, t0 = get_global_id(1) * TT, lane = get_sub_group_local_id();
   float acc[RT][TT];
 #pragma unroll
@@ -211,6 +216,7 @@ __kernel void gemv_bf16(__global const float* x, int K, __global const GW_T* w, 
       const float s = sub_group_reduce_add(acc[r][t]);
       if (lane == 0 && n0 + r < N && t0 + t < T) out[(size_t)(t0 + t) * ldo + n0 + r] = s;
     }
+  MR_EPI(out, n0, RT)
 }
 
 __attribute__((intel_reqd_sub_group_size(16)))  // (gemv_f32: one 16-lane sub-group per row, see above gemv_bf16)

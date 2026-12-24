@@ -480,7 +480,17 @@ struct XCache {
     const int s0 = (int)(P->chunks.size() - 1) * per;
     char* base = (char*)P->chunks.back();
     const uint64_t bytes = (uint64_t)(P->n - s0) * P->rec + 65536;
-    std::vector<int> rescue;
+    const auto in_use = [&](int k) {  // (an expert the current layer reads)
+      return k >= 0 && k / NE == last_l && last_seen.size() == (size_t)NE && last_seen[k % NE];
+    };
+    // (the places of the piece's experts in use, found before anything is unlinked: too few of them, and the pool
+    //  stays whole. It returned halfway until 2026-12-24, the piece's slots out of the list)
+    std::vector<int> rescue, to;
+    for (int s = s0; s < P->n; ++s)
+      if (in_use(P->key[s])) rescue.push_back(s), rescue.push_back(P->key[s]);
+    for (int t = P->tail; t >= 0 && to.size() < rescue.size() / 2; t = P->prev[t])
+      if (t < s0 && !in_use(P->key[t])) to.push_back(t);
+    if (to.size() < rescue.size() / 2) return false;
     for (int s = s0; s < P->n; ++s) {
       const int k = P->key[s];
       // (a slot a failed prefetch freed keeps its place in the list: out of it too, before the arrays shrink)
@@ -491,13 +501,9 @@ struct XCache {
       unlink(*P, s);
       where[k] = -1;
       P->key[s] = -1;
-      if (k / NE == last_l && last_seen.size() == (size_t)NE && last_seen[k % NE]) rescue.push_back(s), rescue.push_back(k);
     }
     for (size_t i = 0; i < rescue.size(); i += 2) {
-      const int from = rescue[i], k = rescue[i + 1];
-      int t = P->tail;  // (a slot outside the piece that the current layer does not use)
-      while (t >= 0 && P->key[t] >= 0 && P->key[t] / NE == last_l && last_seen[P->key[t] % NE]) t = P->prev[t];
-      if (t < 0) return false;
+      const int from = rescue[i], k = rescue[i + 1], t = to[i / 2];
       unlink(*P, t);
       if (P->key[t] >= 0) where[P->key[t]] = -1;
       P->key[t] = k;
@@ -568,7 +574,8 @@ struct XCache {
     memset(xaddr, 0, (size_t)(NL + 1) * NE * 8);
     for (int l = 0; l < NL; ++l) xtab.push_back(zrt::wrap(xaddr + (size_t)l * NE, (size_t)NE * 8));
     for (int h = 0; h < 2; ++h) {
-      stage[h] = (char*)zrt::host_alloc(stage_rec * S);
+      // (no record: a layer split's stage without a MoE layer, where a size of 0 is refused)
+      stage[h] = (char*)zrt::host_alloc(std::max<size_t>(stage_rec, 64) * S);
       stage_e[h].clear();
     }
   }
@@ -633,6 +640,7 @@ struct XCache {
       P.next.assign(P.n, -1);
       cache_bytes += (uint64_t)P.n * P.rec;
     }
+    if (pools.empty()) return;  // (a layer split's stage without a MoE layer: no experts, no slots)
     // every table entry points at a slot of the largest record size until ensure() sets it: an expert id the
     // kernels read without the host having seen it (out of range after NaN logits) reads valid memory, as the
     // OpenCL buffers of the former OpenCL engine did, instead of faulting

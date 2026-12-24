@@ -13,7 +13,7 @@ static void check(const char* name, bool ok, const std::string& got = "") {
   fails += !ok;
 }
 
-static bool addr_public(const char* ip) {
+static bool addr_is(const char* ip, bool (*f)(const sockaddr*)) {
   sockaddr_storage ss{};
   if (strchr(ip, ':')) {
     auto* a = (sockaddr_in6*)&ss;
@@ -24,8 +24,10 @@ static bool addr_public(const char* ip) {
     a->sin_family = AF_INET;
     inet_pton(AF_INET, ip, &a->sin_addr);
   }
-  return webt::public_addr((const sockaddr*)&ss);
+  return f((const sockaddr*)&ss);
 }
+static bool addr_public(const char* ip) { return addr_is(ip, webt::public_addr); }
+static bool addr_own(const char* ip) { return addr_is(ip, plat::own_addr); }
 
 int main(int argc, char** argv) {
   using namespace webt;
@@ -207,6 +209,12 @@ int main(int argc, char** argv) {
     printf("fetch: HTTP %d, %zu bytes -> %zu chars, title '%s'\n%.600s\n", p.status, p.body.size(), t.size(), title.c_str(), t.c_str());
     fails += r.empty() || b.empty() || t.size() < 1000;
   }
+  check("own address: 127.0.0.1, also in its IPv6 form", addr_own("127.0.0.1") && addr_own("::ffff:127.0.0.1"));
+  check("others' addresses are not own", !addr_own("8.8.8.8") && !addr_own("2001:4860:4860::8888"));
+  check("others' public addresses are fetched", addr_is("8.8.8.8", webt::fetchable));
+  // (a public address of this computer, given by whoever set one up for the test)
+  if (const char* ip = getenv("ARC_TEST_OWN_PUBLIC"))
+    check("an own public address is refused", addr_public(ip) && addr_own(ip) && !addr_is(ip, webt::fetchable));
   printf(fails ? "test_web_tools: %d failed\n" : "test_web_tools: all passed\n", fails);
   return fails ? 1 : 0;
 }

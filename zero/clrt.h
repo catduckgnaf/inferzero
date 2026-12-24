@@ -244,6 +244,7 @@ struct Dev {
   int unord = -1;
   int batch_gpu = -1;  // (batch_def as the GPU's kind set it, before a model's choice: Engine::init, #194)
   int batch_said = -1;  // (the model's choice last logged: one line a change, not one per engine init)
+  bool batch_i915_said = false;  // (i915's default said: once a GPU)
   // (a GPU of another Level Zero driver than GPU 0's, a layer split's stage (#57: a B60 and an A770 on two drivers):
   //  that driver's context, which its memory, modules, lists and events are made in; null: the shared ctx)
   ze_context_handle_t zctx = nullptr;
@@ -433,6 +434,14 @@ inline thread_local bool tp_guarded = false;
 //  can load the model on one GPU instead. ARC_TP_OOM=r (tests): the first allocation of 256 MB or more on shard r fails)
 inline thread_local bool oom_throws = false;
 inline thread_local bool oom_test = false;
+// (an allocation that fails throws while this lives: an encoder's work, engine buffers that have a fallback)
+struct OomThrows {
+  const bool was = oom_throws;
+  OomThrows() { oom_throws = true; }
+  ~OomThrows() { oom_throws = was; }
+  OomThrows(const OomThrows&) = delete;
+  OomThrows& operator=(const OomThrows&) = delete;
+};
 inline Dev& D() { return cur ? *cur : dev0; }
 // the context of a GPU's memory, modules, lists and events: its driver's (Dev::zctx), else the one shared ctx
 inline ze_context_handle_t ctx_of(const Dev& d) { return d.zctx ? d.zctx : ctx; }
@@ -535,7 +544,7 @@ inline int batch_max(const Dev& d) {
   return batch_env() >= 0 ? batch_env() : std::max(0, d.batch_def);
 }
 inline int batch_max();
-// a GPU's default: 64 on a discrete GPU with 8-lane sub-groups (Alchemist) under Windows, 0 elsewhere
+// a GPU's default: 64 on a discrete GPU with 8-lane sub-groups (Alchemist), 0 elsewhere but the cases below
 // (Linux too since 2026-11-21: an A750 with the i915 driver, the 4B's generation 46.0 -> 66.6 tok/s, with MTP 68.4 ->
 //  88.5 with GU / DB as well (hakangit, issue #72); an A770 with the xe driver neither gains nor loses (128: -0.5 %
 //  against a 1.7 % drift; skipzx-lab, #45). The same commands in the same order: the same results)
@@ -544,25 +553,33 @@ inline int batch_max();
 //  ms of a 68-71 ms token at 0 and never at 64; pp512 409.0 -> 438 (#127). Measured on Linux only; Windows takes it
 //  as Alchemist does. Not Meteor Lake's Xe-LPG: the laptop's 125H (Windows), the same A B B A, tg64 17.18 -> 16.23
 //  tok/s, its GPU idle under 0.1 ms a token unbatched)
-// whether Linux runs this GPU with the xe kernel driver (/sys/bus/pci/devices/<address>/driver); false on Windows, with
-// i915, or when the address is not known
-inline bool kmd_xe(ze_device_handle_t dev) {
+// (Meteor / Arrow Lake's Xe-LPG under Linux with i915 too since 2026-12-23: pyjabox's 125H (0x7d55, i915, 26.44, in a
+//  VFIO VM), Qwen3.6 35B-A3B Q3_K_XL, generation at ARC_BATCH unset / 0 / 64 / 256 / 1024: 10.68 / 11.09 / 20.70 /
+//  21.46 / 21.48 tok/s, one CPU nearly all inside i915's execbuffer (~600 calls a token) and the GPU idle 34 of 94 ms
+//  unbatched (#129). An owner's run in a VM, which makes those calls dearer; not measured on i915 outside one.
+//  Windows stays unbatched (the 125H above))
+// (every kind under i915 the same day, the user: "for i915 make setup automatically activate batching". Measured on
+//  Xe-LPG (above) and Alchemist (#72) only; Xe-LP, DG1 and the others take it on the same reasoning, not on a run)
+// the kernel driver Linux runs this GPU with (/sys/bus/pci/devices/<address>/driver); Other on Windows, with another
+// driver, or when the address is not known
+inline gemm::Kmd kmd_of(ze_device_handle_t dev) {
 #ifdef _WIN32
   (void)dev;
-  return false;
+  return gemm::Kmd::Other;
 #else
   char a[32];
   ze_pci_address(dev, a, sizeof a);
-  if (!a[0]) return false;
+  if (!a[0]) return gemm::Kmd::Other;
   std::error_code ec;
   const auto t = std::filesystem::read_symlink(std::string("/sys/bus/pci/devices/") + a + "/driver", ec);
-  return !ec && t.filename() == "xe";
+  if (ec) return gemm::Kmd::Other;
+  return t.filename() == "xe" ? gemm::Kmd::Xe : t.filename() == "i915" ? gemm::Kmd::I915 : gemm::Kmd::Other;
 #endif
 }
-inline int batch_default_kind(uint32_t id, bool integrated, bool sg8) {
-  const gemm::Kind k = gemm::kind_of(id, integrated, false, sg8);
-  if (k == gemm::Kind::XeLPGPlus) return 64;
-  return sg8 && !integrated ? 64 : 0;  // (Alchemist, and a discrete GPU with 8-lane sub-groups not known by its ID)
+inline bool kmd_xe(ze_device_handle_t dev) { return kmd_of(dev) == gemm::Kmd::Xe; }
+// (the rule itself: gemm::batch_default, zero/gemm/kind_defaults.h)
+inline int batch_default_kind(uint32_t id, bool integrated, bool sg8, gemm::Kmd kmd) {
+  return gemm::batch_default(gemm::kind_of(id, integrated, false, sg8), integrated, sg8, kmd);
 }
 // A GPU's kind from its handle, for choices a split model makes over all its GPUs (TpEngine::choose_sums). Its ID
 // decides Ponte Vecchio (kind_of's own range); a discrete ID not known falls back on the sub-group sizes, as there.
@@ -591,7 +608,7 @@ inline int batch_default_for(ze_device_handle_t dev) {
   bool sg8 = false;
   for (uint32_t i = 0; i < cp.numSubGroupSizes && i < ZE_SUBGROUPSIZE_COUNT; ++i) sg8 = sg8 || cp.subGroupSizes[i] == 8;
   if (getenv("ARC_NO_SG8") && atoi(getenv("ARC_NO_SG8")) != 0) sg8 = false;
-  return batch_default_kind(p.deviceId, (p.flags & 1u) != 0, sg8);  // (flags bit 0: integrated)
+  return batch_default_kind(p.deviceId, (p.flags & 1u) != 0, sg8, kmd_of(dev));  // (flags bit 0: integrated)
 }
 struct BatchFns {
   struct ListDesc { ze_structure_type_t stype; const void* pNext; uint32_t ordinal, flags; };
@@ -2757,7 +2774,8 @@ struct ClRt {
       //  .21.05's Linux default reached only a split model's other GPUs: one A750 stayed unbatched, hakangit, #72)
       // (only from GPU 0's own engine: a layer split's stage on another kind reads its own sg8 here)
       if (zrt::dev0.batch_def < 0 && zrt::D().dev == zrt::dev0.dev) {
-        zrt::dev0.batch_def = have0 ? zrt::batch_default_kind(p0.deviceId, (p0.flags & 1u) != 0, sg8) : 0;
+        zrt::dev0.batch_def =
+            have0 ? zrt::batch_default_kind(p0.deviceId, (p0.flags & 1u) != 0, sg8, zrt::kmd_of(zrt::dev0.dev)) : 0;
         zrt::sync_cl_order(zrt::dev0);
       }
     }
@@ -2974,8 +2992,10 @@ struct ClRt {
     // (a marker check_marker left to a probe, #114: tested on its card now, before any other GPU work)
     if (!gpufail::pending_probe.empty()) {
       const char* why = "did not run correctly";
-      const bool ok = hang_probe(gpufail::pending_probe["pci"], why);
-      gpufail::probe_done(ok, why);  // (false: the start refused, the process ends here)
+      bool found = false;
+      const bool ok = hang_probe(gpufail::pending_probe["pci"], why, found);
+      if (gpufail::marker_elsewhere(found, getenv("ZE_AFFINITY_MASK"))) gpufail::probe_skipped();
+      else gpufail::probe_done(ok, why);  // (false: the start refused, the process ends here)
       probe_watchdog(false);
     }
     return true;
@@ -3011,7 +3031,8 @@ struct ClRt {
   // and compared, the whole waited for at most 10 s. The caller's watchdog (probe_watchdog, 30 s from ze_start's
   // start) ends the process with code 3 if a call itself blocks. True when every word came back right; else false and
   // why. Nothing is freed after a failure (the driver's cleanup of a stuck GPU can hang): the caller exits
-  static bool hang_probe(const std::string& pci, const char*& why) {
+  // (found: that GPU is among this process's)
+  static bool hang_probe(const std::string& pci, const char*& why, bool& found) {
     why = "did not run correctly";
     ze_driver_handle_t drv = nullptr;
     ze_device_handle_t dev = nullptr;
@@ -3031,6 +3052,7 @@ struct ClRt {
       }
       if (dev) break;
     }
+    found = dev != nullptr;
     if (!dev) { why = "could not be run: no GPU at that PCI address now"; return false; }
     ze_context_handle_t c = nullptr;
     ze_context_desc_t cd{ZE_STYPE_CONTEXT_DESC, nullptr, 0};
@@ -3609,9 +3631,14 @@ struct ClRt {
   }
 };
 
+// (a missing file throws: many kernel files are read at their first use, inside a request, where an exit would end the
+//  server)
 inline std::string read_file(const std::string& path) {
   std::ifstream f(path, std::ios::binary);
-  if (!f) { zlog::eprintf("cannot open %s\n", path.c_str()); exit(1); }
+  if (!f) {
+    zlog::eprintf("cannot open %s\n", path.c_str());
+    throw std::runtime_error("cannot open " + path);
+  }
   std::stringstream ss;
   ss << f.rdbuf();
   return ss.str();

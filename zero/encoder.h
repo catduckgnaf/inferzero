@@ -19,6 +19,7 @@
 #include <cfloat>
 #include <cstring>
 #include <functional>
+#include <initializer_list>
 #include <string>
 #include <vector>
 
@@ -174,9 +175,38 @@ class Encoder {
     w.out_hi = scalar(p + ".output_max", FLT_MAX);
     return w;
   }
+  // An encoder's load, whole or not at all: one that fails (no GPU memory, a shape) gives back what it had made. Its
+  // layers stayed before 2026-12-24: the next load added its own to them, and every picture ran through both sets
+  template <class Load>
+  void load_whole(Load&& load) {
+    try {
+      load();
+    } catch (...) {
+      drop_load();
+      throw;
+    }
+  }
+  // what load() makes besides the layers: each encoder's own
+  virtual void drop_load() = 0;
+  void drop(std::initializer_list<FW*> ws, std::initializer_list<cl_mem*> ms) {
+    for (FW* w : ws)
+      for (cl_mem* m : {&w->w, &w->q8.raw, &w->q8.wq, &w->q8.wh}) e_.free_buf(*m);
+    for (cl_mem* m : ms) e_.free_buf(*m);
+  }
+  void drop_layers() {
+    for (Layer& l : L_) {
+      for (cl_mem* m : {&l.ln1w, &l.ln1b, &l.ln2w, &l.ln2b, &l.qkv_b, &l.out_b, &l.up_b, &l.down_b, &l.post_attn,
+                        &l.post_ffw, &l.qn, &l.kn})
+        e_.free_buf(*m);
+      for (FW* w : {&l.qkv, &l.q, &l.k, &l.v, &l.out, &l.up, &l.down, &l.gate})
+        for (cl_mem* m : {&w->w, &w->q8.raw, &w->q8.wq, &w->q8.wh}) e_.free_buf(*m);
+    }
+    L_.clear();
+    for (cl_mem* m : {&vaq_, &vasc_, &vab_}) e_.free_buf(*m);
+  }
   void load_layer_clamped(const std::string& root, int il) {
     const std::string p = root + ".blk." + std::to_string(il) + ".";
-    Layer l;
+    Layer& l = L_.emplace_back();  // (in the list at once: a load that fails here drops it too)
     l.ln1w = f32(p + "ln1.weight");
     l.ln2w = f32(p + "ln2.weight");
     l.post_attn = f32(p + "attn_post_norm.weight");
@@ -195,7 +225,6 @@ class Encoder {
         l.up.in_lo != l.gate.in_lo || l.up.in_hi != l.gate.in_hi)
       throw std::runtime_error("mmproj: " + std::string(d_.who) + ": layer " + std::to_string(il) +
                                " has differing input clamps");
-    L_.push_back(l);
   }
   // a layer's matrix or bias, with what the file keeps apart worked into its rows: a block's output scale (ls1 / ls2:
   // x += ls * (y . W + b)), and Desc::pairs: q's and k's rows in the order that puts a rotary pair half a head apart
@@ -222,7 +251,7 @@ class Encoder {
   // layer il of the tensors "<root>.blk.<il>.*"
   void load_layer(const std::string& root, int il) {
     const std::string p = root + ".blk." + std::to_string(il) + ".";
-    Layer l;
+    Layer& l = L_.emplace_back();  // (in the list at once: a load that fails here drops it too)
     auto mat = [&](const std::string& n) {
       const int N = (int)f_.get(p + n).dims.back();
       const std::vector<float> v = layer_rows(p, n);
@@ -256,7 +285,6 @@ class Encoder {
         l.down.N != n_embd || l.down.K != n_ff)
       throw std::runtime_error("mmproj: " + std::string(d_.who) + ": layer " + std::to_string(il) +
                                "'s matrices do not have the shapes its header gives");
-    L_.push_back(l);
   }
 
   // ---- the matrix products on the engine's int8 GEMM in two passes: Q8_0 weights, the activations quantized per 32

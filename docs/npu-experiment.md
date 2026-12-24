@@ -105,7 +105,7 @@ go the same way with f16 inputs and outputs.
   `ZE_RESULT_ERROR_INVALID_NATIVE_BINARY` otherwise; external memory import with stype `0x00020037`; arguments by
   name; start / wait; teardown).
 - `engine_npu.h`: the engine's part (inside `class Engine`), hooks in `engine.h` (init, setup, teardown),
-  `engine_qwen.h` (`layer_ffn`, `layer_gdn`) and `engine_gemma.h` (`layer_gemma_ffn`).
+  `engine_qwen.h` (`layer_ffn`, Gemma 4's too, and `layer_gdn`).
 
 What the NPU compiler does with a graph, measured (27B FFN up shape, 4096 rows):
 

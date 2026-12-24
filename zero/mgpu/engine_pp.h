@@ -24,6 +24,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "pp_cut.h"
 
 class PpEngine {
  public:
@@ -95,17 +96,20 @@ class PpEngine {
   // shares); core_ends: a loop core's cuts moved to its ends (the automatic shares: no shares given)
   static std::vector<int> cut(const std::string& path, int n, const std::vector<double>& shares, bool core_ends) {
     if (n < 2 || n > 64) throw std::runtime_error("--split layer: 2 to 64 GPUs");
-    int NL = 0;
+    int NL = 0, tail = -1;
     Loop l;
     {
       GgufFile g(path);
       const std::string a = g.get_str("general.architecture");
-      const int loops = a == "nanbeige" ? std::max<int>(1, (int)g.get_int(a + ".num_loops", 1)) : 1;
-      const int blocks = (int)g.get_int(a + ".block_count", 0) - (int)g.get_int(a + ".nextn_predict_layers", 0);
-      NL = blocks * loops;  // (not the MTP layer)
+      NL = (int)g.get_int(a + ".block_count", 0) - (int)g.get_int(a + ".nextn_predict_layers", 0);  // (not the MTP layer)
+      if (a == "nanbeige") NL *= std::max(1, (int)g.get_int(a + ".num_loops", 1));  // (Hparams::loop_layers)
       l = loop_of(g);
+      if (a == "gemma4") tail = pp_cut::gemma4_tail(NL, (int)g.get_int(a + ".attention.shared_kv_layers", 0));
     }
     std::vector<int> c = cut_layers(NL, n, shares.empty() ? auto_shares(n) : shares);
+    if (tail >= 0 && !pp_cut::last_stage_from(c, tail))
+      throw std::runtime_error("--split layer: this Gemma 4 splits over " + std::to_string(tail + 1) +
+                               " GPUs at most (its last layers share their K / V caches)");
     if (core_ends && l.start < l.end) cut_at_core_ends(c, l);
     return c;
   }

@@ -290,16 +290,99 @@ inline Res literal(const std::string& s, size_t& i, const char* t) {
   return DONE;
 }
 
+// The schema a "$ref" names inside `root`: "#", or a JSON pointer ("#/$defs/Item", "#/properties/a"). One that names
+// nothing there gives the empty schema (any value); it gave the root's before 2026-12-24
+inline const Json& ref_target(const Json& root, const std::string& ref) {
+  static const Json any = Json::object();
+  if (ref == "#") return root;
+  if (ref.compare(0, 2, "#/") != 0) return any;
+  const Json* at = &root;
+  for (size_t p = 2; p <= ref.size();) {
+    const size_t e = std::min(ref.find('/', p), ref.size());
+    std::string key = ref.substr(p, e - p);
+    for (size_t k = 0; (k = key.find('~', k)) != std::string::npos; ++k)
+      if (k + 1 < key.size() && (key[k + 1] == '0' || key[k + 1] == '1'))
+        key.replace(k, 2, key[k + 1] == '1' ? "/" : "~");
+    if (at->is_array()) {
+      const size_t n = key.empty() || key.size() > 6 || key.find_first_not_of("0123456789") != std::string::npos
+                           ? at->items().size() : (size_t)atoi(key.c_str());
+      if (n >= at->items().size()) return any;
+      at = &at->items()[n];
+    } else {
+      if (!at->has(key)) return any;
+      at = &(*at)[key];
+    }
+    p = e + 1;
+  }
+  return *at;
+}
+// The text at s[i] against the allowed values' own texts (an enum / const): the longest one written there, and PARTIAL
+// while the text's end can still become a longer one. In list order, 1 was taken for the start of 10, 11 and 12, which
+// could then never be written (2026-12-24)
+inline Res one_of(const std::vector<std::string>& opts, const std::string& s, size_t& i) {
+  const size_t n = s.size() - i;
+  size_t best = 0;
+  bool whole = false;
+  for (const std::string& o : opts) {
+    if (n < o.size()) {
+      if (o.compare(0, n, s, i, n) == 0) { i = s.size(); return PARTIAL; }
+    } else if (s.compare(i, o.size(), o) == 0) {
+      whole = true;
+      best = std::max(best, o.size());
+    }
+  }
+  if (!whole) return FAIL;
+  i += best;
+  return DONE;
+}
+// The results of the anyOf / oneOf nodes met so far in one check: a chain of $refs with two branches each was read
+// 2^depth times for every candidate token (2026-12-24). Used only past the first 256 nodes, so an ordinary check
+// does not pay for it
+struct AltMemo {
+  struct Key {
+    const Json* sc;
+    size_t i;
+    int depth;  // (FAIL at the depth limit holds for that depth only; negative: under an allOf)
+    bool operator==(const Key& o) const { return sc == o.sc && i == o.i && depth == o.depth; }
+  };
+  struct Hash {
+    size_t operator()(const Key& k) const {
+      return std::hash<const void*>()(k.sc) ^ (k.i * 0x9E3779B97F4A7C15ull) ^ ((size_t)k.depth * 0xC2B2AE3D27D4EB4Full);
+    }
+  };
+  std::unordered_map<Key, std::pair<Res, size_t>, Hash> seen;
+  int nodes = 0;
+  void start() {
+    nodes = 0;
+    if (!seen.empty()) seen.clear();
+  }
+  bool get(const Key& k, Res& r, size_t& i) {
+    if (++nodes <= 256) return false;
+    const auto it = seen.find(k);
+    if (it == seen.end()) return false;
+    r = it->second.first;
+    i = it->second.second;
+    return true;
+  }
+  void put(const Key& k, Res r, size_t i) {
+    if (nodes > 256) seen.emplace(k, std::make_pair(r, i));
+  }
+};
+
 class Checker {
  public:
-  // schema: the JSON schema ({} = any value); object_only: the value must be an object (json_object mode)
-  Checker(Json schema, bool object_only) : root_(std::move(schema)), object_only_(object_only) {}
+  // schema: the JSON schema ({} = any value); object_only: the value must be an object (json_object mode).
+  // refs: the schema its $refs are looked up in, when it is a part of a larger one (a tool's parameter); kept by the
+  // caller
+  Checker(Json schema, bool object_only, const Json* refs = nullptr)
+      : root_(std::move(schema)), refs_(refs), object_only_(object_only) {}
 
   // How `s` (the answer so far) relates to the schema: FAIL (no continuation fits), PARTIAL (it can still grow
   // into a match), DONE (a complete match, with at most trailing whitespace).
   Res check(const std::string& s) const {
     // (the memo below only for a text that starts with the prefix it was made on)
     memo_live_ = base_ > 0 && s.size() >= base_ && s.compare(0, base_, prefix_) == 0;
+    alts_.start();
     size_t i = 0;
     if (!ws(s, i)) return FAIL;  // (the whitespace bound before the value too: no endless leading whitespace)
     if (i == s.size()) return PARTIAL;
@@ -368,6 +451,8 @@ class Checker {
 
  private:
   Json root_;
+  const Json* refs_ = nullptr;  // (where $refs are looked up; null: root_)
+  mutable AltMemo alts_;
   bool object_only_;
   mutable bool watch_ = false, free_end_ = false;  // (free_string_after)
   mutable int64_t free_room_ = -1;                 // (free_room_after)
@@ -597,15 +682,7 @@ class Checker {
 
   const Json& resolve(const Json& sc) const {
     const std::string ref = sc["$ref"].str();
-    if (ref.empty()) return sc;
-    for (const char* pre : {"#/$defs/", "#/definitions/"}) {
-      const std::string p = pre;
-      if (ref.compare(0, p.size(), p) == 0) {
-        const Json& defs = root_[p.substr(2, p.size() - 3)];
-        return defs[ref.substr(p.size())];
-      }
-    }
-    return root_;  // ("#": the root)
+    return ref.empty() ? sc : ref_target(refs_ ? *refs_ : root_, ref);
   }
   // The node a value is checked against: a $ref followed, and keywords beside a $ref or an anyOf / oneOf kept as one
   // more allOf part ({"$ref": ..., "maxLength": 2} -> {"allOf": [{"$ref": ...}, {"maxLength": 2}]}), so they are
@@ -713,15 +790,18 @@ class Checker {
     // anyOf / oneOf: the first branch that is not FAIL from here
     for (const char* k : {"anyOf", "oneOf"}) {
       if (!sc[k].is_array()) continue;
+      const AltMemo::Key key{&sc, i, and_depth_ > 0 ? -1 - depth : depth};
       Res best = FAIL;
+      if (alts_.get(key, best, i)) return best;
       size_t bi = i;
       for (const Json& br : sc[k].items()) {
         size_t j = i;
         const Res r = value(br, s, j, depth + 1);
-        if (r == DONE) { i = j; return DONE; }
+        if (r == DONE) { best = DONE; bi = j; break; }
         if (r == PARTIAL && best == FAIL) { best = PARTIAL; bi = j; }
       }
       i = bi;
+      alts_.put(key, best, i);
       return best;
     }
     if (i >= s.size()) return PARTIAL;
@@ -756,15 +836,7 @@ class Checker {
           if (can_become(got, pend, o)) { i = s.size(); return PARTIAL; }
         return FAIL;
       }
-      // (the rest of the text compared in place: a copy of it was made for every check)
-      const size_t n = s.size() - i;
-      bool partial = false;
-      for (const std::string& o : opts) {
-        if (n >= o.size() && s.compare(i, o.size(), o) == 0) { i += o.size(); return DONE; }
-        if (n <= o.size() && o.compare(0, n, s, i, n) == 0) partial = true;
-      }
-      if (partial) { i = s.size(); return PARTIAL; }
-      return FAIL;
+      return one_of(opts, s, i);
     }
     if (c == '{') return has_type(sc, "object") ? object(sc, s, i, depth) : FAIL;
     if (c == '[') return has_type(sc, "array") ? array(sc, s, i, depth) : FAIL;

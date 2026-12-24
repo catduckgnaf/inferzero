@@ -1099,7 +1099,10 @@ $("panelback").addEventListener("click", () => openPanel(false));
 function fillThinking() {
   const sel = $("thinkmode"), eff = caps.efforts;
   $("thinkrow").hidden = !caps.thinking;
-  const opts = eff.length ? [["off", "Off"], ...eff.map((e) => [e, e === "xhigh" ? "High" : e[0].toUpperCase() + e.slice(1)])]
+  // (xhigh reads "High" where it is the top of three; Muse Glimmer has high and xhigh both: "Extra high", #239)
+  const top = eff.includes("high") ? "Extra high" : "High";
+  const name = (e) => e === "xhigh" ? top : e[0].toUpperCase() + e.slice(1);
+  const opts = eff.length ? [["off", "Off"], ...eff.map((e) => [e, name(e)])]
     : [["off", "Off"], ["on", "On"]];
   sel.replaceChildren(...opts.map(([v, t]) => { const o = document.createElement("option"); o.value = v; o.textContent = t; return o; }));
   let want = prefs.think || "xhigh";

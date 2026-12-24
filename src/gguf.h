@@ -314,7 +314,10 @@ class GgufFile {
   // ssm_beta | ssm_alpha (half each), hc_{attn,ffn}_down_inject = hc_*_down | hc_*_inject (hyper_connection.count rows).
   // A tensor without data in this file (a package's, its rows elsewhere: !f.data) gets no views; no Qwen4 package is
   // planned, and one would need its fused rows split the same way where the package reads them.
+  // (a later part of a split file has no architecture keys to read the row counts from: part 1 splits its tensors, once
+  //  open_parts() has added them)
   void split_fused() {
+    if (get_int("split.no", 0) > 0) return;
     const std::string a = get_str("general.architecture");
     struct Rule { const char* fused; const char* first; const char* second; int64_t second_rows; };
     const Rule rules[] = {

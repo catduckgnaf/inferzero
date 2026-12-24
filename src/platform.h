@@ -242,6 +242,7 @@ class AsyncFile {
 #ifdef _WIN32
     OVERLAPPED& ov = ov_[s];
     ZeroMemory(&ov, sizeof ov);
+    want_[s] = n;
     ov.Offset = (DWORD)off;
     ov.OffsetHigh = (DWORD)(off >> 32);
     ov.hEvent = ev_[s];
@@ -306,7 +307,10 @@ class AsyncFile {
   bool finish(int s) {
 #ifdef _WIN32
     DWORD got = 0;
-    return GetOverlappedResult(h_, &ov_[s], &got, FALSE) != 0;
+    if (!GetOverlappedResult(h_, &ov_[s], &got, FALSE)) return false;
+    if (got == want_[s]) return true;
+    SetLastError(ERROR_HANDLE_EOF);  // (the file ends inside the read: a failure, as on Linux)
+    return false;
 #else
     return ok_[s];
 #endif
@@ -355,6 +359,7 @@ class AsyncFile {
   HANDLE h_ = INVALID_HANDLE_VALUE;
   HANDLE ev_[kMaxSlots] = {};
   OVERLAPPED ov_[kMaxSlots] = {};
+  DWORD want_[kMaxSlots] = {};  // (the bytes each slot's read asked for)
 #else
   int fd_ = -1;
   bool direct_ = false;  // (opened with O_DIRECT: reads at 4 KB-aligned offsets only)

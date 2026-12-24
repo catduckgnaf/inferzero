@@ -5,7 +5,9 @@
 //   test_doc_read.exe                 the checks
 //   test_doc_read.exe FILE [QUERY]    a file's outline (and the chunks a query finds): to look at any document
 #include "../tools/doc_reader.h"
+#include "../tools/doc_template.h"
 #include "../tools/doc_writer.h"
+#include <chrono>
 #include <cstdio>
 #include <fstream>
 #include <sstream>
@@ -135,6 +137,28 @@ int main(int argc, char** argv) {
     check("inflate: a cut stream fails", !infl::inflate(cut, sizeof cut, out));
     std::string bomb;
     check("inflate: max_out stops it", !infl::inflate(fixed, sizeof fixed, bomb, 8));
+  }
+  // the sweep of 2026-12-24: a range repeated in a CMap, a hex string without its end, Word's empty paragraphs
+  {
+    std::string cm = "beginbfrange\n";
+    for (int i = 0; i < 20000; ++i) cm += "<0000> <FFFF> <0041>\n";
+    cm += "endbfrange\n";
+    rdoc::pdf::Font f;
+    const auto t0 = std::chrono::steady_clock::now();
+    rdoc::pdf::parse_cmap(cm, f);
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    check("PDF: a CMap range repeated 20,000 times in under 10 s", s < 10 && f.map.size() == 65536,
+          std::to_string(s) + " s");
+    const std::string hex = "<4142";
+    rdoc::pdf::Lexer lx{hex, 0};
+    const auto o = lx.value();
+    check("PDF: a hex string without its end stays inside the file", o && o->s == "AB" && lx.i <= hex.size());
+    const std::string x = "<w:tc><w:p w:a=\"1\"/><w:p><w:r><w:t>Nama</w:t></w:r></w:p></w:tc><w:tc><w:p/></w:tc>";
+    doct::Span c1, c2;
+    const bool two = doct::next_elem(x, "tc", 0, x.size(), c1) && doct::next_elem(x, "tc", c1.b, x.size(), c2);
+    check("Word template: a label after an empty paragraph", two && doct::trim(doct::cell_text(x, c1)) == "Nama");
+    check("Word template: a cell of one empty paragraph", two && doct::children(x, c2, "p").size() == 1 &&
+          doct::cell_with(x, c2, {"isi"}).find("isi</w:t>") != std::string::npos);
   }
   // documents written by doc_writer.h (no compression): every format back as text
   {

@@ -1347,8 +1347,10 @@ __kernel void ink_take(__global const float* src, int nq, int j, __global float*
 // not bit for bit. For the few-row matrices (the 24-row sinks, the 128-row router), where one work-item per output left
 // the GPU nearly idle: 24 / 128 work-items each running 2,304 multiply-adds in a row. grid: N T 16 (rounded up to the
 // work-group), local 64
+// (-DMROUTE, the router's one token: the experts' routing after the logits, moe.cl's mroute block in front)
 __attribute__((intel_reqd_sub_group_size(16)))
-__kernel void ink_mm_f32_sg(__global const float* W, __global const float* x, __global float* y, int N, int K, int T) {
+__kernel void ink_mm_f32_sg(__global const float* W, __global const float* x, __global float* y, int N, int K,
+                            int T MR_ARG) {
   const int o = get_global_id(0) / 16, lane = get_sub_group_local_id();
   if (o >= N * T) return;  // (a whole sub-group: o is the same for its 16 lanes)
   const int t = o / N, n = o % N;
@@ -1368,6 +1370,7 @@ __kernel void ink_mm_f32_sg(__global const float* W, __global const float* x, __
   for (; k < K; k += 16) acc += w[k] * xr[k];
   acc = sub_group_reduce_add(acc);
   if (lane == 0) y[o] = acc;
+  MR_EPI(y, o, 1)
 }
 __kernel void ink_mm_f32(__global const float* W, __global const float* x, __global float* y, int N, int K, int T) {
   const int i = get_global_id(0);

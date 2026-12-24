@@ -56,7 +56,8 @@
     if (!tp_part_) tp_part_ = buf((size_t)max_chunk * hp.n_embd * 4);
     if (!tp_h_) tp_h_ = buf((size_t)max_chunk * hp.n_embd * 2);
   }
-  bool mtp_placed() const { return mtp_block_; }  // (the MTP layer is loaded here: on a split, GPU 0 only)
+  // (the MTP layer or Gemma 4's drafter is loaded here: on a split, GPU 0 only)
+  bool mtp_placed() const { return mtp_block_ || gemma_mtp_; }
   int n_logits() const { return lm_head_.N; }  // this engine's logits per row (its vocabulary rows when split)
   const std::vector<float>& logits_host() const { return logits_host_; }
   const std::vector<float>& batch_logits_host() const { return batch_logits_host_; }  // (rows of n_logits())
@@ -275,12 +276,14 @@
     if (hp.inkling && !ink)
       throw std::runtime_error("multi-GPU (--gpus): Inkling 2 splits with its experts streamed (the default); "
                                "ARC_INK_RESIDENT=1 and ARC_ZERO_NO_STREAM run on one GPU");
-    if ((hp.arch != "qwen35" && !(hp.arch == "qwen35moe" && moe) && !fn && !ds && !ink && !glim && !hp.nanbeige) ||
+    // (Nanbeige4.3: dense, attention on every layer, by kv-heads; its layers run twice from one copy of the weights)
+    const bool nanb = hp.arch == "nanbeige";
+    if ((hp.arch != "qwen35" && !(hp.arch == "qwen35moe" && moe) && !fn && !ds && !ink && !glim && !nanb) ||
         (hp.hc && !fn) || hp.gemma || hp.qwen3)
       throw std::runtime_error("multi-GPU (--gpus) runs Qwen3.5 / 3.6 / 3.8 models (dense, the 35B-A3B MoE, Flash "
                                "Next), DeepSeek-V4.1, Inkling 2 (its experts streamed), Muse Glimmer and Nanbeige4.3 "
-                               "only for now "
-                               "(this is " + hp.arch + ")");
+                               "only for now (this is " + hp.arch + ")" +
+                               (hp.gemma ? "; Gemma 4 splits by layers: --split layer" : ""));
     if (r < 0 || r >= N) throw std::runtime_error("tensor parallel: bad rank");
     tpg_ = {hp.ssm_nk, hp.ssm_nv, hp.n_head, hp.n_head_kv, hp.n_ff, hp.n_ff_shexp, hp.n_vocab};
     auto need = [&](bool ok, const char* what) {
@@ -289,7 +292,7 @@
                                  "); try " + (N > 2 ? "2" : "1"));
     };
     // (k-heads in pairs: a pair's 2 x 128 v-values are one 256-value block of ssm_out's columns)
-    if (!ds && !ink && !glim && !hp.nanbeige)
+    if (!ds && !ink && !glim && !nanb)
       need(hp.ssm_nk > 0 && hp.ssm_nk % 2 == 0 && hp.ssm_nk / 2 >= N && hp.ssm_nv % hp.ssm_nk == 0, "DeltaNet heads");
     // (MoE: fewer kv-heads than GPUs keeps the attention whole on every shard, it is a small part of the weights; or
     //  divides it by q-head where that splits evenly, see tp_att_qsplit_)
@@ -323,7 +326,7 @@
       // (Muse Glimmer over more GPUs than its 2 kv-heads, 2026-12-21: always by q-head, as it has no whole form;
       //  over 3 GPUs 0 and 1 hold 8 q-heads of kv-head 0 each and GPU 2 the 16 of kv-head 1, over 4 8 each; the
       //  GPUs sharing a kv-head each compute its K / V and keep its rings)
-      const bool glim_q = glim && nkv > 0 && nkv < N;
+      const bool glim_q = (glim || nanb) && nkv > 0 && nkv < N;
       if (((tp_att_whole_ && want) || glim_q) && qsplit_ok()) {
         tp_att_whole_ = false;
         tp_att_qsplit_ = true;
@@ -357,7 +360,8 @@
       need(hp.n_ff % 256 == 0 && hp.n_ff / 256 >= N, "FFN width");
     }
     need(hp.n_vocab % 16 == 0 && hp.n_vocab / 16 >= N, "vocabulary");  // (each GPU some rows of it: MG8)
-    tpk_ = tp_range(hp.ssm_nk, 2, N, r);
+    // (a model without DeltaNet has no such heads to share out: ARC_TP_WEIGHTS refused it)
+    tpk_ = hp.ssm_nk > 0 ? tp_range(hp.ssm_nk, 2, N, r) : TpRange{0, 0};
     tpf_sh_ = {0, tpg_.ffs};
     static const bool want_sh_split = getenv("ARC_TP_SH_SPLIT") && atoi(getenv("ARC_TP_SH_SPLIT")) != 0;
     if (want_sh_split && moe && !hp.gemma && !hp.inkling && tpg_.ffs >= 512 && tpg_.ffs % 256 == 0) {
@@ -503,7 +507,7 @@
     else if (!tp_att_whole_ && (plan ? tpg_.nkv > 0 : il <= hp.n_layer)) {
       out[n++] = B::Attention;
       if (hp.inkling) out[n++] = B::InkAttention;
-      if (hp.attn_gate_sep) out[n++] = B::AttnGate;
+      if (hp.attn_gate == gemm::AttnGate::Own) out[n++] = B::AttnGate;
     }
     if (il < hp.n_layer && tp_sh_split_) out[n++] = B::SharedExpert;
     if (il <= hp.n_layer && !hp.moe) out[n++] = B::DenseFfn;

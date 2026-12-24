@@ -59,6 +59,18 @@ inline Json arguments_object(const Json& tc) {
 
 // Renders messages + tools into the prompt text. `style_q38` selects the Qwen3.8 template variant
 // (reasoning-effort system preamble, reasoning preserved in history) over the Qwen3.5 one.
+// How many system / developer messages render() leaves out: those after the leading one (two for Qwen3.5's template)
+inline int dropped_system(const Json& messages, bool style_q38) {
+  int n = 0;
+  size_t lead = 0;
+  for (size_t i = 0; i < messages.size(); ++i) {
+    const std::string r = messages[i]["role"].str();
+    if (r != "system" && r != "developer") continue;
+    if (i == lead && lead < (style_q38 ? 1u : 2u)) ++lead;
+    else ++n;
+  }
+  return n;
+}
 inline std::string render(const Json& messages, const Json& tools, const ChatOptions& opt, bool style_q38) {
   std::string out;
   const size_t n = messages.size();
@@ -122,7 +134,7 @@ inline std::string render(const Json& messages, const Json& tools, const ChatOpt
     const Json& m = messages[i];
     const std::string r = role(i);
     if (i < num_sys && (r == "system" || r == "developer")) continue;
-    if (r == "system" || r == "developer") continue;  // later system messages are not supported by the template
+    if (r == "system" || r == "developer") continue;  // (the template takes none later: dropped_system() counts them)
     std::string content = trim(content_text(m["content"]));
     if (r == "user") {
       out += "<|im_start|>user\n" + content + "<|im_end|>\n";
@@ -388,6 +400,11 @@ inline size_t utf8_end(const std::string& s, size_t from, size_t to) {
   const unsigned char c = (unsigned char)s[k - 1];
   const size_t need = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
   return to - (k - 1) >= need ? to : k - 1;
+}
+// s without a UTF-8 character cut at its end (a reply that stopped at max_tokens inside one)
+inline std::string whole_utf8(std::string s) {
+  s.resize(utf8_end(s, 0, s.size()));
+  return s;
 }
 // The new end of a part that only grows, for streaming it: what follows the `sent` bytes, UTF-8 characters kept whole
 // (one split over tokens waits for its last byte).

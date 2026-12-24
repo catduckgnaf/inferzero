@@ -151,6 +151,9 @@ saves a round trip; most items take a minute on a small change.
     check takes another path);
   - every caller of a changed default is checked, and the other GPUs and models stay unchanged;
   - your measured runs show the switch's start line, so each number is known to come from the path you meant.
+- **The plans' unit tests** (no GPU, seconds; `build.ps1 tests\test_x.cpp` or `./build.sh test_x`, then run it):
+  `test_attn_plan`, `test_gemm_kind`, and `test_float_attn` / `test_accuracy` where the tree has them, before every
+  merge. A default changed in `zero/gemm/` changes its expectation there in the same commit.
 - **Kernels:**
   - a kernel launched without a local size (`run(..., nullptr)`) must not depend on `get_local_size()` beyond
     size-agnostic loops;

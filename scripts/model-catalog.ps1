@@ -30,7 +30,7 @@ $ArcModels = @(
     repo = "unsloth/Muse-Glimmer-1.5-30B-GGUF"; gb = 20.7; ram = 32
     plain = "A dense 28B model: careful answers, pictures, a drafter for speed. New here: checked on the laptop, " +
       "not yet on every card. 32 GB laptops."
-    files = @("Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf", "dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+    files = @("Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf", "dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf",
       "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf") },
   # (two GGUF parts in the repository's IQ3_S folder; the first start writes its 56 GB expert file, so `disk` counts
   #  both; serverz --pack then makes a package and the parts can go to a backup disk. Its image projector: bartowski's

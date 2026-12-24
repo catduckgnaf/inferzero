@@ -286,7 +286,7 @@ struct Lexer {
       else { o += (char)(hv * 16 + v); hv = -1; }
     }
     if (hv >= 0) o += (char)(hv * 16);
-    ++i;
+    if (i < s.size()) ++i;  // (its ">"; a string the file ends in has none, and i past the end made a compare throw)
     return o;
   }
   std::string name() {  // at '/'
@@ -746,7 +746,9 @@ inline void parse_cmap(const std::string& cm, Font& f) {
     return c;
   };
   const size_t max_map = 1u << 20;  // (codes per font: a CMap of 10,000 full ranges must not build 655 M entries)
-  while (lx.i < cm.size() && f.map.size() < max_map) {
+  size_t set = 0;  // (codes written, the same one again too: a range repeated a million times never grew the map)
+  const auto more = [&] { return f.map.size() < max_map && set < 4 * max_map; };
+  while (lx.i < cm.size() && more()) {
     std::string op;
     P v = lx.value(&op);
     if (v) { ops.push_back(v); continue; }
@@ -757,17 +759,17 @@ inline void parse_cmap(const std::string& cm, Font& f) {
         if (ops[k]->t == Obj::Str && ops[k + 1]->t == Obj::Str) f.map[code(ops[k]->s)] = u16(ops[k + 1]->s);
       }
     else if (op == "endbfrange")
-      for (size_t k = 0; k + 2 < ops.size() && f.map.size() < max_map; k += 3) {
+      for (size_t k = 0; k + 2 < ops.size() && more(); k += 3) {
         if (ops[k]->t != Obj::Str || ops[k + 1]->t != Obj::Str) continue;
         const uint32_t lo = code(ops[k]->s), hi = code(ops[k + 1]->s);
         if (hi < lo || hi - lo > 65535) continue;
         // (64-bit counters: hi 0xFFFFFFFF must not wrap a 32-bit one back to 0 forever)
         if (ops[k + 2]->t == Obj::Arr) {
-          for (uint64_t c = lo; c <= hi && c - lo < ops[k + 2]->a.size() && f.map.size() < max_map; ++c)
+          for (uint64_t c = lo; c <= hi && c - lo < ops[k + 2]->a.size() && more(); ++c, ++set)
             f.map[(uint32_t)c] = u16(ops[k + 2]->a[(size_t)(c - lo)]->s);
         } else if (ops[k + 2]->t == Obj::Str) {
           std::string dst = ops[k + 2]->s;
-          for (uint64_t c = lo; c <= hi && f.map.size() < max_map; ++c) {
+          for (uint64_t c = lo; c <= hi && more(); ++c, ++set) {
             f.map[(uint32_t)c] = u16(dst);
             if (!dst.empty()) {  // (the last byte counts up)
               size_t j = dst.size() - 1;
@@ -853,17 +855,19 @@ class Reader {
       if (desc && desc->t == Obj::Arr && !desc->a.empty()) {
         P cid = f_.resolve(desc->a[0]);
         if (P dw = f_.get(cid, "DW"); dw && dw->t == Obj::Num) f.dw = dw->n;
+        size_t set = 0;  // (codes written: a range repeated never grew the table, as the CMap's)
         if (P W = f_.get(cid, "W"); W && W->t == Obj::Arr)  // ([c [w1 w2 ...]] or [c1 c2 w])
-          for (size_t k = 0; k + 1 < W->a.size() && f.w.size() < (1u << 20);) {  // (as the CMap: 1 M codes at most)
+          for (size_t k = 0; k + 1 < W->a.size() && f.w.size() < (1u << 20) && set < (4u << 20);) {  // (1 M codes)
             P c0 = f_.resolve(W->a[k]), n1 = f_.resolve(W->a[k + 1]);
             if (!c0 || !n1) break;
             if (n1->t == Obj::Arr) {
-              for (size_t j = 0; j < n1->a.size() && j < 65536; ++j)
+              for (size_t j = 0; j < n1->a.size() && j < 65536; ++j, ++set)
                 if (P wv = f_.resolve(n1->a[j])) f.w[num_u(c0->n) + (uint32_t)j] = wv->n;
               k += 2;
             } else if (k + 2 < W->a.size()) {
               P wv = f_.resolve(W->a[k + 2]);
-              for (uint32_t c = num_u(c0->n); c <= num_u(n1->n) && c - num_u(c0->n) < 65536; ++c) f.w[c] = wv ? wv->n : f.dw;
+              for (uint32_t c = num_u(c0->n); c <= num_u(n1->n) && c - num_u(c0->n) < 65536; ++c, ++set)
+                f.w[c] = wv ? wv->n : f.dw;
               k += 3;
             } else break;
           }

@@ -1334,6 +1334,16 @@ __kernel void amax_probe(__global const float* v, int n, __global ulong* amax) {
 #define INK_ARG
 #define INK_ROW(v, n)
 #endif
+// (-DMROUTE: the stacked router's rows first, then the routing of the token's experts in the epilogue, moe.cl's mroute
+//  block in front of this file; the logits at C + c_off. Only the plain form)
+#ifdef MROUTE
+#if defined(Q2F) || defined(SPLITK) || defined(HEAD_AMAX) || defined(GDN_CONV) || defined(GU2) || defined(INK_CONV)
+#error "MROUTE: the plain one-launch GEMV only"
+#endif
+#else
+#define MR_ARG
+#define MR_EPI(lg, r0, rows)
+#endif
 #define WIN_U (2 * BBP / 4)          // uints per two-superblock window
 #define WIN_CALLS ((WIN_U + 15) / 16)
 // -DGEMV_DB (ARC_GEMV_DB=1, zero/xe2/engine_xe2.h; 2026-11-15, the loads kept in flight across the decode): the window
@@ -1380,7 +1390,7 @@ __kernel void amax_probe(__global const float* v, int n, __global ulong* amax) {
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void gemv(__global const uchar* raw, int N, int K, __global const uint* tabs, __global const char* aq,
                    __global const float* asc, __global const ushort* absum, int M, __global float* C, int c_off,
-                   int accumulate GU2_ARG HEAD_AMAX_ARG GDN_ARG INK_ARG) {
+                   int accumulate GU2_ARG HEAD_AMAX_ARG GDN_ARG INK_ARG MR_ARG) {
 #ifdef GEMV_WIDE
   __local uint win_all[16][WIDE_C * 16];  // (two windows a sub-group)
 #else
@@ -1730,6 +1740,7 @@ __kernel void gemv(__global const uchar* raw, int N, int K, __global const uint*
   }
   AMAX_END
   GDN_EPI
+  MR_EPI(C + c_off, r0, GROWS)
 #if defined(SPLITK) && !defined(Q2F)
   __local float part[16][GROWS];
   const int sg = get_sub_group_id() & 15;
@@ -2203,7 +2214,7 @@ inline void vb3x_dec(uint4 v, __local const uint* kt, uint* w, float* d, int* sc
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void gemv_v(__global const uchar* raw, int N, int K, __global const uint* tabs, __global const char* aq,
                      __global const float* asc, __global const ushort* absum, int M, __global float* C, int c_off,
-                     int accumulate GU2_ARG HEAD_AMAX_ARG GDN_ARG INK_ARG) {
+                     int accumulate GU2_ARG HEAD_AMAX_ARG GDN_ARG INK_ARG MR_ARG) {
   __local uint kt[VB_TABLES];
   vb_tables(kt, tabs);
   const int lane = get_sub_group_local_id();
@@ -2327,6 +2338,7 @@ __kernel void gemv_v(__global const uchar* raw, int N, int K, __global const uin
   }
   AMAX_END
   GDN_EPI
+  MR_EPI(C + c_off, r0, GROWS)
 #if defined(SPLITK) && !defined(Q2F)
   __local float part[16][GROWS];
   const int sg = get_sub_group_id() & 15;

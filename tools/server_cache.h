@@ -52,6 +52,17 @@
     rs.send(200, "application/json", r.dump());
   }
 
+  // Two servers may share these folders (two ports, one model file): each writes a temporary file of its own name, and
+  // a start removes only those nobody has written to for an hour (a server that was stopped left them)
+  static std::string tmp_of(const std::string& file) {
+    return file + "." + std::to_string(plat::process_id()) + ".tmp";
+  }
+  static bool stale_tmp(const std::filesystem::directory_entry& de) {
+    std::error_code e;
+    const auto t = de.last_write_time(e);
+    return !e && std::filesystem::file_time_type::clock::now() - t > std::chrono::hours(1);
+  }
+
   // ---- system-prompt cache: the state after a client's system prompt, on disk
   // Saved when a system prompt is processed for the first time (positions [0, sys_cut): its KV cache and the
   // recurrent states there; 27B: ~0.3 GB for Pi's ~4K tokens) and loaded when a request starts with it while the
@@ -227,9 +238,9 @@
     const int32_t h[2] = {kPrefixMagic, (int32_t)n};
     auto finish = [dir = prefix_dir_, group, cap = prefix_cap_, folder, file, n, t0](bool ok) {
       std::error_code e;
-      if (ok) std::filesystem::rename(file + ".tmp", file, e);
+      if (ok) std::filesystem::rename(tmp_of(file), file, e);
       if (!ok || e) {
-        std::filesystem::remove(file + ".tmp", e);
+        std::filesystem::remove(tmp_of(file), e);
         LOG_WRN("system-prompt cache: could not write %s (disk full or the folder not writable?): not saved; the next start processes the system prompt again\n", file.c_str());
         return;
       }
@@ -253,7 +264,7 @@
       }, (int)n, false);
       if (!ok) return;
       prefix_writer_ = start_writer([pieces, file, finish] {
-        FILE* f = fopen((file + ".tmp").c_str(), "wb");
+        FILE* f = fopen((tmp_of(file)).c_str(), "wb");
         bool w = f != nullptr;
         for (const auto& pc : *pieces)
           if (w) w = fwrite(pc.data(), 1, pc.size(), f) == pc.size();
@@ -262,10 +273,10 @@
       });
       return;
     }
-    FILE* f = fopen((file + ".tmp").c_str(), "wb");
+    FILE* f = fopen((tmp_of(file)).c_str(), "wb");
     if (!f) return;
     bool ok = with_file(f, [&] { return fwrite(h, 4, 2, f) == 2 && fwrite(P.data(), 4, n, f) == n && eng_.save_state(f, (int)n, false); },
-                        file + ".tmp");
+                        tmp_of(file));
     ok = fclose(f) == 0 && ok;
     finish(ok);
   }
@@ -276,7 +287,7 @@
     std::filesystem::create_directories(dir, ec);
     std::error_code ei;  // writes the server did not finish
     for (std::filesystem::directory_iterator it(dir, ei), end; !ei && it != end; it.increment(ei))
-      if (it->path().extension() == ".tmp") std::filesystem::remove(it->path(), ec);
+      if (it->path().extension() == ".tmp" && stale_tmp(*it)) std::filesystem::remove(it->path(), ec);
     prefix_dir_ = dir;
     prefix_cap_ = (uint64_t)(cap_gb * 1073741824.0);
   }
@@ -291,7 +302,7 @@
       const std::filesystem::directory_entry& de = *it;
       if (de.path().extension() == ".tmp") {  // a write the server did not finish (it was stopped)
         std::error_code ec2;
-        std::filesystem::remove(de.path(), ec2);
+        if (stale_tmp(de)) std::filesystem::remove(de.path(), ec2);
         continue;
       }
       if (de.path().extension() != ".arcs") continue;
@@ -399,7 +410,8 @@
     // the snapshot at the end of the last prompt is a few tokens after the one at its assistant turn start: not worth
     // its space (Qwen3.8 27B: 157 MB); the request being served diverges before both anyway
     eng_.drop_snapshot(1);
-    const std::string file = sess_dir_ + "/" + std::to_string((uint64_t)time(nullptr)) + "-" + std::to_string(++use_clock_) + ".arcs";
+    const std::string file = sess_dir_ + "/" + std::to_string((uint64_t)time(nullptr)) + "-" +
+                             std::to_string(plat::process_id()) + "-" + std::to_string(++use_clock_) + ".arcs";
     const std::vector<int> res = current_resume();
     // resumable from the last prompt's assistant turn on (Gemma keeps the sliding-window K/V from n_swa before it)
     const int floor = eng_.saved_floor(last_gen_cut_);
@@ -422,27 +434,27 @@
       }, last_gen_cut_);
       if (ok)
         writer = start_writer([pieces, file, failed] {
-          FILE* f = fopen((file + ".tmp").c_str(), "wb");
+          FILE* f = fopen((tmp_of(file)).c_str(), "wb");
           bool w = f != nullptr;
           for (const auto& pc : *pieces)
             if (w) w = fwrite(pc.data(), 1, pc.size(), f) == pc.size();
           if (f) w = fclose(f) == 0 && w;
           std::error_code e;
-          if (w) std::filesystem::rename(file + ".tmp", file, e);
+          if (w) std::filesystem::rename(tmp_of(file), file, e);
           if (!w || e) {
-            std::filesystem::remove(file + ".tmp", e);
+            std::filesystem::remove(tmp_of(file), e);
             *failed = true;
             LOG_WRN("session cache: could not write %s (disk full or the folder not writable?)\n", file.c_str());
           }
         });
     } else {
-      FILE* f = fopen((file + ".tmp").c_str(), "wb");
+      FILE* f = fopen((tmp_of(file)).c_str(), "wb");
       ok = f && with_file(f, [&] { return fwrite(head.data(), 4, head.size(), f) == head.size() && eng_.save_state(f, last_gen_cut_); },
-                          file + ".tmp");
+                          tmp_of(file));
       if (f) ok = fclose(f) == 0 && ok;
-      if (ok) std::filesystem::rename(file + ".tmp", file, ec);
+      if (ok) std::filesystem::rename(tmp_of(file), file, ec);
       ok = ok && !ec;
-      if (!ok) std::filesystem::remove(file + ".tmp", ec);
+      if (!ok) std::filesystem::remove(tmp_of(file), ec);
     }
     if (!ok) {
       LOG_WRN("session cache: the conversation (%zu tokens) was not saved (see the line before); it is processed again when it comes back\n", cached_.size());
@@ -490,7 +502,10 @@
     const bool done = written(s);  // a background write of this conversation finishes first
     FILE* f = done ? fopen(s.file.c_str(), "rb") : nullptr;
     SavedConv tmp;
-    const bool ok = f && with_file(f, [&] { return read_header(f, tmp) && eng_.load_state(f); });
+    // (the file's own tokens: with another conversation in it, the answer would come from that one's state)
+    const bool ok = f && with_file(f, [&] {
+      return read_header(f, tmp) && tmp.tokens == s.tokens && eng_.load_state(f);
+    });
     if (f) fclose(f);
     if (!ok) {  // unreadable or from another layout: forget it; the engine was reset
       LOG_WRN("session cache: could not read %s (damaged, or from another version): forgotten; the conversation is processed again\n", s.file.c_str());
