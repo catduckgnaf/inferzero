@@ -848,6 +848,9 @@ twice, so a token has 88 sums, 2 for each of the 44 runs. Every GPU keeps its kv
 copy of its share of the weights. `--split layer` cuts the 44 runs, not the 22 layers of the file: a stage holds the
 weights of the runs it makes.
 
+Its DFlash2 drafter runs on both splits as the other models' do ("DFlash2 on the tensor split" above); its target
+layers count the runs, 0-43. Not run on a GPU yet.
+
 ## Spark-X2.6 (spark2_5, 2026-12-24)
 
 Split by the rules of Qwen's dense models, two sums a layer (72 a token), over up to 4 GPUs: it has 4 kv-heads of 4
@@ -857,7 +860,11 @@ q-heads each. What differs:
 - **The gate has one row a head**, 16 in all: whole on every GPU, each reading its own heads' values.
 - **The window layers' rings** are kept on every GPU for its kv-heads, as Muse Glimmer's are.
 - **Its DSpark drafter** runs as DFlash2 does ("DFlash2 on the tensor split" above): the drafter on GPU 0, the output
-  head over every GPU's rows, the Markov step on GPU 0.
+  head over every GPU's rows, the Markov step on GPU 0. By layers it is on the last stage, and the stages before pass
+  its target layers' rows on with the hand-off.
+
+`bash tests/test_split_features.sh --sim` compares the drafted text with the plain text on every split of the small
+random models; `--model M.gguf --dflash D.gguf --gpus 2,3` does so with a real one. Not run on a GPU yet.
 
 ## Experts in RAM (GPUs with memory of their own)
 
