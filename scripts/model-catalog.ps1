@@ -32,10 +32,12 @@ $ArcModels = @(
       "not yet on every card. 32 GB laptops."
     files = @("Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf", "dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf",
       "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf") },
-  [pscustomobject]@{ key = "nb3b"; name = "Nanbeige4.3 3B (small and new; text only)"
-    repo = "Xylolabs/Nanbeige4.3-3B-GGUF"; gb = 3.4; ram = 16
+  # (its DFlash2 drafter from its authors' repository, put beside the model, where the server finds it)
+  [pscustomobject]@{ key = "nb3b"; name = "Nanbeige4.3 3B (small and new; text only; drafter)"
+    repo = "Xylolabs/Nanbeige4.3-3B-GGUF"; gb = 4.4; ram = 16
     plain = "A small model that thinks before it answers and calls tools; text only. 16 GB laptops."
-    files = @("Nanbeige4.3-3B-Q6_K.gguf") },
+    files = @("Nanbeige4.3-3B-Q6_K.gguf", "Nanbeige4.3-3B-Dflash2-Q8_0.gguf")
+    drafter = @{ repo = "Nanbeige/Nanbeige4.3-3B-Dflash2-GGUF"; file = "Nanbeige4.3-3B-Dflash2-Q8_0.gguf" } },
   # (its DSpark drafter from a repository of its own, put beside the model, where the server finds it)
   [pscustomobject]@{ key = "spark"; name = "Spark-X2.6 4B (small and new; text only; drafter)"
     repo = "XHToken/Spark-X2.6-4B-GGUF"; gb = 4.8; ram = 16

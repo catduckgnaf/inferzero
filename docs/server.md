@@ -316,6 +316,7 @@
   the folder with its `config.json` and `model.safetensors` (the snapshot folder of `hf download
   z-lab/Qwen3.8-27B-DFlash2` for the 27B, `hf download incoai/Qwen3.6-35B-A3B-DFlash2` for the 35B), or a drafter's
   `.gguf` file (Muse Glimmer: `dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf` from unsloth's Muse-Glimmer-1.5-30B-GGUF;
+  Nanbeige4.3: `Nanbeige4.3-3B-Dflash2-Q8_0.gguf` from Nanbeige's Nanbeige4.3-3B-Dflash2-GGUF;
   Spark-X2.6: `Spark-X2.6-4B-DSpark.gguf` from XHToken's Spark-X2.6-4B-DSpark-GGUF, a DSpark drafter in the same form,
   up to 7 drafts a step, cut where its own confidence falls). It drafts a
   block of 7 tokens per pass from the main model's hidden states. The model's MTP block stays loaded and each step

@@ -4,8 +4,8 @@
 
 - **Nanbeige4.3 3B runs (chaples55, #250).** A small dense model whose 22 layers run twice, with its own chat format,
   thinking and tool calls. It runs on the engine's shared attention and layers, in every weight type, on one GPU or
-  split over several. Text only; its DFlash2 drafter is not supported yet. The launchers offer the Q6_K file (`nb3b`,
-  3.4 GB).
+  split over several. Text only. Its DFlash2 drafter drafts up to 7 tokens a step with `--mtp`, found next to the model
+  or given with `--dflash FILE`. The launchers offer the Q6_K file with the drafter (`nb3b`, 4.4 GB).
 - **Spark-X2.6 4B runs (#95).** A small dense model for agents: three of four layers see a window of 512 tokens, the
   rest the whole context. Thinking at two strengths, tool calls, every weight type, one GPU or several. Text only. Its
   DSpark drafter drafts up to 7 tokens a step with `--mtp`, found next to the model or given with `--dflash FILE`. The
