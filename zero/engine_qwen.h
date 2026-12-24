@@ -194,7 +194,7 @@
       }
       // (ARC_GDN_AHEAD: in pieces, their small products made ahead in big_, whose rows the conv and its history have
       //  read. Not a batched pass: big_ holds the other sequences' rows)
-      if (one && gdna_ && fuse && batch_.empty() && Tq >= kGdnAheadMin) {
+      if (gdna_ && fuse && batch_.empty() && Tq >= kGdnAheadMin) {
         gdna_run(cq, C, gq, nk, nv, L.S, Tq, oq, L.dt_bias, L.ssm_a, big_, gdn_ahead());
         return;
       }

@@ -205,7 +205,7 @@ $overrides["INK_ATTN_OWN"] = $hid  # (fix/ink-buf-alias: the attention rows in b
 # (feat/gdn-ahead: the DeltaNet's small products made ahead, the B-series' default, opt-in elsewhere)
 $overrides["GDN_AHEAD"] = ("on by default on the B-series for Qwen3.5 / 3.6 / 3.8 and Qwen4, whose KL was checked; " +
   "not for Flash Next, not KL-checked (a Pro B60, #121, Qwen4 fast: pp4096 +4.3 %, pp16384 +1.6 %); 0 off; " +
-  "opt-in elsewhere (16-lane XMX); not bit for bit")
+  "opt-in elsewhere (XMX of 16 or 8 lanes) and for NemoChonk; not bit for bit")
 # (phase2/gdn-conv: the DeltaNet conv in the qkvz GEMV's epilogue, opt-in until measured per GPU kind)
 $overrides["GDN_CONV_EPI"] = "opt-in everywhere: slower on Xe-LPG (2026-12-05); the B-series to measure (bit for bit)"
 # (phase2/gdn-norm: gated_norm_quant in one token's gdn_recur, opt-in until measured per GPU kind)

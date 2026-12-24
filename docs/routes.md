@@ -44,6 +44,9 @@ QTYPE 7 of `gemm.cl` (`kGemmQ8M`).
 | `gdn_ahead.cl` | `gdn_abt` | Phase 2 | the DeltaNet chain, stays its own kernel | golden; XMX forms: contributors | new default on the B-series (ARC_GDN_AHEAD=0: old) |
 | `gdn_ahead.cl` | `gdn_kq` | Phase 2 | the DeltaNet chain, stays its own kernel | golden; XMX forms: contributors | new default on the B-series (ARC_GDN_AHEAD=0: old) |
 | `gdn_ahead.cl` | `gdn_state` | Phase 2 | the DeltaNet chain, stays its own kernel | golden; XMX forms: contributors | new default on the B-series (ARC_GDN_AHEAD=0: old) |
+| `gdn_ahead8.cl` | `gdn_abt8` | Phase 2 | the DeltaNet chain, stays its own kernel | its start check against `gdn_chunk` / `gdn_recur`, KL; 8-lane XMX (A770, 140T) | opt-in (ARC_GDN_AHEAD=1) |
+| `gdn_ahead8.cl` | `gdn_kq8` | Phase 2 | the DeltaNet chain, stays its own kernel | its start check against `gdn_chunk` / `gdn_recur`, KL; 8-lane XMX (A770, 140T) | opt-in (ARC_GDN_AHEAD=1) |
+| `gdn_ahead8.cl` | `gdn_state8` | Phase 2 | the DeltaNet chain, stays its own kernel | its start check against `gdn_chunk` / `gdn_recur`, KL; 8-lane XMX (A770, 140T) | opt-in (ARC_GDN_AHEAD=1) |
 | `gdn_x.cl` | `gdn_chunk_x` | Phase 2 | the DeltaNet chain, stays its own kernel | golden; XMX forms: contributors | old default |
 | `gdn_x.cl` | `gdn_chunk_x8` | Phase 2 | the DeltaNet chain, stays its own kernel | golden; XMX forms: contributors | old default |
 | `f32_x.cl` | `gemm_f32_x` | Phase 2 (the Qwen4 pilot, its blocks) | the `f32_small` strategy of a prompt chunk on XMX, 16 and 8 lanes: each f32 value as two BF16 halves (`strategies/f32.h`, `ARC_F32_XMX`) | its first-use check against `gemv_bf16`, Qwen4's KL | the default on the B-series, opt-in elsewhere |

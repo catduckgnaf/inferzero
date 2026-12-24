@@ -748,7 +748,7 @@
   // chunks and a short one; gated and fused gates); outputs or states more than 1e-4 of their size apart: not used.
   std::string gdnx_src_;
   bool gdnx_ = false;
-  bool gdnx_wanted() const { return gdn_chunk_mode() == 3 && (cl_.xmx || gdn_xemu()); }
+  bool gdnx_wanted() const { return gdn_chunk_mode() == 3 && hp.gdn_steps == 1 && (cl_.xmx || gdn_xemu()); }
   bool gdnx_8() const { return gdn_xemu() == 8 || (gdn_xemu() != 16 && cl_.sg8); }
   const char* gdnx_name() const { return gdnx_8() ? "gdn_chunk_x8" : "gdn_chunk_x"; }
   size_t gdnx_wg() const { return gdnx_8() ? 128 : 256; }
@@ -773,13 +773,18 @@
     gdnx_ = it->second;
   }
   // ---- the DeltaNet of a prompt chunk with its small products made ahead (ARC_GDN_AHEAD, zero/kernels/gdn_ahead.cl;
-  // 16-lane XMX, ARC_GDN_XEMU emulates it): three launches for each piece of so many tokens, 1 = 2,048 (a Pro B60, one
-  // layer of 8,192 tokens by bench/pp_kit: gdn_recur 9.31 ms, pieces of 2,048 6.98, 1,024 7.08, 8,192 7.35; #121).
+  // on 8-lane XMX gdn_ahead8.cl; ARC_GDN_XEMU emulates either): three launches for each piece of so many tokens,
+  // 1 = 2,048 (a Pro B60, one layer of 8,192 tokens by bench/pp_kit: gdn_recur 9.31 ms, pieces of 2,048 6.98, 1,024
+  // 7.08, 8,192 7.35; #121).
   // The kind's default (gemm::KindEntry::gdn_ahead, the B-series since 2026-12-16), =0 off: not bit for bit gdn_recur's
   // (the sums in another order), KL-checked. Checked at start as gdnx_
   static constexpr int kGdnAheadMin = 256;
-  static constexpr size_t kGdnaKq = 12288 * 4, kGdnaAb = 2176 * 4;  // (bytes a block of 32 tokens: KQ_REC, AB_REC)
-  std::string gdna_src_;
+  // (a block: 32 tokens, or 16 of three updates each, Hparams::gdn_steps; its bytes a k-head and a v-head: gdn_ahead.cl
+  //  KQ_REC, AB_REC)
+  int gdna_block() const { return hp.gdn_steps > 1 ? 16 : 32; }
+  size_t gdna_kq() const { return (hp.gdn_steps > 1 ? 14336 : 12288) * 4; }
+  size_t gdna_ab() const { return (hp.gdn_steps > 1 ? 3328 : 2176) * 4; }
+  std::string gdna_src_, gdna8_src_;
   bool gdna_ = false;
   // (ARC_GDN_AHEAD: the piece's tokens, 0 off, -1 not set)
   static int gdn_ahead_env() {
@@ -793,7 +798,8 @@
     return n;
   }
   // The default is for the models whose KL was checked with it: the Qwen3.5 / 3.6 / 3.8 family and Qwen4. Flash Next,
-  // and any DeltaNet model added later, keeps gdn_recur until its KL is run. Not where ARC_GDN_CHUNK asks for another
+  // NemoChonk (three updates a token: gdn_ahead.cl GDN_STEPS) and any DeltaNet model added later keep gdn_recur until
+  // their KL is run. Not where ARC_GDN_CHUNK asks for another
   int gdn_ahead() const {
     const int env = gdn_ahead_env();
     if (env >= 0) return env;
@@ -801,9 +807,9 @@
     return checked && !gdn_chunk_on() ? gemm_defaults().gdn_ahead : 0;
   }
   std::string gdna_defs() const {
-    return std::string("-cl-intel-256-GRF-per-thread") + (gdn_xemu() ? " -DGDN_XMX_EMU" : "");
+    return std::string("-cl-intel-256-GRF-per-thread") + (gdn_xemu() ? " -DGDN_XMX_EMU" : "") + gdn_defs_;
   }
-  // ARC_GDN_ROWS (2026-12-19, opt-in): gdn_state's state rows a sub-group, 8 or 4, else the kind's
+  // ARC_GDN_ROWS (2026-12-19, opt-in; 16 lanes only): gdn_state's state rows a sub-group, 8 or 4, else the kind's
   // (gemm::GpuDefaults::gdn_rows, 8 on every kind). A v-head's 128 rows at 8 a sub-group are 16 sub-groups: Qwen4's 32
   // heads give 512, ~2 an EU of a B70, which ran gdn_state at 25 % of its bandwidth (#122, 4K prompt). At 4, two
   // work-groups a head: twice the sub-groups, each row's products and sums as at 8 (DPAS at repeat count 4)
@@ -821,76 +827,88 @@
   // x, ab (the raw projections), S, o as gdn_recur -DFUSE_GATES; work: the operands' room, the piece cut to fit it
   void gdna_run(cl_mem x, int C, cl_mem ab, int nk, int nv, cl_mem S, int T, cl_mem o, cl_mem dtb, cl_mem ssa,
                 cl_mem work, int piece) {
-    const size_t block = nk * kGdnaKq + nv * kGdnaAb;
-    const int seg = (int)std::min<size_t>(piece / 32, work->size / block) * 32;
+    const int R = hp.gdn_steps, vd = hp.gdn_vd(), bt = gdna_block();
+    const size_t kqb = gdna_kq(), abb = gdna_ab(), block = nk * kqb + nv * abb;
+    const int seg = (int)std::min<size_t>(piece / bt, work->size / block) * bt;
     if (seg <= 0) throw std::logic_error("gdna_run: no room for a block");
-    cl_kernel kq = kernel("gdna", gdna_defs(), "gdn_kq"), kt = kernel("gdna", gdna_defs(), "gdn_abt"),
-              ks = kernel("gdna", gdna_defs() + (gdn_rows() == 4 ? " -DGS_R=4" : ""), "gdn_state");
+    const bool g8 = gdnx_8();
+    const char *nq = g8 ? "gdn_kq8" : "gdn_kq", *nt = g8 ? "gdn_abt8" : "gdn_abt",
+               *ns = g8 ? "gdn_state8" : "gdn_state";
+    const std::string d = gdna_defs();
+    cl_kernel kq = kernel(g8 ? "gdna8" : "gdna", d, nq), kt = kernel(g8 ? "gdna8" : "gdna", d, nt),
+              ks = g8 ? kernel("gdna8", d, ns) : kernel("gdna", d + (gdn_rows() == 4 ? " -DGS_R=4" : ""), ns);
     for (int c0 = 0; c0 < T; c0 += seg) {
-      const int t = std::min(seg, T - c0), nb = (t + 31) / 32;
-      const cl_mem abt = from(work, (size_t)nk * (seg / 32) * kGdnaKq);
-      const uint64_t kb = (uint64_t)nk * nb * kGdnaKq, tb = (uint64_t)nv * nb * kGdnaAb;
-      const size_t one = 16, wg = 256, gq = (size_t)nk * nb * 16, gt = (size_t)nv * nb * 16,
-                   gs = (size_t)nv * 256 * (8 / gdn_rows());
+      const int t = std::min(seg, T - c0), nb = (t + bt - 1) / bt;
+      const cl_mem abt = from(work, (size_t)nk * (seg / bt) * kqb);
+      const uint64_t kb = (uint64_t)nk * nb * kqb, tb = (uint64_t)nv * nb * abb;
+      // (the state's sub-groups: 8 or 4 rows each; at 8 lanes 4 share 8 rows, gdn_ahead8.cl GS_Q)
+      const size_t one = g8 ? 8 : 16, sgs = g8 ? (size_t)vd / 8 * 4 : (size_t)vd / gdn_rows();
+      const size_t wg = g8 ? 32 : std::min<size_t>(sgs, 16) * 16;
+      const size_t gq = (size_t)nk * nb * one, gt = (size_t)nv * nb * one, gs = (size_t)nv * sgs * one;
       set_args(kq, 0, x, C, nk, c0, t, nb, work);
-      launch_bytes(kb + (uint64_t)t * 2 * nk * 512);
-      run("gdn_kq", kq, 1, &gq, &one);
+      launch_bytes(kb + (uint64_t)t * (1 + R) * nk * 512);
+      run(nq, kq, 1, &gq, &one);
       set_args(kt, 0, x, C, nk, nv, c0, t, nb, work, ab, dtb, ssa, abt);
-      launch_bytes(kb + tb + (uint64_t)t * (2 * nk * 512 + 2 * nv * 4));
-      run("gdn_abt", kt, 1, &gt, &one);
+      launch_bytes(kb + tb + (uint64_t)t * (1 + R) * (nk * 512 + nv * 4));
+      run(nt, kt, 1, &gt, &one);
       set_args(ks, 0, x, C, nk, nv, c0, t, nb, work, abt, S, o);
-      launch_bytes(kb + tb + 2ull * S->size + (uint64_t)t * 2 * nv * 512);
-      run("gdn_state", ks, 1, &gs, &wg);
+      launch_bytes(kb + tb + 2ull * S->size + (uint64_t)t * (1 + R) * nv * vd * 4);
+      run(ns, ks, 1, &gs, &wg);
     }
   }
   void gdna_init() {
     if (!gdn_ahead()) return;
-    if (!(gdn_xemu() || (cl_.xmx && !cl_.sg8))) {
+    if (!gdn_xemu() && !cl_.xmx) {
       static std::once_flag said;  // (said where asked for; the default is only not taken)
       if (gdn_ahead_env() > 0)
-        std::call_once(said, [] { zlog::eprintf("inferzero: ARC_GDN_AHEAD needs 16-lane XMX: gdn_recur\n"); });
+        std::call_once(said, [] { zlog::eprintf("inferzero: ARC_GDN_AHEAD needs XMX: gdn_recur\n"); });
       return;
     }
     static std::mutex mu;
     static std::map<std::string, bool> known;
     std::lock_guard<std::mutex> g(mu);
-    const std::string key = cl_.device_id + (gdn_xemu() ? "|emulated" : "") + (gdn_rows() == 4 ? "|r4" : "");
+    const char* form = gdnx_8() ? "|8" : gdn_rows() == 4 ? "|r4" : "";
+    const std::string key = cl_.device_id + (gdn_xemu() ? "|emulated" : "") + form + gdn_defs_;
     auto it = known.find(key);
     if (it == known.end()) {
       it = known.emplace(key, gdnx_check(true)).first;
       if (it->second)
         zlog::eprintf("inferzero: DeltaNet with its products made ahead (ARC_GDN_AHEAD), pieces of %d tokens%s: "
-                      "checked against gdn_chunk\n", gdn_ahead(),
-                      gdn_xemu() ? (gdn_rows() == 4 ? ", DPAS emulated, 4 state rows a sub-group" : ", DPAS emulated")
-                                 : gdn_rows() == 4 ? ", 4 state rows a sub-group" : "");
+                      "checked against %s\n", gdn_ahead(),
+                      (std::string(gdn_xemu() ? ", DPAS emulated" : "") +
+                       (gdnx_8() ? ", 8 lanes" : gdn_rows() == 4 ? ", 4 state rows a sub-group" : "")).c_str(),
+                      hp.gdn_steps > 1 ? "gdn_recur" : "gdn_chunk");
     }
     gdna_ = it->second;
   }
-  // (ahead: gdna_run in place of gdn_chunk_x, in pieces of 64 tokens; it takes the raw projections only)
+  // (ahead: gdna_run in place of gdn_chunk_x, in pieces of 64 tokens; it takes the raw projections only. A model of
+  //  several updates a token has no gdn_chunk: against gdn_recur, whose kernel takes the same arguments)
   bool gdnx_check(bool ahead = false) {
     const char* what = ahead ? "the DeltaNet with its products made ahead" : "the chunked DeltaNet on XMX";
     const char* other = ahead ? "gdn_recur" : "gdn_chunk";
     zrt::LaunchReal real_;  // (run for real under runz --spill-dry: zero/clrt.h)
-    const int nk = 1, nv = 2, M = 100, C = 2 * nk * 128 + nv * 128;
+    const int nk = 1, nv = 2, M = 100, R = hp.gdn_steps, vd = hp.gdn_vd(), nab = (1 + R) * nv;
+    const int C = (1 + R) * nk * 128 + R * nv * vd;
     uint32_t seed = 977;
     auto rnd = [&]() { seed = seed * 1664525u + 1013904223u; return (float)(seed >> 8) / 16777216.0f; };  // [0, 1)
     auto nrm = [&]() { return (rnd() + rnd() + rnd() - 1.5f) * 2.0f; };
-    std::vector<float> xh((size_t)M * C), raw((size_t)M * 2 * nv), gated((size_t)M * 2 * nv), dtb(nv), ssa(nv),
-        s0((size_t)nv * 128 * 128);
+    std::vector<float> xh((size_t)M * C), raw((size_t)M * nab), gated((size_t)M * nab), dtb(nv), ssa(nv),
+        s0((size_t)nv * vd * 128);
     for (int t = 0; t < M; ++t) {
       float* r = &xh[(size_t)t * C];
       for (int c = 0; c < C; ++c) r[c] = nrm();
-      for (int hd = 0; hd < 2 * nk; ++hd) {  // (q then k rows of unit length, q times 1/sqrt(128), as gdn_conv makes them)
+      // (q then k rows of unit length, q times 1/sqrt(128), as gdn_conv makes them)
+      for (int hd = 0; hd < (1 + R) * nk; ++hd) {
         float ss = 0.0f;
         for (int i = 0; i < 128; ++i) ss += r[hd * 128 + i] * r[hd * 128 + i];
         const float sc = (hd < nk ? 1.0f / std::sqrt(128.0f) : 1.0f) / std::sqrt(ss);
         for (int i = 0; i < 128; ++i) r[hd * 128 + i] *= sc;
       }
-      for (int i = 0; i < 2 * nv; ++i) raw[(size_t)t * 2 * nv + i] = nrm() * 2.0f;
+      for (int i = 0; i < nab; ++i) raw[(size_t)t * nab + i] = nrm() * 2.0f;
     }
     for (int hh = 0; hh < nv; ++hh) { dtb[hh] = nrm(); ssa[hh] = -std::exp(nrm()); }
     for (auto& v : s0) v = nrm() * 0.1f;
-    for (int t = 0; t < M; ++t)
+    for (int t = 0; t < M && !ahead; ++t)
       for (int hh = 0; hh < nv; ++hh) {  // (gdn_gates' form)
         const float a = raw[(size_t)t * 2 * nv + hh] + dtb[hh];
         gated[(size_t)t * 2 * nv + hh] = std::exp((a > 20.0f ? a : std::log(1.0f + std::exp(a))) * ssa[hh]);
@@ -908,21 +926,23 @@
         const cl_mem bab = mk(fuse ? raw : gated);
         std::vector<float> out[2], st[2];
         for (int x = 0; x < 2; ++x) {
-          const cl_mem bS = mk(s0), bo = mk(std::vector<float>((size_t)M * nv * 128, 0.0f));
+          const cl_mem bS = mk(s0), bo = mk(std::vector<float>((size_t)M * nv * vd, 0.0f));
           if (x == 1 && ahead) {
-            const size_t room = 2 * (nk * kGdnaKq + nv * kGdnaAb);
+            const size_t room = (size_t)(64 / gdna_block()) * (nk * gdna_kq() + nv * gdna_ab());
             const cl_mem bk = mk(std::vector<float>(room / 4, 0.0f));
             gdna_run(bx, C, bab, nk, nv, bS, M, bo, bdt, bsa, bk, 64);
           } else {
             const std::string d0 = std::string("-cl-intel-256-GRF-per-thread") + (fuse ? " -DFUSE_GATES" : "");
-            cl_kernel k = x == 0 ? kernel("ops", d0, "gdn_chunk") : kernel("gdnx", gdnx_defs(fuse != 0), gdnx_name());
+            cl_kernel k = R > 1 ? k_gdn_recur_g_ : x == 0 ? kernel("ops", d0, "gdn_chunk")
+                                                          : kernel("gdnx", gdnx_defs(fuse != 0), gdnx_name());
             int Ci = C, nki = nk, nvi = nv, Mi = M;
             set_args(k, 0, bx, Ci, bab, nki, nvi, bS, Mi, bo, bS);
             if (fuse) set_args(k, 9, bdt, bsa);
-            size_t g1 = x == 0 ? (size_t)nv * 2 * 256 : (size_t)nv * gdnx_wg(), l1 = x == 0 ? 256 : gdnx_wg();
+            size_t g1 = R > 1 ? (size_t)nv * vd : x == 0 ? (size_t)nv * 2 * 256 : (size_t)nv * gdnx_wg();
+            size_t l1 = R > 1 ? 64 : x == 0 ? 256 : gdnx_wg();
             run("gdnx_check", k, 1, &g1, &l1);
           }
-          out[x].resize((size_t)M * nv * 128);
+          out[x].resize((size_t)M * nv * vd);
           st[x].resize(s0.size());
           CL_CHECK(clEnqueueReadBuffer(cl_.queue, bo, CL_TRUE, 0, out[x].size() * 4, out[x].data(), 0, nullptr, nullptr));
           CL_CHECK(clEnqueueReadBuffer(cl_.queue, bS, CL_TRUE, 0, st[x].size() * 4, st[x].data(), 0, nullptr, nullptr));
@@ -950,8 +970,8 @@
     }
     for (cl_mem& m : bufs) free_buf(m);
     if (!ok && worst >= 0.0)
-      zlog::eprintf("inferzero: %s differs from gdn_chunk (%.2e of the result): %s instead (please report)\n", what,
-                    worst, other);
+      zlog::eprintf("inferzero: %s differs from %s (%.2e of the result): %s instead (please report)\n", what,
+                    R > 1 ? "gdn_recur" : "gdn_chunk", worst, other);
     else if (ok && gdn_xemu())
       zlog::eprintf("inferzero: %s: largest difference %.2e of the result\n", what, worst);
     return ok;

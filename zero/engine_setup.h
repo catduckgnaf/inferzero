@@ -635,6 +635,11 @@
       if (gdna_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/gdn_ahead.cl");
       gdna_src_ = tile_src() + gdna_src_;
     }
+    if (which == "gdna8" && gdna8_src_.empty()) {  // (the same on 8-lane XMX)
+      gdna8_src_ = read_file(opt.kernel_dir + "/gdn_ahead8.cl");
+      if (gdna8_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/gdn_ahead8.cl");
+      gdna8_src_ = tile_src() + gdna8_src_;
+    }
     if (which == "hcx" && hcx_src_.empty()) {  // (the HC mixers' up and mean in one launch, gemm/strategies/mixer.h)
       hcx_src_ = read_file(opt.kernel_dir + "/hc_x.cl");
       if (hcx_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/hc_x.cl");
@@ -690,7 +695,7 @@
                              : which == "inkx" ? inkx_src_ : which == "inkx8" ? inkx8_src_
                              : which == "xw" ? xw_src_ : which == "xw8" ? xw8_src_
                              : which == "mxw8" ? mxw8_src_ : which == "one" ? one_src_
-                             : which == "gdna" ? gdna_src_ : which == "hcx" ? hcx_src_
+                             : which == "gdna" ? gdna_src_ : which == "gdna8" ? gdna8_src_ : which == "hcx" ? hcx_src_
                              : which == "f32x" ? f32x_src_
                              : ops_.for_kernel(name);
     // (the H8 rotation, kernels/rot.cl, in front of the kernels that use it: h8.cl's, decode.cl's h8r_decode and
