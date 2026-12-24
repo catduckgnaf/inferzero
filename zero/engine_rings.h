@@ -88,38 +88,27 @@
       if (pos + T - 1 - cap < s.pos - w) continue;  // (not reached yet)
       s.att_want = false;
       if (s.pos < att_floor()) continue;  // (gone)
-      const auto segs = att_segs(s.pos);
-      s.att.resize(segs.size());
-      for (size_t i = 0; i < segs.size(); ++i) {
-        s.att[i].resize(segs[i].n);
-        CL_CHECK(clEnqueueReadBuffer(cl_.queue, segs[i].b, CL_FALSE, segs[i].off, segs[i].n, s.att[i].data(), 0,
-                                     nullptr, nullptr));
-      }
-      clFinish(cl_.queue);
+      att_copy(s.pos, s.att);
       s.att_ok = true;
     }
   }
-  // restore: the window's copy back to its slots (by position, as att_segs places it), or, with none taken yet, the
-  // rings as they are while they still hold it; restore() then puts the position and any recurrent state back. False:
-  // neither (the caller processes the conversation again)
-  bool att_restore(Snap& s) {
-    if (!s.att_ok) {
-      if (!s.att_want || !att_holds(s.pos)) return false;
-      last_drafts_.clear();
-      return true;
+  // a conversation about to be saved: the copies its snapshots still wait for, taken now, so that they are saved too
+  void att_keep() {
+    if (!att_rings()) return;
+    for (Snap& s : snaps_) {
+      if (s.pos < 0 || !s.att_want || s.att_ok || !att_holds(s.pos)) continue;
+      att_copy(s.pos, s.att);
+      s.att_want = false;
+      s.att_ok = true;
     }
-    const auto segs = att_segs(s.pos);
-    if (segs.size() != s.att.size()) return false;
-    for (size_t i = 0; i < segs.size(); ++i)  // (every size first: nothing written when one does not match)
-      if (segs[i].n != s.att[i].size()) return false;
-    for (size_t i = 0; i < segs.size(); ++i)
-      CL_CHECK(clEnqueueWriteBuffer(cl_.queue, segs[i].b, CL_FALSE, segs[i].off, segs[i].n, s.att[i].data(), 0,
-                                    nullptr, nullptr));
-    clFinish(cl_.queue);
-    att_hi_ = s.pos;  // (the slots past it hold a later sequence's positions: never rewound into)
-    // (the rings hold [s.pos - window, s.pos) of this sequence now, from its block: the slots below hold the abandoned
-    //  one, so no rewind, snapshot or save may reach below it; lower or higher than the floor before)
-    att_lo_ = std::max(0, s.pos - att_ring_win()) / 16 * 16;
+  }
+  // restore: the window's copy back to its slots, or, with none taken yet, the rings as they are while they still hold
+  // it; restore() then puts the position and any recurrent state back. False: neither (the caller goes on from another
+  // point). Until 2026-12-24 the copy's ranges were cut at att_lo_, which a later snapshot's restore had raised since:
+  // the sizes did not match, and the server read the whole conversation again (#239)
+  bool att_restore(Snap& s) {
+    if (s.att_ok) return att_put(s.pos, s.att);
+    if (!s.att_want || !att_holds(s.pos)) return false;
     last_drafts_.clear();
     return true;
   }
@@ -129,9 +118,13 @@
   // another size (another chunk) puts it back too
   void att_take(std::vector<std::vector<uint8_t>>& out) {
     out.clear();
-    if (!att_rings() || !att_holds(pos)) return;
+    if (att_rings() && att_holds(pos)) att_copy(pos, out);
+  }
+  // (the window before p, which the rings hold)
+  void att_copy(int p, std::vector<std::vector<uint8_t>>& out) {
+    out.clear();
     std::vector<int> unit;
-    const auto segs = att_segs(pos, true, &unit);
+    const auto segs = att_segs(p, true, &unit);
     out.resize(unit.empty() ? 0 : unit.back() + 1);
     std::vector<size_t> at(out.size(), 0);
     for (size_t i = 0; i < segs.size(); ++i) out[unit[i]].resize(out[unit[i]].size() + segs[i].n);
@@ -142,7 +135,7 @@
     }
     clFinish(cl_.queue);
   }
-  // ... put back by position at p (restore_host), as att_restore puts a device snapshot's: false where the sizes do
+  // ... put back by position at p (restore_host, att_restore): false where the sizes do
   // not match this cache (nothing written then)
   bool att_put(int p, const std::vector<std::vector<uint8_t>>& in) {
     std::vector<int> unit;
@@ -158,7 +151,9 @@
       at[unit[i]] += segs[i].n;
     }
     clFinish(cl_.queue);
-    att_hi_ = p;
+    att_hi_ = p;  // (the slots past it hold a later sequence's positions: never rewound into)
+    // (the rings hold [p - window, p) of this sequence now, from its block: the slots below hold the abandoned one, so
+    //  no rewind, snapshot or save may reach below it; lower or higher than the floor before)
     att_lo_ = std::max(0, p - att_ring_win()) / 16 * 16;
     last_drafts_.clear();
     return true;

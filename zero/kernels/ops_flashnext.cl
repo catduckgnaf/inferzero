@@ -1247,6 +1247,61 @@ inline float q8ssb_dot_r(float s, uint4 q, __local const float* x) {
   for (int j = 0; j < 16; ++j) acc += (s * (float)(char)((w[j / 4] >> (8 * (j % 4))) & 0xFF)) * x[16 * j + lane];
   return acc;
 }
+// (-DHC_KS4 / -DHC_UP_OPT: as_char4 byte unpack, exact same products and sum order as q8sb_dot_r / q8ssb_dot_r)
+inline float q8sb_dot_c4_slm(float d, uint4 q, __local const float* x) {
+  const int lane = get_sub_group_local_id();
+  const char4 c0 = as_char4(q.x), c1 = as_char4(q.y), c2 = as_char4(q.z), c3 = as_char4(q.w);
+  float acc = 0.0f;
+  acc = fma((float)c0.x, x[16 * 0 + lane], acc);  acc = fma((float)c0.y, x[16 * 1 + lane], acc);
+  acc = fma((float)c0.z, x[16 * 2 + lane], acc);  acc = fma((float)c0.w, x[16 * 3 + lane], acc);
+  acc = fma((float)c1.x, x[16 * 4 + lane], acc);  acc = fma((float)c1.y, x[16 * 5 + lane], acc);
+  acc = fma((float)c1.z, x[16 * 6 + lane], acc);  acc = fma((float)c1.w, x[16 * 7 + lane], acc);
+  acc = fma((float)c2.x, x[16 * 8 + lane], acc);  acc = fma((float)c2.y, x[16 * 9 + lane], acc);
+  acc = fma((float)c2.z, x[16 * 10 + lane], acc); acc = fma((float)c2.w, x[16 * 11 + lane], acc);
+  acc = fma((float)c3.x, x[16 * 12 + lane], acc); acc = fma((float)c3.y, x[16 * 13 + lane], acc);
+  acc = fma((float)c3.z, x[16 * 14 + lane], acc); acc = fma((float)c3.w, x[16 * 15 + lane], acc);
+  return d * acc;
+}
+inline float q8sb_dot_c4_reg(float d, uint4 q, const float* xv) {
+  const char4 c0 = as_char4(q.x), c1 = as_char4(q.y), c2 = as_char4(q.z), c3 = as_char4(q.w);
+  float acc = 0.0f;
+  acc = fma((float)c0.x, xv[0], acc);  acc = fma((float)c0.y, xv[1], acc);
+  acc = fma((float)c0.z, xv[2], acc);  acc = fma((float)c0.w, xv[3], acc);
+  acc = fma((float)c1.x, xv[4], acc);  acc = fma((float)c1.y, xv[5], acc);
+  acc = fma((float)c1.z, xv[6], acc);  acc = fma((float)c1.w, xv[7], acc);
+  acc = fma((float)c2.x, xv[8], acc);  acc = fma((float)c2.y, xv[9], acc);
+  acc = fma((float)c2.z, xv[10], acc); acc = fma((float)c2.w, xv[11], acc);
+  acc = fma((float)c3.x, xv[12], acc); acc = fma((float)c3.y, xv[13], acc);
+  acc = fma((float)c3.z, xv[14], acc); acc = fma((float)c3.w, xv[15], acc);
+  return d * acc;
+}
+inline float q8ssb_dot_c4_slm(float s, uint4 q, __local const float* x) {
+  const int lane = get_sub_group_local_id();
+  const char4 c0 = as_char4(q.x), c1 = as_char4(q.y), c2 = as_char4(q.z), c3 = as_char4(q.w);
+  float acc = 0.0f;
+  acc = fma(s * (float)c0.x, x[16 * 0 + lane], acc);  acc = fma(s * (float)c0.y, x[16 * 1 + lane], acc);
+  acc = fma(s * (float)c0.z, x[16 * 2 + lane], acc);  acc = fma(s * (float)c0.w, x[16 * 3 + lane], acc);
+  acc = fma(s * (float)c1.x, x[16 * 4 + lane], acc);  acc = fma(s * (float)c1.y, x[16 * 5 + lane], acc);
+  acc = fma(s * (float)c1.z, x[16 * 6 + lane], acc);  acc = fma(s * (float)c1.w, x[16 * 7 + lane], acc);
+  acc = fma(s * (float)c2.x, x[16 * 8 + lane], acc);  acc = fma(s * (float)c2.y, x[16 * 9 + lane], acc);
+  acc = fma(s * (float)c2.z, x[16 * 10 + lane], acc); acc = fma(s * (float)c2.w, x[16 * 11 + lane], acc);
+  acc = fma(s * (float)c3.x, x[16 * 12 + lane], acc); acc = fma(s * (float)c3.y, x[16 * 13 + lane], acc);
+  acc = fma(s * (float)c3.z, x[16 * 14 + lane], acc); acc = fma(s * (float)c3.w, x[16 * 15 + lane], acc);
+  return acc;
+}
+inline float q8ssb_dot_c4_reg(float s, uint4 q, const float* xv) {
+  const char4 c0 = as_char4(q.x), c1 = as_char4(q.y), c2 = as_char4(q.z), c3 = as_char4(q.w);
+  float acc = 0.0f;
+  acc = fma(s * (float)c0.x, xv[0], acc);  acc = fma(s * (float)c0.y, xv[1], acc);
+  acc = fma(s * (float)c0.z, xv[2], acc);  acc = fma(s * (float)c0.w, xv[3], acc);
+  acc = fma(s * (float)c1.x, xv[4], acc);  acc = fma(s * (float)c1.y, xv[5], acc);
+  acc = fma(s * (float)c1.z, xv[6], acc);  acc = fma(s * (float)c1.w, xv[7], acc);
+  acc = fma(s * (float)c2.x, xv[8], acc);  acc = fma(s * (float)c2.y, xv[9], acc);
+  acc = fma(s * (float)c2.z, xv[10], acc); acc = fma(s * (float)c2.w, xv[11], acc);
+  acc = fma(s * (float)c3.x, xv[12], acc); acc = fma(s * (float)c3.y, xv[13], acc);
+  acc = fma(s * (float)c3.z, xv[14], acc); acc = fma(s * (float)c3.w, xv[15], acc);
+  return acc;
+}
 // Partial sums of lo[n] = W_down[n] . xn over K slice ks (HCK / KS values; n < N: the low-rank and the inject rows),
 // xn = per-stream RMS norm of res row r0 times w; part [KS][N]; the streams' 1 / rms to rinv. grid (256 * ceil(N / 16),
 // KS), local (256, 1): a sub-group per (row, slice), so enough threads run (one row per sub-group over all of K: 21
@@ -1326,9 +1381,147 @@ inline float q8ssb_dot_r(float s, uint4 q, __local const float* x) {
 #if defined(HC_WAHEAD) && (!defined(HC_SHAPE) || defined(HC_F32) || defined(HC_BF16))
 #error "HC_WAHEAD: with HC_SHAPE, Q8 / Q8S weights"
 #endif
+// -DHC_KS4 (ARC_HC_DEC bit 1; with HC_SHAPE, Q8 / Q8S weights, HC == 4, E % 512 == 0): one full stream per work-group
+// (grid y = HC instead of HC_KS = 8), 2-step sub-group RMS reduction (2 barriers instead of 6), res values cached in
+// registers from the RMS loop, and 4+4 pipelined weight loads. Each sub-group writes both halves' partial sums into
+// part[2*c] and part[2*c+1], bit for bit with HC_KS = 8.
+#ifdef HC_KS4
+#if !defined(HC_SHAPE) || defined(HC_F32) || defined(HC_BF16) || defined(HC_Q4S) || defined(HC_TAIL) || \
+    defined(HC_WAHEAD) || HC_SHC != 4 || (HC_SE % 512) != 0
+#error "HC_KS4: requires HC_SHAPE, Q8/Q8S weights, HC==4, E%512==0, without HC_TAIL or HC_WAHEAD"
+#endif
+#endif
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void hc_down1(__global const float* res, int r0, __global const float* w, int E, int HC, float eps,
                        __global const uchar* wd, int N, __global float* part, __global float* rinv HC_CMB_ARG) {
+#ifdef HC_KS4
+  E = HC_SE, HC = HC_SHC, N = HC_SN;
+#define HC_HSB (HC_SE / 512)
+#define HC_ET (HC_SE / 256)
+  __local float xs[HC_RT][HC_SE];
+  __local float lred[16];
+  const int li = get_local_id(0), c = get_group_id(1);
+  const int lane = get_sub_group_local_id(), sg = get_sub_group_id();
+  const int n = get_group_id(0) * 16 + sg;
+  const int nsb = HC * E / 256, s0 = c * HC_ET;
+  float wda[HC_HSB];
+  uint4 wqa[HC_HSB];
+  HC_UNROLL
+  for (int sb = 0; sb < HC_HSB; ++sb) {
+    wda[sb] = 0.0f;
+    wqa[sb] = (uint4)0;
+    if (n < N && sb < HC_DSB(HC_HSB)) {
+#ifdef HC_Q8S
+      __global const uchar* p = wd + ((size_t)n * nsb + s0 + sb) * 320;
+      wda[sb] = ((__global const float*)p)[lane];
+      wqa[sb] = vload4(0, (__global const uint*)(p + 64 + 16 * lane));
+#else
+      __global const uchar* p = wd + ((size_t)n * nsb + s0 + sb) * 272;
+      wda[sb] = vload_half(lane / 2, (__global const half*)p);
+      wqa[sb] = vload4(0, (__global const uint*)(p + 16 + 16 * lane));
+#endif
+    }
+  }
+#ifdef HC_CMB
+  const float wc = 2.0f / (1.0f + exp(-inject[off + c] / (float)HC));
+#endif
+  for (int r = 0; r < HC_RT; ++r) {
+    __global const float* xr = res + (size_t)(r0 + r) * HC * E + c * E;
+#ifdef HC_RINV
+    const float rr = rinv[r * HC + c];
+    HC_UNROLL
+    for (int t = 0; t < HC_ET; ++t) {
+      const int i = li + 256 * t;
+      xs[r][HC_XT(i)] = xr[i] * rr * w[c * E + i];
+    }
+#else
+    float xv[HC_ET];
+    float ss = 0.0f;
+    HC_UNROLL
+    for (int t = 0; t < HC_ET; ++t) {
+      const int i = li + 256 * t;
+#ifdef HC_CMB
+      const float v = xr[i] + wc * out[i];
+#else
+      const float v = xr[i];
+#endif
+      xv[t] = v;
+      ss += v * v;
+    }
+    const float sgs = sub_group_reduce_add(ss);
+    if (lane == 0) lred[sg] = sgs;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const float rr = rsqrt(sub_group_reduce_add(lred[lane]) / E + eps);
+#if HC_RT > 1
+    barrier(CLK_LOCAL_MEM_FENCE);
+#endif
+    HC_UNROLL
+    for (int t = 0; t < HC_ET; ++t) {
+      const int i = li + 256 * t;
+      xs[r][HC_XT(i)] = xv[t] * rr * w[c * E + i];
+    }
+    if (get_group_id(0) == 0 && li == 0) {
+      rinv[r * HC + c] = rr;
+#ifdef HC_CMB
+      cw[c] = wc;
+#endif
+    }
+#endif
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (n >= N) return;
+  float wdb[HC_HSB];
+  uint4 wqb[HC_HSB];
+  HC_UNROLL
+  for (int sb = 0; sb < HC_HSB; ++sb) {
+    wdb[sb] = 0.0f;
+    wqb[sb] = (uint4)0;
+    if (sb < HC_DSB(HC_HSB)) {
+#ifdef HC_Q8S
+      __global const uchar* p = wd + ((size_t)n * nsb + s0 + HC_HSB + sb) * 320;
+      wdb[sb] = ((__global const float*)p)[lane];
+      wqb[sb] = vload4(0, (__global const uint*)(p + 64 + 16 * lane));
+#else
+      __global const uchar* p = wd + ((size_t)n * nsb + s0 + HC_HSB + sb) * 272;
+      wdb[sb] = vload_half(lane / 2, (__global const half*)p);
+      wqb[sb] = vload4(0, (__global const uint*)(p + 16 + 16 * lane));
+#endif
+    }
+  }
+  float acc0[HC_RT], acc1[HC_RT];
+#pragma unroll
+  for (int r = 0; r < HC_RT; ++r) acc0[r] = acc1[r] = 0.0f;
+  HC_UNROLL
+  for (int sb = 0; sb < HC_DSB(HC_HSB); ++sb)
+#pragma unroll
+    for (int r = 0; r < HC_RT; ++r)
+#ifdef HC_Q8S
+      acc0[r] += q8ssb_dot_c4_slm(wda[sb], wqa[sb], xs[r] + sb * 256);
+#else
+      acc0[r] += q8sb_dot_c4_slm(wda[sb], wqa[sb], xs[r] + sb * 256);
+#endif
+#pragma unroll
+  for (int r = 0; r < HC_RT; ++r) {
+    const float a0 = sub_group_reduce_add(acc0[r]);
+    if (lane == 0) part[((size_t)r * HC_KS + 2 * c) * N + n] = a0;
+  }
+  HC_UNROLL
+  for (int sb = 0; sb < HC_DSB(HC_HSB); ++sb)
+#pragma unroll
+    for (int r = 0; r < HC_RT; ++r)
+#ifdef HC_Q8S
+      acc1[r] += q8ssb_dot_c4_slm(wdb[sb], wqb[sb], xs[r] + (HC_HSB + sb) * 256);
+#else
+      acc1[r] += q8sb_dot_c4_slm(wdb[sb], wqb[sb], xs[r] + (HC_HSB + sb) * 256);
+#endif
+#pragma unroll
+  for (int r = 0; r < HC_RT; ++r) {
+    const float a1 = sub_group_reduce_add(acc1[r]);
+    if (lane == 0) part[((size_t)r * HC_KS + 2 * c + 1) * N + n] = a1;
+  }
+#undef HC_HSB
+#undef HC_ET
+#else
 #ifdef HC_SHAPE
   E = HC_SE, HC = HC_SHC, N = HC_SN;
   const int ls = 256;
@@ -1467,6 +1660,7 @@ __kernel void hc_down1(__global const float* res, int r0, __global const float* 
     if (get_sub_group_local_id() == 0) part[((size_t)r * HC_KS + ks) * N + n] = a;
   }
   }  // (the sub-group's rows)
+#endif
 }
 #ifdef HC_UPQ
 // (hc_up1 -DHC_UPQ: lane pair j's 16 values of a 32-value block at i0 of the token's row, rounded as quant_store16
@@ -1531,6 +1725,188 @@ __kernel void hc_up1(HC_RES_T res, int r0, __global const float* w, __global con
 #define HC_LS 256
 #define HC_SGS 16
 #endif
+#ifdef HC_UP_OPT
+#if !defined(HC_SHAPE) || defined(HC_F32) || defined(HC_BF16) || defined(HC_Q4S) || HC_SKP != 256 || HC_SLR != 256
+#error "HC_UP_OPT: requires HC_SHAPE, Q8/Q8S weights, KP==256, LR==256"
+#endif
+  E = HC_SE, HC = HC_SHC, N = HC_SN, KP = HC_SKP, LR = HC_SLR;
+  const int li = get_local_id(0), lane = get_sub_group_local_id(), sg = get_sub_group_id();
+#ifdef HC_Q8S
+#define HC_UP_SBB 320
+#define HC_UP_LD(p, s, q)                                                                                \
+  do {                                                                                                   \
+    (s) = ((__global const float*)(p))[lane];                                                            \
+    (q) = vload4(0, (__global const uint*)((p) + 64 + 16 * lane));                                       \
+  } while (0)
+#define HC_UP_DR(s, q, xv) q8ssb_dot_c4_reg((s), (q), (xv))
+#define HC_UP_DS(s, q, xs) q8ssb_dot_c4_slm((s), (q), (xs))
+#else
+#define HC_UP_SBB 272
+#define HC_UP_LD(p, s, q)                                                                                \
+  do {                                                                                                   \
+    (s) = vload_half(lane / 2, (__global const half*)(p));                                               \
+    (q) = vload4(0, (__global const uint*)((p) + 16 + 16 * lane));                                       \
+  } while (0)
+#define HC_UP_DR(s, q, xv) q8sb_dot_c4_reg((s), (q), (xv))
+#define HC_UP_DS(s, q, xs) q8sb_dot_c4_slm((s), (q), (xs))
+#endif
+#if HC_RT == 1 && defined(HC_UPQ) && HC_SHC == 4 && HC_SN <= 384
+  // One-token fused quantization form (512 threads = 32 sub-groups): prefetch stream 0 upfront, use idle threads
+  // 384..511 for coalesced res/w/mixed combine into lmul[4][32], read xs once into xv[16], keep c=1..3 rolled
+  // (#pragma unroll 1) to stay in 128 GRF, and run coalesced mixed store + 16-lane parallel quantization in sg 0.
+  __local float xs[256];
+  __local float lmul[4][32];
+  __local float qv[32];
+  const int i0_wg = get_group_id(0) * 32, i = i0_wg + sg;
+  float s0 = 0.0f;
+  uint4 q0 = (uint4)0;
+  if (i < E && HC_DSB(1) > 0) HC_UP_LD(wu + (size_t)i * HC_UP_SBB, s0, q0);
+  if (li < max(KP, N)) {
+    const int k = li;
+    float v = 0.0f;
+    if (k < N)
+      for (int q = 0; q < HC_KS; ++q) v += part[(size_t)q * N + k];
+    if (get_group_id(0) == 0 && k < N) lo[k] = v;
+    if (k < KP) {
+      v = k < LR ? v / (float)HC : 0.0f;
+      xs[HC_XT(k)] = v / (1.0f + exp(-v));
+    }
+  }
+  if (li >= 384) {
+    const int idx = li - 384, c = idx >> 5, j = idx & 31, col = i0_wg + j;
+    if (col < E) {
+      const int n = c * E + col;
+#ifdef HC_CMB
+      const float gx = res[(size_t)r0 * HC * E + n] + cw[c] * mixed[col];
+      res[(size_t)r0 * HC * E + n] = gx;
+#else
+      const float gx = res[(size_t)r0 * HC * E + n];
+#endif
+      lmul[c][j] = gx * rinv[c] * w[n];
+    }
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (i < E) {
+    float xv[16];
+    HC_UNROLL
+    for (int j = 0; j < 16; ++j) xv[j] = xs[16 * j + lane];
+    float m = 0.0f;
+    if (HC_DSB(1) > 0) {
+      const float g0 = sub_group_reduce_add(HC_UP_DR(s0, q0, xv));
+      m += lmul[0][sg] / (1.0f + exp(-g0));
+#pragma unroll 1
+      for (int c = 1; c < 4; ++c) {
+        float sc;
+        uint4 qc;
+        HC_UP_LD(wu + (size_t)(c * E + i) * HC_UP_SBB, sc, qc);
+        const float g = sub_group_reduce_add(HC_UP_DR(sc, qc, xv));
+        m += lmul[c][sg] / (1.0f + exp(-g));
+      }
+    } else {
+      HC_UNROLL
+      for (int c = 0; c < 4; ++c) m += lmul[c][sg] * 0.5f;
+    }
+    if (lane == 0) qv[sg] = m / (float)HC;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (sg == 0 && i0_wg < E) {
+    const float v0 = qv[lane], v1 = qv[16 + lane];
+    mixed[i0_wg + lane] = v0;
+    mixed[i0_wg + 16 + lane] = v1;
+    const float amax = sub_group_reduce_max(fmax(fabs(v0), fabs(v1)));
+    const float inv = amax > 0.0f ? 127.0f / amax : 0.0f, d = amax / 127.0f;
+    const int qi0 = convert_int_rte(v0 * inv), qi1 = convert_int_rte(v1 * inv);
+    const int sum0 = sub_group_reduce_add(qi0), sum1 = sub_group_reduce_add(qi1);
+    aq[i0_wg + lane] = (char)qi0;
+    aq[i0_wg + 16 + lane] = (char)qi1;
+    if (lane == 0) {
+      absum[(size_t)(i0_wg / 16) * M] = (ushort)(short)sum0;
+      absum[(size_t)(i0_wg / 16 + 1) * M] = (ushort)(short)sum1;
+      asc[(size_t)(i0_wg / 32) * M] = d;
+    }
+    hc_q0(i0_wg, M, E, aq, asc, absum);
+#ifdef Q2_AQ
+    const float r0v = v0 - (float)qi0 * d, r1v = v1 - (float)qi1 * d;
+    const float ramax = sub_group_reduce_max(fmax(fabs(r0v), fabs(r1v)));
+    const float rinv2 = ramax > 0.0f ? 127.0f / ramax : 0.0f, rd = ramax / 127.0f;
+    const int rq0 = convert_int_rte(r0v * rinv2), rq1 = convert_int_rte(r1v * rinv2);
+    const int rsum0 = sub_group_reduce_add(rq0), rsum1 = sub_group_reduce_add(rq1);
+    aq[Q2_AQ + i0_wg + lane] = (char)rq0;
+    aq[Q2_AQ + i0_wg + 16 + lane] = (char)rq1;
+    if (lane == 0) {
+      absum[Q2_AB + (size_t)(i0_wg / 16) * M] = (ushort)(short)rsum0;
+      absum[Q2_AB + (size_t)(i0_wg / 16 + 1) * M] = (ushort)(short)rsum1;
+      asc[Q2_SC + (size_t)(i0_wg / 32) * M] = rd;
+    }
+    hc_q0(i0_wg, M, E, aq + Q2_AQ, asc + Q2_SC, absum + Q2_AB);
+#endif
+  }
+#else
+#ifdef HC_UPQ
+#error "HC_UP_OPT: HC_UPQ requires HC_RT==1, HC_SHC==4, HC_SN<=384"
+#endif
+  // Multi-row verification (HC_RT 2..8) or non-UPQ one-token form: stream 0 prefetched before barrier, double-buffered
+  // across streams, each stream's weight loaded ONCE for all HC_RT rows (instead of HC_RT times).
+  __local float xs[HC_RT][256];
+  const int i = get_group_id(0) * HC_SGS + sg;
+  float s_cur = 0.0f;
+  uint4 q_cur = (uint4)0;
+  if (i < E && HC_DSB(1) > 0) HC_UP_LD(wu + (size_t)i * HC_UP_SBB, s_cur, q_cur);
+  for (int r = 0; r < HC_RT; ++r)
+    HC_UNROLL
+    for (int t = 0; t < (max(KP, N) + HC_LS - 1) / HC_LS; ++t) {
+      const int k = li + HC_LS * t;
+      if (k >= max(KP, N)) break;
+      float v = 0.0f;
+      if (k < N)
+        for (int q = 0; q < HC_KS; ++q) v += part[((size_t)r * HC_KS + q) * N + k];
+      if (get_group_id(0) == 0 && k < N) lo[(size_t)r * N + k] = v;
+      if (k < KP) {
+        v = k < LR ? v / (float)HC : 0.0f;
+        xs[r][HC_XT(k)] = v / (1.0f + exp(-v));
+      }
+    }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (i >= E) return;
+#ifdef HC_CMB
+  const float ocm = mixed[i];
+#endif
+  float m[HC_RT];
+#pragma unroll
+  for (int r = 0; r < HC_RT; ++r) m[r] = 0.0f;
+#if HC_RT > 4
+#pragma unroll 1
+#else
+  HC_UNROLL
+#endif
+  for (int c = 0; c < HC_SHC; ++c) {
+    float s_nxt = 0.0f;
+    uint4 q_nxt = (uint4)0;
+    if (c + 1 < HC_SHC && HC_DSB(1) > 0) HC_UP_LD(wu + (size_t)((c + 1) * E + i) * HC_UP_SBB, s_nxt, q_nxt);
+    const float gw = w[c * E + i];
+#pragma unroll
+    for (int r = 0; r < HC_RT; ++r) {
+#ifdef HC_CMB
+      const float gxv = res[(size_t)(r0 + r) * HC * E + c * E + i] + cw[c] * ocm;
+      if (lane == 0) res[(size_t)(r0 + r) * HC * E + c * E + i] = gxv;
+#else
+      const float gxv = res[(size_t)(r0 + r) * HC * E + c * E + i];
+#endif
+      const float g = HC_DSB(1) > 0 ? sub_group_reduce_add(HC_UP_DS(s_cur, q_cur, xs[r])) : 0.0f;
+      m[r] += gxv * rinv[r * HC + c] * gw / (1.0f + exp(-g));
+    }
+    s_cur = s_nxt;
+    q_cur = q_nxt;
+  }
+  if (lane == 0)
+#pragma unroll
+    for (int r = 0; r < HC_RT; ++r) mixed[(size_t)r * E + i] = m[r] / (float)HC;
+#endif
+#undef HC_UP_SBB
+#undef HC_UP_LD
+#undef HC_UP_DR
+#undef HC_UP_DS
+#else
 #ifdef HC_SHAPE
   E = HC_SE, HC = HC_SHC, N = HC_SN, KP = HC_SKP, LR = HC_SLR;
 #endif
@@ -1680,6 +2056,7 @@ __kernel void hc_up1(HC_RES_T res, int r0, __global const float* w, __global con
     hc_q0(i0, M, E, aq + Q2_AQ, asc + Q2_SC, absum + Q2_AB);
 #endif
   }
+#endif
 #endif
 #undef HC_LS
 #undef HC_SGS

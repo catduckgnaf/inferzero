@@ -263,9 +263,9 @@ static std::string plan_params_text(const gemm::Plan& p) {
   char b[160];
   switch (p.route) {
     case gemm::Route::Gemv:
-      snprintf(b, sizeof b, "%s rows %d (split-K %d x %d) pf %d%s%s%s", p.gemv.vk ? "gemv_v" : "gemv", p.gemv.rows,
+      snprintf(b, sizeof b, "%s rows %d (split-K %d x %d) pf %d%s%s%s%s", p.gemv.vk ? "gemv_v" : "gemv", p.gemv.rows,
                p.gemv.split, p.gemv.srows, p.gemv.pf, p.gemv.fused ? " Q2F" : "", p.gemv.grf256 ? " grf256" : "",
-               p.gemv.gdn_conv ? " gdn-conv epilogue" : "");
+               p.gemv.pair64 ? " pair64" : "", p.gemv.gdn_conv ? " gdn-conv epilogue" : "");
       return b;
     case gemm::Route::GemvMt:
       snprintf(b, sizeof b, "%s rows %d tb %d%s%s", p.mt.vk ? "gemv_mt_v" : "gemv_mt", p.mt.rows, p.mt.tb,

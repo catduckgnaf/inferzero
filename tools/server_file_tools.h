@@ -1150,8 +1150,12 @@ static void files_api(const HttpRequest& rq, HttpResponse& rs) {
       int nc = 0, nf = 0;
       double freed = 0;
       const auto before = st.list();
-      for (const auto& [cid, text] : st.chats_all())
-        if (st.chat_remove(cid, !q("files"))) ++nc;
+      livechat::hub().remove(livechat::arg(rq, "page"), [&] {
+        std::vector<std::string> ids;
+        for (const auto& [cid, text] : st.chats_all())
+          if (st.chat_remove(cid, !q("files"))) ++nc, ids.push_back(cid);
+        return ids;
+      });
       if (q("files"))
         for (const files::Info& i : st.list()) st.remove(i.id);
       for (const files::Info& i : before) {
@@ -1175,6 +1179,7 @@ static void files_api(const HttpRequest& rq, HttpResponse& rs) {
         j.set("at", c["at"].as_number(0));
         j.set("model", c["model"].str(""));
         j.set("snippet", c["snippet"].str(""));
+        j.set("rev", c["rev"].as_number(0));
         if (!c["project"].str().empty()) j.set("project", c["project"].str());  // (tools/server_projects.h)
         d.push(j);
       }
@@ -1183,6 +1188,7 @@ static void files_api(const HttpRequest& rq, HttpResponse& rs) {
       return rs.send(200, "application/json", r.dump());
     }
     if (rq.path.rfind("/v1/chats/", 0) == 0) {
+      if (livechat::hub().api(rq, rs)) return;
       const std::string id = rq.path.substr(10);
       if (!files::valid_id(id)) return fail(400, "bad chat id");
       if (rq.method == "GET") {
@@ -1191,16 +1197,18 @@ static void files_api(const HttpRequest& rq, HttpResponse& rs) {
         return rs.send(200, "application/json", t);
       }
       if (rq.method == "PUT" || rq.method == "POST") {
-        Json c = Json::parse(rq.body);  // (checked: only JSON objects are kept)
-        if (!c.is_object()) return fail(400, "a chat is a JSON object");
-        st.chat_put(id, rq.body);
-        return rs.send(200, "application/json", "{\"saved\":true}");
+        return livechat::hub().save(id, rq.body, livechat::arg(rq, "page"), rs);
       }
       if (rq.method == "DELETE") {
         std::string t;
         if (!st.chat_get(id, t)) return fail(404, "no chat " + id);
         const auto before = st.list();
-        if (!st.chat_remove(id, q("keep_files"))) return fail(404, "no chat " + id);  // (its folder, with its files)
+        bool removed = false;
+        livechat::hub().remove(livechat::arg(rq, "page"), [&] {  // (its folder, with its files)
+          removed = st.chat_remove(id, q("keep_files"));
+          return removed ? std::vector<std::string>{id} : std::vector<std::string>{};
+        });
+        if (!removed) return fail(404, "no chat " + id);
         int n = 0;
         if (!q("keep_files")) {
           const auto uses = st.uses();

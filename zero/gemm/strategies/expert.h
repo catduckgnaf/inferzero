@@ -1091,7 +1091,8 @@ void moe_gemm(Layer& L, int part, int Mp, const gemm::ExpertParams& x, int only_
                       : xw8 || situ_dp4a ? 0 : moe_lean_form(gqt, L.ex_type[i], on_xmx, ink_up, i == 2 && !x.q2gemm);
     // (+8: the activation rows a step ahead, gemm.cl -DTILE_AHEAD, on a lean form that reads a slot's 64 bytes at once
     //  and not as 2D blocks; moe_tile_ahead)
-    const int lean = lean0 | ((lean0 & 1) && !(lean0 & 4) && moe_tile_ahead(gqt, i < 2) ? 8 : 0);
+    // (gemm_check's tile groups (gc_w8i_ 3) have no lean form: the plain tile, so that the form asked for runs)
+    const int lean = gc_w8i_ == 3 ? 0 : lean0 | ((lean0 & 1) && !(lean0 & 4) && moe_tile_ahead(gqt, i < 2) ? 8 : 0);
     // (x.w8_inline: the tile that decodes its own weights, where moe_gemm_w8i_ok takes this matrix; no decode_w8)
     // (2026-12-22, the Researcher: ARC_MOE_XUNPACK and ARC_MOE_XGROUP only where the tile runs on XMX (emulated XMX
     //  included, the laptop's checks). Every DP4a reading was a loss: the Arc 140T's Qwen4 4K prompt 664 tok/s unset,
@@ -1137,6 +1138,15 @@ void moe_gemm(Layer& L, int part, int Mp, const gemm::ExpertParams& x, int only_
                                  : xgl ? moe_gemm_kernel(gqt, gxmx, false, i < 2, 0, x.xgroup, x.w8i_wy)
                                        : moe_gemm_kernel(gqt, gxmx, ink_up, i < 2, lean)
                                : nullptr;
+    // (ARC_MOE_TILE_TWO: both passes in one launch, where the tile is the lean one of form a + b)
+    const bool two = moe_tile_two() && x.q2gemm && !w8i && !chk && !xw8 && !xgl && !ink_up && (lean & 7) == 3 &&
+                     (gqt == 100 || gqt == 101);
+    if (two) {
+      kp = moe_gemm_kernel(gqt, gxmx, false, i < 2, 3, 0, 8, true);
+      static std::atomic<bool> said{false};
+      if (!said.exchange(true))
+        LOG_INF("inferzero: the expert GEMMs' two passes in one launch (ARC_MOE_TILE_TWO)\n");
+    }
     // tile work-groups per launch: about the average tile count of a group (more loop over the tiles)
     // (the plan's column groups (ARC_MOE_CG, the kind's entry) where they divide this matrix's rows, else 1; its tile
     //  rows (ARC_MOE_WY) as planned)
@@ -1159,7 +1169,7 @@ void moe_gemm(Layer& L, int part, int Mp, const gemm::ExpertParams& x, int only_
       //  on their residual (the quantizer's second rows, q2_aq_), added; the up projection into mh2_ and silu(gate) x up
       //  after both, as moe_rg does)
       if (x.q2gemm && i == 2 && !x.q2dn) throw std::logic_error("moe_gemm: a two-pass model's down projection (moe_rg's)");
-      for (int ps = 0; ps < (x.q2gemm ? 2 : 1); ++ps) {
+      for (int ps = 0; ps < (x.q2gemm && !two ? 2 : 1); ++ps) {
         // (the down's second pass: the residual rows moe_quant wrote at q2m_hq_ / q2m_sc_, and their sums)
         // (ARC_MOE_SEG's second step: a kept chunk's rows, its residual at its set's offsets, moe_b_)
         const size_t aq2 = moe_b_ ? moe_b_->aq2 : q2_aq_, sc2 = moe_b_ ? moe_b_->sc2 : q2_sc_;
@@ -1180,6 +1190,10 @@ void moe_gemm(Layer& L, int part, int Mp, const gemm::ExpertParams& x, int only_
           } else {
             set_args(k, 0, moe_wq_, moe_wh_, a, as, ab, cc, M, NN, KK, ldc, acc, mtiles_, mtstart_, e0, e1, stok_, um,
                      swt_, us);
+          }
+          if (two) {  // (gemm.cl -DTILE_TWO's last two: the residual's rows and scales)
+            set_args(k, 19, i == 2 ? from(mhq_, q2m_hq_) : from(aq_, aq2),
+                     i == 2 ? from(mhsc_, q2m_sc_) : from(asc_, sc2));
           }
           if (ink_up) set_last_arg(k, ink_esc_gu(L.il));  // (gemm.cl -DMOE_SITU: the last argument, 19)
           size_t gws[2] = {(size_t)N, ny}, lws[2] = {16 * (size_t)cg, (size_t)mwy};
@@ -1204,7 +1218,7 @@ void moe_gemm(Layer& L, int part, int Mp, const gemm::ExpertParams& x, int only_
             const uint64_t rowb = wi ? (uint64_t)(K / 256) * raw_padded_sb_bytes(L.ex_type[i])  // (the raw rows)
                                       : (uint64_t)K + (uint64_t)(K / 256) * w8_hdr_bytes(gqt);
             launch_bytes(prof_x_bytes(p, N, K, rowb, acc),
-                         prof_x_ops(p, N, K), on_x);
+                         prof_x_ops(p, N, K) * (two ? 2 : 1), on_x);
           }
           launch_tag(L.ex_type[i], i == 2 ? "down" : i == 1 ? "up" : "gate");
           run(i == 2 ? "moe_down" : "moe_gateup", k, 2, gws, lws);
@@ -1365,7 +1379,7 @@ cl_kernel moe_gemm_w8i_kernel(const Layer& L, int i, int qtype, int xmx, int lea
 // (xg > 0: the tile groups over decode_w8's words, xg tiles a pass and wy sub-groups a work-group, gemm.cl
 //  -DW8I_LOAD: 256 registers; not situ, TILE_2D nor TILE_AHEAD)
 cl_kernel moe_gemm_kernel(int qtype, int xmx = -1, bool situ = false, bool gu = false, int lean = 0, int xg = 0,
-                          int wy = 8) {
+                          int wy = 8, bool two = false) {
   const int lf = lean & ~8;  // (the form; +8 its rows a step ahead, on forms a and a + b)
   // (a lean form outside its list: a caller's bug; the plain tile, said once, rather than a stop: the server must not
   //  crash on an opt-in either)
@@ -1405,7 +1419,8 @@ cl_kernel moe_gemm_kernel(int qtype, int xmx = -1, bool situ = false, bool gu = 
   const std::string grf =
       xg > 0 ? std::string(kGrf256)
              : moe_gemm_grf(qtype, (xmx < 0 ? xmx_ : xmx != 0) && !cl_.sg8, gu || situ, lean != 0, situ);
-  return kernel("gemm", grf +
+  // (two: both passes of a two-pass model, -DTILE_TWO: 256 registers, 128 spill)
+  return kernel("gemm", (two ? std::string(kGrf256) + "-DTILE_TWO " : grf) +
                             "-DACT32 -DMOE_TILES -DQTYPE=" + std::to_string(qtype) +
                             ((xmx < 0 ? xmx_ : xmx != 0) && !cl_.sg8 ? xmx_defs() : "") +  // (8-lane GPUs: DP4a, gemm_x8 has no tiles)
                             ((xmx < 0 ? xmx_ : xmx != 0) && !cl_.sg8 && moe_xemu() ? " -DTILE_EMU" : "") +
@@ -1413,6 +1428,12 @@ cl_kernel moe_gemm_kernel(int qtype, int xmx = -1, bool situ = false, bool gu = 
                             (lean & 2 ? " -DTILE_FSC" : "") + (lean & 4 ? " -DTILE_2D" : "") +
                             (lean & 8 ? " -DTILE_AHEAD" : "") + grp,
                 "gemm");
+}
+// ARC_MOE_TILE_TWO=1 (opt-in): a two-pass model's prompt chunks through decode + GEMM (q2gemm) run the lean XMX expert
+// tile once for the values and their residual, each weight read once, instead of one launch each
+static bool moe_tile_two() {
+  static const bool on = getenv("ARC_MOE_TILE_TWO") && atoi(getenv("ARC_MOE_TILE_TWO")) != 0;
+  return on;
 }
 // ARC_MOE_LEAN (2026-12-18; bench/pp_kit_moe.h's form a + b): the 16-lane XMX expert tile with fewer
 // instructions around its DPAS, a slot's 64 bytes in one read (a) and the sum times its weight scale in f32 (b), the

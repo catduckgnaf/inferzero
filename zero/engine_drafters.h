@@ -435,11 +435,11 @@
     dfl_eps_ = (float)d.get_float("dflash.attention.layer_norm_rms_epsilon", 1e-6);
     dfl_theta_ = (float)d.get_float("dflash.rope.freq_base", 1e7);
     const auto* pat = d.get_ints("dflash.attention.sliding_window_pattern");
-    // (every layer windowed, as z-lab's graph has them: a pattern with a full-attention layer is another graph. A
-    //  file without the pattern is taken as windowed)
-    bool ok = nl >= 1 && nl <= 64 && (!pat || (int)pat->size() >= nl);
-    for (int l = 0; ok && pat && l < nl; ++l) ok = (*pat)[l] != 0;
-    if (!ok) throw std::runtime_error("DFlash: unsupported drafter configuration");
+    // (a layer the pattern gives full attention, the last one of oneiron-dev's Qwen3.5 9B drafter: over the window's
+    //  positions too, all the context ring holds. The same up to that length; past it only the drafts can differ, which
+    //  the model checks. A file without the pattern is taken as windowed)
+    if (nl < 1 || nl > 64 || (pat && (int)pat->size() < nl))
+      throw std::runtime_error("DFlash: unsupported drafter configuration");
     dfl_check_config();
     if (opt.tp_rank > 0) {  // (a tensor split's other shards: the drafts' final norm, then the head over their rows)
       dfl_norm_ = f32_from(d, "output_norm.weight");
@@ -1157,7 +1157,7 @@
     if (hp.moe) layer_moe(mtp_, n, Mp);
     else layer_ffn(mtp_, n, Mp);
     if (logits) {  // (only the drafts ask for logits here: the reduced head when ARC_MTP_VOCAB is on)
-      head_rows(n - 1, 1, shnorm_, hout, draft_head_on() ? &draft_head_ : nullptr);
+      head_rows(n - 1, 1, shnorm_, hout, use_draft_head() ? &draft_head_ : nullptr);
     }
     x_ = saved_x;
     pos = saved_pos;
@@ -1222,7 +1222,7 @@
     if (logits) {
       cur_T_ = 1;
       hc_mix(mtp_hc_norm_, mtp_hc_down_, mtp_hc_up_, 1, 16, 1, n - 1);
-      if (draft_head_on()) linear("lm_head_draft", draft_head_, 16, logits_, draft_head_.N, 0, 0, true);  // (ARC_MTP_VOCAB)
+      if (use_draft_head()) linear("lm_head_draft", draft_head_, 16, logits_, draft_head_.N, 0, 0, true);
       else linear("lm_head", lm_head_, 16, logits_, n_logits(), 0, 0, true);
     }
     x_ = saved_x;
@@ -1232,6 +1232,9 @@
   // Keeps the MTP KV cache in step with a main-model chunk at positions p0..p0+T-1 (x_ holds its final residual
   // stream): row r pairs token r with the hidden state of position p0+r-1. Leaves hlast_ = hidden of the last row.
   void mtp_prefill(const int* toks, int T, int Mp, int p0) {
+    if (p0 == 0) mtp_tier_.reset();
+    const int tail = std::min(T, 32);
+    if (tail > 0) note_mtp_vocab_tokens(toks + T - tail, tail, mtp_tier_);
     if (hp.hc) {  // (Flash Next: the rows' residual streams as they are, hc * E floats a row)
       const size_t W4 = mtp_hw() * 4;
       CL_CHECK(clEnqueueCopyBuffer(cl_.queue, hlast_, hfin_, 0, 0, W4, 0, nullptr, nullptr));
@@ -1275,6 +1278,17 @@
   // Gemma's drafter, not a split model's shards
   GpuWeight draft_head_;        // (empty when off)
   std::vector<int> draft_ids_;  // (row i of draft_head_ is token draft_ids_[i], ascending)
+  std::vector<uint8_t> draft_trig_;
+  MtpVocabTierState mtp_tier_;
+  static int mtp_vocab_tier_env() {
+    static const int v = getenv("ARC_MTP_VOCAB_TIER") ? std::max(0, atoi(getenv("ARC_MTP_VOCAB_TIER"))) : 0;
+    return v;
+  }
+  bool use_draft_head() const { return draft_head_on() && mtp_tier_.hold <= 0; }
+  void note_mtp_vocab_tokens(const int* toks, int n, MtpVocabTierState& st) {
+    if (!draft_head_on()) return;
+    mtp_vocab_tier_note(toks, n, draft_trig_, mtp_vocab_tier_hold(mtp_vocab_tier_env()), st);
+  }
   // (the variable's value, -1 when unset)
   static int mtp_vocab_var() {
     static const int n = getenv("ARC_MTP_VOCAB") ? std::max(0, atoi(getenv("ARC_MTP_VOCAB"))) : -1;
@@ -1307,10 +1321,14 @@
   // (from load_head: the head's raw rows on the host, the type they were uploaded in)
   void load_draft_head(uint32_t type, const uint8_t* data, size_t nbytes, int full_vocab = 0) {
     if (tp_on()) return;  // (a split drafts from each shard's slice of the main head, mtp_draft_split)
-    const int want = mtp_vocab_env();
-    if (want <= 0) return;  // (the full head drafts)
     const int V = full_vocab > 0 ? full_vocab : lm_head_.N;
-    if (!opt.mtp || hp.gemma || V <= 0 || want <= 0 || draft_head_on()) return;  // (0: the full head drafts)
+    if (!opt.mtp || hp.gemma || V <= 0 || draft_head_on()) return;
+    const int want = mtp_vocab_env();
+    if (want <= 0) {  // (the full head drafts)
+      if (!opt.dry && mtp_vocab_tier_env() > 0)
+        LOG_INF("inferzero: ARC_MTP_VOCAB_TIER=%d: ignored (full head already active)\n", mtp_vocab_tier_env());
+      return;
+    }
     const int N = std::min(V, (want + 63) / 64 * 64);  // (whole groups of 64 rows: the GEMV's row groups)
     std::vector<char> in(V, 0);
     std::vector<int> ids;
@@ -1346,6 +1364,13 @@
     draft_head_.raw = upload_padded(type, sub.data(), sub.size());
     draft_head_.host = up_host_;
     draft_ids_ = ids;
+    if (const int raw = mtp_vocab_tier_env(); raw > 0 && !opt.dry) {
+      int n_trig = 0;
+      const bool spm = f_.get_str("tokenizer.ggml.model") == "gemma4";
+      draft_trig_ = build_mtp_vocab_triggers(V, in, f_.get_strs("tokenizer.ggml.tokens"), spm, &n_trig);
+      LOG_INF("inferzero: ARC_MTP_VOCAB_TIER=%d: full-head fallback on non-ASCII (%d trigger tokens, "
+              "hold %d rounds)\n", raw, n_trig, mtp_vocab_tier_hold(raw));
+    }
     zlog::eprintf("inferzero: drafts from %d of the %d tokens (ARC_MTP_VOCAB; %d listed, %.0f MB of the head), "
                   "verification from all\n", N, V, (int)ranked.size(), sub.size() / 1e6);
   }
@@ -1380,6 +1405,7 @@
     CL_CHECK(clEnqueueCopyBuffer(cl_.queue, hlast_, hfin_, 0, np * E4, E4, 0, nullptr, nullptr));
     toks.push_back(tok);
     pend_toks_.clear();
+    note_mtp_vocab_tokens(toks.data(), (int)toks.size(), mtp_tier_);
     mtp_rows(toks.data(), hfin_, np + 1, pos - np, false);
   }
   // copy drafting (R1): the context s = hist + [tok]; the most recent earlier place where s's last n tokens (n from
@@ -1475,20 +1501,22 @@
     CL_CHECK(clEnqueueCopyBuffer(cl_.queue, hlast_, hfin_, 0, np * E4, E4, 0, nullptr, nullptr));
     toks.push_back(tok);
     pend_toks_.clear();
+    note_mtp_vocab_tokens(toks.data(), (int)toks.size(), mtp_tier_);
     max_drafts = std::clamp(max_drafts, 1, std::clamp(opt.mtp_drafts, 1, kMaxDrafts));
     if (dfl_) max_drafts = std::min(max_drafts, mtp_block_drafts());  // (with DFlash2 the drafts setting is its 7)
     if (pos + 1 + max_drafts > ctx) max_drafts = std::max(1, ctx - pos - 1);
     std::vector<int> drafts;
+    const bool dh = use_draft_head();
     mtp_rows(toks.data(), hfin_, np + 1, pos - np, true, max_drafts > 1 ? mtp_h_ : nullptr);
     // (ARC_MTP_VOCAB: the reduced head's N logits, row i the token draft_ids_[i])
-    const size_t nl = draft_head_on() ? (size_t)draft_head_.N : (size_t)hp.n_vocab;
+    const size_t nl = dh ? (size_t)draft_head_.N : (size_t)hp.n_vocab;
     for (int k = 0;; ++k) {
       CL_CHECK(clEnqueueReadBuffer(cl_.queue, logits_, CL_TRUE, 0, nl * 4, mtp_logits_host_.data(), 0, nullptr, nullptr));
       // (the first of equal values is the lowest id: draft_ids_ is ascending too)
       const size_t at = logit_scan::first_max(mtp_logits_host_.data(), nl);
       const float mx = mtp_logits_host_[at];
-      const int local_id = draft_head_on() ? draft_ids_[at] : (int)at;
-      const int d = tp_on() ? mtp_global_argmax(mx, local_id, draft_head_on()) : local_id;
+      const int local_id = dh ? draft_ids_[at] : (int)at;
+      const int d = tp_on() ? mtp_global_argmax(mx, local_id, dh) : local_id;
       drafts.push_back(d);
       if ((int)drafts.size() >= max_drafts) break;
       const double z = logit_scan::exp_sum(mtp_logits_host_.data(), nl, mx);

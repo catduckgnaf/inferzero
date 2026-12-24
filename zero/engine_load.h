@@ -61,7 +61,6 @@
       if (!tabs_) tabs_ = buf(tabs.size() * 4, tabs.data());  // (once: a second build_kernels, H8 off, reuses it)
       return;
     }
-
     k_swiglu_ = kernel("ops", h8f_defs_ + (hp.gelu_erf ? " -DGELU_ERF" : ""), "swiglu_quant");
     if (getenv("ARC_CT")) conv_ct_ = std::max(1, atoi(getenv("ARC_CT")));
     {
