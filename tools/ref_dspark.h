@@ -119,7 +119,7 @@ void dspark_report(DsparkRef& d, const std::vector<int>& toks, const std::vector
   const int nd = d.B - d.row0;
   std::vector<int> tried(nd, 0), hit(nd, 0);
   std::vector<double> csum(nd, 0.0);
-  int far = 0, drafts = 0;  // (drafts outside their row's 64 largest logits, which the engine's Markov step reads)
+  int outside = 0, drafts = 0;  // (drafts outside their row's 64 largest logits, which the engine's Markov step reads)
   for (int p = from; p < T; ++p) {  // (toks[p] is the last token; positions 0 .. p - 1 are the context)
     std::vector<float> b((size_t)d.B * E), h, q, k, v, gt, ao, o, g, u, lg;
     for (int r = 0; r < d.B; ++r) embed(r ? d.mask : toks[p], &b[(size_t)r * E]);
@@ -189,7 +189,7 @@ void dspark_report(DsparkRef& d, const std::vector<int>& toks, const std::vector
         s[t] += (float)a;
       }
       const int dt = argmax(s.data());
-      far += std::count_if(l, l + V, [&](float y) { return y > l[dt]; }) >= 64, ++drafts;
+      outside += std::count_if(l, l + V, [&](float y) { return y > l[dt]; }) >= 64, ++drafts;
       double cf = conf_b[0];
       if (!conf.empty()) {
         cf += std::inner_product(conf.begin(), conf.begin() + E, &b[(size_t)(i + d.row0) * E], 0.0);
@@ -216,5 +216,5 @@ void dspark_report(DsparkRef& d, const std::vector<int>& toks, const std::vector
     if (tried[i])
       printf("  draft %d: %d / %d = %.1f %%, confidence %.3f\n", i + 1, hit[i], tried[i], 100.0 * hit[i] / tried[i],
              csum[i] / tried[i]);
-  printf("  %d of %d drafts outside their row's 64 largest logits\n", far, drafts);
+  printf("  %d of %d drafts outside their row's 64 largest logits\n", outside, drafts);
 }
