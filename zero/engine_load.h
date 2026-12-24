@@ -62,7 +62,7 @@
       return;
     }
 
-    k_swiglu_ = kernel("ops", h8f_defs_, "swiglu_quant");
+    k_swiglu_ = kernel("ops", h8f_defs_ + (hp.gelu_erf ? " -DGELU_ERF" : ""), "swiglu_quant");
     if (getenv("ARC_CT")) conv_ct_ = std::max(1, atoi(getenv("ARC_CT")));
     {
       const char* g = getenv("ARC_CONV_GRF");
@@ -107,13 +107,18 @@
                                   [](const gemm::AttnLayer& a) { return a.ring; });
     if (ring && kv_v4r())  // (attn_prep: V4R's window copy follows the position, not a ring)
       throw std::runtime_error("ARC_KV_V4R: not built for a model whose layers keep K / V in a ring");
-    // (a gate of its own, -DGATE_SEP: q's rows without it, and attn_gate_quant reads it after k and v; no gate,
-    //  -DGATE_NONE: q's rows the same, and attn_gate_quant only quantizes; -DNO_QKNORM: q and k as projected)
+    // (a gate of its own, -DGATE_SEP: q's rows without it, and attn_gate_quant reads it after k and v, one value a
+    //  head with -DGATE_HEAD; no gate, -DGATE_NONE: q's rows the same, and attn_gate_quant only quantizes;
+    //  -DNO_QKNORM: q and k as projected; -DROPE_HALVES: NEOX RoPE over each layer's own count of dims)
     const std::string gate_sep = !sized || hp.attn_gate == gemm::AttnGate::Joined ? ""
                                  : hp.attn_gate == gemm::AttnGate::None           ? " -DGATE_NONE"
+                                 : hp.attn_gate == gemm::AttnGate::Head           ? " -DGATE_HEAD"
                                                                                   : " -DGATE_SEP";
     const std::string prep_defs = sized ? " -DPREP_HD=" + std::to_string(hp.head_dim) +
-                                              (hp.rope_norm ? " -DROPE_NORM" : "") + (ring ? " -DPREP_RING" : "") +
+                                              (hp.rope_norm     ? " -DROPE_NORM"
+                                               : hp.rope_halves ? " -DROPE_HALVES"
+                                                                : "") +
+                                              (ring ? " -DPREP_RING" : "") +
                                               gate_sep + (hp.qk_norm ? "" : " -DNO_QKNORM")
                                         : "";
     k_attn_prep_ = kernel("ops", sb_opt(256) + kv8_ring_opt() + v4r_opt() + prep_defs, "attn_prep");

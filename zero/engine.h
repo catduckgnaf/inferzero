@@ -106,7 +106,9 @@ struct Hparams {
   // (the shared attention's model description, read by the attention plan, zero/gemm/attn_plan.h: RoPE on consecutive
   //  pairs, LLAMA_ROPE_TYPE_NORM, not NEOX's halves; q and k RMS-normed per head or as projected, qk_norm; the output
   //  gate's form; each layer's window, ring and RoPE, attn_layers, Layer::att (empty: every layer full, with RoPE))
-  bool rope_norm = false, qk_norm = true;
+  // (rope_halves: NEOX's halves over any 32 x 2^k dims, each layer's own count and base, AttnLayer::n_rot / rope_base;
+  //  without it the prep is built for the 64 dims of Qwen3.5's)
+  bool rope_norm = false, rope_halves = false, qk_norm = true;
   gemm::AttnGate attn_gate = gemm::AttnGate::Joined;
   std::vector<gemm::AttnLayer> attn_layers;
   // (the shared layers' norms past Qwen's, Muse Glimmer's: the embeddings RMS-normed without weights before the first
@@ -114,7 +116,8 @@ struct Hparams {
   //  Layer::attn_out_norm / ffn_out_norm, before the residual add, post_norms (block_out); the logits times
   //  logit_scale before the softcap, folded into output_norm's weights (load_head))
   bool embd_norm = false, post_norms = false;
-  bool geglu = false;  // (the FFN's gate through gelu instead of silu: Gemma 4)
+  // (the FFN's gate through gelu instead of silu: Gemma 4's tanh form, or gelu_erf, the exact one: Spark-X)
+  bool geglu = false, gelu_erf = false;
   float post_eps = 0.0f, logit_scale = 1.0f;
   // Gemma 4 (head_dim above = the largest head size, for buffer sizing)
   int n_swa = 0, hd_swa = 0, hd_full = 0;
@@ -2911,6 +2914,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
 #include "engine_ds41.h"  // (DeepSeek-V4.1-Flash)
 #include "engine_inkling.h"  // (Inkling 2, docs/inkling2.md)
 #include "engine_nanbeige.h"  // (Nanbeige4.3: layers that run more than once)
+#include "engine_spark.h"     // (Spark-X2.6)
 #include "engine_dspark.h"  // (its DSpark drafter, I2 step 6)
 
 #include "engine_qwen.h"  // (Qwen layers)

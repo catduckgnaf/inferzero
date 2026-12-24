@@ -619,12 +619,18 @@ int main() {
         gsep.gate = gemm::AttnGate::Own;
         wnd.window = true;  // (a sliding window: attn_fx has none, attn_q8 and the decode take it)
         rng.ring = true;    // (K / V in a ring: attn_prep -DPREP_RING)
-        for (const gemm::AttnIn* in : {&g128, &norm, &nope, &gsep, &wnd, &rng}) {
+        gemm::AttnIn spk = rng;  // (Spark-X: RoPE's halves by layer, a gate a head, no q / k norms, rings)
+        spk.window = true, spk.rope_halves = true, spk.qk_norm = false, spk.gate = gemm::AttnGate::Head;
+        gemm::AttnIn hlv = base;
+        hlv.rope_halves = true;
+        for (const gemm::AttnIn* in : {&g128, &norm, &nope, &gsep, &wnd, &rng, &spk, &hlv}) {
           const std::string what = (in == &g128   ? "128-dim heads, "
                                     : in == &norm ? "NORM RoPE, "
                                     : in == &nope ? "layers without RoPE, "
                                     : in == &wnd  ? "a sliding window, "
                                     : in == &rng  ? "a ring, "
+                                    : in == &spk  ? "Spark-X, "
+                                    : in == &hlv  ? "RoPE's halves by layer, "
                                                   : "a gate of its own, ") +
                                    at;
           std::string notes;

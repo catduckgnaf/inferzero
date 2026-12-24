@@ -1660,11 +1660,17 @@
       //  bit-identical)
       // (also float ones of the gated attention (a BF16 GGUF: Xiaomi-OCR-0): rows [q + gate | k | v] as layer_attn reads
       //  them, one GEMV for the three)
-      const bool stack = (hp.qwen3 || (float_type(f_.get(p + "attn_q.weight").type) && !getenv("ARC_NO_QKV_FLT"))) &&
-                         f_.get(p + "attn_q.weight").type == f_.get(p + "attn_k.weight").type &&
-                         f_.get(p + "attn_q.weight").type == f_.get(p + "attn_v.weight").type;
+      // (one matrix in the file, attn_qkv: Spark-X; the same rows)
+      const bool fused = f_.find(p + "attn_qkv.weight") != nullptr;
+      const bool stack = fused ||
+                         ((hp.qwen3 || (float_type(f_.get(p + "attn_q.weight").type) && !getenv("ARC_NO_QKV_FLT"))) &&
+                          f_.get(p + "attn_q.weight").type == f_.get(p + "attn_k.weight").type &&
+                          f_.get(p + "attn_q.weight").type == f_.get(p + "attn_v.weight").type);
       {
-        if (stack) {
+        if (fused) {
+          L.wq = load_w(p + "attn_qkv.weight");
+          expect(L.wq, (hp.n_head + 2 * hp.n_head_kv) * hp.head_dim, hp.n_embd, p + "attn_qkv.weight");
+        } else if (stack) {
           L.wq = load_w_stack({p + "attn_q.weight", p + "attn_k.weight", p + "attn_v.weight"});
         } else {
           L.wq = load_w(p + "attn_q.weight");
@@ -1677,6 +1683,9 @@
         if (hp.attn_gate == gemm::AttnGate::Own) {
           L.wg = load_w(p + "attn_gate.weight");
           expect(L.wg, hp.n_head * hp.head_dim, hp.n_embd, p + "attn_gate.weight");
+        } else if (hp.attn_gate == gemm::AttnGate::Head) {  // (one row a head; a split's shard holds every head's)
+          L.wg = load_w(p + "attn_gate.weight");
+          expect(L.wg, tp_on() ? tpg_.nh : hp.n_head, hp.n_embd, p + "attn_gate.weight");
         }
         expect(L.wq, -1, hp.n_embd, p + "attn_q.weight");
         if (!stack) {

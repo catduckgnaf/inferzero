@@ -229,18 +229,25 @@ int main(int argc, char** argv) {
   // blocks), at the position or with -DPREP_RING at slot pos % ctx (positions past a ring of 64); one or two scales a
   // row (SB); the blocks of slots not written stay zero. With -DGATE_SEP the gate is a matrix of its own: q's rows
   // without it (the row q | k | v | gate); with -DGATE_NONE and -DNO_QKNORM (Nanbeige4.3) q | k | v and q, k as they
-  // come (their norms' weights must not be read: they stay random here)
+  // come (their norms' weights must not be read: they stay random here). -DROPE_HALVES with -DGATE_HEAD (Spark-X, 256
+  // dims): NeoX's halves in place of the pairs, over the whole head and over its first 64 dims
   for (int HD : {128, 256}) {
     for (int ring = 0; ring < 2; ++ring) {
-      for (int form = 0; form < 6; ++form) {  // (SB 2 / 1, the same with a gate of its own, and with no gate or norms)
+      // (SB 2 / 1, the same with a gate of its own, with no gate or norms, and with halves and a gate a head)
+      for (int form = 0; form < (HD == 256 ? 8 : 6); ++form) {
         const int sb = form % 2 ? 1 : 2, gs = form / 2;
         const int Mr = 4, pos0 = 100, rs = 3, cap = ring ? 64 : 128, ldq = (2 * nh + 2 * nkv) * HD;
         const size_t qs = gs ? HD : 2 * HD, kvoff = (size_t)nh * qs;
         cl_program pr = cl.build(src, "-cl-std=CL3.0 -cl-mad-enable -DSB=" + std::to_string(sb) + " -DPREP_HD=" +
-                                          std::to_string(HD) + " -DROPE_NORM" + (ring ? " -DPREP_RING" : "") +
-                                          (gs == 2 ? " -DGATE_NONE -DNO_QKNORM" : gs ? " -DGATE_SEP" : ""));
-        for (int rope : {1, 0}) {
-          const float eps = 1e-6f, ts = std::pow(10000.0f, -2.0f / HD), q_scale = 1.0f / std::sqrt((float)HD);
+                                          std::to_string(HD) + (gs == 3 ? " -DROPE_HALVES" : " -DROPE_NORM") +
+                                          (ring ? " -DPREP_RING" : "") +
+                                          (gs == 3   ? " -DGATE_HEAD -DNO_QKNORM"
+                                           : gs == 2 ? " -DGATE_NONE -DNO_QKNORM"
+                                           : gs      ? " -DGATE_SEP"
+                                                     : ""));
+        for (int rope : {HD, gs == 3 ? 64 : 0}) {  // (the dims that turn)
+          const float eps = 1e-6f, ts = rope ? std::pow(10000.0f, -2.0f / rope) : 0.0f;
+          const float q_scale = 1.0f / std::sqrt((float)HD);
           std::vector<float> qkv((size_t)Mr * ldq), qn(HD), kn(HD);
           for (auto& x : qkv) x = nd(rng);
           for (auto& x : qn) x = 1.0f + 0.3f * nd(rng);
@@ -259,7 +266,7 @@ int main(int argc, char** argv) {
           cl_kernel k = cl.kernel(pr, "attn_prep");
           struct alignas(16) Int4 { int x, y, z, w; } sect = {0, 0, 0, 0};
           for (int f32 : {1, 0}) {  // (the float rows, then the int8 ones)
-            int ld = ldq, nn = nh, nk = nkv, MM = Mr, pp = pos0, nr = rope ? HD : 0, cp = cap, fa = f32, rsh = rs;
+            int ld = ldq, nn = nh, nk = nkv, MM = Mr, pp = pos0, nr = rope, cp = cap, fa = f32, rsh = rs;
             int ur = 0;
             float ep = eps, tsc = ts, q_s = q_scale;
             set_args(k, 0, bqkv, ld, nn, nk, bqn, bkn, MM, pp, ep, tsc, nr, q_s, bqf, bkc, bvc, cp, bqi, bqsc, bkq,
@@ -280,20 +287,20 @@ int main(int argc, char** argv) {
           CL_CHECK(clEnqueueReadBuffer(cl.queue, bvq, CL_TRUE, 0, vq.size(), vq.data(), 0, nullptr, nullptr));
           CL_CHECK(clEnqueueReadBuffer(cl.queue, bksc, CL_TRUE, 0, ksc.size() * 4, ksc.data(), 0, nullptr, nullptr));
           CL_CHECK(clEnqueueReadBuffer(cl.queue, bvsc, CL_TRUE, 0, vsc.size() * 4, vsc.data(), 0, nullptr, nullptr));
-          // CPU: the same steps in double (NORM: pair i is dims 2i and 2i + 1)
+          // CPU: the same steps in double (NORM: pair i is dims 2i and 2i + 1; halves: i and i + rope / 2)
           auto head = [&](const float* x, const float* w, int pos, double scale, std::vector<double>& out) {
             double ss = 0;
             for (int d = 0; d < HD; ++d) ss += (double)x[d] * x[d];
             const double r = 1.0 / std::sqrt(ss / HD + eps);
             std::vector<double> y(HD);
-            for (int d = 0; d < HD; ++d) y[d] = gs == 2 ? x[d] : x[d] * r * w[d];
+            for (int d = 0; d < HD; ++d) y[d] = gs >= 2 ? x[d] : x[d] * r * w[d];
             out = y;
-            if (rope)
-              for (int i = 0; i < HD / 2; ++i) {
-                const double th = (pos + rs) * std::pow(10000.0, -2.0 * i / HD), c = std::cos(th), s = std::sin(th);
-                out[2 * i] = y[2 * i] * c - y[2 * i + 1] * s;
-                out[2 * i + 1] = y[2 * i + 1] * c + y[2 * i] * s;
-              }
+            for (int i = 0; i < rope / 2; ++i) {
+              const double th = (pos + rs) * std::pow(10000.0, -2.0 * i / rope), c = std::cos(th), s = std::sin(th);
+              const int a = gs == 3 ? i : 2 * i, b = gs == 3 ? i + rope / 2 : 2 * i + 1;
+              out[a] = y[a] * c - y[b] * s;
+              out[b] = y[b] * c + y[a] * s;
+            }
             for (double& v : out) v *= scale;
           };
           // (an int8 row against its double values: within half a step of its scale block, and that scale the block's
@@ -357,11 +364,11 @@ int main(int argc, char** argv) {
           // (K's float rows are f16: within its rounding)
           const double eq = rel_err(gq, rq), ek = rel_err(gk, rk), ev = rel_err(gv, rv);
           const bool ok = eq < 1e-5 && ek < 1e-3 && ev == 0.0 && i8_bad == 0 && stray == 0;
-          printf("attn_prep PREP_HD %d NORM %-4s SB %d %-8s %-8s q rel err %.2e, k %.2e, v %.2e, int8 %d off, %d stray "
-                 "%s\n",
-                 HD, ring ? "ring" : "flat", sb, gs == 2 ? "no gate" : gs ? "gate own" : "q|gate",
-                 rope ? "RoPE" : "no RoPE", eq, ek, ev,
-                 i8_bad, stray, ok ? "OK" : "FAIL");
+          printf("attn_prep PREP_HD %d %s %-4s SB %d %-9s RoPE on %3d q rel err %.2e, k %.2e, v %.2e, int8 %d off, "
+                 "%d stray %s\n",
+                 HD, gs == 3 ? "halves" : "NORM", ring ? "ring" : "flat", sb,
+                 gs == 3 ? "gate head" : gs == 2 ? "no gate" : gs ? "gate own" : "q|gate", rope, eq, ek, ev, i8_bad,
+                 stray, ok ? "OK" : "FAIL");
           fails += !ok;
         }
       }
@@ -445,6 +452,42 @@ int main(int argc, char** argv) {
     bool ok = nz > (size_t)Mv * K / 2;
     for (int b = 0; b < 3; ++b) ok = ok && out[0][b] == out[1][b];
     printf("attn_gate_quant GATE_NONE act32 %d: %s\n", act32, ok ? "byte for byte an open gate's, OK" : "FAIL");
+    fails += !ok;
+  }
+  // attn_gate_quant -DGATE_HEAD (one gate value a head, Spark-X; 256-dim heads): against -DGATE_SEP with that value in
+  // each of the head's 256 columns, byte for byte
+  for (int act32 = 0; act32 < 2; ++act32) {
+    const int H = 4, K = H * 256, M = 6, Mv = 5, ld = H + 20;
+    std::vector<float> att((size_t)M * K), gh((size_t)M * ld), gs((size_t)M * K);
+    for (auto& x : att) x = nd(rng);
+    for (auto& x : gh) x = nd(rng);
+    for (int m = 0; m < M; ++m)
+      for (int e = 0; e < K; ++e) gs[(size_t)m * K + e] = gh[(size_t)m * ld + e / 256];
+    cl_mem batt = cl.buffer(CL_MEM_READ_ONLY, att.size() * 4, att.data());
+    std::vector<uint8_t> out[2][3];
+    for (int v = 0; v < 2; ++v) {
+      const std::vector<float>& g = v ? gh : gs;
+      cl_mem bg = cl.buffer(CL_MEM_READ_ONLY, g.size() * 4, g.data());
+      cl_program pr = cl.build(src, std::string("-cl-std=CL3.0 -cl-mad-enable -DGATE_HD=256") +
+                                        (v ? " -DGATE_HEAD" : " -DGATE_SEP"));
+      cl_kernel k = cl.kernel(pr, "attn_gate_quant");
+      std::vector<uint8_t> z((size_t)M * K * 4, 0);
+      cl_mem bs[3];
+      for (cl_mem& b : bs) b = cl.buffer(CL_MEM_READ_WRITE, z.size(), z.data());
+      int l = v ? ld : K, KK = K, MM = M, MV = Mv, a32 = act32;
+      set_args(k, 0, batt, bg, l, KK, MM, MV, bs[0], bs[1], bs[2], a32);
+      size_t gws[2] = {256, (size_t)M}, lws[2] = {256, 1};
+      CL_CHECK(clEnqueueNDRangeKernel(cl.queue, k, 2, nullptr, gws, lws, 0, nullptr, nullptr));
+      for (int b = 0; b < 3; ++b) {
+        out[v][b].resize(z.size());
+        CL_CHECK(clEnqueueReadBuffer(cl.queue, bs[b], CL_TRUE, 0, z.size(), out[v][b].data(), 0, nullptr, nullptr));
+      }
+    }
+    size_t nz = 0;
+    for (uint8_t c : out[0][0]) nz += c != 0;
+    bool ok = nz > (size_t)Mv * K / 2;
+    for (int b = 0; b < 3; ++b) ok = ok && out[0][b] == out[1][b];
+    printf("attn_gate_quant GATE_HEAD act32 %d: %s\n", act32, ok ? "byte for byte a full gate's, OK" : "FAIL");
     fails += !ok;
   }
   // The int8 attention over a ring (the shared attention's ring layers, Muse Glimmer: Engine::att_cap, 2026-12-19):

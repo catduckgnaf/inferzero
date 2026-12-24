@@ -63,7 +63,8 @@
         force_tool = gemma_ ? "<|tool_call>call:" + (fname.empty() ? std::string() : fname + "{")
                      : ds41_ ? std::string(deepseek::kNlCalls) + "\n" + deepseek::kInvoke +
                                    (fname.empty() ? std::string() : fname + "\">\n")
-                            : "<tool_call>\n<function=" + (fname.empty() ? std::string() : fname + ">\n");
+                     : spark_ ? "<tool_call>" + fname
+                              : "<tool_call>\n<function=" + (fname.empty() ? std::string() : fname + ">\n");
       }
     }
     // response_format: the answer is JSON (an object; with json_schema one that fits the schema)
@@ -91,7 +92,7 @@
       if (input.constrain_tools && offered.is_array() && offered.size() && !no_calls && !(e && std::string(e) == "0")) {
         if (gemma_) tcc = std::make_unique<tcon::GemmaCall>(offered);
         // Inkling 2, DeepSeek and Muse Glimmer have no tool constraint yet.
-        else if (!ink_ && !ds41_ && !glim_) tcc = std::make_unique<tcon::QwenCall>(offered);
+        else if (!ink_ && !ds41_ && !glim_) tcc = std::make_unique<tcon::QwenCall>(offered, call_tags());
         if (tcc && tcc->empty()) tcc.reset();
       }
       // (a tool's parameters keep what cannot be enforced, format "uri" and the like, since harnesses send them: not
@@ -250,7 +251,7 @@
     size_t turn_cut = 0;
     if (!jinja_ && !ink_ && !ds41_ && im_start_ >= 0)
       for (size_t i = gen_cut; i-- > 0;) {
-        if (P[i] != im_start_ || i + 1 >= P.size() || tok_.piece(P[i + 1]) != "user") continue;
+        if (P[i] != im_start_ || !turn_is(P, i, true)) continue;
         std::string head;
         for (size_t k = i + 2; k < std::min(P.size(), i + 8); ++k) head += tok_.piece(P[k]);
         if (head.rfind("\n<tool_response>", 0) == 0) continue;
@@ -547,7 +548,7 @@
     // (Muse Glimmer, src/chat_glimmer.h: with thinking off the prompt opened the answer, a message to=user)
     else if (glim_) parser_p = std::make_unique<glimmer::OutputParser>(co.enable_thinking ? "" : "user", tools);
     else if (ds41_) parser_p = std::make_unique<deepseek::OutputParser>(co.enable_thinking);
-    else parser_p = std::make_unique<chat::OutputParser>(co.enable_thinking, tools);
+    else parser_p = std::make_unique<chat::OutputParser>(co.enable_thinking, tools, call_tags());
     chat::OutputParserBase& parser = *parser_p;
     std::vector<int> gen;
     std::string text, dr, dc;
@@ -654,11 +655,12 @@
       d0.set("content", "");
       rs.sse_event(chunk(id, created, d0, Json()).dump());
     }
-    // (Qwen4, DeepSeek-V4.1: "</think>" alone, as their formats write a closed reasoning: no newlines around it)
+    // (Qwen4, DeepSeek-V4.1, Spark-X: "</think>" alone, as their formats write a closed reasoning, no newlines)
     // (Muse Glimmer: the reasoning message ended, one to the user opened)
     const std::vector<int> close_think = tok_.encode(gemma_ ? "<channel|>" : ink_ ? "<|end_message|><|message_model|><|content_text|>"
                                                      : glim_ ? "<|eom|><|start|>assistant to=user<|message|>"
-                                                     : q4_ || ds41_ ? "</think>" : "\n</think>\n\n", true);
+                                                     : q4_ || ds41_ || spark_ ? "</think>"
+                                                                              : "\n</think>\n\n", true);
     bool in_think = co.enable_thinking;
     int think_n = 0;
     std::vector<int> forced;  // tokens to emit instead of sampling (budget-forced end of reasoning)
@@ -916,7 +918,7 @@
       if (in_think && !gemma_ && !ink_ && !ds41_ && !glim_ && forced.empty() &&
           std::find(stop_ids_.begin(), stop_ids_.end(), t) != stop_ids_.end() &&
           text.find(think_close_) == std::string::npos &&
-          (force_tool_on || chat::calls_at_end(text, tools, true) == std::string::npos)) {
+          (force_tool_on || chat::calls_at_end(text, tools, true, call_tags()) == std::string::npos)) {
         LOG_INF("[%s] the model ended inside its reasoning: closed, the answer goes on\n", id.c_str());
         forced = close_think;
         t = forced.front();

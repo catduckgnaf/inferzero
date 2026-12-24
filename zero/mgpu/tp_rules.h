@@ -17,6 +17,7 @@ enum class Block {
   InkAttention,  // Inkling 2's attention beside Attention's q / k / v / output: its gate, relative buckets, sinks,
                  // clips and K / V convolutions, by the same heads
   AttnGate,      // the attention's output gate as a matrix of its own (gemm::AttnGate::Own, Muse Glimmer), by q-head
+                 // (one row a head, gemm::AttnGate::Head: no rule, whole on every shard; 16 rows are a GEMM's least)
   SharedExpert,  // a MoE layer's shared expert, by its FFN columns where the split divides it
   DenseFfn,      // a dense model's FFN, by FFN columns
 };
@@ -27,6 +28,7 @@ enum class Unit {
   VHeads,   // the shard's v-heads (the k-heads' readers), r-major; Rule::per values a head
   QHeads,   // the shard's q-heads, per values a head from the tensor's rows (attn_q: query and gate rows)
   KvHeads,  // the shard's kv-heads, head_dim values a head
+  HeadQkv,  // full attention's fused q | k | v rows: the shard's q-heads, its kv-heads in k and in v, per values a head
   QCols,    // the shard's q-heads' columns of an output projection, head_dim values a head
   ShFfn,    // the shard's columns of the shared expert's FFN
   Ffn,      // the shard's FFN columns
@@ -58,6 +60,7 @@ inline constexpr Rule kRules[] = {
     {Block::Attention, "attn_q.weight", false, Unit::QHeads, Per::One},
     {Block::Attention, "attn_k.weight", false, Unit::KvHeads, Per::Head},
     {Block::Attention, "attn_v.weight", false, Unit::KvHeads, Per::Head},
+    {Block::Attention, "attn_qkv.weight", false, Unit::HeadQkv, Per::Head},  // (Spark-X, 2026-12-24)
     {Block::Attention, "attn_output.weight", true, Unit::QCols, Per::Head},
     // (Inkling 2, 2026-12-18: rows by q-head, QHeads taking a head's rows from the tensor: attn_gate's head_dim,
     //  attn_rel's buckets, attn_sink_proj's and the clips' one ([128, 24], [16, 24]); the K / V conv projections'

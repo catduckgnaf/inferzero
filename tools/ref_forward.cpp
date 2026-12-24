@@ -1,6 +1,6 @@
 // CPU reference forward for Qwen3.5 (f32 activations, dequantized weights), mirroring llama.cpp's graph; also
-// Qwen3 dense, Gemma 4, Flash Next (qwen4exp), DeepSeek-V4.1 below, Inkling 2 (tools/ref_inkling2.h) and Muse
-// Glimmer (tools/ref_glimmer.h).
+// Qwen3 dense, Gemma 4, Flash Next (qwen4exp), DeepSeek-V4.1 below, Inkling 2 (tools/ref_inkling2.h), Muse Glimmer
+// (tools/ref_glimmer.h), Nanbeige4.3 (tools/ref_nanbeige.h) and Spark-X2.6 (tools/ref_spark.h).
 // Used to measure how close inferzero and llama.cpp are to the unquantized-activation result.
 // usage: ref_forward model.gguf 1,2,3|@ids_file [out_logprobs_file|-] [compare_logprobs_file]
 #include "../src/gguf.h"
@@ -1571,6 +1571,7 @@ static int emb_first = 0, emb_rows = 0;  // (the rows REF_EMB set)
 #include "ref_inkling2.h"  // (Inkling 2: inkling2_layers)
 #include "ref_glimmer.h"   // (Muse Glimmer: glimmer_layers)
 #include "ref_nanbeige.h"  // (Nanbeige4.3: nanbeige_layers)
+#include "ref_spark.h"     // (Spark-X2.6: spark_layers)
 
 // The output head on n rows of xs: the logits, soft-capped, V per row. Inkling 2's head has more rows than its
 // vocabulary (vocab_size, padded); llama.cpp drops the padding, and so does this. Other models: V = its rows, as is.
@@ -1668,8 +1669,9 @@ int main(int argc, char** argv) {
   const bool glim = A == "muse-glimmer";
   if (glim) glimmer_layers(toks, x);  // (x: the output norm's result)
   if (A == "nanbeige") nanbeige_layers(toks, x);
+  if (A == "spark2_5") spark_layers(toks, x);
   for (int il = 0; il < nl && A != "gemma4" && A != "qwen4exp" && A != "deepseek41" && !ink && !glim &&
-                   A != "nanbeige"; ++il) {
+                   A != "nanbeige" && A != "spark2_5"; ++il) {
     const std::string p = "blk." + std::to_string(il) + ".";
     auto an = vecf(p + "attn_norm.weight");
     h = x;

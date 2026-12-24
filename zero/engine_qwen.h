@@ -787,16 +787,20 @@
     if (hp.qwen3 || hp.gemma) return layer_float_attn(L, T, Mp);
     // (the attention plan's sized prep, AttnPrep::Sized: attn_prep built at the model's head size, zero/engine_load.h;
     //  a layer's window, ring and RoPE from Layer::att: lwin keys a query sees (0: all), K / V in lcap rows (a ring,
-    //  att_cap, or the context's), n_rot 0 without RoPE. Every model but Muse Glimmer: 0, ctx and its n_rot, as before)
+    //  att_cap, or the context's), n_rot 0 without RoPE. A model with no attn_layers: 0, ctx and its n_rot)
     const bool sized = attn_plan().prep == gemm::AttnPrep::Sized;
-    const int lwin = L.att.window, lcap = att_cap(L.att, ctx), lrot = L.att.rope ? hp.n_rot : 0;
+    const int lwin = L.att.window, lcap = att_cap(L.att, ctx);
+    // (its RoPE: the model's count of dims and base, or the layer's own, Spark-X's)
+    const int nrot = L.att.n_rot > 0 ? L.att.n_rot : hp.n_rot, lrot = L.att.rope ? nrot : 0;
+    const float rbase = L.att.rope_base > 0.0f ? L.att.rope_base : hp.rope_base;
     // (the keys a chunk's rows read in all: from the first row's window on)
     const auto keys = [&](int p0, int T) { return lwin ? std::min(p0 + T, lwin + T - 1) : p0 + T; };
     const int E = hp.n_embd, nh = hp.n_head, nkv = hp.n_head_kv, hd = hp.head_dim;
     // (the row: q | gate interleaved per head in the file's q (AttnGate::Joined), or q alone with the gate a matrix of
-    //  its own, Layer::wg, after k and v (Own: [q | k | v | gate], each product with its own type), or none)
-    const bool joined = hp.attn_gate == gemm::AttnGate::Joined, own_gate = hp.attn_gate == gemm::AttnGate::Own;
-    const int qn = joined ? nh * hd * 2 : nh * hd, ldq = qn + 2 * nkv * hd + (own_gate ? nh * hd : 0);
+    //  its own, Layer::wg, after k and v (Own, Head: [q | k | v | gate], each product with its own type; Head's gate
+    //  one value a head, every head's on a split's shard too), or none)
+    const bool joined = hp.attn_gate == gemm::AttnGate::Joined, own_gate = L.wg.N > 0;
+    const int qn = joined ? nh * hd * 2 : nh * hd, ldq = qn + 2 * nkv * hd + (own_gate ? L.wg.N : 0);
     const int a_in = act32_for(false);
     if (!L.wk.N) {  // (q, k, v stacked: float weights, see load_attn; a gate of its own after them)
       if (!hp.hc) rmsnorm_quant(x_, 0, L.attn_norm, E, Mp, T, a_in);
@@ -827,7 +831,7 @@
       if (L.qr > 0 && !hp.qsa_off) linear("qsa_ix", L.ix, Mp, qsa_ixo_, (1 + hp.qsa_heads) * hp.qsa_dim, 0, 0, a_in);
       for (const BatchSeq& q : batch_) {
         point_to(q.slot);
-        float eps = hp.eps, theta_scale = std::pow(hp.rope_base, -2.0f / hp.n_rot), kq_scale = 1.0f / std::sqrt((float)hd);
+        float eps = hp.eps, theta_scale = std::pow(rbase, -2.0f / nrot), kq_scale = 1.0f / std::sqrt((float)hd);
         int p0 = q.pos, nr = lrot, cx = lcap, f32a = hp.hc && !opt.attn_int8 ? 1 : 0, rs = q.rs, ur = 0,
             Tq = q.n;
         struct alignas(16) Int4 { int x, y, z, w; } sect = {hp.rope_sect[0], hp.rope_sect[1], hp.rope_sect[2], hp.rope_sect[3]};
@@ -848,7 +852,7 @@
       qsc_ = qsc0;
       o_ = o0;
     } else {
-      float eps = hp.eps, theta_scale = std::pow(hp.rope_base, -2.0f / hp.n_rot), kq_scale = 1.0f / std::sqrt((float)hd);
+      float eps = hp.eps, theta_scale = std::pow(rbase, -2.0f / nrot), kq_scale = 1.0f / std::sqrt((float)hd);
       int p0 = pos, nr = lrot, cx = lcap, f32a = opt.attn_int8 ? 0 : 1, rs = rope_shift, ur = use_rpos_;
       struct alignas(16) Int4 { int x, y, z, w; } sect = {hp.rope_sect[0], hp.rope_sect[1], hp.rope_sect[2], hp.rope_sect[3]};
       const bool tab = k_attn_prep_t_ && !ur;  // (ARC_ROPE_TAB: the angles' table in rpos's place)
@@ -946,7 +950,9 @@
     if (!gated) {  // (attn_fa -DFA_FGATE did it: the plan's fgate)
       int K = nh * hd;
       // (a gate of its own: its columns after k and v, attn_gate_quant -DGATE_SEP; none: -DGATE_NONE reads no gate)
-      const cl_mem gsrc = own_gate ? from(big_, (size_t)(qn + 2 * nkv * hd) * 4) : big_;
+      //  (-DGATE_HEAD: a value a head, a split's shard from its first q-head on)
+      const int gq0 = hp.attn_gate == gemm::AttnGate::Head ? tp_q0() : 0;
+      const cl_mem gsrc = own_gate ? from(big_, (size_t)(qn + 2 * nkv * hd + gq0) * 4) : big_;
       set_args(k_attn_gate_, 0, o_, gsrc, ldq, K, Mp, T, aq_, asc_, absum_, a_out);
       size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
       if (wide_rows(T)) run_rows_wide("attn_gate_quant", k_attn_gate_, K, T);
@@ -997,8 +1003,8 @@
 
   void layer_ffn(Layer& L, int T, int Mp) {
     // (ARC_NPU=1: a share of gate / up on the NPU, zero/npu/engine_npu.h; its output added as tp_out's, so not with
-    //  the output norms)
-    if (!hp.post_norms && npu_ffn(L, T, Mp)) return;
+    //  the output norms; its epilogue is silu's, so not with gelu)
+    if (!hp.post_norms && !hp.geglu && npu_ffn(L, T, Mp)) return;
     const int E = hp.n_embd, F = hp.n_ff;
     const int a_in = act32_for(false);
     // prompt chunks: the up GEMM applies silu(gate) * up in its epilogue (no split-K for K = n_embd <= 8192)

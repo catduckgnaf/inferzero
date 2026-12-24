@@ -29,6 +29,7 @@ const gemm::AttnPlan& attn_plan() const {
     in.xmx8 = (cl_.xmx && cl_.sg8) || attn_xemu8();
     in.qwen4 = hp.qwen4;
     in.qwen3 = hp.qwen3, in.rope_norm = hp.rope_norm, in.qk_norm = hp.qk_norm, in.gate = hp.attn_gate;
+    in.rope_halves = hp.rope_halves;
     for (const gemm::AttnLayer& a : hp.attn_layers)
       in.nope = in.nope || !a.rope, in.window = in.window || a.window > 0, in.ring = in.ring || a.ring;
     const gemm::AttnEnv env = gemm::attn_env_read();

@@ -278,11 +278,14 @@
                                "ARC_INK_RESIDENT=1 and ARC_ZERO_NO_STREAM run on one GPU");
     // (Nanbeige4.3: dense, attention on every layer, by kv-heads; its layers run twice from one copy of the weights)
     const bool nanb = hp.arch == "nanbeige";
-    if ((hp.arch != "qwen35" && !(hp.arch == "qwen35moe" && moe) && !fn && !ds && !ink && !glim && !nanb) ||
+    // (Spark-X: dense, attention on every layer, by kv-heads; its gate, a value a head, whole on every shard)
+    const bool spark = hp.arch == "spark2_5";
+    if ((hp.arch != "qwen35" && !(hp.arch == "qwen35moe" && moe) && !fn && !ds && !ink && !glim && !nanb &&
+         !spark) ||
         (hp.hc && !fn) || hp.gemma || hp.qwen3)
       throw std::runtime_error("multi-GPU (--gpus) runs Qwen3.5 / 3.6 / 3.8 models (dense, the 35B-A3B MoE, Flash "
-                               "Next), DeepSeek-V4.1, Inkling 2 (its experts streamed), Muse Glimmer and Nanbeige4.3 "
-                               "only for now (this is " + hp.arch + ")" +
+                               "Next), DeepSeek-V4.1, Inkling 2 (its experts streamed), Muse Glimmer, Nanbeige4.3 and "
+                               "Spark-X only for now (this is " + hp.arch + ")" +
                                (hp.gemma ? "; Gemma 4 splits by layers: --split layer" : ""));
     if (r < 0 || r >= N) throw std::runtime_error("tensor parallel: bad rank");
     tpg_ = {hp.ssm_nk, hp.ssm_nv, hp.n_head, hp.n_head_kv, hp.n_ff, hp.n_ff_shexp, hp.n_vocab};
@@ -292,7 +295,7 @@
                                  "); try " + (N > 2 ? "2" : "1"));
     };
     // (k-heads in pairs: a pair's 2 x 128 v-values are one 256-value block of ssm_out's columns)
-    if (!ds && !ink && !glim && !nanb)
+    if (!ds && !ink && !glim && !nanb && !spark)
       need(hp.ssm_nk > 0 && hp.ssm_nk % 2 == 0 && hp.ssm_nk / 2 >= N && hp.ssm_nv % hp.ssm_nk == 0, "DeltaNet heads");
     // (MoE: fewer kv-heads than GPUs keeps the attention whole on every shard, it is a small part of the weights; or
     //  divides it by q-head where that splits evenly, see tp_att_qsplit_)
@@ -326,7 +329,7 @@
       // (Muse Glimmer over more GPUs than its 2 kv-heads, 2026-12-21: always by q-head, as it has no whole form;
       //  over 3 GPUs 0 and 1 hold 8 q-heads of kv-head 0 each and GPU 2 the 16 of kv-head 1, over 4 8 each; the
       //  GPUs sharing a kv-head each compute its K / V and keep its rings)
-      const bool glim_q = (glim || nanb) && nkv > 0 && nkv < N;
+      const bool glim_q = (glim || nanb || spark) && nkv > 0 && nkv < N;
       if (((tp_att_whole_ && want) || glim_q) && qsplit_ok()) {
         tp_att_whole_ = false;
         tp_att_qsplit_ = true;
@@ -490,6 +493,11 @@
     c.nbytes = tp_keep_.back().size();
     return tp_cut_[t.name] = c;
   }
+  // the first of the model's q-heads this shard holds
+  int tp_q0() const {
+    if (!tp_on() || tp_att_whole_ || tpg_.nkv <= 0) return 0;
+    return (int)(tp_att_qsplit_ ? tpq_.first : tpkv_.first * (tpg_.nh / tpg_.nkv));
+  }
   // ranges of the v-heads this shard keeps (unit = values per head), r-major: see the top of this file
   TpRuns tp_vheads(int64_t unit) const {
     const int64_t nk = tpg_.nk, k0 = tpk_.first, k1 = tpk_.second;
@@ -558,6 +566,10 @@
         return {{q0 * pq, q1 * pq}};
       }
       case U::KvHeads: return {{g0 * per, g1 * per}};
+      case U::HeadQkv: {  // (rows [q | k | v])
+        const int64_t k = tpg_.nh, v = k + tpg_.nkv;
+        return {{q0 * per, q1 * per}, {(k + g0) * per, (k + g1) * per}, {(v + g0) * per, (v + g1) * per}};
+      }
       case U::QCols: return {{q0 * per, q1 * per}};
       case U::ShFfn: return {{tpf_sh_.first, tpf_sh_.second}};
       case U::Ffn: return {{tpf_.first, tpf_.second}};
@@ -612,12 +624,15 @@
         case U::VHeads: return part(tpg_.nk, 2);
         case U::QHeads:
         case U::KvHeads:
+        case U::HeadQkv:
         case U::QCols:
           // (Fewer kv-heads than GPUs: the layout is tpkv_'s, not tp_range's, and tp_range with ARC_TP_WEIGHTS
           //  refuses fewer units than GPUs. KV split: every GPU holds one kv-head, the idle ones too. Q split: one
           //  kv-head each, and the most q-heads any GPU holds (Glimmer over 3: GPU 2's 16 of 32), or the shards plan
           //  differently)
           if (tp_att_kv_) return 1.0 / (double)tpg_.nkv;
+          if (tp_att_qsplit_ && r->unit == U::HeadQkv)  // (its q-heads and one kv-head's k and v)
+            return (tp_qsplit_most() + 2) / (double)(tpg_.nh + 2 * tpg_.nkv);
           if (tp_att_qsplit_)
             return r->unit == U::KvHeads ? 1.0 / (double)tpg_.nkv : tp_qsplit_most() / (double)tpg_.nh;
           return part(tpg_.nkv, 1);

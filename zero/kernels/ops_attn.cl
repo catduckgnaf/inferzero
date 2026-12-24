@@ -97,12 +97,14 @@ __kernel void rope_table_q(__global float* rt, int n_half, int pos0, float theta
 // -DGATE_SEP: the output gate is a matrix of its own (Muse Glimmer: its quant type differs from q's in the files), so
 // the row is q (nh * n) | k | v, the gate after them, read by attn_gate_quant -DGATE_SEP
 // -DGATE_NONE: no output gate (Nanbeige4.3), the row q | k | v; attn_gate_quant only quantizes the output
+// -DGATE_HEAD: the row as -DGATE_SEP's, the gate after it one value a head (Spark-X)
 // -DNO_QKNORM: q and k as projected, not RMS-normed (Nanbeige4.3; qn and kn are not read)
+// -DROPE_HALVES: NeoX RoPE over any n_rot = 32 x 2^k dims of a 256-dim head (Spark-X: 64 or 256, by layer)
 #ifndef PREP_HD
 #define PREP_HD 256
 #endif
 #define PREP_VPL (PREP_HD / 16)
-#if defined(GATE_SEP) || defined(GATE_NONE)
+#if defined(GATE_SEP) || defined(GATE_NONE) || defined(GATE_HEAD)
 #define PREP_QS PREP_HD
 #else
 #define PREP_QS (2 * PREP_HD)  // (q's stride a head: q | gate interleaved)
@@ -173,7 +175,8 @@ __kernel void attn_prep(__global const float* qkv, int ldq, int nh, int nkv, __g
     }
   }
 #else
-  // RoPE (n_rot = 64): pairs (e, e + n_rot/2) live in lanes l and l ^ 2 for l < 4. The rotary position is the cache
+  // RoPE (n_rot = 64): pairs (e, e + n_rot/2) live in lanes l and l ^ 2 for l < 4 (-DROPE_HALVES: l and l ^ (n_rot /
+  // 32) for l < n_rot / 16). The rotary position is the cache
   // position plus rope_shift (text after images, whose tokens advance the rotary position by max(grid w, h) only);
   // with use_rpos the rows carry their own (t, h, w) positions (image tokens, Qwen3-VL interleaved M-RoPE: pair fi
   // takes h when fi % 3 == 1 and fi < 3 * sect.y, w when fi % 3 == 2 and fi < 3 * sect.z, else t)
@@ -188,9 +191,14 @@ __kernel void attn_prep(__global const float* qkv, int ldq, int nh, int nkv, __g
   //  16. v[i] changes only in step i, after its shuffle, so the values are the same. With pv[16] the kernel spilled
   //  224 bytes a thread with -DSB=1 on the Core Ultra 5 125H (driver 32.0.101.9175) and 544 on an A750, as the
   //  drivers report it)
+#ifdef ROPE_HALVES
+  const uint pair = (uint)n_rot / 32;
+#else
+  const uint pair = 2;
+#endif
 #pragma unroll
   for (int i = 0; i < 16; ++i) {
-    const float pvi = intel_sub_group_shuffle_xor(v[i], 2);
+    const float pvi = intel_sub_group_shuffle_xor(v[i], pair);
     if (16 * lane < n_rot) {
       const int e = 16 * lane + i;
 #ifdef ROPE_TAB
@@ -694,8 +702,8 @@ __kernel void qsa_fa_combine(__global const float* parts, int nh, int nsplits, _
 #endif
 // -DGATE_HD=n: heads of n dims (the attention plan's sized prep, Muse Glimmer's 128; 256 when not given): head h's
 // gate at h * 2n + n in its q | gate row; a superblock of 256 may then span several heads. -DGATE_SEP: the gate a
-// matrix of its own, qkv pointing at its first column (row stride ldq): head h's gate at h * n. -DGATE_NONE: no gate,
-// qkv is not read
+// matrix of its own, qkv pointing at its first column (row stride ldq): head h's gate at h * n. -DGATE_HEAD: that
+// matrix with one value a head, at h. -DGATE_NONE: no gate, qkv is not read
 #ifndef GATE_HD
 #define GATE_HD 256
 #endif
@@ -725,6 +733,12 @@ __kernel void attn_gate_quant(__global const float* att, __global const float* q
       GATE_ATT(av, aa, d)
 #pragma unroll
       for (int i = 0; i < 16; ++i) v[i] = av[i];
+#elif defined(GATE_HEAD)
+      const float16 aa = vload16(0, att + (size_t)m * K + base);
+      const float g = 1.0f + exp(-qkv[(size_t)m * ldq + h]);
+      GATE_ATT(av, aa, d)
+#pragma unroll
+      for (int i = 0; i < 16; ++i) v[i] = av[i] / g;
 #else
       const float16 ga = vload16(0, GATE_ROW(qkv + (size_t)m * ldq, h, d)),
                     aa = vload16(0, att + (size_t)m * K + base);
