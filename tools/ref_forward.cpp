@@ -1701,7 +1701,7 @@ int main(int argc, char** argv) {
   std::unique_ptr<DsparkRef> dspark;
   if (const char* df = getenv("REF_DSPARK"); df && spark) dspark = std::make_unique<DsparkRef>(df);
   DSP = dspark.get();
-  if (spark) spark_layers(toks, x);
+  if (spark) spark_layers(toks, x);  // (x: the output norm's result)
   const bool own = ink || glim || chonk || nemo || nanb || spark;  // (its layers and output norm ran above)
   for (int il = 0; il < nl && A != "gemma4" && A != "qwen4exp" && A != "deepseek41" && !own; ++il) {
     const std::string p = "blk." + std::to_string(il) + ".";
@@ -1929,7 +1929,7 @@ int main(int argc, char** argv) {
     const size_t er = te.nbytes / te.dims[1];
     auto embed = [&](int t, float* o) { dequant_row(te.type, te.data + (size_t)t * er, E, o); };
     auto rows = [&](std::vector<float>& xs, int n, int v, std::vector<float>& l) { head(xs, n, v, l); };
-    dspark_report(*dspark, toks, x, V, embed, out_norm, rows);
+    dspark_report(*dspark, toks, x, V, embed, rows);
     return 0;
   }
   if (getenv("REF_PPL")) {

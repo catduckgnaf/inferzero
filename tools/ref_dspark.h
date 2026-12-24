@@ -75,10 +75,10 @@ inline void dspark_rope(const DsparkRef& d, float* v, int heads, int p) {
     }
 }
 
-// x: the target's last layer's output, before its output norm; embed / head: the target's
-template <class Embed, class Norm, class Head>
+// x: the target's output norm's result (spark_layers applies it); embed / head: the target's
+template <class Embed, class Head>
 void dspark_report(DsparkRef& d, const std::vector<int>& toks, const std::vector<float>& x, int V, Embed&& embed,
-                   Norm&& target_norm, Head&& head) {
+                   Head&& head) {
   const int T = (int)toks.size(), E = d.E, KW = d.nkv * d.hd, QW = d.nh * d.hd, hpg = d.nh / d.nkv;
   const int nt = (int)d.layers.size();
   const int from = std::clamp(getenv("REF_DSPARK_FROM") ? atoi(getenv("REF_DSPARK_FROM")) : T / 2, 1, T - 1);
@@ -88,7 +88,6 @@ void dspark_report(DsparkRef& d, const std::vector<int>& toks, const std::vector
   std::vector<int> want(T, -1);
   {
     std::vector<float> xs(x.begin() + (size_t)from * E, x.end()), lg;
-    for (int t = 0; t < T - from; ++t) target_norm(&xs[(size_t)t * E]);
     head(xs, T - from, V, lg);
     for (int t = from; t < T; ++t) want[t] = argmax(&lg[(size_t)(t - from) * V]);
   }
