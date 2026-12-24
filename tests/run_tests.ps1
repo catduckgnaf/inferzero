@@ -222,6 +222,9 @@ if (Have $Model4B) {
 }
 Unit "web tools (HTML to text, result parsing, address filter)" .\bin\test_web_tools.exe @() "test_web_tools: all passed"
 Unit "web download (names, limits, the file store)" .\bin\test_web_download.exe @() "test_web_download: all passed"
+if (Test-Path .\bin\test_live_chats.exe) {
+  Unit "one chat on several devices" .\bin\test_live_chats.exe @() "test_live_chats: all passed"
+}
 if (Test-Path .\bin\test_chat_store.exe) { Unit "chat folders and the terminal tool" .\bin\test_chat_store.exe @() "test_chat_store: all passed" }
 if (Test-Path .\bin\test_doc_read.exe) { Unit "reading DOCX / PDF, outline, search" .\bin\test_doc_read.exe @() "test_doc_read: all passed" }
 if (Test-Path .\bin\test_office.exe) { Unit "Excel XLSX read and written, PowerPoint, CSV" .\bin\test_office.exe @() "test_office: all passed" }
@@ -261,6 +264,9 @@ if (Test-Path .\bin\test_mtp_generation.exe) {
 }
 if (Test-Path .\bin\test_nanbeige.exe) {
   Unit "Nanbeige4.3 SPM tokenizer and chat template" .\bin\test_nanbeige.exe @() "test_nanbeige: all passed"
+}
+if (Test-Path .\bin\test_mtp_vocab_tier.exe) {
+  Unit "MTP vocab tier fallback" .\bin\test_mtp_vocab_tier.exe @() "test_mtp_vocab_tier: all passed"
 }
 Unit "tool call streaming" .\bin\tool_stream_test.exe @("3000") "ALL OK"
 # (it needs a model's vocabulary: the 4B's, 40 steps a call, ~4 min on the laptop; 400, the PR's full run, ~30 min)

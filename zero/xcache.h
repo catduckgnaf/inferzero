@@ -896,14 +896,14 @@ struct XCache {
     warm_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (tier_fill_on() && comp() && st.ram_capacity() > 0) warm_tier(want);
   }
-  // ARC_XTIER_FILL=1 (2026-12-18, #133; off until an owner measures it): complement mode's tier filled at load with the
-  // experts no slot took. Without it the tier starts empty and gets only what the cache drops, so the first requests
-  // read those experts from the SSD, one miss at a time.
+  // ARC_XTIER_FILL (2026-12-18, #133; on since 2026-12-24, =0 turns it off): complement mode's tier filled at load
+  // with the experts no slot took. Without it the tier starts empty and gets only what the cache drops, so the first
+  // requests read those experts from the SSD, one miss at a time.
   // want: the saved state's lists (the last run's cached experts, the most recent first): its experts without a slot
   // now come first, then the first of every layer. Published with the first of them last, so tier_evict takes it last.
   // tier_floor: the RAM left free, read again before each batch that needs a new piece of pinned memory
   static bool tier_fill_on() {
-    static const bool on = getenv("ARC_XTIER_FILL") && atoi(getenv("ARC_XTIER_FILL")) != 0;
+    static const bool on = !getenv("ARC_XTIER_FILL") || atoi(getenv("ARC_XTIER_FILL")) != 0;
     return on;
   }
   uint64_t tier_floor = 4ull << 30;
@@ -942,7 +942,7 @@ struct XCache {
     loadp::step(what, all, all);
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     zlog::eprintf("inferzero: RAM tier filled from the SSD: %.2f GB in %.1f s, %zu of the %zu experts the GPU's cache "
-                  "does not hold%s (ARC_XTIER_FILL=1)\n", F.bytes / 1e9, s, got.size(), keys.size(),
+                  "does not hold%s (ARC_XTIER_FILL=0: off)\n", F.bytes / 1e9, s, got.size(), keys.size(),
                   F.no_room   ? "; stopped to leave the system's RAM free"
                   : F.refused ? "; stopped because no more pinned memory could be allocated"
                   : F.full    ? "; the tier is full"

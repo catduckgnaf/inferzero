@@ -159,6 +159,8 @@
     GpuWeight q, k, v, o, gate, up, down, akp, mkp;
     cl_mem in_norm = nullptr, post_norm = nullptr, qn = nullptr, kn = nullptr, abase = nullptr, mbase = nullptr,
            rk = nullptr, rv = nullptr;
+    // (the convs' base kernels' second sides, dfl_base_sides: the conv after the attention / the MLP)
+    cl_mem abase1 = nullptr, mbase1 = nullptr;
   };
   std::vector<DflLayer> dfl_l_;
   std::vector<GpuWeight> dfl_fc_;  // fc columns of each target layer (E x E)
@@ -262,6 +264,15 @@
     for (int64_t i = 0; i < (int64_t)n; ++i) v[i] = bf16_to_f32(b[i]);
     return v;
   }
+  // A conv's base kernel as its two sides, [K][E] floats each: the reference's base_kernel is [2][K][E], side 0 for
+  // the conv before the attention / the MLP and side 1 for the one after (z-lab/dflash model.py). Until 2026-12-23
+  // both convs read side 0 (chaples55 found it on a GGUF drafter, PR #249). A tensor with one side gives both.
+  void dfl_base_sides(const std::vector<float>& v, const std::string& name, cl_mem& s0, cl_mem& s1) {
+    const size_t ke = (size_t)dfl_K_ * hp.n_embd;
+    if (v.size() != ke && v.size() != 2 * ke) throw std::runtime_error("DFlash: unexpected base kernel " + name);
+    s0 = buf(ke * 4, v.data());
+    s1 = v.size() == 2 * ke ? buf(ke * 4, v.data() + ke) : s0;
+  }
   cl_mem dfl_vec(const std::string& n) {
     const auto v = dfl_f32(dfl_t(n));
     return buf(v.size() * 4, v.data());
@@ -290,7 +301,8 @@
   void dfl_check_config() {
     const int E = hp.n_embd;
     if (dfl_B_ < 2 || dfl_B_ > 16 || dfl_K_ != 2 || E % dfl_G_ || dfl_F_ % 256 || dfl_win_ < 1 ||
-        dfl_win_ + 64 > dfl_R_ || dfl_win_ - 1 + dfl_B_ > 4096 + 64 || dfl_tl_.empty() || dfl_nh_ * 128 > 8192 ||
+        dfl_win_ + 64 > dfl_R_ || dfl_win_ - 1 + dfl_B_ > 4096 + 64 || dfl_tl_.empty() ||
+        dfl_nh_ <= 0 || dfl_nkv_ <= 0 || dfl_nh_ % dfl_nkv_ || dfl_nh_ * 128 > 8192 ||
         dfl_topk_ < 1 || dfl_topk_ > 64 || dfl_mask_ < 0 || dfl_mask_ >= hp.n_vocab ||
         dfl_rank_ < 1 || dfl_rank_ > 1024)  // (dflash_draft: the selector's rows on the stack, float ph[1024])
       throw std::runtime_error("DFlash: unsupported drafter configuration");
@@ -357,6 +369,7 @@
     auto I = [&](const char* k, int64_t def = -1) { return (int)d.get_int(std::string("dflash.") + k, def); };
     const int E = hp.n_embd;
     if (d.get_str("general.architecture") != "dflash" || !d.find("selector_hidden.weight") ||
+        !d.find("selector_predecessor.weight") || !d.find("selector_successor.weight") ||
         d.find("markov_w1.weight"))
       throw std::runtime_error("DFlash: " + path + " is not a DFlash2 drafter (arch dflash, the selector's tensors)");
     if (I("embedding_length") != E || I("attention.key_length") != 128 || I("attention.value_length", 128) != 128)
@@ -365,24 +378,28 @@
     dfl_B_ = I("block_size", 8);
     dfl_K_ = I("conv_kernel_size", 2);
     dfl_G_ = I("conv_group_size", 16);
-    dfl_mask_ = (int)d.get_int("tokenizer.ggml.mask_token_id", -1);
+    dfl_mask_ = (int)d.get_int("tokenizer.ggml.mask_token_id", d.get_int("dflash.mask_token_id", -1));
     dfl_topk_ = I("selector_top_k", 16);
     dfl_rank_ = I("selector_rank", 256);
+    // (a GGUF's dflash.target_layers count the hidden states from the embeddings as 0, so l is the output of layer
+    //  l - 1; the safetensors config's target_layer_ids are the layers themselves. Muse Glimmer's 52 layers: the
+    //  reference's ids 1 13 25 37 49, its GGUF's 2 14 26 38 50. Read one layer late until 2026-12-23; chaples55, #249)
     if (const auto* tl = d.get_ints("dflash.target_layers"))
-      for (int64_t l : *tl) dfl_tl_.push_back((int)l);
+      for (int64_t l : *tl) dfl_tl_.push_back((int)(l - 1));
     dfl_nh_ = I("attention.head_count");
     dfl_nkv_ = I("attention.head_count_kv");
     dfl_F_ = I("feed_forward_length");
-    dfl_win_ = I("attention.sliding_window", 0);
-    dfl_causal_ = I("attention.causal", 0) != 0;
+    const int64_t sw = d.get_int("dflash.attention.sliding_window", 2048);
+    dfl_win_ = sw > 0 ? (int)std::min<int64_t>(sw, dfl_R_ - 64) : 2048;
+    dfl_causal_ = d.get_int("dflash.attention.causal", d.get_int("dflash.is_causal", 0)) != 0;
     dfl_eps_ = (float)d.get_float("dflash.attention.layer_norm_rms_epsilon", 1e-6);
     dfl_theta_ = (float)d.get_float("dflash.rope.freq_base", 1e7);
-    // (every layer windowed, as z-lab's graph has them: a pattern with a full-attention layer is another graph; the
-    //  codebooks' Q8_0 rows: whole blocks of 32)
     const auto* pat = d.get_ints("dflash.attention.sliding_window_pattern");
-    bool ok = nl >= 1 && nl <= 64 && pat && (int)pat->size() >= nl && dfl_rank_ % 32 == 0;
-    for (int l = 0; ok && l < nl; ++l) ok = (*pat)[l] != 0;
-    if (!ok) throw std::runtime_error("DFlash: unsupported drafter configuration");
+    // (a layer the pattern gives full attention, the last one of oneiron-dev's Qwen3.5 9B drafter: over the window's
+    //  positions too, all the context ring holds. The same up to that length; past it only the drafts can differ, which
+    //  the model checks. A file without the pattern is taken as windowed)
+    if (nl < 1 || nl > 64 || (pat && (int)pat->size() < nl))
+      throw std::runtime_error("DFlash: unsupported drafter configuration");
     dfl_check_config();
     if (opt.tp_rank > 0) {  // (a tensor split's other shards: the drafts' final norm, then the head over their rows)
       dfl_norm_ = f32_from(d, "output_norm.weight");
@@ -438,6 +455,12 @@
     dfl_cb_type_ = ct;
     dfl_cb_rb_ = crb;
     if (dfl_hproj_.N != dfl_rank_ || dfl_hproj_.K != E) throw std::runtime_error("DFlash: unexpected selector_hidden");
+    auto host = [&](const std::string& n) {
+      const GgufTensor& t = d.get(n);
+      std::vector<float> v(t.nelements());
+      dequant_row(t.type, t.data, (int)v.size(), v.data());
+      return v;
+    };
     dfl_l_.resize(nl);
     for (int l = 0; l < nl; ++l) {
       DflLayer& D = dfl_l_[l];
@@ -455,12 +478,11 @@
       D.post_norm = f32_from(d, p + "ffn_norm.weight");
       D.qn = f32_from(d, p + "attn_q_norm.weight");
       D.kn = f32_from(d, p + "attn_k_norm.weight");
-      D.abase = f32_from(d, p + "attn_conv_base");
-      D.mbase = f32_from(d, p + "ffn_conv_base");
+      dfl_base_sides(host(p + "attn_conv_base"), p + "attn_conv_base", D.abase, D.abase1);
+      dfl_base_sides(host(p + "ffn_conv_base"), p + "ffn_conv_base", D.mbase, D.mbase1);
       const int QW = dfl_nh_ * 128;
       if (D.q.K != E || D.o.N != E || D.o.K != QW || D.up.N != dfl_F_ || D.down.N != E || D.down.K != dfl_F_ ||
-          D.mkp.N != D.akp.N || d.get(p + "attn_conv_base").nelements() != (uint64_t)E * dfl_K_ * 2 ||
-          d.get(p + "ffn_conv_base").nelements() != (uint64_t)E * dfl_K_ * 2)
+          D.mkp.N != D.akp.N)
         throw std::runtime_error("DFlash: " + path + ": unexpected layer shape in " + p);
       dfl_layer_rings(D);
     }
@@ -477,7 +499,7 @@
     const int E = hp.n_embd;
     if (cfg["hidden_size"].as_int() != E || cfg["head_dim"].as_int() != 128 || !dc.is_object())
       throw std::runtime_error("DFlash: drafter does not match this model");
-    dfl_B_ = (int)dc["block_size"].as_int(8);
+    dfl_B_ = (int)(dc["block_size"].is_number() ? dc["block_size"].as_int(8) : cfg["block_size"].as_int(8));
     dfl_K_ = (int)dc["conv_kernel_size"].as_int(2);
     dfl_G_ = (int)dc["conv_group_size"].as_int(16);
     dfl_mask_ = (int)dc["mask_token_id"].as_int(0);
@@ -529,8 +551,9 @@
       D.post_norm = dfl_vec(p + "post_attention_layernorm.weight");
       D.qn = dfl_vec(p + "self_attn.q_norm.weight");
       D.kn = dfl_vec(p + "self_attn.k_norm.weight");
-      D.abase = dfl_vec(p + "attention_conv.base_kernel");
-      D.mbase = dfl_vec(p + "mlp_conv.base_kernel");
+      dfl_base_sides(dfl_f32(dfl_t(p + "attention_conv.base_kernel")), p + "attention_conv.base_kernel", D.abase,
+                     D.abase1);
+      dfl_base_sides(dfl_f32(dfl_t(p + "mlp_conv.base_kernel")), p + "mlp_conv.base_kernel", D.mbase, D.mbase1);
       dfl_layer_rings(D);
     }
     return nl;
@@ -812,7 +835,7 @@
       }
       quant_rows(dfl_o_, QW, 16, B, 1);
       dfl_linear(D.o, dfl_t_, E, 0, B);
-      dfl_conv(dfl_t_, D.abase, 1, dfl_h_, B);
+      dfl_conv(dfl_t_, D.abase1, 1, dfl_h_, B);
       dfl_add(dfl_x_, dfl_h_, B);
       // MLP, wrapped the same way
       dfl_norm(dfl_x_, 0, D.post_norm, B, dfl_h_);
@@ -827,7 +850,7 @@
         run_rows_quant("dfl", F, B, 16);
       }
       dfl_linear(D.down, dfl_t_, E, 0, B);
-      dfl_conv(dfl_t_, D.mbase, 1, dfl_h_, B);
+      dfl_conv(dfl_t_, D.mbase1, 1, dfl_h_, B);
       dfl_add(dfl_x_, dfl_h_, B);
     }
     cur_T_ = saved;
@@ -1028,7 +1051,7 @@
     if (hp.moe) layer_moe(mtp_, n, Mp);
     else layer_ffn(mtp_, n, Mp);
     if (logits) {  // (only the drafts ask for logits here: the reduced head when ARC_MTP_VOCAB is on)
-      head_rows(n - 1, 1, shnorm_, hout, draft_head_on() ? &draft_head_ : nullptr);
+      head_rows(n - 1, 1, shnorm_, hout, use_draft_head() ? &draft_head_ : nullptr);
     }
     x_ = saved_x;
     pos = saved_pos;
@@ -1093,7 +1116,7 @@
     if (logits) {
       cur_T_ = 1;
       hc_mix(mtp_hc_norm_, mtp_hc_down_, mtp_hc_up_, 1, 16, 1, n - 1);
-      if (draft_head_on()) linear("lm_head_draft", draft_head_, 16, logits_, draft_head_.N, 0, 0, true);  // (ARC_MTP_VOCAB)
+      if (use_draft_head()) linear("lm_head_draft", draft_head_, 16, logits_, draft_head_.N, 0, 0, true);
       else linear("lm_head", lm_head_, 16, logits_, n_logits(), 0, 0, true);
     }
     x_ = saved_x;
@@ -1103,6 +1126,9 @@
   // Keeps the MTP KV cache in step with a main-model chunk at positions p0..p0+T-1 (x_ holds its final residual
   // stream): row r pairs token r with the hidden state of position p0+r-1. Leaves hlast_ = hidden of the last row.
   void mtp_prefill(const int* toks, int T, int Mp, int p0) {
+    if (p0 == 0) mtp_tier_.reset();
+    const int tail = std::min(T, 32);
+    if (tail > 0) note_mtp_vocab_tokens(toks + T - tail, tail, mtp_tier_);
     if (hp.hc) {  // (Flash Next: the rows' residual streams as they are, hc * E floats a row)
       const size_t W4 = mtp_hw() * 4;
       CL_CHECK(clEnqueueCopyBuffer(cl_.queue, hlast_, hfin_, 0, 0, W4, 0, nullptr, nullptr));
@@ -1146,6 +1172,17 @@
   // Gemma's drafter, not a split model's shards
   GpuWeight draft_head_;        // (empty when off)
   std::vector<int> draft_ids_;  // (row i of draft_head_ is token draft_ids_[i], ascending)
+  std::vector<uint8_t> draft_trig_;
+  MtpVocabTierState mtp_tier_;
+  static int mtp_vocab_tier_env() {
+    static const int v = getenv("ARC_MTP_VOCAB_TIER") ? std::max(0, atoi(getenv("ARC_MTP_VOCAB_TIER"))) : 0;
+    return v;
+  }
+  bool use_draft_head() const { return draft_head_on() && mtp_tier_.hold <= 0; }
+  void note_mtp_vocab_tokens(const int* toks, int n, MtpVocabTierState& st) {
+    if (!draft_head_on()) return;
+    mtp_vocab_tier_note(toks, n, draft_trig_, mtp_vocab_tier_hold(mtp_vocab_tier_env()), st);
+  }
   // (the variable's value, -1 when unset)
   static int mtp_vocab_var() {
     static const int n = getenv("ARC_MTP_VOCAB") ? std::max(0, atoi(getenv("ARC_MTP_VOCAB"))) : -1;
@@ -1178,10 +1215,14 @@
   // (from load_head: the head's raw rows on the host, the type they were uploaded in)
   void load_draft_head(uint32_t type, const uint8_t* data, size_t nbytes, int full_vocab = 0) {
     if (tp_on()) return;  // (a split drafts from each shard's slice of the main head, mtp_draft_split)
-    const int want = mtp_vocab_env();
-    if (want <= 0) return;  // (the full head drafts)
     const int V = full_vocab > 0 ? full_vocab : lm_head_.N;
-    if (!opt.mtp || hp.gemma || V <= 0 || want <= 0 || draft_head_on()) return;  // (0: the full head drafts)
+    if (!opt.mtp || hp.gemma || V <= 0 || draft_head_on()) return;
+    const int want = mtp_vocab_env();
+    if (want <= 0) {  // (the full head drafts)
+      if (!opt.dry && mtp_vocab_tier_env() > 0)
+        LOG_INF("inferzero: ARC_MTP_VOCAB_TIER=%d: ignored (full head already active)\n", mtp_vocab_tier_env());
+      return;
+    }
     const int N = std::min(V, (want + 63) / 64 * 64);  // (whole groups of 64 rows: the GEMV's row groups)
     std::vector<char> in(V, 0);
     std::vector<int> ids;
@@ -1217,6 +1258,13 @@
     draft_head_.raw = upload_padded(type, sub.data(), sub.size());
     draft_head_.host = up_host_;
     draft_ids_ = ids;
+    if (const int raw = mtp_vocab_tier_env(); raw > 0 && !opt.dry) {
+      int n_trig = 0;
+      const bool spm = f_.get_str("tokenizer.ggml.model") == "gemma4";
+      draft_trig_ = build_mtp_vocab_triggers(V, in, f_.get_strs("tokenizer.ggml.tokens"), spm, &n_trig);
+      LOG_INF("inferzero: ARC_MTP_VOCAB_TIER=%d: full-head fallback on non-ASCII (%d trigger tokens, "
+              "hold %d rounds)\n", raw, n_trig, mtp_vocab_tier_hold(raw));
+    }
     zlog::eprintf("inferzero: drafts from %d of the %d tokens (ARC_MTP_VOCAB; %d listed, %.0f MB of the head), "
                   "verification from all\n", N, V, (int)ranked.size(), sub.size() / 1e6);
   }
@@ -1251,6 +1299,7 @@
     CL_CHECK(clEnqueueCopyBuffer(cl_.queue, hlast_, hfin_, 0, np * E4, E4, 0, nullptr, nullptr));
     toks.push_back(tok);
     pend_toks_.clear();
+    note_mtp_vocab_tokens(toks.data(), (int)toks.size(), mtp_tier_);
     mtp_rows(toks.data(), hfin_, np + 1, pos - np, false);
   }
   // copy drafting (R1): the context s = hist + [tok]; the most recent earlier place where s's last n tokens (n from
@@ -1346,20 +1395,22 @@
     CL_CHECK(clEnqueueCopyBuffer(cl_.queue, hlast_, hfin_, 0, np * E4, E4, 0, nullptr, nullptr));
     toks.push_back(tok);
     pend_toks_.clear();
+    note_mtp_vocab_tokens(toks.data(), (int)toks.size(), mtp_tier_);
     max_drafts = std::clamp(max_drafts, 1, std::clamp(opt.mtp_drafts, 1, kMaxDrafts));
     if (dfl_) max_drafts = std::min(max_drafts, mtp_block_drafts());  // (with DFlash2 the drafts setting is its 7)
     if (pos + 1 + max_drafts > ctx) max_drafts = std::max(1, ctx - pos - 1);
     std::vector<int> drafts;
+    const bool dh = use_draft_head();
     mtp_rows(toks.data(), hfin_, np + 1, pos - np, true, max_drafts > 1 ? mtp_h_ : nullptr);
     // (ARC_MTP_VOCAB: the reduced head's N logits, row i the token draft_ids_[i])
-    const size_t nl = draft_head_on() ? (size_t)draft_head_.N : (size_t)hp.n_vocab;
+    const size_t nl = dh ? (size_t)draft_head_.N : (size_t)hp.n_vocab;
     for (int k = 0;; ++k) {
       CL_CHECK(clEnqueueReadBuffer(cl_.queue, logits_, CL_TRUE, 0, nl * 4, mtp_logits_host_.data(), 0, nullptr, nullptr));
       // (the first of equal values is the lowest id: draft_ids_ is ascending too)
       const size_t at = logit_scan::first_max(mtp_logits_host_.data(), nl);
       const float mx = mtp_logits_host_[at];
-      const int local_id = draft_head_on() ? draft_ids_[at] : (int)at;
-      const int d = tp_on() ? mtp_global_argmax(mx, local_id, draft_head_on()) : local_id;
+      const int local_id = dh ? draft_ids_[at] : (int)at;
+      const int d = tp_on() ? mtp_global_argmax(mx, local_id, dh) : local_id;
       drafts.push_back(d);
       if ((int)drafts.size() >= max_drafts) break;
       const double z = logit_scan::exp_sum(mtp_logits_host_.data(), nl, mx);

@@ -162,8 +162,9 @@ ARC_GEMV_GU	the generation GEMVs and the head	yes	user,sweep,kind,test	stays: a 
 ARC_GEMV_MT_GRF	the generation GEMVs and the head	yes	sweep,kind	catalog + tuner
 ARC_GEMV_MT_Q2F	the generation GEMVs and the head	yes	docs	the default on Alchemist since 2026-12-20 (bit for bit: two-pass verification activations fused in one gemv_mt launch; two A770s +5.5-6.6 % Qwen4 precise MTP, 0 spills, #241); other kinds to measure before default
 ARC_GEMV_MT_ROWS	the generation GEMVs and the head	yes	kind	stays hidden: test / log / profile
+ARC_GEMV_PAIR64	the generation GEMVs and the head	yes	kind	opt-in everywhere (not bit for bit, a lane of gemv takes 64 values of Q4_K / Q5_K; a 165U +11-16 % generation, #296): the other kinds to measure, then the default where it wins
 ARC_GEMV_PF	the generation GEMVs and the head	yes	sweep,kind	catalog + tuner
-ARC_GEMV_ROWS	the generation GEMVs and the head	yes	docs	catalog + tuner
+ARC_GEMV_ROWS	the generation GEMVs and the head	yes	kind	catalog + tuner
 ARC_GEMV_SMALL_WG	the generation GEMVs and the head	yes	sweep,kind	catalog + tuner
 ARC_GEMV_SPLITK	the generation GEMVs and the head	yes	kind	catalog + tuner
 ARC_GEMV_SPLITK_FORCE	the generation GEMVs and the head	yes	kind	catalog + tuner
@@ -210,6 +211,7 @@ ARC_HC_CNORM	a model's own path: Flash Next	yes	kind	the default for Qwen4 on Xe
 ARC_HC_CNORM_ILP	a model's own path: Flash Next	yes	kind	opt-in everywhere (bit for bit, the norm's sums of all streams in one loop; the laptop already at ~95 % of its bandwidth, a little slower): the B70 / B60 to measure hc_cnorm, then the default where it wins
 ARC_HC_CNORM_SLM	a model's own path: Flash Next	yes	docs	opt-in everywhere (bit for bit, with HC_CNORM_VEC; slower on the laptop): the B70 / B60 to measure hc_cnorm, then the default where it wins
 ARC_HC_CNORM_VEC	a model's own path: Flash Next	yes	docs	on on Xe-LPG (the laptop's 125H, Qwen4 4K prompt fast +8.6 %, bit for bit), the B-series since 2026-12-22 (a Pro B60's hc_cnorm -49 %, TTFT -4.3 %, #121) and Alchemist since 2026-12-23 (#125), opt-in on the other kinds
+ARC_HC_DEC	a model's own path: Flash Next	yes	kind	opt-in everywhere (bit for bit, hc_down1 with one stream a work-group, hc_up1 with its weights read first; a Pro B70 +2.0-2.7 % generation, #299): the other kinds to measure, then the default where it wins
 ARC_HC_DOWN_AHEAD	a model's own path: Flash Next	yes	kind	opt-in everywhere (bit for bit, one token's and a verification pass's hc_down1 with its weights read first; the laptop 13 % slower): the B70 / B60 to measure, then the default where it wins
 ARC_HC_DOWN_GRF	a model's own path: Flash Next	yes	kind	catalog + tuner
 ARC_HC_DOWN_WAVE	a model's own path: Flash Next	yes	kind	the default on the B-series above 1,280 threads since 2026-12-13 (bit for bit, single tokens; a B70 +1.1 %), =0 off; =1 elsewhere to try
@@ -324,6 +326,7 @@ ARC_MOE_SEG	the experts	yes	docs	opt-in everywhere (bit for bit: a layer-major s
 ARC_MOE_SMALL_GRF	the experts	yes	kind	the default (256) on Alchemist since 2026-12-08 and on the 140T's prompt-chunk tiles (its 1-8 token forms at 128 since 2026-12-09: tof06 tg16 +26 %) (bit for bit; removes the per-tile expert forms' spills with driver 26.40), =128 off; =256 elsewhere to try (the laptop's 125H 4 % slower at 128-token chunks)
 ARC_MOE_T1_AHEAD	the experts	yes	docs	the default on Xe-LPG since 2026-12-19 (bit for bit: one token's expert gate / up loop unrolled, Q4_K / Q5_K experts on the vector decoders; the laptop +1.0 % tg); on the B-series for the Q4_K matrices alone (a B70's Q4_K gate / up -20 %, its Q5_K down +5 %, #122); =0 off, =1 every type; the A770 to measure
 ARC_MOE_TILE_AHEAD	the experts	yes	kind	the default on the B-series for the per-16 layout's gate / up since 2026-12-19 (bit for bit: the lean XMX expert tile reads the next step's activation rows before its DPAS; a B70's kit -5 / -4 %, the per-32 gate and the down slower, #122); =1 every lean tile, =0 off
+ARC_MOE_TILE_TWO	the experts	yes	kind	opt-in everywhere (KL-checked: a two-pass model's prompt experts, both passes in one launch; a Pro B50 +7.4 %, a B580 +4.6 % pp4096, #301): the other kinds to measure, then the default where it wins
 ARC_MOE_TM	the experts	yes	sweep,kind	catalog + tuner
 ARC_MOE_TM_SMALL	the experts	yes	kind	catalog + tuner
 ARC_MOE_W8_INLINE	the experts	yes	kind	opt-in everywhere (bit for bit, kit C): =1 slower on the laptop and on a B70 at every width (+5 / +7 / +29 %, #122); =2 the slab form, deleted 2026-12-21 (the 140V -13 %, #128): =2 takes =1
@@ -339,7 +342,8 @@ ARC_MOE_XW8_TEST	tests	no	kind	stays hidden: test / log / profile
 ARC_MT_STACK	the generation GEMVs and the head	yes	kind	the default on Alchemist since 2026-12-19 (bit for bit: two A770s +2.3-5.5 % with MTP on the 35B MoE models, #228) and the B-series since 2026-12-22 (two B70s +2.6 % / +1 %, #122); other kinds to measure before default
 ARC_MTP_AUTO	drafting	no	docs	stays: the server's drafting guard, on by default since 2026-12-10 (a slot drafts only while drafting is faster than plain decoding, measured per slot); =0 drafts at every step, as before
 ARC_MTP_TRACE	drafting	no	docs	registry row
-ARC_MTP_VOCAB	drafting	no	user,test	stays: a user option
+ARC_MTP_VOCAB	drafting	no	user,kind,test	stays: a user option
+ARC_MTP_VOCAB_TIER	drafting	no	kind	opt-in (2-hit non-ASCII full-head fallback for ARC_MTP_VOCAB, per slot; bit for bit)
 ARC_NO_BATCH	command submission	no	userdoc	stays: a user option
 ARC_NO_GU_FLT	the prompt GEMMs	yes	docs	retire
 ARC_NO_KCACHE	the kernels' build and cache	no	docs	registry row
@@ -490,7 +494,7 @@ ARC_XMX_FORCE	the wide-tile XMX GEMM and the GPU kind	yes	sweep,kind	catalog + t
 ARC_XMX_Q8_TEST	tests	no	none	stays hidden: test / log / profile
 ARC_XMX_SPEED	the wide-tile XMX GEMM and the GPU kind	yes	kind	stays hidden: test / log / profile
 ARC_XMX_TRY	the wide-tile XMX GEMM and the GPU kind	yes	kind	stays hidden: test / log / profile
-ARC_XPF_MIN	the expert cache and its file	no	none	registry row
+ARC_XPF_MIN	the expert cache and its file	no	docs	registry row
 ARC_XPLACE	the expert cache and its file	no	kind	registry row
 ARC_XPREDICT	the expert cache and its file	no	kind	opt-in everywhere (qwen35moe only, an allow-list; =stats any standard-router MoE): a B580 / B60 with the RAM tier full to measure
 ARC_XPREDICT_BATCH	the expert cache and its file	no	kind	stays with ARC_XPREDICT: records a read-ahead batch (2)

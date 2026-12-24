@@ -218,6 +218,7 @@ $overrides["MOE_RG_FOLD"] = (
   "B390 since 2026-12-16 (+5 %), =0 off; opt-in elsewhere (the laptop's DP4a 2x slower in gate / up)")
 $overrides["MOE_RG_TH"] = "opt-in (=8; bit for bit; removes the 32-byte-register kinds' spills with ocloc 26.40, but the laptop 18 % slower): the 140T / A770 owners to measure, then the default where it wins"
 $overrides["MTP_AUTO"] = "stays: the server's drafting guard, on by default since 2026-12-10 (a slot drafts only while drafting is faster than plain decoding, measured per slot); =0 drafts at every step, as before"
+$overrides["MTP_VOCAB_TIER"] = "opt-in (2-hit non-ASCII full-head fallback for ARC_MTP_VOCAB, per slot; bit for bit)"
 $overrides["DFL_ATTN"] = ("the default since 2026-12-21 (the DFlash2 drafter's attention split over the keys; " +
   "the drafts only, the answers unchanged; the laptop's Muse Glimmer 186 -> 13 ms a step); =0 the old dfl_attn")
 $overrides["DFL_GEMV"] = ("the default since 2026-12-21 (the DFlash2 drafter's 16-row products, where its weights " +
@@ -297,6 +298,13 @@ $overrides["HC_UPMIX_X8"] = "the default on Alchemist since 2026-12-23 (#284, bi
   "opt-in elsewhere"
 $overrides["HC_DOWN_AHEAD"] = "opt-in everywhere (bit for bit, one token's and a verification pass's hc_down1 with " +
   "its weights read first; the laptop 13 % slower): the B70 / B60 to measure, then the default where it wins"
+$overrides["HC_DEC"] = "opt-in everywhere (bit for bit, hc_down1 with one stream a work-group, hc_up1 with its " +
+  "weights read first; a Pro B70 +2.0-2.7 % generation, #299): the other kinds to measure, then the default " +
+  "where it wins"
+$overrides["GEMV_PAIR64"] = "opt-in everywhere (not bit for bit, a lane of gemv takes 64 values of Q4_K / Q5_K; a " +
+  "165U +11-16 % generation, #296): the other kinds to measure, then the default where it wins"
+$overrides["MOE_TILE_TWO"] = "opt-in everywhere (KL-checked: a two-pass model's prompt experts, both passes in one " +
+  "launch; a Pro B50 +7.4 %, a B580 +4.6 % pp4096, #301): the other kinds to measure, then the default where it wins"
 $overrides["HC_DOWN2"] = "the default on Alchemist since 2026-12-23 (#284, 8-lane XMX, bit for bit; =0 off), " +
   "opt-in elsewhere (=2 16-lane XMX emulated, =3 8-lane XMX emulated, tests; the 140T DP4a was slower, #127)"
 $overrides["GDN_ROWS"] = "opt-in everywhere (bit for bit, 4 rows a sub-group): the B70 / B60 to measure at 4K / 16K, " +

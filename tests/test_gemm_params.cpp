@@ -112,6 +112,7 @@ static Got before(const Hw& h, bool xmx, bool moe, int threads, int N, const Env
   g.moe_cg = moe_cg_env(e) ? moe_cg_env(e) : xehpc_on ? 4 : 1;
   g.moe_hc_gr_gu_2p = bseries && threads > 0 && threads < 1280 ? 0 : bseries ? 4 : 0;
   g.moe_hc_rl_dn = g.moe_hc_gr_gu_2p;
+  if (bseries && threads == 1024) g.moe_hc_gr_gu_2p = 8, g.moe_hc_rl_dn = 2;  // (a Pro B50, #303)
   g.moe_hc_rl_gu_1p = bseries ? 4 : 0;
   const bool moe128 = !e.moe_grf.empty() ? e.moe_grf == "128" : (!h.igpu && xmx && !h.sg8 && !xehpc_on);
   g.moe_grf256 = !(xe2 && moe128);

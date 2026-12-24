@@ -115,6 +115,7 @@ struct GemvParams {
   bool ink_conv = false;  // Inkling 2's attention output: ink_conv1 and its add in the epilogue (-DINK_CONV)
   bool mroute = false;    // the stacked router: the token's experts chosen in the epilogue (-DMROUTE, moe.cl)
   bool gdn_conv = false;  // a DeltaNet layer's stacked qkvz: gdn_conv and its state update in the epilogue (-DGDN_CONV)
+  bool pair64 = false;    // Q4_K / Q5_K: 64 values a lane, four superblocks a step (-DGEMV_PAIR64, plan_pair64)
 };
 // 2-8 rows' GEMV (gemv_mt / gemv_mt_v)
 struct GemvMtParams {

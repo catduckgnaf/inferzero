@@ -22,6 +22,7 @@
     if (hp.inkling) return 0;  // (Inkling 2: its 48 cache slots and conv states are not saved yet, zero/engine_inkling.h)
     if (hp.ds41) return ds_saved_size();  // (DeepSeek-V4.1: a layout of its own, zero/engine_ds41.h)
     if (!opt.attn_int8) return 0;
+    att_keep();
     std::vector<int32_t> hdr;
     std::vector<Seg> segs;
     save_layout(keep_from, hdr, segs);
@@ -33,6 +34,9 @@
       if (has_mtp) n += hsnap_.h.size();
       for (const auto& v : hsnap_.ring) n += v.size();
     }
+    for (const Snap& s : snaps_)
+      if (s.pos >= 0 && s.att_ok)
+        for (const auto& v : s.att) n += v.size();
     return n;
   }
   // (a host snapshot written with the conversation: one there is; a ring model's only with its window's copy, which
@@ -45,6 +49,7 @@
     if (hp.ds41) return ds_save_state(out, host_snapshot);
     if (!opt.attn_int8) return false;
     flush_mtp_pending();
+    att_keep();
     std::vector<int32_t> hdr;
     std::vector<Seg> segs;
     save_layout(keep_from, hdr, segs, host_snapshot);
@@ -55,7 +60,20 @@
       if (has_mtp) ok = ok && out(hsnap_.h.data(), hsnap_.h.size());
       for (const auto& v : hsnap_.ring) ok = ok && out(v.data(), v.size());  // (the shared attention's window)
     }
+    for (const Snap& s : snaps_)  // (and each snapshot's, so that a new message goes on from its turn's start)
+      if (s.pos >= 0 && s.att_ok)
+        for (const auto& v : s.att) ok = ok && out(v.data(), v.size());
     return ok;
+  }
+  // (the shared attention's window before p, as att_copy took it: one vector per KV range)
+  bool window_in(int p, std::vector<std::vector<uint8_t>>& ring, FILE* f) {
+    std::vector<int> unit;
+    const auto segs = att_segs(p, true, &unit);
+    ring.assign(unit.empty() ? 0 : unit.back() + 1, {});
+    for (size_t i = 0; i < segs.size(); ++i) ring[unit[i]].resize(ring[unit[i]].size() + segs[i].n);
+    for (auto& v : ring)
+      if (!get(f, v.data(), v.size())) return false;
+    return true;
   }
   bool load_state(FILE* f) {
     if (hp.inkling) return false;  // (as saved_size: nothing of it was saved)
@@ -111,14 +129,11 @@
         hsnap_.h.resize(mtp_hw() * 4);
         ok = ok && get(f, hsnap_.h.data(), hsnap_.h.size());
       }
-      if (att_rings()) {  // (the shared attention's window, as att_take copied it: one vector per KV range)
-        std::vector<int> unit;
-        const auto segs = att_segs(hpos, true, &unit);
-        hsnap_.ring.assign(unit.empty() ? 0 : unit.back() + 1, {});
-        for (size_t i = 0; i < segs.size(); ++i) hsnap_.ring[unit[i]].resize(hsnap_.ring[unit[i]].size() + segs[i].n);
-        for (size_t u = 0; u < hsnap_.ring.size() && ok; ++u) ok = get(f, hsnap_.ring[u].data(), hsnap_.ring[u].size());
-      }
+      if (att_rings()) ok = ok && window_in(hpos, hsnap_.ring, f);
     }
+    if (att_rings())
+      for (int i = 0; i < ns; ++i)
+        if (sp[i] >= 0) ok = ok && window_in(sp[i], snaps_[i].att, f);
     if (!ok) {
       reset();
       for (int i = 0; i < (int)snaps_.size(); ++i) drop_snapshot(i);
@@ -127,7 +142,10 @@
     }
     for (int i = 0; i < ns; ++i)
       if (sp[i] >= 0) snaps_[i].pos = sp[i];
-    for (Snap& s : snaps_) s.ring_ok = s.ring_want = s.att_ok = s.att_want = false;  // (none holds a ring's copy)
+    for (Snap& s : snaps_) {  // (none holds a copy of Gemma's rings; the shared attention's was saved with it)
+      s.ring_ok = s.ring_want = s.att_want = false;
+      s.att_ok = att_rings() && s.pos >= 0;
+    }
     hsnap_.pos = hpos;
     pos = spos;
     kv8_ring_from_ = pos;  // (the f16 ring is not saved: restored keys read from int8)
@@ -138,6 +156,7 @@
     att_lo_ = slo;
     pend_toks_.clear();
     last_drafts_.clear();
+    mtp_tier_.reset();
     attn_in_ready_ = ffn_in_ready_ = false;
     rt_pos_[0] = rt_pos_[1] = -1;
     return true;
@@ -228,7 +247,8 @@
   static constexpr int32_t kStateMagic = 0x53435241;  // "ARCS"
   // (3 since 2026-12-24 where the MTP's hidden row is wider than n_embd, Flash Next and Qwen4: version 2 kept only its
   //  first stream in the snapshots. Every other model's layout is version 2's, so its saved chats still load)
-  int32_t state_version() const { return has_mtp && mtp_hw() != (size_t)hp.n_embd ? 3 : 2; }
+  // (4 since 2026-12-24 for the shared attention's rings, Muse Glimmer: each snapshot's window is saved with it)
+  int32_t state_version() const { return att_rings() ? 4 : has_mtp && mtp_hw() != (size_t)hp.n_embd ? 3 : 2; }
   struct HostSnap {
     int pos = -1;
     std::vector<std::vector<uint8_t>> S;  // per recurrent layer: state, conv state
@@ -254,6 +274,7 @@
     double dfl_ema = 4.0;
     int dfl_wait = 0, dfl_gap = 8;
     bool dfl_probe = false, dfl_used = false, vrows = false;
+    MtpVocabTierState mtp_tier;
     std::vector<int> last_drafts;
   };
   struct SlotView { ZMem* m; int role; size_t off; };
@@ -474,7 +495,7 @@
       hdr.insert(hdr.end(), {k.nkv, k.hd, k.sb, b0, b1});
     }
     std::vector<int> sp;
-    for (const Snap& sn : snaps_) sp.push_back(sn.pos);
+    for (const Snap& sn : snaps_) sp.push_back(att_rings() && !sn.att_ok ? -1 : sn.pos);
     hdr.push_back((int)sp.size());
     hdr.insert(hdr.end(), sp.begin(), sp.end());
     hdr.push_back(hsnap_saved(host_snapshot) ? hsnap_.pos : -1);

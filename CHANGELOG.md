@@ -6,9 +6,67 @@
   thinking and tool calls. It runs on the engine's shared attention and layers, in every weight type, on one GPU or
   split over several. Text only; its DFlash2 drafter is not supported yet. The launchers offer the Q6_K file (`nb3b`,
   3.4 GB).
+- **Qwen4's default mode can read prompts faster, opt-in** (`ARC_MOE_TILE_TWO=1`, catduckgnaf's PR #301). Its experts
+  run in two passes, and both now fit in one launch that reads the weights once. A 4K prompt with UD-IQ2_XXS is 7 %
+  faster on a Pro B50; with UD-IQ4_XS 5 % on a B580. No extra GPU memory. Off on every GPU kind for now.
+- **Qwen4 reads prompts faster on a B580 and an A770 16 GB**: 4,096 tokens a step instead of 2,048. A B580 with
+  UD-IQ4_XS reads a 4K prompt 18 % faster in fast mode (2,945 -> 3,470 tok/s) and 7 % faster in the default mode (1,542
+  -> 1,650). Generation after it is 5 % and 3 % slower, as the expert cache gets 0.6 GiB less. `--chunk 2048` gives the
+  old behaviour. Flash Next and the other cards are unchanged.
+- **Pro B50: Qwen4 generates up to 3 % faster** (catduckgnaf's PR #303). UD-IQ2_XXS in the default mode 53.9 -> 55.5
+  tok/s, UD-IQ4_XS 46.8 -> 47.5. The answers are the same. Other cards are unchanged.
+- **A faster one-token GEMV for Q4_K and Q5_K, opt-in** (`ARC_GEMV_PAIR64=1`, iluebbe's PR #296). On a Core Ultra 7
+  165U, Qwen3.5 2B Q4_K_S generates 11-16 % faster with it at the same rows a sub-group (`ARC_GEMV_ROWS=4`), 25-27 %
+  faster than the defaults with both; a Core Ultra 5 245K, Qwen3.5 4B, 13 % by itself. A B580 and an A770 gain 2-3 %.
+  Off on every GPU kind for now.
+- **MTP drafting keeps up in Japanese and other non-ASCII text, opt-in** (`ARC_MTP_VOCAB_TIER=1`, lact-lab's PR #281).
+  With `ARC_MTP_VOCAB`, the drafts come from the most common tokens only, which leaves out most of these scripts. A
+  chat that uses such tokens now drafts from the full output head for a while. No extra GPU memory, and the text stays
+  exactly the same. On A770s: Japanese +1.5 % to +59 %, English the same.
+- **Qwen4's one-token mixers have faster forms, opt-in** (`ARC_HC_DEC=3`, WitcherWanderer's PR #299). On a Pro B70 with
+  Qwen4 UD-IQ4_XS, generation is 2.0-2.7 % faster, with and without the drafter, with the same logits bit for bit. A
+  B580 gains 2 % without the drafter and nothing with it; an A770 is 1.5-2.6 % slower, so leave it off there.
+- **Muse Glimmer's GSQ-RCO files read and write numbers correctly (#239).** These files name the way text is cut into
+  tokens differently from Unsloth's, and the engine did not know the name. It cut every number into single digits and
+  some words in the wrong places, so `192.168.168.1` came out as `1.9.2.1.6.8.1.6.8.1`. Both now give the same tokens.
+  The log warns when a model file names a way the engine does not know.
+- **Muse Glimmer no longer reads a whole conversation again when you go on with it (#239).** Two causes are fixed. After
+  long answers or tool results the server could lose the place where your last message began, and then it started from
+  the first token. And a conversation loaded back from the disk kept only its last answer's place, not your message's.
+  A saved Glimmer conversation takes up to about 100 MiB more on the disk, and those saved by an older version are read
+  again once.
+- **Muse Glimmer no longer reads a whole conversation again after midnight (#239).** Its prompt begins with today's date,
+  so the first message of a new day changed the start of every chat. A chat now keeps the date it began with; a new
+  chat gets today's. This also holds for a chat loaded back from the disk.
+- **The server's log says why a long conversation is read again (#239).** Another request took its place, the
+  client sent an earlier part of it back changed, or the system prompt changed. The line gives the number of tokens.
+- **Web UI: switching a tool on while an answer is written no longer makes the model read the whole chat again (#298).**
+  An answer that works in several steps keeps the tools it began with. A tool switched on counts from your next
+  message; one switched off stops at once.
+- **Web UI: a message is saved the moment it is sent.** Before, it was saved only once its answer could begin. A page
+  closed while it asked about your other chats, waited for its turn, started MCP servers or shortened a long chat
+  lost the message.
+- **The first answers are faster when the RAM cannot hold every expert.** The experts the GPU lacks are now read into the
+  RAM while the model loads, not during the first requests. On a B580 with Qwen3.6 35B and 7 GiB of RAM for them, the
+  first prompt took 1.2 s instead of 2.7 s. Loading takes a few seconds longer. `ARC_XTIER_FILL=0` turns it off.
+- **Web UI: with web search on, the model asks before it reads your other chats.** A web page could trick it into
+  sending their text out. A new setting, off at first, makes each message ask before its answer begins. The yes holds
+  until that answer is done. With the setting off, the model reads no other chat while web search is on. With web search
+  off nothing changes.
+- **The Windows launcher says when a model needs the SSD (#298).** The "Fits" column said "RAM" for every
+  mixture-of-experts model larger than the GPU memory, also when it is larger than the GPU memory and the RAM together
+  (Qwen4 on an 8 GB card with 16 GB of RAM: 3 tokens/s). It now says "SSD (slow)" there, and the summary beside the list
+  says why and that a smaller model is much faster.
 - **The web page tool no longer opens this computer's own public address.** On a server started with `--host 0.0.0.0`,
   a web page could have told the model to read the saved chats there and pass them on. `web_fetch`, `web_download` and
   `web_view` refuse it now, as they do 127.0.0.1 and home network addresses.
+- **A chat goes on from one device to another.** Open the web UI on a laptop and a phone: both show every chat, and an
+  answer appears on both while it is written, with its tool steps. Either one can stop it or type the next message.
+  Closing the page, a locked phone or a laptop that sleeps no longer ends an answer: the server finishes and saves it.
+  To end one, press Stop; with no page open on any device for 30 minutes it stops by itself.
+  - An answer that was about to use a tool when its page closed waits, with **Continue the answer** under it.
+  - Commands and other tools that ask first are still allowed only on the device that sent the message.
+  - A page that was away can no longer save an old copy over what another device wrote.
 - **`serverz --help all` is right about three things (erdcy, #267).** It names `ARC_BATCH` and says how it differs from
   `ARC_NO_BATCH`, says that `--plan-ram` is for `--plan-for` on discrete cards, and lists Gemma 4 under
   `--split layer`.
@@ -127,6 +185,17 @@
   with Qwen4's precise mode now says that it was not taken: that mode's `attn_q8` runs 2 q heads a sub-group at most,
   and `tpw` is read only with `hs=1` or `hs=2`; it was dropped without a word. The defaults are unchanged on every
   GPU kind: the same kernels and results.
+- **DFlash2 drafters: two faults in how they were read, and GGUF drafters for every model (chaples55, #249).**
+  - Each of the drafter's convolutions has a base kernel with two sides, one for the step before the attention / the
+    MLP and one for the step after; both steps read the first side. Every DFlash2 drafter had this since 2026-10-16.
+  - A GGUF drafter's target layers count from the embeddings, so they were read one layer late (Muse Glimmer's
+    drafter: layers 2 14 26 38 50 where the model was trained on 1 13 25 37 49).
+  - `--dflash` takes a GGUF drafter for any model it fits, not only Muse Glimmer's, and the server finds one next to
+    the model, in the models folders or in the Hugging Face cache, by its width, depth and vocabulary. A drafter
+    file is no longer listed as a model. A model without an MTP block that has one gets its drafting entries.
+  Drafts are only guesses the model checks, so answers do not change; how many drafts are accepted does.
+  chaples55's A770, Qwen3.5 9B Q4_K_XL with a Q4_K_M GGUF drafter, code: 54.1 tok/s plain, 56.9 with it (71.9 %
+  accepted).
 - **Meteor / Arrow Lake iGPUs without XMX under Linux's i915 driver send a token's kernels in recorded lists by
   default (`ARC_BATCH=64`).** An owner's 125H in a VM generated at 10.7 tok/s unbatched and 20.7 at 64 (Qwen3.6 35B,
   pyjabox, #129): the CPU spent the token inside i915's submit call while the GPU sat idle a third of it. The results

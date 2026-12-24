@@ -125,6 +125,18 @@ int main() {
         const int off = retries(P, 2048, 2048, limit), on = retries(P, 2048, seg, limit);
         CHECK(off >= 0 && on >= 0 && on <= off + 1);
       }
+  // the chunk of Qwen4 / Flash Next: by the memory, and Qwen4 on the A770 16 GB and the B580
+  {
+    const uint64_t g = 1ull << 30;
+    const auto at = [&](bool q4, bool split, bool igpu, int gib, uint32_t id) {
+      return hc_chunk(q4, split, igpu, gib * g + g / 3, id);
+    };
+    CHECK(at(true, false, false, 11, 0xE20B) == 4096 && at(true, false, false, 15, 0x56A0) == 4096);
+    CHECK(at(false, false, false, 11, 0xE20B) == 2048 && at(false, false, false, 15, 0x56A0) == 2048);
+    CHECK(at(true, false, false, 15, 0xE212) == 2048 && at(true, false, false, 7, 0x56A0) == 2048);
+    CHECK(at(false, false, false, 23, 0xE211) == 4096 && at(false, true, false, 15, 0x56A0) == 4096);
+    CHECK(at(true, false, true, 15, 0x7D55) == 4096 && at(true, false, true, 14, 0x7D55) == 2048);
+  }
   printf(fails ? "%d FAILED\n" : "ALL OK\n", fails);
   return fails != 0;
 }

@@ -10,6 +10,16 @@
 
 namespace prompt_plan {
 
+// A chunk's tokens for Qwen4 / Flash Next with streamed experts, the engine's default and the catalog's: 4,096
+// on a split model and on GPUs of 20 GiB or more (an iGPU's share: 15), else 2,048, which leaves the expert cache more
+// room. Qwen4 on an A770 16 GB (0x56A0) or a B580 (0xE20B): 4,096 since 2026-12-24 (the user), as each chunk decodes
+// every expert again. mem: the GPU's bytes; id: its PCI device ID
+inline int hc_chunk(bool qwen4, bool split, bool igpu, uint64_t mem, uint32_t id) {
+  if (split || mem >= (igpu ? 15ull : 20ull) << 30) return 4096;
+  const bool card = id == 0x56A0 || id == 0xE20B;
+  return qwen4 && !igpu && card && mem >= 11ull << 30 ? 4096 : 2048;
+}
+
 // The checkpoints' places: base + k * step (k >= 1) below lim; step 0: none. A step is a multiple of the chunk.
 struct Grid {
   size_t base = 0, step = 0, lim = 0;
