@@ -53,7 +53,8 @@ static void test_default_prompts() {
   const Json msgs = Json::parse(R"([{"role":"user","content":"hi"}])");
   const Json tools = Json::parse(R"([{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}])");
   const std::string head = "<|im_start|>system\n";
-  const std::string p = nanbeige::render(msgs, Json(), ChatOptions{}), pt = nanbeige::render(msgs, tools, ChatOptions{});
+  const std::string p = nanbeige::render(msgs, Json(), ChatOptions{});
+  const std::string pt = nanbeige::render(msgs, tools, ChatOptions{});
   // (equal to text made from code points: valid UTF-8 as well)
   CHECK(p.rfind(head + utf8(kWantSys) + "<|im_end|>\n<|im_start|>user\n", 0) == 0, "the default system prompt");
   CHECK(pt.rfind(head + utf8(kWantToolSys) + "# Tools\n\n", 0) == 0, "the default system prompt with tools");
