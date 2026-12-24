@@ -2,7 +2,8 @@
 // (dequantized weights, f32 activations, double dot-products), mirroring modeling_nanbeige.py and llama.cpp
 // src/models/nanbeige.cpp: physical layers 0 .. block_count - 1 looped num_loops times, distinct causal attention
 // per logical layer, no QK-norm, NORM (adjacent-pair) RoPE, SwiGLU FFN, and inter-loop output_norm RMSNorm
-// after each loop boundary when !skip_loop_final_norm. Included by tools/ref_forward.cpp after its helpers.
+// after each loop boundary when !skip_loop_final_norm, then the output norm after the last loop (x: its result).
+// Included by tools/ref_forward.cpp after its helpers.
 #pragma once
 #include <algorithm>
 #include <cmath>
@@ -133,8 +134,8 @@ inline void nanbeige_layers(const std::vector<int>& toks, std::vector<float>& x)
       zlog::eprintf("\rlayer %d/%d", il + 1, total_layers);
     }
 
-    // Inter-loop final norm (before entering the next loop; final loop's norm is applied by ref_forward.cpp)
-    if (!skip_loop_norm && loop + 1 < num_loops) {
+    // The output norm after the last loop, and between two loops unless the file says to skip it
+    if (loop + 1 == num_loops || !skip_loop_norm) {
       for (int t = 0; t < T; ++t) rmsnorm(&x[(size_t)t * E], E, out_norm.data(), eps);
     }
   }
