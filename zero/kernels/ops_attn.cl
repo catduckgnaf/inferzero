@@ -100,6 +100,13 @@ __kernel void rope_table_q(__global float* rt, int n_half, int pos0, float theta
 // -DGATE_HEAD: the row as -DGATE_SEP's, the gate after it one value a head (Spark-X)
 // -DNO_QKNORM: q and k as projected, not RMS-normed (Nanbeige4.3; qn and kn are not read)
 // -DROPE_HALVES: NeoX RoPE over any n_rot = 32 x 2^k dims of a 256-dim head (Spark-X: 64 or 256, by layer)
+// -DKV_BLK (ARC_KV_BLK=1, prompt chunks; any of the forms above but V4R; the idea and its first kernel, for Qwen3's
+// prep at 128 dims, are chaples55's, PR #250): the same bytes, K and V written a 16-key block at a time. The cache's
+// blocks hold a key's values 16 apart (K a word, V a byte), so a token's sub-group scatters them, a cache line a word,
+// and V's bytes make each line a read, a merge and a write. Here a work-group is a head's 16 tokens of one block: they
+// put their packed rows in local memory, and each sub-group then writes whole lines of the block. grid (16 * (nh +
+// nkv), lead + M rounded up to 16), local (16, 16), lead = pos0 % 16: row m is y - lead, so a group is always one
+// block; a block the chunk covers in part is written as without it. ctx is a multiple of 16
 #ifndef PREP_HD
 #define PREP_HD 256
 #endif
@@ -126,6 +133,12 @@ __kernel void rope_table_q(__global float* rt, int n_half, int pos0, float theta
 #if defined(PREP_RING) && defined(V4R)
 #error "attn_prep: V4R's window copy follows the position, not a ring"
 #endif
+#ifdef KV_BLK
+#ifdef V4R
+#error "attn_prep: -DKV_BLK writes V as int8 blocks, not V4R's"
+#endif
+#define KVB_ST (PREP_HD / 4 + 1)  // (a token's words in local memory, one more so that a column's are in other banks)
+#endif
 #ifdef ROPE_TAB
 #define PREP_RPOS __global const float* rt
 #else
@@ -138,7 +151,17 @@ __kernel void attn_prep(__global const float* qkv, int ldq, int nh, int nkv, __g
                         __global char* qi, __global float* qsc, __global uint* kq, __global float* ksc,
                         __global uchar* vq, __global float* vsc, int f32_attn, int rope_shift,
                         PREP_RPOS, int use_rpos, int4 sect V4W_ARG) {
+#ifdef KV_BLK
+  __local uint kb[16 * KVB_ST], vb[16 * KVB_ST];
+  __local float ksb[16 * SB], vsb[16 * SB];
+  const int m0 = (int)get_group_id(1) * 16 - pos0 % 16, tm = get_local_id(1);  // (the group's first row)
+  const int m = m0 + tm, hs = get_global_id(0) / SG, lane = get_sub_group_local_id();
+  // (the same for all of a group: K / V heads, a block whose 16 keys are this chunk's; only these meet at the barrier)
+  const bool whole = hs >= nh && m0 >= 0 && m0 + 16 <= M_valid && !f32_attn;
+  if (m < 0) return;
+#else
   const int m = get_global_id(1), hs = get_global_id(0) / SG, lane = get_sub_group_local_id();
+#endif
   if (m >= M_valid) return;
   const bool isq = hs < nh;
   __global const float* row = qkv + (size_t)m * ldq;
@@ -281,6 +304,12 @@ __kernel void attn_prep(__global const float* qkv, int ldq, int nh, int nkv, __g
   // K and V of this position go to 16-key blocks: K as [word HD / 4][key 16] uints, V as [dim HD][key 16] bytes
   const size_t blk = (size_t)kvh * (ctx / 16) + slot / 16;
   const int kk = slot % 16;
+#ifdef KV_BLK
+  if (whole) {
+#pragma unroll
+    for (int c = 0; c < PREP_VPL / 4; ++c) kb[tm * KVB_ST + (PREP_VPL / 4) * lane + c] = pk[c];
+  } else
+#endif
 #pragma unroll
   for (int c = 0; c < PREP_VPL / 4; ++c) kq[(blk * (PREP_HD / 4) + (PREP_VPL / 4) * lane + c) * 16 + kk] = pk[c];
 #ifdef V4R
@@ -353,6 +382,38 @@ __kernel void attn_prep(__global const float* qkv, int ldq, int nh, int nkv, __g
 #pragma unroll
   for (int o = 1; o < 16 / SB; o <<= 1) vmax = fmax(vmax, intel_sub_group_shuffle_xor(vmax, o));
   inv = vmax > 0.0f ? 127.0f / vmax : 0.0f;
+#ifdef KV_BLK
+  if (whole) {
+    uint pv[PREP_VPL / 4] = {0};
+#pragma unroll
+    for (int i = 0; i < PREP_VPL; ++i) pv[i / 4] |= (uint)(convert_int_rte(vv[i] * inv) & 0xFF) << (8 * (i % 4));
+#pragma unroll
+    for (int c = 0; c < PREP_VPL / 4; ++c) vb[tm * KVB_ST + (PREP_VPL / 4) * lane + c] = pv[c];
+    if (lane % (16 / SB) == 0) {
+      ksb[lane / (16 / SB) * 16 + tm] = amax / 127.0f;
+      vsb[lane / (16 / SB) * 16 + tm] = vmax / 127.0f;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    // (the block's lines of 16 words, PREP_HD / 4 of K's and as many of V's: line l of K is word l of the 16 keys, line
+    //  l of V dims 4l .. 4l + 3, 16 keys' bytes each. Sub-group tm writes lines tm, tm + 16, ...)
+    __global uint* kl = kq + blk * (PREP_HD / 4) * 16;
+    __global uint* vl = (__global uint*)(vq + blk * PREP_HD * 16);
+    const int k4 = 4 * (lane % 4), sh = 8 * (lane / 4);  // (V: this lane's word holds keys k4 .. k4 + 3 of one dim)
+#pragma unroll
+    for (int l = tm; l < PREP_HD / 4; l += 16) {
+      intel_sub_group_block_write(kl + 16 * l, kb[lane * KVB_ST + l]);
+      uint w = 0;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) w |= ((vb[(k4 + j) * KVB_ST + l] >> sh) & 0xFFu) << (8 * j);
+      intel_sub_group_block_write(vl + 16 * l, w);
+    }
+    if (tm < SB) {
+      intel_sub_group_block_write((__global uint*)(ksc + (blk * SB + tm) * 16), as_uint(ksb[tm * 16 + lane]));
+      intel_sub_group_block_write((__global uint*)(vsc + (blk * SB + tm) * 16), as_uint(vsb[tm * 16 + lane]));
+    }
+    return;
+  }
+#endif
 #pragma unroll
   for (int i = 0; i < PREP_VPL; ++i)
     vq[(blk * PREP_HD + PREP_VPL * lane + i) * 16 + kk] = (uchar)convert_int_rte(vv[i] * inv);

@@ -856,11 +856,16 @@
       int p0 = pos, nr = lrot, cx = lcap, f32a = opt.attn_int8 ? 0 : 1, rs = rope_shift, ur = use_rpos_;
       struct alignas(16) Int4 { int x, y, z, w; } sect = {hp.rope_sect[0], hp.rope_sect[1], hp.rope_sect[2], hp.rope_sect[3]};
       const bool tab = k_attn_prep_t_ && !ur;  // (ARC_ROPE_TAB: the angles' table in rpos's place)
-      cl_kernel kp = tab ? k_attn_prep_t_ : k_attn_prep_;
+      // (ARC_KV_BLK: a chunk that covers a whole 16-key block, by work-groups of a block's 16 rows; the text rows'
+      //  form, so not an image's rows where that form reads the table)
+      const bool blk = k_attn_prep_b_ && !f32a && tab == (k_attn_prep_t_ != nullptr) && lcap % 16 == 0 &&
+                       (p0 + T) / 16 > (p0 + 15) / 16;
+      cl_kernel kp = blk ? k_attn_prep_b_ : tab ? k_attn_prep_t_ : k_attn_prep_;
       const cl_mem rp = tab ? qrope_table(p0 + rs, T, theta_scale) : rpos_ ? rpos_ : qsc_;
       set_args(kp, 0, big_, ldq, nh, nkv, L.q_norm, L.k_norm, T, p0, eps, theta_scale, nr, kq_scale, qrope_, L.kc, L.vc,
                cx, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, f32a, rs, rp, ur, sect);
       size_t gws[2] = {(size_t)(nh + nkv) * 16, (size_t)T}, lws[2] = {16, 1};
+      if (blk) gws[1] = (size_t)(p0 % 16 + T + 15) / 16 * 16, lws[1] = 16;
       v4w_arg(kp, L);
       run("attn_prep", kp, 2, gws, lws);
       if (L.att.ring) att_wrote(pos + T);  // (a ring's slots taken: engine_rings.h; a batch's, at its commit)

@@ -374,6 +374,72 @@ int main(int argc, char** argv) {
       }
     }
   }
+  // attn_prep -DKV_BLK (ARC_KV_BLK: K / V written a 16-key block at a time by work-groups of a block's 16 rows) against
+  // attn_prep without it, byte for byte: chunks that start and end on a block's edge or inside one, or cover none
+  // whole, flat and past a ring's end, at 128 and 256 dims, one to four scales a row, Qwen3.5's form with and without
+  // the angles' table; every cache starts at a value of its own, so a byte written by one form alone shows too
+  struct BlkCase { const char* what; int hd; std::string defs; bool table; };
+  for (const BlkCase& c : {BlkCase{"Nanbeige", 128, " -DPREP_HD=128 -DROPE_NORM -DGATE_NONE -DNO_QKNORM", false},
+                           BlkCase{"Glimmer", 128, " -DPREP_HD=128 -DROPE_NORM -DGATE_SEP", false},
+                           BlkCase{"Spark-X", 256, " -DPREP_HD=256 -DROPE_HALVES -DGATE_HEAD", false},
+                           BlkCase{"Qwen3.5", 256, "", false}, BlkCase{"Qwen3.5 table", 256, "", true}}) {
+    for (int sb : {1, 2, 4}) {
+      for (int ring = 0; ring < (c.defs.empty() ? 1 : 2); ++ring) {
+        const std::string o = "-cl-std=CL3.0 -cl-mad-enable -DSB=" + std::to_string(sb) + c.defs +
+                              (c.table ? " -DROPE_TAB" : "") + (ring ? " -DPREP_RING" : "");
+        cl_kernel ks[2] = {cl.kernel(cl.build(src, o), "attn_prep"),
+                           cl.kernel(cl.build(src, o + " -DKV_BLK"), "attn_prep")};
+        const int HD = c.hd, cap = 128, ldq = (2 * nh + 2 * nkv) * HD + nh;
+        for (auto [p0, T] : {std::pair{32, 48}, {37, 60}, {0, 16}, {35, 20}, {16, 41}, {ring ? 230 : 70, 57}}) {
+          const int nrot = c.defs.empty() ? 64 : HD;
+          std::vector<float> qkv((size_t)T * ldq), qn(HD), kn(HD), rt((size_t)T * nrot);
+          for (auto& x : qkv) x = nd(rng);
+          for (auto& x : qn) x = 1.0f + 0.3f * nd(rng);
+          for (auto& x : kn) x = 1.0f + 0.3f * nd(rng);
+          for (int m = 0; m < T; ++m)
+            for (int i = 0; i < nrot / 2; ++i) {
+              const float th = (float)(p0 + m) * std::pow(10000.0f, -2.0f * i / nrot);
+              rt[(size_t)m * nrot + i] = std::cos(th), rt[(size_t)m * nrot + nrot / 2 + i] = std::sin(th);
+            }
+          // (qi, qsc, kq, ksc, vq, vsc: the sizes in bytes)
+          const size_t n[6] = {(size_t)T * nh * HD, (size_t)T * nh * sb * 4, (size_t)nkv * cap * HD,
+                               (size_t)nkv * cap * sb * 4, (size_t)nkv * cap * HD, (size_t)nkv * cap * sb * 4};
+          std::vector<uint8_t> out[2][6];
+          for (int f = 0; f < 2; ++f) {
+            auto in = [&](const std::vector<float>& v) { return cl.buffer(CL_MEM_READ_ONLY, v.size() * 4, v.data()); };
+            cl_mem b[6], bq = in(qkv), bqn = in(qn), bkn = in(kn), brt = in(rt);
+            cl_mem none = cl.buffer(CL_MEM_READ_WRITE, 64, nullptr);
+            for (int i = 0; i < 6; ++i) {
+              out[f][i].assign(n[i], 0x5a);
+              b[i] = cl.buffer(CL_MEM_READ_WRITE, n[i], out[f][i].data());
+            }
+            struct alignas(16) Int4 { int x, y, z, w; } sect = {0, 0, 0, 0};
+            int ld = ldq, nn = nh, nk = nkv, MM = T, pp = p0, nr = nrot, cp = cap, fa = 0, rsh = 0, ur = 0;
+            float ep = 1e-6f, tsc = std::pow(10000.0f, -2.0f / nrot), q_s = 1.0f / std::sqrt((float)HD);
+            set_args(ks[f], 0, bq, ld, nn, nk, bqn, bkn, MM, pp, ep, tsc, nr, q_s, none, none, none, cp, b[0], b[1],
+                     b[2], b[3], b[4], b[5], fa, rsh, c.table ? brt : none, ur, sect);
+            size_t gws[2] = {(size_t)(nh + nkv) * 16, (size_t)T}, lws[2] = {16, 1};
+            if (f) gws[1] = (size_t)(p0 % 16 + T + 15) / 16 * 16, lws[1] = 16;
+            CL_CHECK(clEnqueueNDRangeKernel(cl.queue, ks[f], 2, nullptr, gws, lws, 0, nullptr, nullptr));
+            for (int i = 0; i < 6; ++i)
+              CL_CHECK(clEnqueueReadBuffer(cl.queue, b[i], CL_TRUE, 0, n[i], out[f][i].data(), 0, nullptr, nullptr));
+          }
+          size_t off[6] = {}, bad = 0;
+          for (int i = 0; i < 6; ++i) {
+            for (size_t j = 0; j < n[i]; ++j) off[i] += out[0][i][j] != out[1][i][j];
+            bad += off[i];
+          }
+          // (the row form wrote something: not two caches left as they were)
+          const bool wrote = std::any_of(out[0][2].begin(), out[0][2].end(), [](uint8_t x) { return x != 0x5a; });
+          const bool ok = bad == 0 && wrote;
+          printf("attn_prep KV_BLK %-13s SB %d %s rows %3d + %2d: bytes off q %zu, its scales %zu, k %zu, %zu, v %zu, "
+                 "%zu %s\n", c.what, sb, ring ? "ring" : "flat", p0, T, off[0], off[1], off[2], off[3], off[4], off[5],
+                 ok ? "OK" : "FAIL");
+          fails += !ok;
+        }
+      }
+    }
+  }
   // attn_gate_quant -DGATE_HD=128 (the sized prep's heads): head h's gate at h * 256 + 128 in its q | gate row, and
   // with -DGATE_SEP from a matrix of its own (the pointer at its first column, the row stride ldq: other values between
   // the rows). Against the 256-dim build on the same values with each gate moved to where that build reads it: the int8

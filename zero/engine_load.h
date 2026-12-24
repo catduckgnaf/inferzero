@@ -134,6 +134,17 @@
       k_rope_tab_q_ = p("rope_table_q");
       qrope_tab_ = buf((size_t)max_chunk * hp.n_rot * 4);  // (n_rot 64: 256 bytes a row, 2 MB at a chunk of 8,192)
     }
+    // (ARC_KV_BLK=1, opt-in, bit-identical: a prompt chunk's K and V written a 16-key block at a time, attn_prep
+    //  -DKV_BLK, by prep_blocks' rule in layer_attn. Built as the text rows' attn_prep is, the angles' table included;
+    //  not with ARC_KV_V4R, whose V is in blocks of its own)
+    static const bool kv_blk = getenv("ARC_KV_BLK") && atoi(getenv("ARC_KV_BLK")) != 0;
+    if (kv_blk && opt.attn_int8 && !kv_v4r()) {
+      const std::string o = sb_opt(256) + kv8_ring_opt() + prep_defs + (k_attn_prep_t_ ? " -DROPE_TAB" : "");
+      k_attn_prep_b_ = kernel("ops", chunk_grf(9) + o + " -DKV_BLK", "attn_prep");
+      static std::atomic<bool> said{false};
+      if (!opt.dry && !said.exchange(true))
+        LOG_INF("inferzero: ARC_KV_BLK=1: a prompt chunk's K and V written a 16-key block at a time\n");
+    }
     // (the sized prep's heads: the gate read at their size, -DGATE_HD)
     gate_defs_ = (sized ? " -DGATE_HD=" + std::to_string(hp.head_dim) : "") + gate_sep;
     k_attn_gate_ = kernel("ops", h8f_defs_ + v4r_opt() + gate_defs_, "attn_gate_quant");

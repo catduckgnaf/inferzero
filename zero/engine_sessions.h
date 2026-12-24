@@ -588,6 +588,7 @@
   cl_kernel k_post_norm_ = nullptr;  // (ops.cl post_norm_add: Hparams::post_norms' output norms, block_out)
   // the Qwen hybrids' RoPE table (ARC_ROPE_TAB) and the rows it holds: rotary positions from qrt_pos_, qrt_T_ of them
   cl_kernel k_attn_prep_t_ = nullptr, k_rope_tab_q_ = nullptr;
+  cl_kernel k_attn_prep_b_ = nullptr;  // (ARC_KV_BLK: the prompt chunks' attn_prep, K / V a 16-key block at a time)
   cl_mem qrope_tab_ = nullptr;
   int qrt_pos_ = -1, qrt_T_ = 0;
   // Gemma 4 RoPE tables (sliding, global) and the rows they hold (pos, T)
