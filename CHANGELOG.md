@@ -13,10 +13,14 @@
     in splits. `ref_forward` prints the drafts an f32 computation gives (`REF_MTP=FILE`).
   - Images through its own projector (`mmproj-*.gguf`, Pixtral's encoder): up to 2,048 tokens an image, on the shared
     encoder layers. `tools/pixtral_vit_ref` is its f32 reference.
+  - Its drafts can come from the most common tokens only, opt-in (`ARC_MTP_VOCAB=65536`), with a token list of its own.
   - The launchers download UD-IQ2_XXS with both (key `nemochonk`, 33.7 GB, ~58 GB of disk). Its licence is Mistral's
     own: [docs/models.md](docs/models.md).
-- **Chats are saved to disk with float attention too** (`--session-cache-gb`, system prompts included): NemoChonk's
-  precise mode and `--attn-f32`. Before, only models with int8 attention saved them.
+- **Flash Next's chats and system prompts are saved to disk.** Its default mode never saved them before, so a restart or
+  a switch between chats made it read everything again. A chat of 64K tokens takes about 1.8 GiB, more with `--mtp`,
+  so the launchers' 8 GB hold about four of that length; the oldest go first. `--session-cache-gb N` changes the
+  limit, 0 turns it off for chats; `--no-prefix-cache` does for system prompts. The same now works for NemoChonk's
+  precise mode, for Qwen4 with `ARC_FN_PRECISE=1` and for `--attn-f32`. Qwen4's other modes saved chats already.
 - **Qwen4 and Flash Next: chats saved with `--mtp` are dropped once.** They missed the drafter layer's sparse
   attention keys, so its drafts after a restored chat could be worse; the answers were not affected.
 - **The server and the web UI speak NemoChonk's chat format**: its text split (llama.cpp's `tekken-num3`), its

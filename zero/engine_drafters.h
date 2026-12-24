@@ -1194,7 +1194,7 @@
   // ---------------------------------------------------------------- D1: drafting over a reduced vocabulary
   // ARC_MTP_VOCAB=N (2026-11-21, opt-in; QUEUE D1, the idea from FR-Spec, Zhao et al., ACL 2025; no code taken): the
   // MTP block's drafts read only N rows of the output head, the most frequent tokens of the model's vocabulary
-  // (scripts/draft-vocab/vocab-<vocabulary size>.txt, tools/make_draft_vocab.ps1) and every control token, gathered
+  // (scripts/draft-vocab, draft_vocab_name, tools/make_draft_vocab.ps1) and every control token, gathered
   // at load into a head of their own (draft_head_, N / V of lm_head's bytes). Every draft of the full head ran all
   // 248,320 rows: half of a Windows A770's drafting time (hansong80, #45), 23.7 % of the laptop's MTP GPU time.
   // Verification keeps the whole vocabulary: a draft is kept only when the model's own pass picks the same token, so
@@ -1211,13 +1211,24 @@
   }
   // (this engine's: EngineOptions::mtp_vocab when a model-list variant set it, else the environment's, else the
   //  GPU kind's, gemm::GpuDefaults::mtp_vocab: 65536 on the B-series since 2026-12-19; 0 the full head)
+  // (NemoChonk: only when asked for, until it is measured there: its list has no answers of the model's own yet)
   int mtp_vocab_env() const {
-    return opt.mtp_vocab >= 0 ? opt.mtp_vocab : mtp_vocab_var() >= 0 ? mtp_vocab_var() : gemm_defaults().mtp_vocab;
+    return opt.mtp_vocab >= 0 ? opt.mtp_vocab : mtp_vocab_var() >= 0 ? mtp_vocab_var()
+           : hp.hc_lin ? 0 : gemm_defaults().mtp_vocab;
+  }
+  // the ranked list's file name: the vocabulary's size, and the tokenizer's name where another model of ours has the
+  // same size with other tokens (262,144: Gemma 4's, and NemoChonk's tekken-num3). A name of plain characters only: it
+  // comes from the model's file and becomes part of a path
+  std::string draft_vocab_name(int V) const {
+    std::string pre = V == 262144 ? f_.get_str("tokenizer.ggml.pre", "unknown") : std::string();
+    for (char& c : pre)
+      if (!isalnum((unsigned char)c) && c != '-' && c != '_') c = '_';
+    return "vocab-" + std::to_string(V) + (pre.empty() ? "" : "-" + pre) + ".txt";
   }
   // the ranked list next to the package (zero/kernels/../../scripts, kernels/../scripts) or in the folder run from
   std::vector<int> draft_vocab_file(int V) const {
     namespace fs = std::filesystem;
-    const std::string name = "vocab-" + std::to_string(V) + ".txt";
+    const std::string name = draft_vocab_name(V);
     const fs::path kd(opt.kernel_dir);
     std::vector<int> ids;
     for (const fs::path& p : {kd / ".." / ".." / "scripts" / "draft-vocab" / name, kd / ".." / "scripts" / "draft-vocab" / name,
@@ -1254,10 +1265,11 @@
     if (ranked.empty()) {
       // (a warning only when asked for: the GPU kind's default meets models of other vocabularies at every load)
       if (opt.mtp_vocab >= 0 || mtp_vocab_var() >= 0)
-        LOG_WRN("ARC_MTP_VOCAB=%d: no scripts/draft-vocab/vocab-%d.txt for this vocabulary: the full head drafts\n", want, V);
+        LOG_WRN("ARC_MTP_VOCAB=%d: no scripts/draft-vocab/%s for this vocabulary: the full head drafts\n", want,
+                draft_vocab_name(V).c_str());
       else
-        LOG_INF("MTP drafts from the full head: no scripts/draft-vocab/vocab-%d.txt for this vocabulary (the GPU "
-                "kind's default ARC_MTP_VOCAB=%d applies to Qwen's)\n", V, want);
+        LOG_INF("MTP drafts from the full head: no scripts/draft-vocab/%s for this vocabulary (the GPU "
+                "kind's default ARC_MTP_VOCAB=%d applies to Qwen's)\n", draft_vocab_name(V).c_str(), want);
       return;
     }
     for (int id : ranked) take(id);
