@@ -709,8 +709,8 @@ foreach ($eng in $engines) {
     Check "$tag JSON nested 100,000 deep -> 400" ((Status-Line $r) -match "^HTTP/1\.[01] 400") (Status-Line $r)
     Check "$tag /health after the nested JSON" (Health $Port)
 
-    # ARC_KV8_PRECISE, ARC_FN_PRECISE's alias since 2026-12-22: only Qwen4's precise mode keeps its saved states apart
-    # (-kv8); another model (this one) keeps its folder and the conversation saved above with it set
+    # ARC_KV8_PRECISE, ARC_FN_PRECISE's alias since 2026-12-22: only the precise mode (Qwen4, Flash Next) keeps its
+    # saved states apart (-kv8); another model (this one) keeps its folder and the conversation saved above with it set
     if (-not $srv.HasExited) { Stop-Process -Id $srv.Id -Force -ErrorAction SilentlyContinue; $srv.WaitForExit() }
     $oldKv8 = $env:ARC_KV8_PRECISE
     $srv2 = $null

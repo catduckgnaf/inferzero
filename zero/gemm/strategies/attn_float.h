@@ -1,5 +1,6 @@
 // A part of class Engine (zero/engine.h), included inside the class body through zero/gemm/layer.h: the float
-// attention of the models whose KL needs more than the int8 one (Gemma 4, Qwen3 dense). A model file describes a
+// attention of the models whose KL needs more than the int8 one (Gemma 4, Qwen3 dense, Nemotron-H). A
+// model file describes a
 // layer (FloatAttnLayer) and calls float_attention between its q / k / v products and its output product; the form,
 // build options and grids come from gemm::plan_float_attn (zero/gemm/float_attn.h).
 
@@ -11,6 +12,7 @@ struct FloatAttnLayer {
   int rope_tab = 1;                // which of rope_tab_ holds its angles: one for each base and head size
   cl_mem rope_ff = nullptr;        // frequency factors
   float q_scale = 1.0f;            // the scores' scale, on the query
+  bool plain = false;              // q and k as projected: no norms, no positions (attn_prep_g -DPREP_PLAIN)
   bool writes_kv = true;           // (false: it reads another layer's K / V)
   bool i8 = false;                 // keeps an int8 K / V copy as well
   bool i8_prompt = false;          // prompt chunks through attn_ps on that copy (E2B / E4B's global layers)
@@ -43,11 +45,14 @@ void float_prep(const Layer& L, const FloatAttnLayer& d, int r0, int n, int p0) 
   int hv = d.v_mode, uff = d.rope_ff ? 1 : 0, rows = d.i8 ? 1 : 3;  // (rows: bit 0 the float rows, bit 1 no int8 copy)
   float eps = hp.eps, base = d.rope_base, qs = d.q_scale;
   cl_kernel k = kernel("ops", (small ? std::string() : std::string("-cl-intel-256-GRF-per-thread ")) + "-DHD=" +
-                                  std::to_string(hd) + sb_opt(hd) + " -DRT_TABLE" + (d.a.kf16 ? " -DK_F16" : ""),
+                                  std::to_string(hd) + sb_opt(hd) + " -DRT_TABLE" + (d.a.kf16 ? " -DK_F16" : "") +
+                                  (d.plain ? " -DPREP_PLAIN" : ""),
                        "attn_prep_g");
-  cl_mem rt = base > 0.0f ? rope_table(d.rope_tab, hd, base, d.rope_ff, p0, n) : rope_tab_[d.rope_tab];
-  set_args(k, 0, from(big_, (size_t)r0 * ld * 4), ld, nn, nk, hv, L.q_norm, L.k_norm, TT, pp, eps, base,
-           d.rope_ff ? d.rope_ff : L.q_norm, uff, qs, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cap, rt);
+  // (a plain layer's kernel reads neither weights nor angles: any buffer stands for them)
+  const cl_mem qnw = d.plain ? qsc_ : L.q_norm, knw = d.plain ? qsc_ : L.k_norm;
+  cl_mem rt = d.plain ? qsc_ : base > 0.0f ? rope_table(d.rope_tab, hd, base, d.rope_ff, p0, n) : rope_tab_[d.rope_tab];
+  set_args(k, 0, from(big_, (size_t)r0 * ld * 4), ld, nn, nk, hv, qnw, knw, TT, pp, eps, base,
+           d.rope_ff ? d.rope_ff : qnw, uff, qs, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cap, rt);
   set_args(k, 22, rows, from(qf_, (size_t)r0 * nn * hd * 4), L.kc, L.vc);
   size_t gws[2] = {(size_t)(nn + (d.writes_kv ? nk : 0)) * 16, (size_t)n}, lws[2] = {16, 1};
   run("attn_prep", k, 2, gws, lws);

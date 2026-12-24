@@ -96,9 +96,9 @@ __kernel void rope_table_q(__global float* rt, int n_half, int pos0, float theta
 // -DPREP_RING: K / V at slot pos % ctx, a ring of ctx positions (a layer with a window)
 // -DGATE_SEP: the output gate is a matrix of its own (Muse Glimmer: its quant type differs from q's in the files), so
 // the row is q (nh * n) | k | v, the gate after them, read by attn_gate_quant -DGATE_SEP
-// -DGATE_NONE: no output gate (Nanbeige4.3), the row q | k | v; attn_gate_quant only quantizes the output
+// -DGATE_NONE: no output gate (Nanbeige4.3, NemoChonk), the row q | k | v; attn_gate_quant only quantizes the output
 // -DGATE_HEAD: the row as -DGATE_SEP's, the gate after it one value a head (Spark-X)
-// -DNO_QKNORM: q and k as projected, not RMS-normed (Nanbeige4.3; qn and kn are not read)
+// -DNO_QKNORM: q and k as projected, not RMS-normed (Nanbeige4.3, NemoChonk, Spark-X; qn and kn are not read)
 // -DROPE_HALVES: NeoX RoPE over any n_rot = 32 x 2^k dims of a 256-dim head (Spark-X: 64 or 256, by layer)
 // -DKV_BLK (ARC_KV_BLK=1, prompt chunks; any of the forms above but V4R; the idea and its first kernel, for Qwen3's
 // prep at 128 dims, are chaples55's, PR #250): the same bytes, K and V written a 16-key block at a time. The cache's

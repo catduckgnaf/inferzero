@@ -3,6 +3,7 @@
 // and hc_upmix (hc_x.cl) against the separate kernels. usage: test_hc [kernel_file]
 #include "../src/clrt.h"
 #include "../src/quants.h"
+#include "../zero/hc_rows.h"
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -54,6 +55,21 @@ int main(int argc, char** argv) {
   std::normal_distribution<float> nd(0.0f, 1.0f);
   auto rnd = [&](size_t n, float sc) { std::vector<float> v(n); for (auto& x : v) x = nd(rng) * sc; return v; };
   int fails = 0;
+  // n random Q6_K superblocks as the mixers' Q8S and Q6S rows, by the engine's packers (zero/hc_rows.h)
+  auto q6_rows = [&](size_t n, std::vector<uint8_t>& q8s, std::vector<uint8_t>& q6s) {
+    const size_t sbb = (size_t)gguf_sb_bytes(GGML_Q6_K);
+    std::vector<uint8_t> sb(sbb);
+    q8s.resize(n * hcrows::kQ8sBytes), q6s.resize(n * hcrows::kQ6sBytes);
+    bool ok = true;
+    for (size_t i = 0; i < n; ++i) {
+      for (auto& x : sb) x = (uint8_t)(rng() & 255);
+      const uint16_t d = (uint16_t)(0x0800 + rng() % 0x400);  // (the scale, a small half: the last two bytes)
+      memcpy(&sb[sbb - 2], &d, 2);
+      ok = hcrows::q8s_sb(sb.data(), &q8s[i * hcrows::kQ8sBytes]) && ok;
+      hcrows::q6s_sb(sb.data(), &q6s[i * hcrows::kQ6sBytes]);
+    }
+    return ok;
+  };
 
   // hc_norm_quant
   auto res = rnd((size_t)M * HD, 2.0f), w = rnd(HD, 0.3f);
@@ -179,6 +195,7 @@ int main(int argc, char** argv) {
     const std::string std_opts = "-cl-std=CL3.0 -cl-mad-enable ";
     cl_program pg = bld(read_file("zero/kernels/gemm.cl"), std_opts + "-cl-intel-256-GRF-per-thread -DQTYPE=8");
     cl_program pq = bld(ops_src(), std_opts + "-DHCF_ROWS=16");
+    cl_program pq6 = bld(ops_src(), std_opts + "-DHCF_ROWS=16 -DHC_Q6S");
     // (a two-pass model's: the residual's rows behind the values', both passes in one sum, -DHX_CHAIN)
     cl_program pq2 = bld(ops_src(), std_opts + "-DHCF_ROWS=16 -DQ2_AQ=" + std::to_string(UM * UK) + " -DQ2_SC=" +
                                              std::to_string(UM) + " -DQ2_AB=" + std::to_string(UM * UK / 16));
@@ -188,8 +205,10 @@ int main(int argc, char** argv) {
     s01.insert(s01.end(), s1.begin(), s1.end());
     cl_mem ba2 = rows(a01.data(), a01.size()), bs2 = rows(s01.data(), s01.size() * 4);
     const std::string hx = read_file("zero/kernels/gemm/tile.h.cl") + "\n" + read_file("zero/kernels/hc_x.cl");
-    for (int rt = 0; rt < 5; ++rt) {
-      const bool q4s = rt > 2, q8s = rt == 1 || rt == 2, chain = rt == 2 || rt == 4;
+    for (int rt = 0; rt < 7; ++rt) {
+      // (5, 6: Q6S, Q8S's values in 224 bytes, against the separate launches on the same values' Q8S rows)
+      const bool q6s = rt > 4, q4s = rt == 3 || rt == 4, q8s = rt == 1 || rt == 2 || q6s;
+      const bool chain = rt == 2 || rt == 4 || rt == 6;
       // (Q8_0: W8 values and a scale per 32; Q8S: 16 scales, then the 256 values, a row; Q4S: 8 scales, 8 mins, then
       //  the 256 4-bit steps, any bytes, a row)
       const size_t rb = q4s ? 192 : q8s ? 320 : 256;
@@ -197,7 +216,28 @@ int main(int argc, char** argv) {
       auto wd = pos((size_t)UW * (q4s || q8s ? 16 : 8), 0.01f);
       if (q4s || q8s)
         for (int n = 0; n < UW; ++n) memcpy(&wv[(size_t)n * rb], &wd[(size_t)n * 16], 64);
+      std::vector<uint8_t> r8, r6;
+      if (q6s) {
+        fails += !q6_rows((size_t)UW, r8, r6);
+        memcpy(wv.data(), r8.data(), wv.size());
+      }
       cl_mem bw = rows(wv.data(), wv.size()), bh = rows(wd.data(), wd.size() * 4);
+      cl_mem bwx = q6s ? rows(r6.data(), r6.size()) : bw;
+      if (q6s && !chain) {  // (hc_gemm_q8s -DHC_Q6S against hc_gemm_q8s)
+        std::vector<float> g8[2];
+        for (int f = 0; f < 2; ++f) {
+          int m = UM, n = UW, kk = UK, acc = 0;
+          cl_kernel k = cl.kernel(f ? pq6 : pq, "hc_gemm_q8s");
+          set_args(k, 0, ba[0], bs[0], kk, f ? bwx : bw, n, bg, n, m, acc);
+          size_t g[2] = {(size_t)UW, (size_t)UM / 16}, l[2] = {256, 1};
+          CL_CHECK(clEnqueueNDRangeKernel(cl.queue, k, 2, nullptr, g, l, 0, nullptr, nullptr));
+          g8[f].resize((size_t)UM * UW);
+          CL_CHECK(clEnqueueReadBuffer(cl.queue, bg, CL_TRUE, 0, g8[f].size() * 4, g8[f].data(), 0, nullptr, nullptr));
+        }
+        const bool same = memcmp(g8[0].data(), g8[1].data(), g8[0].size() * 4) == 0;
+        printf("hc_gemm_q8s, Q6S rows: the Q8S rows' products bit for bit %s\n", same ? "OK" : "FAIL");
+        fails += !same;
+      }
       for (int acc = 0; acc < (chain ? 1 : 2); ++acc) {
         int m = UM, n = UW, kk = UK, off = 0, rg = 4, b0 = 0, b1 = 1;
         if (q4s || q8s) {
@@ -252,12 +292,13 @@ int main(int argc, char** argv) {
       for (int ah = 0; ah < 2; ++ah) {  // (-DHX_AHEAD: the rows read ahead)
         const int tm = std::abs(form) % 100;
         cl_program px = bld(hx, std_opts + (tm > 8 ? "-cl-intel-256-GRF-per-thread " : "") + "-DHX_TM=" +
-                                         std::to_string(tm) + (q8s ? " -DHX_Q8S" : "") + (q4s ? " -DHX_Q4S" : "") +
+                                         std::to_string(tm) + (q6s ? " -DHX_Q6S" : q8s ? " -DHX_Q8S" : "") +
+                                         (q4s ? " -DHX_Q4S" : "") +
                                          (chain ? " -DHX_CHAIN" : "") +
                                          upmix_xmx(form) + (ah ? " -DHX_AHEAD" : ""));
         cl_kernel kx = cl.kernel(px, "hc_upmix");
         cl_mem out = cl.buffer(CL_MEM_READ_WRITE, got.size() * 4);
-        set_args(kx, 0, bw, bh, ba[0], bs[0], ba[1], bs[1], bx, e, hc, out);
+        set_args(kx, 0, bwx, bh, ba[0], bs[0], ba[1], bs[1], bx, e, hc, out);
         size_t gx[2] = {(size_t)UE, (size_t)UM / tm}, lx[2] = {16, 1};
         CL_CHECK(clEnqueueNDRangeKernel(cl.queue, kx, 2, nullptr, gx, lx, 0, nullptr, nullptr));
         CL_CHECK(clEnqueueReadBuffer(cl.queue, out, CL_TRUE, 0, got.size() * 4, got.data(), 0, nullptr, nullptr));
@@ -265,7 +306,7 @@ int main(int argc, char** argv) {
         for (float x : want) sum += std::fabs(x);
         const bool same = memcmp(want.data(), got.data(), got.size() * 4) == 0 && sum > 0 && std::isfinite(sum);
         printf("hc_upmix, %s rows%s, %d tokens, %s%s: the separate launches' mean bit for bit (mean |x| %.3g) %s\n",
-               q4s ? "Q4S" : q8s ? "Q8S" : "Q8_0", chain ? " chained" : "", tm, upmix_name(form),
+               q4s ? "Q4S" : q6s ? "Q6S" : q8s ? "Q8S" : "Q8_0", chain ? " chained" : "", tm, upmix_name(form),
                ah ? ", rows ahead" : "",
                sum / want.size(), same ? "OK" : "FAIL");
         fails += !same;
@@ -400,18 +441,26 @@ int main(int argc, char** argv) {
       cl_mem bqa0 = cl.buffer(CL_MEM_READ_ONLY, qa0.size(), qa0.data());
       cl_mem bqa1 = cl.buffer(CL_MEM_READ_ONLY, qa1.size(), qa1.data());
       cl_mem bsa0 = buf_of(a0s_v), bsa1 = buf_of(a1s_v);
-      for (int rt = 0; rt < 5; ++rt) {
-        const bool q4s = rt > 2, q8s = rt == 1 || rt == 2, chain = rt == 2 || rt == 4;
+      for (int rt = 0; rt < 7; ++rt) {
+        const bool q6s = rt > 4, q4s = rt == 3 || rt == 4, q8s = rt == 1 || rt == 2 || q6s;
+        const bool chain = rt == 2 || rt == 4 || rt == 6;
         const size_t rb = q4s ? 192 : q8s ? 320 : 256;
         auto wv8 = bytes8((size_t)UW8 * rb);
         auto wd8 = rnd((size_t)UW8 * (q4s || q8s ? 16 : 8), 0.01f);
         for (auto& x : wd8) x = std::fabs(x);
         if (q4s || q8s)
           for (int n = 0; n < UW8; ++n) memcpy(&wv8[(size_t)n * rb], &wd8[(size_t)n * 16], 64);
+        std::vector<uint8_t> r6;
+        if (q6s) fails += !q6_rows((size_t)UW8, wv8, r6);
         cl_mem bw8 = cl.buffer(CL_MEM_READ_ONLY, wv8.size(), wv8.data()), bh8 = buf_of(wd8);
-        const std::string rflag =
-            (q8s ? " -DHX_Q8S" : q4s ? " -DHX_Q4S" : "") + std::string(chain ? " -DHX_CHAIN" : "");
-        const char* rname = q4s ? (chain ? "Q4S chained" : "Q4S") : q8s ? (chain ? "Q8S chained" : "Q8S") : "Q8_0";
+        cl_mem bw8x = q6s ? cl.buffer(CL_MEM_READ_ONLY, r6.size(), r6.data()) : bw8;
+        const std::string cflag = chain ? " -DHX_CHAIN" : "";
+        const std::string rflag = (q8s ? " -DHX_Q8S" : q4s ? " -DHX_Q4S" : "") + cflag;
+        const std::string xflag = q6s ? " -DHX_Q6S" + cflag : rflag;
+        const char* rname = q6s   ? (chain ? "Q6S chained" : "Q6S")
+                            : q4s ? (chain ? "Q4S chained" : "Q4S")
+                            : q8s ? (chain ? "Q8S chained" : "Q8S")
+                                  : "Q8_0";
         for (int tm : {8, 16}) {
           const std::string grf_d = tm > 8 ? "-cl-intel-256-GRF-per-thread " : "";
           cl_kernel kref = cl.kernel(bld(hx, base + grf_d + "-DHX_TM=" + std::to_string(tm) + rflag), "hc_upmix");
@@ -423,11 +472,11 @@ int main(int argc, char** argv) {
             const std::string grf_8 =
                 emu || tm > 16 || (tm > 8 && (q8s || q4s) && !chain) ? "-cl-intel-256-GRF-per-thread " : "";
             for (int ah = 0; ah < 2; ++ah) {
-              const std::string d = base + grf_8 + "-DHX_TM=" + std::to_string(tm) + rflag + " -DHX_XMX8" +
+              const std::string d = base + grf_8 + "-DHX_TM=" + std::to_string(tm) + xflag + " -DHX_XMX8" +
                                     (emu ? " -DX8_EMU" : "") + (ah ? " -DHX_AHEAD" : "");
               cl_kernel k8 = cl.kernel(bld(hx, d), "hc_upmix");
               cl_mem o8 = mem((size_t)CM * CE * 4);
-              set_args(k8, 0, bw8, bh8, bqa0, bsa0, bqa1, bsa1, bxn, e, hc, o8);
+              set_args(k8, 0, bw8x, bh8, bqa0, bsa0, bqa1, bsa1, bxn, e, hc, o8);
               go(k8, CE, CM / tm, 8);
               const auto got = read(o8, (size_t)CM * CE * 4);
               const bool same = got == want;

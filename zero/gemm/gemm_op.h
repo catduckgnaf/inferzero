@@ -265,6 +265,8 @@ struct ExpertParams {
   bool w8i_reg = false;
   bool w8_inline_own = false;  // (the decoding tile asked for by itself, ARC_MOE_W8_INLINE or the kind: not by w8i_reg)
   int w8i_nt = 4;
+  // moe_gemm's matrices with one scale a column and a token (moe_one.cl, ARC_MOE_ONE; expert.h moe_one)
+  bool one = false;
   // moe_gemm's tile reading decode_w8's words once for xgroup tiles (gemm.cl -DW8I_LOAD, ARC_MOE_XGROUP); 0 off
   int xgroup = 0;
 };

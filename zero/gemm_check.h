@@ -365,40 +365,6 @@
       }
     }
   }
-  // the per-32 int8 form decode32 (zero/kernels/decode.cl) gives the types it requantizes as it decodes, for every path:
-  // Q5_1 / Q4_1 (s = max(|m|, |m + qmax d|) / 127, q = rint((d q + m) / s)) and NVFP4 (its per-16 scales folded per 32,
-  // src/quants.h nvfp4_block32_w8). false for any other type: dequant_row is then the form
-  static bool gc_per32_form(uint32_t type, const uint8_t* row, int K, double* out) {
-    if (type != GGML_Q5_1 && type != GGML_Q4_1 && type != GGML_NVFP4) return false;
-    for (int b = 0; b < K / 32; ++b) {
-      if (type == GGML_NVFP4) {
-        const uint8_t* p = row + (size_t)(b / 2) * 36;
-        const uint8_t sc[2] = {p[2 * (b % 2)], p[2 * (b % 2) + 1]};
-        int8_t q[32];
-        const float d = nvfp4_block32_w8(sc, p + 4 + 16 * (b % 2), q);
-        for (int i = 0; i < 32; ++i) out[b * 32 + i] = (double)d * q[i];
-        continue;
-      }
-      const bool q5 = type == GGML_Q5_1;
-      const uint8_t* p = row + (size_t)b * (q5 ? 24 : 20);
-      uint16_t hd, hm;
-      memcpy(&hd, p, 2);
-      memcpy(&hm, p + 2, 2);
-      const float bd = fp16_to_f32(hd), bm = fp16_to_f32(hm);
-      uint32_t qh = 0;
-      if (q5) memcpy(&qh, p + 4, 4);
-      const uint8_t* qs = p + (q5 ? 8 : 4);
-      const float vmax = std::fmax(std::fabs(bm), std::fabs(bm + (q5 ? 31.0f : 15.0f) * bd));
-      const float inv = vmax > 0.0f ? 127.0f / vmax : 0.0f, d = vmax / 127.0f;
-      for (int e = 0; e < 32; ++e) {
-        int q = (qs[e % 16] >> (e < 16 ? 0 : 4)) & 15;
-        if (q5) q |= (int)((qh >> e) & 1u) << 4;
-        const int i8 = std::clamp((int)std::rint((bd * (float)q + bm) * inv), -127, 127);
-        out[b * 32 + e] = (double)d * i8;
-      }
-    }
-    return true;
-  }
   // (in pieces of 8 MiB: a read stages through a host buffer of its size (zrt::staging), which stays allocated, and with
   //  the 35B-A3B's expert cache a 98 MB read of a chunk's output went out of memory on the laptop's iGPU, where host
   //  memory the driver pins counts against the same budget)
@@ -661,7 +627,8 @@
         ggml_block_info(wt, b2, by2);
         const size_t rb = (size_t)K / b2 * by2;
         for (size_t ci = 0; ci < cols.size(); ++ci)
-          if (gc_per32_form(wt, raw.data() + (size_t)cols[ci] * rb, K, &wref[ci * K])) r.ref = "decode32's per-32 int8 (CPU) x int8";
+          if (w.gemm_qtype != kGemmQ8M && gpu_per32_row(wt, raw.data() + (size_t)cols[ci] * rb, K, &wref[ci * K]))
+            r.ref = "decode32's per-32 int8 (CPU) x int8";
         // (those types' int8 codes from the GPU's own decode32, decode_w8's launch, where it takes the rows: the CPU copy
         //  above may round a code the other way at a tie, the GPU's division and fused multiply-add being its own)
         //  (N not a multiple of 16: a copy of the rows padded with zero rows to whole groups, decoded the same way)
@@ -683,11 +650,18 @@
         }
       } else {
         const cl_mem wq = w.wq ? w.wq : stage_q_[role], wh = w.wq ? w.wh : stage_h_[role];
-        const bool per32 = w.gemm_qtype == (int)GGML_Q8_0;
+        const bool per32 = w.gemm_qtype == (int)GGML_Q8_0, q8m = w.gemm_qtype == kGemmQ8M;
         const std::vector<uint32_t> q = gc_read<uint32_t>(wq, w8_bytes_q(N, Kp) / 4);
-        const std::vector<uint32_t> hh = gc_read<uint32_t>(wh, (per32 ? w8_bytes_h(N, Kp) / 10 * 8 : w8_bytes_h(N, Kp)) / 4);
-        gc_w8_rows(q, hh, Kp, per32, false, cols, wref);
-        r.ref = per32 ? "W8 (per-32) x int8" : "W8 x int8";
+        const size_t hb = per32 || q8m ? w8_bytes_h(N, Kp) / 10 * 8 : w8_bytes_h(N, Kp);
+        const std::vector<uint32_t> hh = gc_read<uint32_t>(wh, hb / 4);
+        if (q8m) {  // (Q4_1 / Q5_1 with their mins: the file's own values)
+          wref.assign(cols.size() * (size_t)Kp, 0.0);
+          for (size_t ci = 0; ci < cols.size(); ++ci)
+            for (int k = 0; k < K; ++k) wref[ci * Kp + k] = deq[ci * K + k];
+        } else {
+          gc_w8_rows(q, hh, Kp, per32, false, cols, wref);
+        }
+        r.ref = q8m ? "the file's values x int8" : per32 ? "W8 (per-32) x int8" : "W8 x int8";
         // (the W8 form against the raw rows: 0 for the types stored exactly, the requantization's error for the rest)
         double dm = 0, wm = 0;
         for (size_t ci = 0; ci < cols.size(); ++ci)
@@ -875,6 +849,24 @@
     CL_CHECK(clEnqueueWriteBuffer(cl_.queue, rl, CL_TRUE, 0, v.size() * 4, v.data(), 0, nullptr, nullptr));
   }
  public:
+  // one expert step on the rows xs, and the buffer its result is in. Experts by the latent path (Hparams::n_embd_exp)
+  // get their int8 input and the router's rows from the model's own step, not from layer_moe: called alone it read
+  // whatever aq_ held, so the paths were compared on leftovers (until 2026-12-24)
+  cl_mem gc_moe_step(Layer& L, const std::vector<float>& xs, int T, int Mp) {
+    const bool streams = hp.n_embd_exp > 0 && !hp.one_mixer;
+    const cl_mem in = streams ? hcm_ : x_;
+    const size_t bytes = (size_t)T * hp.n_embd * 4;
+    CL_CHECK(clEnqueueWriteBuffer(cl_.queue, in, CL_TRUE, 0, bytes, xs.data(), 0, nullptr, nullptr));
+    cur_T_ = T;
+    if (streams) {
+      quant_rows(hcm_, hp.n_embd, Mp, T, 1);
+      layer_moe_latent(L, T, Mp);
+      return hco_;
+    }
+    if (hp.one_mixer) layer_one_mixer(L, T, Mp);
+    else layer_moe(L, T, Mp);
+    return x_;
+  }
   std::vector<GcRow> gemm_check_moe(const GcOptions& o) {
     std::vector<GcRow> rows;
     if (!hp.moe || !hp.moe_std || hp.gemma || hp.hc || hp.ds41 || hp.inkling || layers_.empty()) return rows;
@@ -917,21 +909,20 @@
           Pass p;
           const int Mp = (T + tm - 1) / tm * tm;
           for (int rep = 0; rep < 2; ++rep) {
-            CL_CHECK(clEnqueueWriteBuffer(cl_.queue, x_, CL_TRUE, 0, (size_t)T * E * 4, xs.data(), 0, nullptr, nullptr));
-            cur_T_ = T;
             std::vector<std::string> log;
+            cl_mem res = x_;
             gc_rl_ = &lg;
             gc_log_ = &log;
             gc_props_.clear();
             try {
-              layer_moe(layers_[il], T, Mp);
+              res = gc_moe_step(layers_[il], xs, T, Mp);
             } catch (const std::exception& e) {
               p.err = e.what();
             }
             clFinish(cl_.queue);
             gc_rl_ = nullptr;
             gc_log_ = nullptr;
-            std::vector<float> out = gc_read<float>(x_, (size_t)T * E);
+            std::vector<float> out = gc_read<float>(res, (size_t)T * E);
             if (rep == 0) {
               p.out = out;
               for (const std::string& s : log)
@@ -955,6 +946,8 @@
         // the decoding tile against decode_w8 + the tile, the same rows: bit for bit. Mode 1 its local copy
         // (ARC_MOE_W8_INLINE=1), 2 its registers (ARC_MOE_XUNPACK=1); 3 decode_w8 + the tile groups over its words
         // (ARC_MOE_XGROUP=4)
+        cur_T_ = Tbig;
+        const bool decodes = plan_experts(layers_[il], Tbig).ex.gu == gemm::Route::ExpertGemm;
         for (int mode = 1; mode <= 3 && !runs.empty() && runs[0].T == Tbig; ++mode) {
           gc_w8i_ = mode;
           Pass q = pass(Tbig);
@@ -977,7 +970,8 @@
           } else {
             gc_cmpf(q.out, runs[0].p.out, r);
             if (runs[0].p.kernels.find("decode_w8") == std::string::npos)
-              r.status = "ERROR", r.note = "no decode + GEMM at this T (ARC_MOE_RG_MAX / _GEMM_MIN): nothing compared";
+              r.status = decodes ? "ERROR" : "not taken",
+              r.note = "no decode + GEMM at this T (ARC_MOE_RG_MAX / _GEMM_MIN): nothing compared";
             else if (mode == 3 ? q.kernels.find("W8I_LOAD") == std::string::npos
                                : q.kernels.find("decode_w8") != std::string::npos ||
                                      q.kernels.find("W8_INLINE") == std::string::npos ||

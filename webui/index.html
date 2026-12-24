@@ -1113,12 +1113,14 @@ function fillThinking() {
   // (xhigh reads "High" where it is the top of three; Muse Glimmer has high and xhigh both: "Extra high", #239)
   const top = eff.includes("high") ? "Extra high" : "High";
   const name = (e) => e === "xhigh" ? top : e[0].toUpperCase() + e.slice(1);
-  const opts = eff.length ? [["off", "Off"], ...eff.map((e) => [e, name(e)])]
+  // (NemoChonk always reasons: its levels without Off, starting at the one the server names)
+  const opts = eff.length ? [...(caps.thinkAlways ? [] : [["off", "Off"]]), ...eff.map((e) => [e, name(e)])]
     : [["off", "Off"], ["on", "On"]];
   sel.replaceChildren(...opts.map(([v, t]) => { const o = document.createElement("option"); o.value = v; o.textContent = t; return o; }));
   let want = prefs.think || "xhigh";
   if (!eff.length && want !== "off") want = "on";
   if (eff.length && want === "on") want = eff[eff.length - 1];
+  if (caps.effortDefault && !eff.includes(want)) want = caps.effortDefault;
   sel.value = opts.some(([v]) => v === want) ? want : opts[opts.length - 1][0];
   $("thinkhelp").textContent = eff.length ? "How long the model reasons before it answers (more: better answers, more time)"
     : "The model reasons before it answers: better answers, more time";
@@ -1214,6 +1216,7 @@ async function refreshModel() {
     //  model that hears it itself, Gemma 4 E4B / 12B)
     const stt = p.speech_to_text || p.whisper;  // (the server reports it as "whisper": {model, device, max_minutes})
     caps = { thinking: p.thinking !== false, efforts: Array.isArray(p.reasoning_effort) ? p.reasoning_effort : [], sampling: p.sampling || null,
+      thinkAlways: !!p.thinking_always, effortDefault: p.reasoning_effort_default || "",
       stt: stt ? (typeof stt === "object" && stt.model ? String(stt.model) : "whisper") : "", slots: p.stats?.slots || 1,
       asr: stt && typeof stt === "object" && stt.asr ? String(stt.asr) : "",  // (Qwen3-ASR next to Whisper, --asr)
       chatAsr: stt && typeof stt === "object" && stt.chat_asr ? String(stt.chat_asr) : "",  // (Gemma 4 E4B)

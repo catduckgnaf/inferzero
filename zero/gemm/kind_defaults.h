@@ -366,6 +366,9 @@ struct GpuDefaults {
   bool gemv_grf256 = false;  // the one-token GEMV in 256 registers, as ARC_GEMV_GRF=256
   bool rope_tab = false;     // the Qwen attention's rotary angles from one table a pass, as ARC_ROPE_TAB=1
   bool hc_down_wave = false;  // the HC models' one-token hc_down1 without its last work-group, as ARC_HC_DOWN_WAVE=1
+  // the HC mixers' Q6_K rows as their own 6-bit steps, 224 bytes a superblock against 320 (ARC_HC_Q6S; set in
+  // defaults_for)
+  bool hc_q6s = false;
   // ... and its row's weights read before the norm and the activations (-DHC_WAHEAD, ARC_HC_DOWN_AHEAD=1; bit for bit):
   // off until a card measures it (the laptop's 125H, Qwen4 generation with MTP: hc_down1 321 -> 363 ms, 2026-12-21)
   bool hc_down_ahead = false;
@@ -418,6 +421,13 @@ struct GpuDefaults {
   // strategies/f32.h; KL-checked, not bit for bit): on the B-series since 2026-12-24 (a B580, Qwen4 UD-IQ4_XS in its
   // default mode, pp4096 1,527 -> 1,581 tok/s, +3.5 %). Alchemist stays off: an A770 at best 1,021 against 1,021
   bool f32_xmx = false;  // (set in defaults_for)
+  // Qwen4's fast mode: the experts of prompt chunks with one scale a column and a token (ARC_MOE_ONE, expert.h;
+  // KL-checked, not bit for bit): on a B580 and a B60 since 2026-12-24 (set in defaults_for)
+  bool moe_one_fast = false;
+  // Qwen4's precise mode: the same experts with their two residuals, and the larger dense products in H8 with the
+  // weights in two int8 planes, three products in one launch (ARC_MOE_ONE, ARC_H8_DENSE, ARC_H8_W2=2 by default there;
+  // KL-checked, not bit for bit): on a B580, a B60 and an A770 since 2026-12-24 (set in defaults_for)
+  bool precise_one = false;
   bool moe_lean = false, h8_dense = false, moe_lean_q8 = false;  // (KindEntry's)
   bool moe_w8_inline = false;  // moe_gemm's tiles decode their own weights, as ARC_MOE_W8_INLINE=1 (every kind off)
   bool moe_xunpack = false;    // ... into registers, as ARC_MOE_XUNPACK=1 (every kind off)
@@ -476,6 +486,10 @@ struct GpuDefaults {
   // owner's list that took the 27B's pp4096 1,831 -> 1,940 tok/s, their own part not measured; the third took Qwen4's
   // hc_mix 78.7 -> 68.7 ms precise, 74.6 -> 62.6 fast (#125)
   bool w8dec_grf256 = false, chunk_grf256 = false;
+  // ARC_W8_FAST=0..3 (opt-in, off by default on every kind): bit 1 header-first coalesced SLM decode_w8_sl for
+  // requantized Q4_K / Q5_K / Q2_K (no wv[8][8], 0 spills at 128 GRF); bit 2 skip empty MoE experts via mtstart;
+  // bit 3 both. Bit for bit with the default decode_w8.
+  int w8_fast = 0;
 
   // the per-tile expert kernels' (moe_gateup_q / moe_down_q) smaller forms at 256 registers where they spill at 128:
   // the 140T and Alchemist (32-byte registers; their owners' driver 26.40 spills these forms, an A770's logs #125). Not
@@ -623,6 +637,11 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   d.gdn_ahead = e.gdn_ahead;
   d.vit_xmx = e.vit_xmx, d.vit_attn_xmx = e.vit_attn_xmx;
   d.f32_xmx = k == Kind::Xe2HPG;
+  // (2026-12-24: at the 1,280 threads of the B580 it was timed on and of the B60; the B50, B570, B65 and B70 have
+  //  other thread counts and memory speeds: ARC_MOE_ONE=1 until an owner measures it)
+  d.moe_one_fast = k == Kind::Xe2HPG && dpas && threads == 1280;
+  // (Alchemist: at the 4,096 threads of the A770 it was timed on; the A750 and the smaller ones by the switches)
+  d.precise_one = d.moe_one_fast || (k == Kind::XeHPG && dpas && threads == 4096);
   d.moe_lean = e.moe_lean && dpas;
   d.h8_dense = (e.h8_dense || k == Kind::XeHPG) && dpas;
   d.moe_gemm_q8 = dpas ? e.moe_gemm_q8 : 0;
@@ -793,6 +812,10 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   //  tg after 16K +1.1 % (WitcherWanderer, #122, .04); the other kinds until measured)
   //  Alchemist since 2026-12-22: lact-lab's A770, generation +1.7 % (Windows, #125)
   d.hc_up1_quant = k == Kind::XeLPG || k == Kind::Xe2HPG || k == Kind::XeHPG;
+  // (2026-12-24, bit for bit: the mixers' Q6_K rows in 224 bytes a superblock, not 320. An A770: hc_up1 11.8 ->
+  //  9.7-9.8 us, generation +0.7 % fast / +1.0 % in the default mode, the prompt -0.1 %, 60 MiB back to the expert
+  //  cache. A 245K's Xe-LPG: hc_up1 36.8 -> 38.6 us, so off there; the other kinds until measured)
+  d.hc_q6s = k == Kind::XeHPG;
   d.ze_unordered = ze_unordered_default(k);
   // (2026-12-19, bit for bit: the lean expert tile reads the next step's activation rows before this step's DPAS. A
   //  B70's gate tile ran at 16.7 % of XMX in the kit, each DPAS pair waiting on rows read ~25 instructions earlier

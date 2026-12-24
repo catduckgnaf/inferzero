@@ -7,7 +7,7 @@ On Windows: `zero-server start -Opt <id>` turns one on (kept for later starts), 
 ## CPU experts (`ARC_XCPU=1`)
 
 - **What it does:** A MoE model's experts that are not on the card are computed by the CPU from RAM instead of being copied over PCIe.
-- **Default:** on: Flash Next on discrete 16-lane cards (B-series, Max); off: other models, Alchemist, iGPUs.
+- **Default:** on: Flash Next on discrete 16-lane cards (B-series, Max); off: other models, Alchemist, iGPUs; no effect on Nemotron-H and NemoChonk (experts without a gate matrix).
 - **Best for:** b-series, multi-gpu, moe.
 - **Cost:** none (RAM the expert tier already uses).
 - **Output:** slightly different, checked against f32 (KL).
@@ -59,9 +59,9 @@ On Windows: `zero-server start -Opt <id>` turns one on (kept for later starts), 
 - **In the model list:** as a variant of the models it fits, `-precise-prompt`.
 - **More:** [docs/xe2-tuning.md](xe2-tuning.md), experimental.
 
-## Precise mode (`ARC_FN_PRECISE=2`)
+## Precise mode (`ARC_FN_PRECISE=on`)
 
-- **What it does:** The precise mode of Qwen4 35B-A3B and Qwen3.8 Flash Next, their default (Flash Next's since 2026-11-22): two int8 passes, the routers, hyper-connection and PLE rows in BF16 and the Q4_K / Q5_K prompt rows with their mins; Qwen4 keeps its keys and values in int8 (since 2026-12-22, ARC_FN_PRECISE=2, the faster precise mode below), Flash Next in f16. Off (--fast, the variant -fast) is the fast mode: prompts about 1.7x as fast and a little faster generation, less exact on markdown and code. It combines with either attention mode. Qwen4's precise mode with f16 keys and values, the default before 2026-12-22: --precise-f16 (ARC_FN_PRECISE=1).
+- **What it does:** The precise mode of Qwen4 35B-A3B and Qwen3.8 Flash Next, their default (Flash Next's since 2026-11-22): two int8 passes, the routers, hyper-connection and PLE rows in BF16 and the Q4_K / Q5_K prompt rows with their mins; Qwen4 keeps its keys and values in int8 by default (since 2026-12-22), Flash Next in f16. Both models take both: ARC_FN_PRECISE=2 (--faster-precise, below) is int8, =1 (--precise-f16) f16, =on each model's default. Off (--fast, the variant -fast) is the fast mode: prompts about 1.7x as fast and a little faster generation, less exact on markdown and code. It combines with either attention mode.
 - **Default:** on (Qwen4 and Flash Next; serverz --fast: off).
 - **Best for:** moe.
 - **Cost:** off: prompts ~1.7x as fast, less exact.
@@ -73,10 +73,10 @@ On Windows: `zero-server start -Opt <id>` turns one on (kept for later starts), 
 
 ## Faster precise mode (`--faster-precise`)
 
-- **What it does:** Qwen4's precise mode as it is by default since 2026-12-22: an int8 KV cache instead of f16, four 64-dim scale blocks a row, and the last 128 tokens' keys and values also kept in f16 for generation (one conversation slot; with more, every key int8). The experts keep both int8 passes. The memory it frees leaves more room for the expert cache. The flag asks for it by name (ARC_FN_PRECISE=2); --precise-f16 (zero-server start -PreciseF16, ./zero-launcher.sh --precise-f16; ARC_FN_PRECISE=1) is the f16 cache of before. Ignored in fast mode and on other models.
-- **Default:** on (Qwen4, since 2026-12-22).
+- **What it does:** The precise mode of Qwen4 and Flash Next with an int8 KV cache instead of f16: four 64-dim scale blocks a row, and the last 128 tokens' keys and values also kept in f16 for generation (one conversation slot; with more, every key int8). The experts keep both int8 passes. The memory it frees leaves more room for the expert cache. The flag asks for it by name (ARC_FN_PRECISE=2); --precise-f16 (zero-server start -PreciseF16, ./zero-launcher.sh --precise-f16; ARC_FN_PRECISE=1) is the f16 cache of before. Qwen4's default; on Flash Next only when asked for, as its KL has not been measured. Ignored on other models.
+- **Default:** on: Qwen4 (since 2026-12-22); off: Flash Next.
 - **Best for:** moe.
-- **Cost:** none (about 0.6 GiB less memory at 64K tokens than f16: the KV cache 1.25 -> 0.64 GiB).
+- **Cost:** none (Qwen4: about 0.6 GiB less memory at 64K tokens than f16: the KV cache 1.25 -> 0.64 GiB).
 - **Output:** slightly different, checked against f32 (KL).
 - **Measured:** KL against f32, Qwen4 UD-IQ4_XS, 480 tokens of USAGE.md: prompt 0.01107 (the same top token 98.0 %), token by token 0.00738 (98.3 %). An 8 GB A750, Qwen4 IQ3 at 64K: generation after a 698-token prompt 25.2-27.3 -> 33.8-35.0 tok/s, after 2,350 tokens 32.0-32.7 -> 35.7-36.1 (Antiquete, PR #233).
 - **Note:** the plain precise mode keeps no saved conversations or system prompts (float attention); this mode keeps them, in a layout of their own (-kv8) that the other modes never load. The f16 copy of the last tokens is not saved: a restored conversation reads its keys in int8 until new tokens fill it.

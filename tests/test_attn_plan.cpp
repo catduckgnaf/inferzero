@@ -611,6 +611,13 @@ int main() {
         check(q.prep == gemm::AttnPrep::Fixed && q.fx == -1 &&
                   gemm::attn_plan_text(q, gemm::AttnRoute::Q8).find("prep") == std::string::npos,
               "Qwen3.5's heads keep attn_prep, " + at);
+        // (no output gate at 256 dims, NemoChonk: every route stays open, its kernels are built -DGATE_NONE)
+        gemm::AttnIn none = base;
+        none.gate = gemm::AttnGate::None;
+        const gemm::AttnPlan pn = gemm::plan_attention(none, env_of(Sw{}));
+        check(pn.prep == gemm::AttnPrep::Fixed &&
+                  gemm::attn_plan_text(pn, gemm::AttnRoute::Q8) == gemm::attn_plan_text(q, gemm::AttnRoute::Q8),
+              "no gate plans as Qwen3.5's heads, " + at);
         gemm::AttnIn g128 = base, norm = base, nope = base, gsep = base, wnd = base, rng = base;
         g128.hd = 128, g128.fx_hd = 128, g128.rope_norm = true, g128.nope = true;  // (Glimmer)
         g128.gate = gemm::AttnGate::Own;
@@ -621,7 +628,7 @@ int main() {
         wnd.window = true;  // (a sliding window: attn_fx has none, attn_q8 and the decode take it)
         rng.ring = true;    // (K / V in a ring: attn_prep -DPREP_RING)
         gemm::AttnIn spk = rng;  // (Spark-X: RoPE's halves by layer, a gate a head, no q / k norms, rings)
-        spk.window = true, spk.rope_halves = true, spk.qk_norm = false, spk.gate = gemm::AttnGate::Head;
+        spk.window = true, spk.rope_halves = true, spk.gate = gemm::AttnGate::Head;
         gemm::AttnIn hlv = base;
         hlv.rope_halves = true;
         for (const gemm::AttnIn* in : {&g128, &norm, &nope, &gsep, &wnd, &rng, &spk, &hlv}) {
