@@ -102,7 +102,7 @@ $rules = @(
   @('^(WH_GEMV|WH_Q2|WH_ARSG|WH_RB|WH_FT)', 'the encoders (vision, audio, speech)', 'yes'),
   @('^(VIT_F32|VIT_Q2|VIT_XMX|VIT_ATTN_XMX|ASR_Q2)', 'the encoders (vision, audio, speech)', 'yes'),
   @('^(ASR_|WH_|VIT_|VIS_|MEDIA_)', 'the encoders (vision, audio, speech)', 'no'),
-  @('^F32_XMX', 'the prompt GEMMs', 'yes'),
+  @('^(F32_XMX|FFN_GELU)', 'the prompt GEMMs', 'yes'),
   @('^(FN_|HC_|HCF_|QSA)', 'a model''s own path: Flash Next', 'yes'),
   @('^(G4_)', 'a model''s own path: Gemma 4', 'yes'),
   @('^(DS_)', 'a model''s own path: DeepSeek-V4.1', 'yes'),
@@ -365,6 +365,8 @@ $overrides["MOE_ROUTE_EPI"] = "the experts' routing in the router's own launch (
 $overrides["F32_XMX"] = "KL-checked, not bit for bit: a prompt chunk's f32 products (Qwen4's precise router, its " +
   "PLE block) on XMX in BF16 halves: the default on the B-series since 2026-12-24; =1 on, =0 off; =2 / =3 " +
   "emulated, tests"
+$overrides["FFN_GELU"] = "opt-in (KL-checked: Spark-X's gelu in the up product of prompt chunks, one launch fewer a " +
+  "layer): the box to measure, then the default where it wins"
 $overrides["F32_XMX_TM"] = "ARC_F32_XMX's tokens a sub-group, 8 / 16 / 32 / 64: unset 16 at 16 lanes, " +
   "8 at 8; for tuning"
 # (Phase 1's gate: the model files' products through the shared layer, bit for bit either way; deleted at Phase 4)

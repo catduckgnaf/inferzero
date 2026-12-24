@@ -24,7 +24,8 @@ const gemm::AttnPlan& attn_plan() const {
     in.kind = gemm_kind(), in.dpas = cl_.xmx, in.integrated = zrt::integrated();
     in.hpg = hpg;
     in.slm = plan_dev_ ? (int)std::min<uint32_t>(zrt::slm_bytes(plan_dev_->dev), 1u << 30) : 0;
-    in.hd = hp.head_dim, in.fx_hd = hp.qwen3 ? hp.head_dim : 256, in.gemma = hp.gemma, in.inkling = hp.inkling;
+    in.hd = hp.head_dim, in.fx_hd = hp.gemma || hp.inkling ? 256 : hp.head_dim;
+    in.gemma = hp.gemma, in.inkling = hp.inkling;
     in.xmx16 = (cl_.xmx && !cl_.sg8) || (attn_xemu() && !attn_xemu8());
     in.xmx8 = (cl_.xmx && cl_.sg8) || attn_xemu8();
     in.qwen4 = hp.qwen4;
@@ -131,6 +132,16 @@ cl_kernel attn_ps_kernel(int hd) {
   return nullptr;
 }
 bool attn_q8x_on_ = false;  // (k_attn_q8_ is the XMX form: attnx_init built it, its check passed)
+// the head dims attn_q8, its XMX form and attn_fx are built for: the model's where its rows are (Qwen3 dense, the
+// sized prep), else 256
+int attn_hd() const {
+  return hp.qwen3 || attn_plan().prep == gemm::AttnPrep::Sized ? hp.head_dim : 256;
+}
+// some layer sees a sliding window (attn_fx -DFX_WIN)
+bool attn_windowed() const {
+  return std::any_of(hp.attn_layers.begin(), hp.attn_layers.end(),
+                     [](const gemm::AttnLayer& a) { return a.window > 0; });
+}
 // attn_q8's build options for the current head counts (the load's k_attn_q8_ and attn_q8_defs_, attnx_init's XMX form)
 std::string attn_q8_opts(int tpw) const {
   const bool sized = attn_plan().prep == gemm::AttnPrep::Sized;

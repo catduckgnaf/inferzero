@@ -16,7 +16,9 @@
 // 0.00141 -> 0.00138, docs/before-after.md). A work-group holds NT token groups x NH q heads of one KV head; its
 // sub-groups read the same K / V blocks (through L1, no SLM, no barriers) and prefetch the next span's blocks into L1
 // between them (without the prefetch 2.3x slower). The latest token groups (the most keys) start first. Plain causal
-// prompts only: no window, no non-causal span, no sparse mask (attn_q8 keeps those).
+// prompts only: no non-causal span, no sparse mask (attn_q8 keeps those). -DFX_WIN: with a sliding window too (win > 0:
+// a query at p sees the keys p - win + 1 .. p; 0: every key before it, a model's full layers in the same build), K / V
+// in a ring of cap keys or not: the spans before the first row's window are not read (2026-12-24, Spark-X, Glimmer).
 // -D: HD (head dims, multiple of 32, <= 256), HPG (q heads per KV head), NT (token groups of 8 per work-group), NH (q
 // heads per work-group, divides HPG), FX_PF (the L1 prefetch). grid (ceil(M / (8 NT)) * 16 NT NH, nkv * HPG / NH),
 // local (16 NT NH, 1).
@@ -54,7 +56,7 @@ __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void attn_fx(__global const char* qi, __global const float* qsc, __global const uint* kq,
                       __global const float* ksc, __global const uint4* vq, __global const float* vsc, int cap,
                       int nh, int pos0, int M_valid, __global float* out, int win, int nc_lo, int nc_hi) {
-  (void)win; (void)nc_lo; (void)nc_hi;  // (attn_q8's arguments; the engine sends only plain causal prompts here)
+  (void)win; (void)nc_lo; (void)nc_hi;  // (attn_q8's arguments; no non-causal span comes here, a window with FX_WIN)
   const int lid = get_local_id(0), sg = lid / 16, lane = lid % 16;
   const int tg = sg % NT, hh = sg / NT;
   const int wt = (int)get_num_groups(0) - 1 - (int)get_group_id(0);  // (the latest tokens, the most keys, first)
@@ -118,7 +120,12 @@ __kernel void attn_fx(__global const char* qi, __global const float* qsc, __glob
   const int bl = plast / 16;  // the last block any row of this sub-group sees
   const int nsp = plast / 32 + 1;
 
+#ifdef FX_WIN
+  const int wlo = win > 0 ? win - 1 : INT_MAX / 2;  // (row at p: its first key p - wlo)
+  for (int s = max(0, pfirst - wlo) / 32; s < nsp; ++s) {
+#else
   for (int s = 0; s < nsp; ++s) {
+#endif
     const int k0 = 32 * s, b0 = 2 * s, b1 = min(2 * s + 1, bl);  // (b1 past the last block: its keys are all masked)
     const size_t o0 = blk0 + (size_t)(b0 % nbc), o1 = blk0 + (size_t)(b1 % nbc);
     __global const uint* kp0 = kq + o0 * FX_BU;
@@ -165,6 +172,12 @@ __kernel void attn_fx(__global const char* qi, __global const float* qsc, __glob
       s0 = select((float8)(-INFINITY), s0, (int8)(key0) <= posv);
       s1 = select((float8)(-INFINITY), s1, (int8)(key1) <= posv);
     }
+#ifdef FX_WIN
+    if (k0 < plast - wlo) {  // (the window's edge: a key some row no longer sees, or a ring's slot written again)
+      s0 = select((float8)(-INFINITY), s0, (int8)(key0) >= posv - wlo);
+      s1 = select((float8)(-INFINITY), s1, (int8)(key1) >= posv - wlo);
+    }
+#endif
     // online softmax step per row. No branch on "the max grew" (the IGC crash): the rescale is folded into the P . V
     // update, o = o * corr + P . V, corr = 1 where the max stayed
     const float8 tm = tile_rmax8(fmax(s0, s1));

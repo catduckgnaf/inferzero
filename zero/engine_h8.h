@@ -380,6 +380,11 @@
   // rmsnorm_h8); the caller holds an H8Share around the kernel and the GEMM
   // (on by default on discrete 8-lane cards, Alchemist, since 2026-11-23: skipzx-lab's A770, #45, h8_act 101 -> 75 ms, the 27B
   //  4K +0.7 %; =0 off, =1 on elsewhere)
+  static bool h8_out_asked() {  // (by hand: the sized prep's gates take it only so, engine_qwen.h)
+    static const bool on = getenv("ARC_H8_OUT") && atoi(getenv("ARC_H8_OUT")) > 0;
+    return on;
+  }
+  std::string gate_defs_;  // (the sized prep's head size and gate, attn_gate_quant's and attn_gate_h8r's options)
   bool h8_out_env() const {
     static const int e = getenv("ARC_H8_OUT") ? atoi(getenv("ARC_H8_OUT")) : -1;
     return e > 0 || (e < 0 && cl_.sg8 && !zrt::integrated());
@@ -390,7 +395,7 @@
            next.K == K && K % 256 == 0 && K % hb == 0 && K / hb <= 16 && (size_t)K * 4 + 64 <= 60 * 1024;
   }
   // (name: gated_norm_h8r or attn_gate_h8r; args: the kernel's own up to act32, set by the caller after this builds it;
-  //  extra: further options, attn_gate_h8r's -DV4R)
+  //  extra: further options, attn_gate_h8r's -DV4R and gate_defs_)
   cl_kernel h8_out_kernel(const char* name, int K, int Mp, int role, const std::string& extra = std::string()) {
     XwRole xr(this, role);  // (the input in the order of the GEMM that reads it, as rmsnorm_h8)
     static const bool d = getenv("ARC_H8_D") && atoi(getenv("ARC_H8_D")) != 0;

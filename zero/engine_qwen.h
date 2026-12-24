@@ -910,11 +910,11 @@
       // (plain causal prompts as flash attention on XMX: zero/xe2/engine_xe2.h)
       attn_note(ar, T, "built and checked");
       int p0 = pos, cx = lcap;
-      int win = 0, nlo = -1, nhi = -1;  // (attn_fx has no window: the plan keeps it off a model with one)
+      int win = lwin, nlo = -1, nhi = -1;  // (a window: attn_fx -DFX_WIN, attnfx_defs)
       set_args(k_attn_fx_, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cx, nh, p0, T, o_, win, nlo, nhi);
       size_t gws[2], lws[2];
       attnfx_grid(T, nkv, gws, lws);
-      launch_bytes(attn_bytes(nkv, hd, pos + T, T, nh, 0), attn_ops(nh, hd, pos, T, 0), true);
+      launch_bytes(attn_bytes(nkv, hd, keys(pos, T), T, nh, 0), attn_ops(nh, hd, pos, T, lwin), true);
       run("attention", k_attn_fx_, 2, gws, lws);
     } else if (ar == gemm::AttnRoute::Q8 || ar == gemm::AttnRoute::Q8x) {
       attn_note(ar, T, ar == gemm::AttnRoute::Q8x ? "on XMX, checked" : "DP4a");
@@ -937,22 +937,24 @@
       run("attention", k_attn_, 3, gws, lws);
     }
     const int a_out = act32_for(true);
-    // (ARC_H8_OUT: the gate rotates its rows for wo, engine_h8.h; 256-dim heads, not the sized prep's)
-    if (!hp.hc && !sized && h8_out_ok(L.wo, nh * hd, Mp, T)) {
+    // (a gate of its own: its columns after k and v, attn_gate_quant -DGATE_SEP; none: -DGATE_NONE reads no gate)
+    //  (-DGATE_HEAD: a value a head, a split's shard from its first q-head on)
+    const int gq0 = hp.attn_gate == gemm::AttnGate::Head ? tp_q0() : 0;
+    const cl_mem gsrc = own_gate ? from(big_, (size_t)(qn + 2 * nkv * hd + gq0) * 4) : big_;
+    // (ARC_H8_OUT: the gate rotates its rows for wo, engine_h8.h; the sized prep's heads and gates only with
+    //  ARC_H8_OUT=1, not by the kind's default: not measured, 2026-12-24)
+    if (!hp.hc && (!sized || h8_out_asked()) && h8_out_ok(L.wo, nh * hd, Mp, T)) {
       H8Share sh(this);
       int K = nh * hd;
-      cl_kernel k = h8_out_kernel("attn_gate_h8r", K, Mp, L.wo.role, v4r_opt());  // (ARC_KV_V4R: V's rotation undone)
-      set_args(k, 0, o_, big_, ldq, K, Mp, T, aq_, asc_, absum_, a_out, h8_aq_, h8_asc_);
+      // (ARC_KV_V4R: V's rotation undone)
+      cl_kernel k = h8_out_kernel("attn_gate_h8r", K, Mp, L.wo.role, v4r_opt() + gate_defs_);
+      set_args(k, 0, o_, gsrc, ldq, K, Mp, T, aq_, asc_, absum_, a_out, h8_aq_, h8_asc_);
       h8_out_run("attn_gate_h8r", k, K, Mp);
       block_out("gemm_o", L.wo, Mp, a_out, L.attn_out_norm, T);
       return;
     }
     if (!gated) {  // (attn_fa -DFA_FGATE did it: the plan's fgate)
       int K = nh * hd;
-      // (a gate of its own: its columns after k and v, attn_gate_quant -DGATE_SEP; none: -DGATE_NONE reads no gate)
-      //  (-DGATE_HEAD: a value a head, a split's shard from its first q-head on)
-      const int gq0 = hp.attn_gate == gemm::AttnGate::Head ? tp_q0() : 0;
-      const cl_mem gsrc = own_gate ? from(big_, (size_t)(qn + 2 * nkv * hd + gq0) * 4) : big_;
       set_args(k_attn_gate_, 0, o_, gsrc, ldq, K, Mp, T, aq_, asc_, absum_, a_out);
       size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
       if (wide_rows(T)) run_rows_wide("attn_gate_quant", k_attn_gate_, K, T);
@@ -1001,6 +1003,15 @@
     post_norm_add(L.ffn_out_norm, T, Mp, L.out_scale, next_attn_norm(L), &attn_in_ready_);
   }
 
+  // ARC_FFN_GELU=1 (2026-12-24, opt-in until measured): the exact gelu (Hparams::gelu_erf, Spark-X) in the up GEMM's
+  // epilogue as silu is, so prompt chunks take what comes with it: no swiglu_quant where the down GEMM's rotation reads
+  // the product, gate and up in one launch (ARC_GEMM_XW_GU). The prompt GEMMs are then built with -DFFN_GELU
+  // (kernel(), engine_setup.h); nothing else in such an engine uses the fused epilogue
+  bool ffn_gelu_fused() const {
+    static const bool on = getenv("ARC_FFN_GELU") && atoi(getenv("ARC_FFN_GELU")) != 0;
+    return on && hp.gelu_erf && !hp.post_norms;
+  }
+
   void layer_ffn(Layer& L, int T, int Mp) {
     // (ARC_NPU=1: a share of gate / up on the NPU, zero/npu/engine_npu.h; its output added as tp_out's, so not with
     //  the output norms; its epilogue is silu's, so not with gelu)
@@ -1008,8 +1019,9 @@
     const int E = hp.n_embd, F = hp.n_ff;
     const int a_in = act32_for(false);
     // prompt chunks: the up GEMM applies silu(gate) * up in its epilogue (no split-K for K = n_embd <= 8192)
-    // (two passes, ARC_OUTCH's column, or gelu: no fused epilogue)
-    const int fused = cur_T_ > 8 && E <= 8192 && !q2mm_ && !h8_q2() && outch_ < 0 && L.up.N && !hp.geglu ? 1 : 0;
+    // (two passes, ARC_OUTCH's column, or gelu without ARC_FFN_GELU=1: no fused epilogue)
+    const bool act_ok = !hp.geglu || ffn_gelu_fused();
+    const int fused = cur_T_ > 8 && E <= 8192 && !q2mm_ && !h8_q2() && outch_ < 0 && L.up.N && act_ok ? 1 : 0;
     if (!fused && !ffn_in_ready_) rmsnorm_quant(x_, 0, L.post_norm, E, Mp, T, a_in);
     ffn_in_ready_ = false;  // (the attention's residual add made it: post_norm_add)
     if (npu_gemma_ffn(L, T, Mp, a_in)) return ffn_out(L, T, Mp);  // (--npu: Gemma's matmuls shared with the NPU)

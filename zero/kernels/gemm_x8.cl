@@ -17,6 +17,13 @@
 // rows read through each slot's row map, the per-32 activation scales per slot. The same integer sums and the same
 // float steps in the same order as gemm.cl's DP4a tile kernel: its results bit for bit (xmx_check compares them).
 // W8 layouts without mins (100, 101), -DACT32, TM 16, one column half per sub-group.
+// the fused FFN's activation of the gate g: silu, or with -DFFN_GELU the exact gelu, as ops.cl's silu and gelu_erf
+#ifdef FFN_GELU
+#define FFN_ACT(g) (0.5f * (g) * (1.0f + erf((g) * 0.70710678118654752f)))
+#else
+#define FFN_ACT(g) ((g) / (1.0f + exp(-(g))))
+#endif
+
 #define SG 8
 #define LS 16  // lanes in the layouts
 #ifndef TM
@@ -440,7 +447,7 @@ __kernel void gemm_x8(__global const uint* restrict wq, __global const uint* res
         const float es = esc_gu[e];
         v = x8_situ(gt * es, v * es);
 #else
-        v *= gt / (1.0f + exp(-gt));
+        v *= FFN_ACT(gt);
 #endif
       }
       intel_sub_group_block_write(cp, as_uint(v));
@@ -457,7 +464,7 @@ __kernel void gemm_x8(__global const uint* restrict wq, __global const uint* res
         v += as_float(intel_sub_group_block_read(cp));
       } else if (accumulate == 2) {  // fused SwiGLU: C holds the gate projection, v the up projection
         const float gt = as_float(intel_sub_group_block_read(cp));
-        v *= gt / (1.0f + exp(-gt));
+        v *= FFN_ACT(gt);
       }
       intel_sub_group_block_write(cp, as_uint(v));
     }

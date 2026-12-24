@@ -571,7 +571,10 @@
       return nullptr;
     }
   }
-  cl_kernel kernel(const std::string& which, const std::string& defs, const char* name) {
+  cl_kernel kernel(const std::string& which, const std::string& defs0, const char* name) {
+    // (the fused FFN's activation, -DFFN_GELU: every prompt GEMM of the model, its start checks' too; ARC_FFN_GELU)
+    const bool ffn = which == "gemm" || which == "x16" || which == "x8" || which == "xw" || which == "xw8";
+    const std::string defs = ffn && ffn_gelu_fused() ? defs0 + " -DFFN_GELU" : defs0;
     const std::string key = which + defs + "|" + name;
     auto it = kcache_.find(key);
     if (it != kcache_.end()) return it->second;

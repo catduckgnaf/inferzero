@@ -154,7 +154,7 @@ struct AttnIn {
   int hpg = 1;              // q heads a kv head
   int hd = 256;             // the head's dims (attn_ps: 256 only)
   int slm = 0;              // the GPU's local memory a work-group, bytes (zrt::slm_bytes); 0: not known, not checked
-  int fx_hd = 256;          // attn_fx's head dims (hp.qwen3 ? head_dim : 256, as attnfx_defs)
+  int fx_hd = 256;          // attn_fx's head dims (Engine::attn_hd, as attnfx_defs)
   bool inkling = false;     // Inkling 2 (the plan's ink_gq; the Qwen routes are not read)
   bool qwen4 = false;       // Qwen4 (attn_fxq's KL was checked on it alone: the kind's qfx)
   bool gemma = false;       // Gemma 4 (attn_ps off; the plan's hs is not read for Gemma, attn_hs keeps its rule)
@@ -440,17 +440,20 @@ inline AttnPlan plan_attention(const AttnIn& in, const AttnEnv& env, std::string
 
   // ---- the prep: attn_prep sized to heads other than Qwen3.5's (any size, NORM RoPE, layers without RoPE, sliding
   //      windows and rings, the gate a matrix of its own), whose routes are attn_q8 on DP4a and the decode kernels,
-  //      built for the head size, both with the window; attn_ps (256 dims) and the XMX forms (not checked at other
-  //      sizes; attn_fx without a window) left out. Gemma 4, Inkling 2 and Qwen3 dense have their own: not read
+  //      built for the head size, both with the window; attn_ps (256 dims) left out. The XMX forms, at the head size
+  //      and with the window, only where asked for (route fx / q8x, ARC_ATTN_FX=1, ARC_ATTN_XMX=1): no kind's default
+  //      until the KL and speed of these models are measured. Gemma 4, Inkling 2 and Qwen3 dense have their own: not
+  //      read
   if (!in.gemma && !in.inkling && !in.qwen3 &&
       (in.hd != 256 || in.rope_norm || in.rope_halves || in.nope || in.window || in.ring ||
        in.gate != AttnGate::Joined || !in.qk_norm)) {
     p.prep = AttnPrep::Sized;
-    if (p.route_set && p.route != AttnRoute::Q8)
-      note(std::string("route ") + attn_route_name(p.route) +
-           " left out: the sized prep's routes are attn_q8 and the decode");
-    p.route = AttnRoute::Q8;
-    p.fx = 0, p.fx_kind = false, p.q8x = 0, p.q8x_kind = false, p.qfx = false, p.ps_pns = 0;
+    if (p.route_set && p.route == AttnRoute::Ps) {
+      note("route attn_ps left out: the sized prep's routes are attn_q8, attn_q8x, attn_fx and the decode");
+      p.route = AttnRoute::Q8;
+    }
+    p.fx = std::max(p.fx, 0), p.q8x = std::max(p.q8x, 0);
+    p.fx_kind = p.q8x_kind = p.qfx = false, p.ps_pns = 0;
   }
 
   // ---- attn_fa's q heads a sub-group: the kind's cap (2 on Xe-LPG without DPAS: spills at 4; on Linux its
@@ -563,7 +566,7 @@ inline AttnPlan plan_attention(const AttnIn& in, const AttnEnv& env, std::string
 // The prompt chunk's route of a plain causal int8 attention (not QSA, not float): attn_ps past its start, else the
 // flash attention where it was built, else attn_q8 (its XMX form where that was built)
 inline AttnRoute attn_prompt_route(const AttnPlan& p, int T, int pos, bool fx_built, bool q8x_built) {
-  if (p.prep == AttnPrep::Sized) return AttnRoute::Q8;  // (the sized prep: attn_q8 at the head size)
+
   if (p.ps_pns && pos + T > p.ps_from) return AttnRoute::Ps;
   if (fx_built) return AttnRoute::Fx;
   return q8x_built ? AttnRoute::Q8x : AttnRoute::Q8;

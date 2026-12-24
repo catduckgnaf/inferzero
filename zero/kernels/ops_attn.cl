@@ -715,6 +715,27 @@ __kernel void qsa_fa_combine(__global const float* parts, int nh, int nsplits, _
 #if defined(V4R) && GATE_HD != 256
 #error "V4R: 256-dim heads only"
 #endif
+// a lane's 16 gated values into v (dims d.. of head h, `base` in token m's row of K), for the two kernels below
+#ifdef GATE_NONE
+#define GATE_VALUES(v)                                             \
+  const float16 aa = vload16(0, att + (size_t)m * K + base);       \
+  GATE_ATT(av, aa, d)                                              \
+  _Pragma("unroll") for (int i = 0; i < 16; ++i) v[i] = av[i];
+#elif defined(GATE_HEAD)
+#define GATE_VALUES(v)                                             \
+  const float16 aa = vload16(0, att + (size_t)m * K + base);       \
+  const float g = 1.0f + exp(-qkv[(size_t)m * ldq + h]);           \
+  GATE_ATT(av, aa, d)                                              \
+  _Pragma("unroll") for (int i = 0; i < 16; ++i) v[i] = av[i] / g;
+#else
+#define GATE_VALUES(v)                                                                                      \
+  const float16 ga = vload16(0, GATE_ROW(qkv + (size_t)m * ldq, h, d)),                                     \
+                aa = vload16(0, att + (size_t)m * K + base);                                                \
+  const float gv[16] = {ga.s0, ga.s1, ga.s2, ga.s3, ga.s4, ga.s5, ga.s6, ga.s7,                             \
+                        ga.s8, ga.s9, ga.sa, ga.sb, ga.sc, ga.sd, ga.se, ga.sf};                            \
+  GATE_ATT(av, aa, d)                                                                                       \
+  _Pragma("unroll") for (int i = 0; i < 16; ++i) v[i] = av[i] / (1.0f + exp(-gv[i]));
+#endif
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void attn_gate_quant(__global const float* att, __global const float* qkv, int ldq, int K, int M,
                               int M_valid, __global char* aq, __global float* asc, __global ushort* absum, int act32) {
@@ -728,25 +749,7 @@ __kernel void attn_gate_quant(__global const float* att, __global const float* q
     const int base = s * 256 + 16 * lane, h = base / GATE_HD, d = base % GATE_HD;
     float v[16];
     if (valid) {  // (the row flag tested once, vector loads; the same arithmetic)
-#ifdef GATE_NONE
-      const float16 aa = vload16(0, att + (size_t)m * K + base);
-      GATE_ATT(av, aa, d)
-#pragma unroll
-      for (int i = 0; i < 16; ++i) v[i] = av[i];
-#elif defined(GATE_HEAD)
-      const float16 aa = vload16(0, att + (size_t)m * K + base);
-      const float g = 1.0f + exp(-qkv[(size_t)m * ldq + h]);
-      GATE_ATT(av, aa, d)
-#pragma unroll
-      for (int i = 0; i < 16; ++i) v[i] = av[i] / g;
-#else
-      const float16 ga = vload16(0, GATE_ROW(qkv + (size_t)m * ldq, h, d)),
-                    aa = vload16(0, att + (size_t)m * K + base);
-      const float gv[16] = {ga.s0, ga.s1, ga.s2, ga.s3, ga.s4, ga.s5, ga.s6, ga.s7, ga.s8, ga.s9, ga.sa, ga.sb, ga.sc, ga.sd, ga.se, ga.sf};
-      GATE_ATT(av, aa, d)
-#pragma unroll
-      for (int i = 0; i < 16; ++i) v[i] = av[i] / (1.0f + exp(-gv[i]));
-#endif
+      GATE_VALUES(v)
     } else {
 #pragma unroll
       for (int i = 0; i < 16; ++i) v[i] = 0.0f;
@@ -767,14 +770,10 @@ __kernel void attn_gate_h8r(__global const float* att, __global const float* qkv
   const bool valid = m < M_valid;
   const int lane = get_sub_group_local_id();
   for (int s = get_sub_group_id(); s < K / 256; s += get_num_sub_groups()) {
-    const int base = s * 256 + 16 * lane, h = base / 256, d = base % 256;
+    const int base = s * 256 + 16 * lane, h = base / GATE_HD, d = base % GATE_HD;
     float v[16];
     if (valid) {  // (attn_gate_quant's arithmetic, unchanged)
-      const float16 ga = vload16(0, qkv + (size_t)m * ldq + h * 512 + 256 + d), aa = vload16(0, att + (size_t)m * K + base);
-      const float gv[16] = {ga.s0, ga.s1, ga.s2, ga.s3, ga.s4, ga.s5, ga.s6, ga.s7, ga.s8, ga.s9, ga.sa, ga.sb, ga.sc, ga.sd, ga.se, ga.sf};
-      GATE_ATT(av, aa, d)
-#pragma unroll
-      for (int i = 0; i < 16; ++i) v[i] = av[i] / (1.0f + exp(-gv[i]));
+      GATE_VALUES(v)
     } else {
 #pragma unroll
       for (int i = 0; i < 16; ++i) v[i] = 0.0f;
