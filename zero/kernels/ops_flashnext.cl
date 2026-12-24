@@ -294,6 +294,14 @@ __kernel void hc_xn_quant_res(__global const float* xn, int K, int M, int M_vali
   quant_store16(v, s, m, M, K, aq, asc, absum, act32);
 }
 
+#ifdef HC_Q6S  // (the Q6S rows, 224 bytes a superblock: described at HC_SBB below)
+// (values 4 h .. 4 h + 3 of a sub-block's three words as signed bytes, Q8S's word h: the two planes put together, then
+//  32 taken off each byte with no borrow between them)
+inline uint hc_q6(const uint* w, int h) {
+  const uint b = ((w[h / 2] >> (4 * (h % 2))) & 0x0F0F0F0Fu) | (((w[2] >> (2 * h)) & 0x03030303u) << 4);
+  return ((b | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+}
+#endif
 // ARC_HC_W8 (2026-12-08): C[m][n] (+)= W[n] . x[m] for the mixers' Q8S rows (Qwen4's up projections: per 16 values an f32
 // scale, the values int8; engine_load.h hc_q8s_rows) against int8 activation rows with one scale per 256 (aq / asc, as
 // quant_store16 writes them without act32). Each 16 values' int32 DP4a sum times its weight scale, summed in order,
@@ -331,12 +339,24 @@ __kernel void hc_gemm_q8s(__global const char* aq, __global const float* asc, in
     if (li < HCF_ROWS) xsc[li] = m0 + li < M ? as[(size_t)sb * M + m0 + li] : 0.0f;
     barrier(CLK_LOCAL_MEM_FENCE);
     if (n < N) {
+#ifdef HC_Q6S
+      __global const uchar* p = wq + ((size_t)n * nsb + sb) * 224;
+      const float16 s = *(__global const float*)p * convert_float16(vload16(0, (__global const char*)p + 16));
+      __global const uint* q = (__global const uint*)(p + 32);
+#else
       __global const uchar* p = wq + ((size_t)n * nsb + sb) * 320;
       const float16 s = vload16(0, (__global const float*)p);
-      const float sg[16] = {s.s0, s.s1, s.s2, s.s3, s.s4, s.s5, s.s6, s.s7, s.s8, s.s9, s.sa, s.sb, s.sc, s.sd, s.se, s.sf};
       __global const int* q = (__global const int*)(p + 64);
+#endif
+      const float sg[16] = {s.s0, s.s1, s.s2, s.s3, s.s4, s.s5, s.s6, s.s7, s.s8, s.s9, s.sa, s.sb, s.sc, s.sd, s.se, s.sf};
       for (int g = 0; g < 16; ++g) {
+#ifdef HC_Q6S
+        const uint3 q3 = vload3(g, q);
+        const uint w3[3] = {q3.x, q3.y, q3.z};
+        const int4 w = as_int4((uint4)(hc_q6(w3, 0), hc_q6(w3, 1), hc_q6(w3, 2), hc_q6(w3, 3)));
+#else
         const int4 w = vload4(g, q);
+#endif
 #pragma unroll
         for (int t = 0; t < HCF_ROWS; ++t) {
           int d = dot_4x8packed_ss_int(xs[t * 64 + 4 * g], w.x);
@@ -485,6 +505,10 @@ __kernel void hc_gate_mean_quant(__global const float* xn, __global const float*
 #define HC_SBB 320
 #define HC_SBQ 64
 #define HC_SBD(p, l) (((__global const float*)(p))[l])
+#elif defined(HC_Q6S)
+#define HC_SBB 224
+#define HC_SBQ 32
+#define HC_SBD(p, l) (*(__global const float*)(p) * (float)((__global const char*)(p))[16 + (l)])
 #elif defined(HC_Q4S)
 #define HC_SBB 192
 #define HC_SBQ 64
@@ -494,6 +518,11 @@ __kernel void hc_gate_mean_quant(__global const float* xn, __global const float*
 #define HC_SBQ 16
 #define HC_SBD(p, l) vload_half((l) / 2, (__global const half*)(p))
 #endif
+// -DHC_Q6S (ARC_HC_Q6S, 2026-12-24): the same Q6_K values in 224 bytes a superblock: its scale d as f32, 12 bytes of
+// padding, its 16 sub-block scales sc as int8 (one per 16 values), then the values' 6-bit steps, 12 bytes a sub-block
+// in two planes, value i = 4 h + j: its low 4 bits in word h / 2 at 8 j + 4 (h % 2), its high 2 in word 2 at
+// 8 j + 2 h, so that four values become four bytes at once (hc_q6). d x sc is exact (11 and 7 bits), so s x q is
+// Q8S's bit for bit; every kernel that takes Q8S rows takes these
 // -DHC_BF16 (Flash Next): the mixer rows as the file's BF16 values, exact, in their natural order (256 per
 // superblock, lane l the 16 values 16 l ..): the same lane / input pairing as q8sb_dot, no scale
 inline float bf16_at(uint w, int odd) { return as_float(odd ? (w & 0xFFFF0000u) : (w << 16)); }
@@ -612,6 +641,17 @@ __kernel void hc_gemm_f32(__global const float* x, int ld_in, int K, int lo_in, 
           const uint2 q = vload2(0, (__global const uint*)(p[c] + HC_SBQ + 8 * l));
           w2[c][0] = q.x, w2[c][1] = q.y;
         }
+#elif defined(HC_Q6S)
+        float d[HCF_NB];
+        uint w4[HCF_NB][4];
+#pragma unroll
+        for (int c = 0; c < HCF_NB; ++c) {
+          d[c] = HC_SBD(p[c], l);
+          const uint3 q = vload3(0, (__global const uint*)(p[c] + HC_SBQ + 12 * l));
+          const uint w3[3] = {q.x, q.y, q.z};
+#pragma unroll
+          for (int h = 0; h < 4; ++h) w4[c][h] = hc_q6(w3, h);
+        }
 #else
         float d[HCF_NB];
         uint w4[HCF_NB][4];
@@ -666,9 +706,17 @@ __kernel void hc_combine(__global float* res, __global const float* out, __globa
 // c of row m as hc_combine does, and sums the squares of the new values as hc_down1's prologue sums them (the same
 // sub-group size, thread stride, order and work-group reduction: the same rinv bit for bit), so hc_down1 -DHC_RINV
 // reads rinv instead of 136 work-groups each summing a stream again. grid (256, HC, M_valid), local (256, 1, 1).
+// -DHC_CRE=E: the width a build constant, as hc_down1 has it with HC_SHAPE: the compiler divides by a constant with
+// other rounding than by an argument. The same for Qwen4's 2,048, a power of two, not for Flash Next's 2,560, whose
+// batched rows differed from one token's (runz --slots-check, 2026-12-24)
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void hc_combine_rms(__global float* res, __global const float* out, __global const float* inject, int ld,
-                             int off, int E, int HC, float eps, __global float* rinv) {
+                             int off, int E_, int HC, float eps, __global float* rinv) {
+#ifdef HC_CRE
+  const int E = HC_CRE;
+#else
+  const int E = E_;
+#endif
   const int li = get_local_id(0), ls = get_local_size(0), c = get_group_id(1), m = get_group_id(2);
   const float w = 2.0f / (1.0f + exp(-inject[(size_t)m * ld + off + c] / (float)HC));
   __global float* xr = res + (size_t)m * HC * E;
@@ -680,6 +728,24 @@ __kernel void hc_combine_rms(__global float* res, __global const float* out, __g
   }
   ss = work_group_reduce_add(ss);
   if (li == 0) rinv[m * HC + c] = rsqrt(ss / E + eps);
+}
+
+// The input rows of a prompt chunk: row m of src (E floats, a multiple of 16) as HC copies in x, rows from T on zero.
+// One sub-group a row. grid (16, Mp), local (16, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void hc_streams(__global const float* src, __global float* x, int E, int HC, int T) {
+  const int m = get_global_id(1);
+  __global const uint* s = (__global const uint*)src + (size_t)m * E;
+  __global uint* d = (__global uint*)x + (size_t)m * HC * E;
+  int i = 0;
+  for (; i + 128 <= E; i += 128) {
+    const uint8 v = m < T ? intel_sub_group_block_read8(s + i) : (uint8)(0u);
+    for (int c = 0; c < HC; ++c) intel_sub_group_block_write8(d + c * E + i, v);
+  }
+  for (; i < E; i += 16) {
+    const uint v = m < T ? intel_sub_group_block_read(s + i) : 0u;
+    for (int c = 0; c < HC; ++c) intel_sub_group_block_write(d + c * E + i, v);
+  }
 }
 
 // per-32 activation scales [K/32][M] -> [M][K/32] (the per-tile expert gate / up kernel, -DASCT, reads a token's
@@ -809,6 +875,31 @@ inline int3 qsa_row_pos(int pos0, int r, int rope_shift, __global const int* rpo
 // less its cache position (3 ints; 0 0 0 for text without a shift, so a state saved before they were kept reads right):
 // a block whose first member came in an earlier pass is pooled at that member's positions.
 #define QSA_TAIL_POS(tail) ((__global int*)((tail) + (QR - 1) * QD))
+// y = layernorm(x) * w + b, quantized for the next product (Hparams::qsa_ln: the indexer's query input). As
+// rmsnorm_quant's grid: (256, M), local (256, 1)
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void layernorm_quant(__global const float* x, __global const float* w, __global const float* b, int K, int M,
+                              int M_valid, float eps, __global char* aq, __global float* asc, __global ushort* absum,
+                              int act32) {
+  const int m = get_group_id(1), lane = get_sub_group_local_id();
+  const bool valid = m < M_valid;
+  __global const float* xr = x + (size_t)m * K;
+  float mu = 0.0f, va = 0.0f;
+  if (valid)
+    for (int i = get_local_id(0); i < K; i += get_local_size(0)) mu += xr[i];
+  mu = work_group_reduce_add(mu) / K;
+  if (valid)
+    for (int i = get_local_id(0); i < K; i += get_local_size(0)) va += (xr[i] - mu) * (xr[i] - mu);
+  const float r = rsqrt(work_group_reduce_add(va) / K + eps);
+  for (int s = get_sub_group_id(); s < K / 256; s += get_num_sub_groups()) {
+    const int base = s * 256 + 16 * lane;
+    float16 y = 0.0f;
+    if (valid) y = (vload16(0, xr + base) - mu) * r * vload16(0, w + base) + vload16(0, b + base);
+    const float v[16] = {y.s0, y.s1, y.s2, y.s3, y.s4, y.s5, y.s6, y.s7,
+                         y.s8, y.s9, y.sa, y.sb, y.sc, y.sd, y.se, y.sf};
+    quant_store16(v, s, m, M, K, aq, asc, absum, act32);
+  }
+}
 // pooled keys of the blocks b0 .. b0 + get_num_groups(0) - 1 (complete within positions < pos0 + T); positions
 // before pos0 come from the tail state (positions pos0 / QR * QR .. pos0 - 1). Each rotated at its first member's
 // positions (llama.cpp's new_pool_pos). grid (16 * blocks), local (16).
@@ -846,7 +937,21 @@ __kernel void qsa_pool(__global const float* ixo, int ldx, int pos0, __global co
   const int pf = b * QR;  // (the first member)
   __global const int* td = QSA_TAIL_POS((__global float*)tail);
   const int3 rp = pf >= pos0 ? qsa_row_pos(pos0, pf - pos0, rope_shift, rpos, use_rpos) : (int3)(pf + td[0], pf + td[1], pf + td[2]);
+#ifdef QSA_LN  // (NemoChonk, Hparams::qsa_ln: a LayerNorm, its bias in kp; no positions)
+  {
+    float mu = 0.0f, va = 0.0f;
+#pragma unroll
+    for (int j = 0; j < QJ; ++j) mu += v[j];
+    mu = sub_group_reduce_add(mu) / QD;
+#pragma unroll
+    for (int j = 0; j < QJ; ++j) va += (v[j] - mu) * (v[j] - mu);
+    const float r = rsqrt(sub_group_reduce_add(va) / QD + eps);
+#pragma unroll
+    for (int j = 0; j < QJ; ++j) v[j] = (v[j] - mu) * r * kn[lane + 16 * j] + kp[lane + 16 * j];
+  }
+#else
   qsa_norm_rope(v, kn, eps, rp, theta_scale, n_rot, sect);
+#endif
 #pragma unroll
   for (int j = 0; j < QJ; ++j) pk[(size_t)b * QD + lane + 16 * j] = v[j];
 }
@@ -886,7 +991,9 @@ __kernel void qsa_q(__global const float* ixo, int ldx, int pos0, __global const
   float v[QJ];
 #pragma unroll
   for (int j = 0; j < QJ; ++j) v[j] = ixo[(size_t)m * ldx + QD + hh * QD + lane + 16 * j];
+#ifndef QSA_LN  // (there the input rows were normed, layernorm_quant)
   qsa_norm_rope(v, qn, eps, qsa_row_pos(pos0, m, rope_shift, rpos, use_rpos), theta_scale, n_rot, sect);
+#endif
 #pragma unroll
   for (int j = 0; j < QJ; ++j) qx[((size_t)m * QH + hh) * QD + lane + 16 * j] = v[j];
 }
@@ -932,7 +1039,18 @@ __kernel void qsa_tq(__global const float* ixo, int ldx, int pos0, __global cons
 }
 #endif
 // scores of rows r0 .. r0 + R - 1 against the blocks they see (else -1). grid (blocks rounded to 64, R), local (64, 1).
-__kernel void qsa_score(__global const float* qx, __global const float* pk, int r0, int pos0, __global float* sc, int lds) {
+// -DQSA_LN: each head's part times the row's weight of the head (hw [T][QH]), no scale: a score of either sign
+#ifdef QSA_LN
+#define QSA_HW , __global const float* hw
+#define QSA_PART(d, m, hh) (fmax((d), 0.0f) * hw[(size_t)(m) * QH + (hh)])
+#define QSA_SCALE 1.0f
+#else
+#define QSA_HW
+#define QSA_PART(d, m, hh) fmax((d), 0.0f)
+#define QSA_SCALE rsqrt((float)QD)
+#endif
+__kernel void qsa_score(__global const float* qx, __global const float* pk, int r0, int pos0, __global float* sc,
+                        int lds QSA_HW) {
   const int b = get_global_id(0), i = get_global_id(1), m = r0 + i, nv = (pos0 + m + 1) / QR;
   __local float q[QH * QD];
   for (int k = get_local_id(0); k < QH * QD; k += get_local_size(0)) q[k] = qx[(size_t)m * QH * QD + k];
@@ -948,9 +1066,9 @@ __kernel void qsa_score(__global const float* qx, __global const float* pk, int 
         const float4 kv = kp[k];
         d += q[hh * QD + 4 * k] * kv.x + q[hh * QD + 4 * k + 1] * kv.y + q[hh * QD + 4 * k + 2] * kv.z + q[hh * QD + 4 * k + 3] * kv.w;
       }
-      s += fmax(d, 0.0f);
+      s += QSA_PART(d, m, hh);
     }
-    s *= rsqrt((float)QD);
+    s *= QSA_SCALE;
   }
   sc[(size_t)i * lds + b] = s;
 }
@@ -962,7 +1080,7 @@ __kernel void qsa_score(__global const float* qx, __global const float* pk, int 
 #define QRT 8
 #endif
 __kernel void qsa_score_rt(__global const float* qx, __global const float* pk, int r0, int pos0, int R,
-                           __global float* sc, int lds) {
+                           __global float* sc, int lds QSA_HW) {
   const int b = get_global_id(0), i0 = get_global_id(1) * QRT;
   __local float q[QRT * QH * QD];
   for (int k = get_local_id(0); k < QRT * QH * QD; k += get_local_size(0)) {
@@ -995,8 +1113,8 @@ __kernel void qsa_score_rt(__global const float* qx, __global const float* pk, i
     if (b < nv) {
       s = 0.0f;
 #pragma unroll
-      for (int hh = 0; hh < QH; ++hh) s += fmax(d[r][hh], 0.0f);
-      s *= rsqrt((float)QD);
+      for (int hh = 0; hh < QH; ++hh) s += QSA_PART(d[r][hh], r0 + i, hh);
+      s *= QSA_SCALE;
     }
     sc[(size_t)i * lds + b] = s;
   }
@@ -1015,10 +1133,16 @@ __kernel void qsa_score_rt(__global const float* qx, __global const float* pk, i
 // rule), and every pass below (the four radix passes, the equal count, the mask) reads them there instead of from
 // global memory each time. The same values in the same order: the same mask and list, bit for bit. The work-group of
 // 256 (an explicit local size, as before)
-#ifdef QSA_SLMN
-#define QSA_SU(b) ss[b]
+// -DQSA_LN: scores of either sign, their bits mapped so that they sort as the values (-0 as 0)
+#ifdef QSA_LN
+inline uint qsa_key(uint u) { return u == 0x80000000u || u == 0u ? 0x80000000u : (u >> 31) ? ~u : u | 0x80000000u; }
 #else
-#define QSA_SU(b) su[b]
+#define qsa_key(u) (u)
+#endif
+#ifdef QSA_SLMN
+#define QSA_SU(b) qsa_key(ss[b])
+#else
+#define QSA_SU(b) qsa_key(su[b])
 #endif
 __kernel void qsa_select(__global const float* sc, int lds, int r0, int pos0, int ntop, __global uint* mask, int qmw
 #ifdef QSA_LIST
@@ -1215,6 +1339,21 @@ inline float q8ssb_dot_v(__global const uchar* p, __local const float* x, int nv
   for (int j = 0; j < 16; ++j) acc += (s * (float)(char)((w[j / 4] >> (8 * (j % 4))) & 0xFF)) * x[16 * j + lane];
   return acc;
 }
+#ifdef HC_Q6S
+// -DHC_Q6S's superblock (above): q8ssb_dot_v's products and order from the packed steps
+inline float q6ssb_dot_v(__global const uchar* p, __local const float* x, int nv) {
+  const int lane = get_sub_group_local_id();
+  const bool on = 16 * lane < nv;
+  const float d = *(__global const float*)p;
+  const float s = on ? d * (float)((__global const char*)p)[16 + lane] : 0.0f;
+  const uint3 q = on ? vload3(0, (__global const uint*)(p + 32 + 12 * lane)) : (uint3)0;
+  const uint p3[3] = {q.x, q.y, q.z}, w[4] = {hc_q6(p3, 0), hc_q6(p3, 1), hc_q6(p3, 2), hc_q6(p3, 3)};
+  float acc = 0.0f;
+#pragma unroll
+  for (int j = 0; j < 16; ++j) acc += (s * (float)(char)((w[j / 4] >> (8 * (j % 4))) & 0xFF)) * x[16 * j + lane];
+  return acc;
+}
+#endif
 // -DHC_Q4S's superblock (HC_SBB above): lane l's scale, min and its 16 values (the 32-value group l / 2), each product
 // (s x q - m) x x in the f32 form's order (f32sb_dot), so bit for bit the f32 rows' sum; nv as q8sb_dot_v
 inline float q4ssb_dot_v(__global const uchar* p, __local const float* x, int nv) {
@@ -1378,7 +1517,7 @@ inline float q8ssb_dot_c4_reg(float s, uint4 q, const float* xv) {
 // after them: their latency under the activations' instead of after it. The same values, the same dots in the same
 // order: bit for bit. A tail row (HC_TAIL's second) reads its own as before. The laptop's 125H 13 % slower (no
 // spill); no spill on bmg-g21 at 128 or 256 registers either (ocloc 26.40)
-#if defined(HC_WAHEAD) && (!defined(HC_SHAPE) || defined(HC_F32) || defined(HC_BF16))
+#if defined(HC_WAHEAD) && (!defined(HC_SHAPE) || defined(HC_F32) || defined(HC_BF16) || defined(HC_Q6S))
 #error "HC_WAHEAD: with HC_SHAPE, Q8 / Q8S weights"
 #endif
 // -DHC_KS4 (ARC_HC_DEC bit 1; with HC_SHAPE, Q8 / Q8S weights, HC == 4, E % 512 == 0): one full stream per work-group
@@ -1647,6 +1786,8 @@ __kernel void hc_down1(__global const float* res, int r0, __global const float* 
       acc[r] += bf16sb_dot((__global const ushort*)wd + ((size_t)n * nsb + s0 + sb) * 256, xs[r] + sb * 256);
 #elif defined(HC_Q8S)
       acc[r] += q8ssb_dot_v(wd + ((size_t)n * nsb + s0 + sb) * 320, xs[r] + sb * 256, 256);
+#elif defined(HC_Q6S)
+      acc[r] += q6ssb_dot_v(wd + ((size_t)n * nsb + s0 + sb) * 224, xs[r] + sb * 256, 256);
 #else
       acc[r] += q8sb_dot(wd + ((size_t)n * nsb + s0 + sb) * 272, xs[r] + sb * 256);
 #endif
@@ -1945,6 +2086,8 @@ __kernel void hc_up1(HC_RES_T res, int r0, __global const float* w, __global con
 #define HC_UP_DOT(n, sb, r) bf16sb_dot_v((__global const ushort*)wu + ((size_t)(n) * nsb + (sb)) * 256, xs[r] + (sb) * 256, LR - (sb) * 256)
 #elif defined(HC_Q8S)
 #define HC_UP_DOT(n, sb, r) q8ssb_dot_v(wu + ((size_t)(n) * nsb + (sb)) * 320, xs[r] + (sb) * 256, LR - (sb) * 256)
+#elif defined(HC_Q6S)
+#define HC_UP_DOT(n, sb, r) q6ssb_dot_v(wu + ((size_t)(n) * nsb + (sb)) * 224, xs[r] + (sb) * 256, LR - (sb) * 256)
 #elif defined(HC_Q4S)
 #define HC_UP_DOT(n, sb, r) q4ssb_dot_v(wu + ((size_t)(n) * nsb + (sb)) * 192, xs[r] + (sb) * 256, LR - (sb) * 256)
 #else

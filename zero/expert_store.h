@@ -616,6 +616,12 @@ struct ExpertStore {
     std::lock_guard<std::mutex> g(ram_mu_);
     return comp_free_.fits(tier_bytes(rec));
   }
+  // (records of rec bytes the tier can still give: its free space, and what it has not allocated yet)
+  uint64_t comp_avail(uint64_t rec) const {
+    rec = tier_bytes(rec);
+    std::lock_guard<std::mutex> g(ram_mu_);
+    return comp_free_.fits(rec) + (rec && ram_cap_ > ram_used_ ? (ram_cap_ - ram_used_) / rec : 0);
+  }
   // expert e of layer l's record taken out of the tier (the cache holds the expert now): the record, or nullptr
   char* unhook(int l, int e) {
     if (!ram_rec_) return nullptr;
@@ -681,6 +687,7 @@ struct ExpertStore {
     return bytes <= ram_left_ ? 0 : std::max<uint64_t>(bytes, 1ull << 30);
   }
   std::atomic<uint64_t> comp_demoted{0}, comp_lost{0}, comp_reused{0}, comp_evicted{0}, comp_scan{0};
+  std::atomic<uint64_t> comp_kept{0};  // (records a prompt's copies left in the tier, XCache::tier_keep)
   // (issue #133: the most tier bytes at once in records copied into but not yet published, or freed but not yet
   //  given back (ensure's chain until its copies ran, a deep prefetch's demotions until join): room not in the tier)
   std::atomic<uint64_t> comp_wait_peak{0};

@@ -20,8 +20,8 @@
 # number, in any order, the first the main one; --main-gpu goes first and leaves the list; --gpus N is the count),
 # --think-budget N (8192; -1 no limit), --session-cache-gb N (8; 0 off),
 # --chunk N (default: the server's), --no-auto (not scripts/best-setups.tsv's best measured settings for this PC),
-# --precise-f16 (Qwen4 precise mode with the f16 KV cache, the default before 2026-12-22; --faster-precise: the int8
-# one, its default now), --no-opt fn_precise (Qwen4 / Flash Next's fast mode, as serverz --fast),
+# --precise-f16 (Qwen4 / Flash Next's precise mode with the f16 KV cache, Flash Next's default; --faster-precise: the
+# int8 one, Qwen4's default since 2026-12-22), --no-opt fn_precise (Qwen4 / Flash Next's fast mode, as serverz --fast),
 # --no-browser, --no-webui (API only, no web UI: /v1/*, /health, /props; for use from other machines behind a reverse
 # proxy (TLS, a key), see USAGE.md; the browser is not opened), --yes (no questions), --log-dir D (the server's log folder, default ~/.inferzero/logs; also ARC_LOG_DIR), --logs (the log's
 # last lines), --model-dirs / --add-model-dir D / --remove-model-dir D (folders searched for .gguf models),

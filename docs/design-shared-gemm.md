@@ -321,10 +321,11 @@ It is an ops part in front of `ops_attn.cl` (`KernelParts::kOps`) and is put in 
   (Muse Glimmer: its quant type differs from q's in the files, layer by layer) keeps it apart: `-DGATE_SEP`, q's rows
   without it, and the gate's own product (`Layer::wg`, its own type) writes it after k and v, where `attn_gate_quant
   -DGATE_SEP` reads it. Qwen3.5's q | gate rows stay as they are in its files. A model with no gate and no q / k norms
-  (Nanbeige4.3, 2026-12-24) builds them with `-DGATE_NONE` and `-DNO_QKNORM`. Spark-X2.6 (2026-12-24) has one gate
-  value a head (`AttnGate::Head`, `-DGATE_HEAD`: the gate's matrix has a row a head, whole on every shard of a split),
-  q, k and v in one matrix of the file (`attn_qkv`, one product; a split takes each shard's heads out of its three
-  parts, `tp_rules::Unit::HeadQkv`), and NEOX RoPE over 256 dims in its window layers and 64 in its full ones
+  (Nanbeige4.3, NemoChonk, 2026-12-24) builds them with `-DGATE_NONE` and `-DNO_QKNORM`, in either form of the prep:
+  NemoChonk's 256-dim heads keep the fixed one and its routes. Spark-X2.6 (2026-12-24) has one gate value a head
+  (`AttnGate::Head`, `-DGATE_HEAD`: the gate's matrix has a row a head, whole on every shard of a split), q, k and v
+  in one matrix of the file (`attn_qkv`, one product; a split takes each shard's heads out of its three parts,
+  `tp_rules::Unit::HeadQkv`), and NEOX RoPE over 256 dims in its window layers and 64 in its full ones
   (`Hparams::rope_halves`, `-DROPE_HALVES`: the pairs' lanes follow n_rot). Gemma 4, Inkling 2 and Qwen3 dense keep
   their own preps for now and can move onto this one in their own turns.
   `tests/test_attn_plan.cpp` checks the rule on every kind, and `tests/test_fa.cpp` checks the kernels' new forms.
@@ -568,6 +569,10 @@ Ways 9-12 come after Inkling is on the layer and ways 1-8 have brought it to its
 
 #### 3.7b A megakernel decode route, opt-in (the user, 2026-12-23)
 
+**Stopped after step 1 (the user, 2026-12-24): the route is not built.** On a B580 a barrier inside one kernel costs
+more than the launch it would replace (the measurement at the end of this section). The text stays as the record;
+"3.7b's opt-in decode route" elsewhere in this document does not exist.
+
 **Why.** The B70 targets reach 300+ tok/s for one generated token (an outside engine showed 311 on Qwen4 35B-A3B), so
 a token has ~3.3 ms. Qwen4 UD-IQ4_XS issues ~774 launches a token today (`tests/launch_budget.txt`), and ways 1-12
 bring that to a few hundred at best (3.7a). At ~0.6-2.7 µs a launch on the B-series (replay_probe; the B60 under
@@ -623,6 +628,25 @@ before), so the token becomes one launch, plus the head and the sampling where t
   rule 1 means: the cooperative launch where the card's group has the flag, the driver's count as the grid, and the
   route off where the flag or the count is missing. Whether the cooperative group is the one our lists use, or needs
   a list of its own (and a wait between the lists), is to check per kind.
+  **Asked with `bench/coop_probe.cpp --list` on 2026-12-24 (Linux, compute runtime 26.44):** the engine's own queue
+  group has the flag on a B580, an A770 and a 245K's iGPU, so no second list is needed. The count is the difference: a
+  B580 keeps 640 work-groups of 16 at once (80 of 256; 640 and 40 with 256 registers), the A770 and the iGPU **one**.
+  So under rule 1 the route exists on the B-series only, and the A770 can not be its first card.
+- **What a barrier costs (`bench/coop_probe.cpp`, one B580, Linux, 26.44, 2026-12-24): more than the launch it would
+  replace.** 700 dependent steps, median of 30 chains, the same values bit for bit in every form:
+
+  | A step reads and writes | Launched one by one | One cooperative launch, its fastest form | With the whole grid |
+  |---|---|---|---|
+  | 4,096 floats | 1.33 us a step | 3.01 us (16 groups of 256) | - |
+  | 65,536 floats | 1.52 us | - | 7.1-31.5 us (40-640 groups) |
+
+  A token's 816 launches at 1.33 us are ~1.1 ms on this card, the most the route could save if its barriers were free.
+  With 3.7a's lowest count for a 40-layer MoE model, 202 barriers: at 3.0 us they cost ~0.6 ms, so the route would save
+  ~0.5 ms, ~3 % of a 60 tok/s token; at 7.1 us they cost ~1.4 ms and it loses (from ~155 steps a token on). The same 202
+  steps as launches of their own (ways 1-12) cost ~0.3 ms, less than either.
+  A barrier needs two trips to device memory (the last arrival, then the release seen by everyone), so another counter
+  layout may narrow this; it has not been tried. The bounded wait works: with one work-group missing, every size and
+  both register modes left by themselves in 3.5-66 ms, nothing hung.
 - **Host steps inside a token end the kernel.** A Qwen4 token isn't GPU-only today:
   - **The experts:** unless every expert is in the GPU's cache (`ExpertCache::all_in_ok`), the host reads each MoE
     layer's expert ids and `ensure()` places the misses before that layer's expert kernels. A B580 holds not all of

@@ -48,6 +48,9 @@ __kernel void attn_prep_g(__global const float* qkv, int ldq, int nh, int nkv, i
   float v[VPL];
   float ss = 0.0f;
   LOADF(v, src + VPL * lane, VPL)
+#ifdef PREP_PLAIN  // (-DPREP_PLAIN: q, k and v as projected, no norms and no positions: Nemotron-H)
+  float r = 1.0f;
+#else
 #pragma unroll
   for (int i = 0; i < VPL; ++i) ss += v[i] * v[i];
   ss = sub_group_reduce_add(ss);
@@ -100,6 +103,7 @@ __kernel void attn_prep_g(__global const float* qkv, int ldq, int nh, int nkv, i
   }
   }
 #undef PRP
+#endif
   float amax = 0.0f;
 #pragma unroll
   for (int i = 0; i < VPL; ++i) {

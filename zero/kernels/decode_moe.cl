@@ -39,7 +39,7 @@ inline float situ_act(float g, float u) {
 #ifndef TM
 #define TM 8
 #endif
-#if QT == Q2_K || QT == Q4_K || QT == Q5_K
+#if QT == Q2_K || QT == Q4_K || QT == Q5_K || PMIN_ON
 #define MOE_MIN 1  // (types with per-block mins: the activation sums per 16 are computed here, there is no absum)
 #endif
 // (types with a vector decoder, vblock: the block is read straight into registers instead of a staged window;
@@ -831,7 +831,7 @@ __kernel void moe_down_q(__global const uchar* rd, int N, int K, __global const 
 //  dg2-g10, bmg-g21, ptl-h, with and without XCACHE (the copy spilled 8-75 on mtl / arl / dg2 / ptl, with or without
 //  per-superblock sums); the activation sums from the int8 rows themselves.
 //  On XMX too since 2026-12-08 (16 lanes: the mins' activation sums as a DPAS against ones). Not the per-tile kernels' order of sums: KL-checked, not bit for bit)
-#define RG_MIN (QT == Q4_K || QT == Q5_K)
+#define RG_MIN (QT == Q4_K || QT == Q5_K || PMIN_ON)  // (PMIN_ON: d and dmin per 32-block)
 #ifndef RG_TP
 #define RG_TP 4  // tokens per step (no spills with 256 registers for IQ3_XXS / IQ4_XS / Q3_K; 8 or 16 spill)
 #endif
@@ -1010,12 +1010,12 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
         if (s * 256 + 64 * j >= kv) break;  // (columns past kv: padding; kv % 64 == 0)
         uint lo[8], hi[8];
         int a0, a1, b0, b1, mn0, mn1;
-        float dl, dmin;
+        float dl, dmin, dml;
 #ifdef RG_VB
-        vblock(sbp, 2 * j, kt, lo, &dl, &dmin, &a0, &a1, &mn0, &mn1);
+        vblock(sbp, 2 * j, kt, lo, &dl, &dml, &a0, &a1, &mn0, &mn1);
         vblock(sbp, 2 * j + 1, kt, hi, &d, &dmin, &b0, &b1, &mn0, &mn1);
 #else
-        decode32(p, 2 * j, grid, aux, lo, &a0, &a1, &mn0, &mn1, &dl, &dmin);
+        decode32(p, 2 * j, grid, aux, lo, &a0, &a1, &mn0, &mn1, &dl, &dml);
         decode32(p, 2 * j + 1, grid, aux, hi, &b0, &b1, &mn0, &mn1, &d, &dmin);
 #endif
         a0 = (int)(char)a0; a1 = (int)(char)a1; b0 = (int)(char)b0; b1 = (int)(char)b1;
@@ -1039,6 +1039,12 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
           }
           const int8 x0 = intel_sub_group_i8_i8_split_matrix_mad_k32((int4)(al[0], al[1], al[2], al[3]), blo, (int8)(0));
           const int8 x1 = intel_sub_group_i8_i8_split_matrix_mad_k32((int4)(ah[0], ah[1], ah[2], ah[3]), bhi, (int8)(0));
+#if RG_MIN
+          const int8 ones = (int8)(0x01010101);
+          const int4 as0 = (int4)(al[0], al[1], al[2], al[3]), as1 = (int4)(ah[0], ah[1], ah[2], ah[3]);
+          const int8 s0 = intel_sub_group_i8_i8_split_matrix_mad_k32(as0, ones, (int8)(0));
+          const int8 s1 = intel_sub_group_i8_i8_split_matrix_mad_k32(as1, ones, (int8)(0));
+#endif
 #else
           int al[8], ah[8];
 #pragma unroll
@@ -1049,13 +1055,24 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
           }
           const int8 x0 = rg8_mad((int8)(al[0], al[1], al[2], al[3], al[4], al[5], al[6], al[7]), blo);
           const int8 x1 = rg8_mad((int8)(ah[0], ah[1], ah[2], ah[3], ah[4], ah[5], ah[6], ah[7]), bhi);
+#if RG_MIN
+          const int8 s0 = rg8_mad((int8)(al[0], al[1], al[2], al[3], al[4], al[5], al[6], al[7]), (int8)(0x01010101));
+          const int8 s1 = rg8_mad((int8)(ah[0], ah[1], ah[2], ah[3], ah[4], ah[5], ah[6], ah[7]), (int8)(0x01010101));
+#endif
+#endif
+#if RG_MIN  // (each token's activation sums, the mins' term, as DPAS against ones: the 16-lane form's below)
+          const int sv0[8] = {s0.s0, s0.s1, s0.s2, s0.s3, s0.s4, s0.s5, s0.s6, s0.s7};
+          const int sv1[8] = {s1.s0, s1.s1, s1.s2, s1.s3, s1.s4, s1.s5, s1.s6, s1.s7};
 #endif
           const int cv0[8] = {x0.s0, x0.s1, x0.s2, x0.s3, x0.s4, x0.s5, x0.s6, x0.s7};
           const int cv1[8] = {x1.s0, x1.s1, x1.s2, x1.s3, x1.s4, x1.s5, x1.s6, x1.s7};
 #pragma unroll
           for (int r = 0; r < 8; ++r) {
             const int m = tg * 8 + r;
-#if PER32
+#if PMIN_ON
+            const float tlo = dl * (float)cv0[r] - dml * (float)sv0[r], thi = d * (float)cv1[r] - dmin * (float)sv1[r];
+            res[m] = fma(RG_B(avl[tg], r), tlo, fma(RG_B(avh[tg], r), thi, res[m]));
+#elif PER32
             res[m] = fma(RG_B(avl[tg], r) * dl, (float)cv0[r], fma(RG_B(avh[tg], r) * d, (float)cv1[r], res[m]));
 #else
             const float plo = (float)cv0[r] * (float)a0, phi = (float)cv1[r] * (float)b0;
@@ -1197,12 +1214,12 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
         if (s * 256 + 64 * j >= kv) break;  // (columns past kv: padding, Flash Next's down projection; kv % 64 == 0)
         uint lo[8], hi[8];
         int a0, a1, b0, b1, mn0, mn1, hm0, hm1;
-        float dl, dmin;
+        float dl, dmin, dml;
 #ifdef RG_VB
-        vblock(sbp, 2 * j, kt, lo, &dl, &dmin, &a0, &a1, &mn0, &mn1);
+        vblock(sbp, 2 * j, kt, lo, &dl, &dml, &a0, &a1, &mn0, &mn1);
         vblock(sbp, 2 * j + 1, kt, hi, &d, &dmin, &b0, &b1, &hm0, &hm1);
 #else
-        decode32(p, 2 * j, grid, aux, lo, &a0, &a1, &mn0, &mn1, &dl, &dmin);
+        decode32(p, 2 * j, grid, aux, lo, &a0, &a1, &mn0, &mn1, &dl, &dml);
         decode32(p, 2 * j + 1, grid, aux, hi, &b0, &b1, &hm0, &hm1, &d, &dmin);
 #endif
         // the decoded scales as the W8 header holds them (int8)
@@ -1248,11 +1265,11 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
 #pragma unroll
           for (int r = 0; r < 8; ++r) {
             const int m = tg * 8 + r;
-#if PER32
+#if PER32 && !RG_MIN
             res[ps][m] = fma(RG_S(avl, h0 + m) * dl, (float)cv0[r], fma(RG_S(avh, h0 + m) * d, (float)cv1[r], res[ps][m]));
 #elif RG_MIN
             // (the DP4a form's steps below, the same integers: bit for bit)
-            const float tlo = dl * (float)(cv0[r] * a0) - dmin * (float)(mn0 * sv0[r]);
+            const float tlo = dl * (float)(cv0[r] * a0) - dml * (float)(mn0 * sv0[r]);
             const float thi = d * (float)(cv1[r] * b0) - dmin * (float)(hm0 * sv1[r]);
             res[ps][m] = fma(RG_S(avl, h0 + m), tlo, fma(RG_S(avh, h0 + m), thi, res[ps][m]));
 #else
@@ -1282,7 +1299,7 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
 #pragma unroll
           for (int q = 0; q < RG_TP; ++q) {
             const int m = mg + q;
-#if PER32
+#if PER32 && !RG_MIN
             res[ps][m] = fma(RG_S(avl, h0 + m) * dl, (float)c0[q], fma(RG_S(avh, h0 + m) * d, (float)c1[q], res[ps][m]));
 #elif RG_MIN
             // (each block's term as the per-tile kernels' moe_term: d x (scale x dot) - dmin x (min x the slot's
@@ -1293,7 +1310,7 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
             sa += intel_sub_group_shuffle_xor(sa, 2);
             sa += intel_sub_group_shuffle_xor(sa, 4);
             const int slo = RG_B(sa, 0), shi = RG_B(sa, 8);
-            const float tlo = dl * (float)(c0[q] * a0) - dmin * (float)(mn0 * slo);
+            const float tlo = dl * (float)(c0[q] * a0) - dml * (float)(mn0 * slo);
             const float thi = d * (float)(c1[q] * b0) - dmin * (float)(hm0 * shi);
             res[ps][m] = fma(RG_S(avl, h0 + m), tlo, fma(RG_S(avh, h0 + m), thi, res[ps][m]));
 #elif defined(RG_IMUL)

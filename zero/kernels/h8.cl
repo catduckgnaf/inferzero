@@ -220,9 +220,16 @@ __kernel void h8r_colmax(__global const uint* restrict wq, __global const uint* 
 // the same grid: the weight rotated and rounded at its column scales, written back over the words it read
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void h8r_weights(__global uint* wq, __global const uint* restrict wh, __global const float* restrict col,
-                          int K) {
+                          int K
+#ifdef WRES  // (as h8r_decode's)
+                          , __global uint* wq2
+#endif
+                          ) {
   __local uint tw[SG * TP];
   __local uint tq[SG * TP];
+#ifdef WRES
+  __local uint tq2[SG * TP];
+#endif
   float v[ROT_NV];
   h8r_stage(wq, K, tw);
   h8r_column(wh, K, tw, v);
@@ -231,6 +238,12 @@ __kernel void h8r_weights(__global uint* wq, __global const uint* restrict wh, _
   const float iv = cs > 0.0f ? 1.0f / (cs * sqrt((float)HB)) : 0.0f;
 #pragma unroll
   for (int i = 0; i < WPL; ++i) tq[c * TP + WPL * l + i] = rot_pack(v + 4 * i, iv);
+#ifdef WRES
+#pragma unroll
+  for (int i = 0; i < WPL; ++i) tq2[c * TP + WPL * l + i] = rot_pack_res(v + 4 * i, iv);
+  if (get_group_id(1) == 0 && l == 0)
+    ((__global float*)(wq2 + get_num_groups(0) * 4 * K))[get_group_id(0) * SG + c] = cs / 254.0f;
+#endif
   barrier(CLK_LOCAL_MEM_FENCE);
   // (lane lid writes words lid / 16 + 16 i of column lid % 16, as h8r_stage read them)
   const int lid = get_local_id(0), colm = lid % SG, w0 = lid / SG;
@@ -244,6 +257,10 @@ __kernel void h8r_weights(__global uint* wq, __global const uint* restrict wh, _
   __global uint* wr = wq + h8r_region(K);
 #pragma unroll
   for (int i = 0; i < WPL; ++i) wr[256 * i + o] = tq[colm * TP + w0 + SG * i];
+#ifdef WRES
+#pragma unroll
+  for (int i = 0; i < WPL; ++i) wq2[h8r_region(K) + 256 * i + o] = tq2[colm * TP + w0 + SG * i];
+#endif
 }
 #else
 // A token's row: its blocks, one sub-group each, into int8 at the token's one scale (asch[M]). The source: the f32
@@ -271,6 +288,10 @@ __kernel void h8r_act(__global const uint* restrict aq, __global const float* re
   __global const uint* qr = aq + (size_t)m * (K / 4) + bk * (HB / 4);
   // (the scales of value e of the row at asc[(e / 32) * M + m] with act32, else [(e / 256) * M + m])
   __global const float* sr = asc + (size_t)(act32 ? bk * (HB / 32) : bk * (HB / 256)) * M + m;
+#ifdef Q2IN_AQ  // (the precise mode's input: value = scale * code + residual scale * residual code)
+  __global const uint* qr2 = (__global const uint*)((__global const char*)qr + Q2IN_AQ);
+  __global const float* sr2 = sr + Q2IN_SC;
+#endif
 #endif
 #pragma unroll
   for (int r = 0; r < ROT_NV / 4; ++r) {
@@ -292,8 +313,22 @@ __kernel void h8r_act(__global const uint* restrict aq, __global const float* re
     } else {
       sc = sr[(size_t)(r / 4) * M];
     }
+#ifdef Q2IN_AQ
+    const uint word2 = intel_sub_group_block_read(qr2 + r * SG);
+    float sc2;
+    if (act32) {
+      const float t0 = sr2[(size_t)(2 * r) * M], t1 = sr2[(size_t)(2 * r + 1) * M];
+      sc2 = l < 8 ? t0 : t1;
+    } else {
+      sc2 = sr2[(size_t)(r / 4) * M];
+    }
+#pragma unroll
+    for (int b = 0; b < 4; ++b)
+      v[4 * r + b] = rot_sign(fma(sc, (float)(char)(word >> (8 * b)), sc2 * (float)(char)(word2 >> (8 * b))), i0 + b);
+#else
 #pragma unroll
     for (int b = 0; b < 4; ++b) v[4 * r + b] = rot_sign(sc * (float)(char)(word >> (8 * b)), i0 + b);
+#endif
 #endif
   }
   rot_block(v);
@@ -334,6 +369,10 @@ __kernel void h8r_act(__global const uint* restrict aq, __global const float* re
   const float st = amax / 127.0f;
 #pragma unroll
   for (int j = 0; j < ROT_NV; ++j) v[j] -= (float)clamp((int)rint(v[j] * iv), -127, 127) * st;
+#ifdef Q2_FIX  // (the residual in 1/254 of the code's step, as the weights' one: gemm_xw8.cl XW_W2 adds the products)
+  if (bk == 0 && l == 0) asch2[m] = rot_scale(amax) / 254.0f;
+  const float iv2 = iv * 254.0f;
+#else
   float amax2 = sub_group_reduce_max(rot_amax(v));
   barrier(CLK_LOCAL_MEM_FENCE);
   if (l == 0) red[bk] = amax2;
@@ -342,6 +381,7 @@ __kernel void h8r_act(__global const uint* restrict aq, __global const float* re
   for (int i = 0; i < K / HB; ++i) amax2 = fmax(amax2, red[i]);
   if (bk == 0 && l == 0) asch2[m] = rot_scale(amax2);
   const float iv2 = amax2 > 0.0f ? 127.0f / amax2 : 0.0f;
+#endif
   __global uint* ar2 = aqh2 + ao;
 #ifdef XW_PACKA_OUT
 #pragma unroll

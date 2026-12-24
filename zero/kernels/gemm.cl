@@ -45,7 +45,12 @@
 // no fold per 32). Each 64-value chunk's four exact int32 DP4a sums, each times its own weight scale and the 32-block's
 // activation scale, added in K order. The expert tiles (MOE_TILES) and the dense GEMM alike
 #define Q8_16 9
-#define F32S (QTYPE == Q8_0 || QTYPE == Q8_16)  // (float weight scales in the header, applied per block)
+// Q8_M (QTYPE 7, 2026-12-24): the Q8_0 form with a min per 32 values, w = d q + m (Q4_1 / Q5_1 as the file has them,
+// decode.cl PMIN): q = 0..31 as int8, a header of 8 words, each block's f16 d (low half) and f16 m. The min's term is
+// m x the block's activation sum (absum) x the activation scale. Dense tiles only, no MOE_TILES
+#define Q8_M 7
+#define F32S (QTYPE == Q8_0 || QTYPE == Q8_16 || QTYPE == Q8_M)
+// (float weight scales in the header, applied per block)
 
 #if QTYPE == 110 || QTYPE == 111
 // H8 (QUEUE 31.12, kernels/h8.cl): weights and activations Hadamard-rotated, int8 with one scale per superblock each:
@@ -92,6 +97,14 @@
 #define HAS_MIN 0
 #define DPJ 16
 #define HDR 8
+#elif QTYPE == Q8_M
+#define SC32 1
+#define HAS_MIN 0
+#define DPJ 16
+#define HDR 8
+#ifdef MOE_TILES
+#error "Q8_M: no expert tiles"
+#endif
 #elif QTYPE == Q8_16
 #define SC32 0
 #define HAS_MIN 0
@@ -550,6 +563,16 @@ __kernel void gemm(__global const uint* restrict wq, __global const uint* restri
                            as_float(ha.s4), as_float(ha.s5), as_float(ha.s6), as_float(ha.s7),
                            as_float(hb.s0), as_float(hb.s1), as_float(hb.s2), as_float(hb.s3),
                            as_float(hb.s4), as_float(hb.s5), as_float(hb.s6), as_float(hb.s7)};
+#elif QTYPE == Q8_M
+    const uint8 h = WRD8(hp);
+    const uint hw[8] = {h.s0, h.s1, h.s2, h.s3, h.s4, h.s5, h.s6, h.s7};
+    float d8[8], m8[8];
+#pragma unroll
+    for (int b = 0; b < 8; ++b) {
+      const uint lo16 = hw[b] & 0xFFFFu, hi16 = hw[b] >> 16;
+      d8[b] = vload_half(0, (const __private half*)&lo16);
+      m8[b] = vload_half(0, (const __private half*)&hi16);
+    }
 #else
     const uint8 h = WRD8(hp);
     const float d8[8] = {as_float(h.s0), as_float(h.s1), as_float(h.s2), as_float(h.s3),
@@ -582,7 +605,7 @@ __kernel void gemm(__global const uint* restrict wq, __global const uint* restri
 #endif
 #endif
 #if !defined(ACT32) && !defined(H8R)
-#if QTYPE == Q8_0
+#if QTYPE == Q8_0 || QTYPE == Q8_M
     float isum[TM];
 #pragma unroll
     for (int m = 0; m < TM; ++m) isum[m] = 0.0f;
@@ -648,7 +671,7 @@ __kernel void gemm(__global const uint* restrict wq, __global const uint* restri
       const uint mnw = (j < 2) ? h2.s0 : h2.s1;
       const int mn0 = UBYTE(mnw, 2 * (j & 1)), mn2 = UBYTE(mnw, 2 * (j & 1) + 1);
       const int mn1 = mn0, mn3 = mn2;
-#elif QTYPE == Q8_0
+#elif QTYPE == Q8_0 || QTYPE == Q8_M
       const float dlo = d8[2 * j], dhi = d8[2 * j + 1];
 #elif QTYPE == Q8_16
       const float dq0 = d16[4 * j], dq1 = d16[4 * j + 1], dq2 = d16[4 * j + 2], dq3 = d16[4 * j + 3];
@@ -699,6 +722,18 @@ __kernel void gemm(__global const uint* restrict wq, __global const uint* restri
 #endif
       }
 #endif
+#endif
+
+#if QTYPE == Q8_M
+      // (each token's activation sum over the 32-blocks 2j and 2j + 1, from the per-16 sums)
+      int bl[TMV], bh[TMV];
+#pragma unroll
+      for (int v = 0; v < TMV; ++v) {
+        bl[v] = (short)intel_sub_group_block_read_us(absum + ((size_t)s * 16 + 4 * j + 0) * M + m0 + 16 * v) +
+                (short)intel_sub_group_block_read_us(absum + ((size_t)s * 16 + 4 * j + 1) * M + m0 + 16 * v);
+        bh[v] = (short)intel_sub_group_block_read_us(absum + ((size_t)s * 16 + 4 * j + 2) * M + m0 + 16 * v) +
+                (short)intel_sub_group_block_read_us(absum + ((size_t)s * 16 + 4 * j + 3) * M + m0 + 16 * v);
+      }
 #endif
 
       // TP tokens at a time: their activation words are loaded first, then their dot products run side by side
@@ -841,6 +876,14 @@ __kernel void gemm(__global const uint* restrict wq, __global const uint* restri
 #else
         isum[m] = fma(dlo, (float)acc0, fma(dhi, (float)acc1, isum[m]));
 #endif
+#elif QTYPE == Q8_M
+        const float tlo = fma(dlo, (float)acc0, m8[2 * j] * (float)BCAST(bl[m / 16], m % 16));
+        const float thi = fma(dhi, (float)acc1, m8[2 * j + 1] * (float)BCAST(bh[m / 16], m % 16));
+#ifdef ACT32
+        res[m] = fma(BCAST(avl[m / 16], m % 16), tlo, fma(BCAST(avh[m / 16], m % 16), thi, res[m]));
+#else
+        isum[m] += tlo + thi;
+#endif
 #elif defined(H8)
         const int plo = acc0, phi = acc1;
 #elif defined(TILE_FSC)
@@ -928,7 +971,7 @@ __kernel void gemm(__global const uint* restrict wq, __global const uint* restri
 #pragma unroll
     for (int m = 0; m < TM; ++m) {
       const float a_s = BCAST(av[m / 16], m % 16);
-#if QTYPE == Q8_0
+#if QTYPE == Q8_0 || QTYPE == Q8_M
       res[m] = fma(a_s, isum[m], res[m]);
 #else
       res[m] = fma(a_s * d, (float)isum[m], res[m]);

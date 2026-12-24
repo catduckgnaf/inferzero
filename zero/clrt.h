@@ -3651,8 +3651,8 @@ inline std::string read_file(const std::string& path) {
 struct KernelParts {
   static constexpr std::initializer_list<const char*> kOps = {"ops.cl", "gemm/tile.h.cl", "ops_attn.cl",
                                                               "ops_attn_g.cl", "ops_vit.cl", "ops_flashnext.cl",
-                                                              "ops_dflash.cl", "ops_gdn.cl", "ops_ds41.cl",
-                                                              "ink_conv.h.cl", "ops_inkling.cl"};
+                                                              "ops_dflash.cl", "ops_gdn.cl", "ops_mamba.cl",
+                                                              "ops_ds41.cl", "ink_conv.h.cl", "ops_inkling.cl"};
   static constexpr std::initializer_list<const char*> kDecode = {"ink_conv.h.cl", "decode.cl", "decode_moe.cl"};
   std::vector<std::string> prefix;              // prefix[k]: parts 0..k
   std::unordered_map<std::string, int> part_of;  // kernel name -> its part

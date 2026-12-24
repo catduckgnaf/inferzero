@@ -10,7 +10,7 @@
 // the first. Synthetic data, no model. A part of that file.
 // usage: pp_kit hc [--rows 1,2,4,8]   env: PK_HC_W (q8s, the default: Qwen4's rows; q8; bf16), PK_HC_LAYERS (80),
 //        PK_HC_FAST=1 (the fast mode's build: without the precise mode's two-pass offsets, which only -DHC_UPQ uses),
-//        PK_ITERS (12)
+//        PK_ITERS (12), PK_HC_FORMS (the forms to run and their order, by place: "0,7,7,0")
 #pragma once
 #include <map>
 #include <sstream>
@@ -50,7 +50,7 @@ static bool hc_part(ClRt& cl, const std::vector<int>& rows_in) {
         uint8_t* p = &b[((size_t)r * (K / 256) + sb) * sbb];
         for (int j = 0; j < 256; ++j) {
           const bool on = sb * 256 + j < kv && r < (nrows == N ? LR + HC : nrows);
-          const int8_t q = on ? (int8_t)((int)(rng() % 255) - 127) : 0;
+          const int8_t q = !on ? 0 : wf == 1 ? (int8_t)((int)(rng() % 64) - 32) : (int8_t)((int)(rng() % 255) - 127);
           if (wf == 0) {
             if (j < 8) {
               const uint16_t h = (uint16_t)(0x1800 + rng() % 0x400);  // (half 0.002 .. 0.004)
@@ -59,7 +59,8 @@ static bool hc_part(ClRt& cl, const std::vector<int>& rows_in) {
             p[16 + j] = (uint8_t)q;
           } else if (wf == 1) {
             if (j < 16) {
-              const float s = 0.002f + 0.002f * (float)(rng() % 1000) / 1000.0f;
+              // (as Q6_K's: a half times the sub-block's int8)
+              const float s = (float)(1024 + r % 1024) / 8388608.0f * (float)((int)(rng() % 127) + 1);
               memcpy(p + 4 * j, &s, 4);
             }
             p[64 + j] = (uint8_t)q;
@@ -75,8 +76,34 @@ static bool hc_part(ClRt& cl, const std::vector<int>& rows_in) {
     return b;
   };
   const std::vector<uint8_t> wd = weights(N, W, W), wu = weights(W, KP, LR);
-  std::vector<cl_mem> dW, uW;
+  std::vector<uint8_t> wu6;  // (wu's values as -DHC_Q6S rows, 224 bytes a superblock)
+  if (wf == 1) {
+    wu6.assign((size_t)W * (KP / 256) * 224, 0);
+    for (size_t sb = 0; sb < (size_t)W * (KP / 256); ++sb) {
+      const uint8_t* p = &wu[sb * sbb];
+      uint8_t* o = &wu6[sb * 224];
+      const float d = (float)(1024 + sb / (KP / 256) % 1024) / 8388608.0f;
+      memcpy(o, &d, 4);
+      for (int g = 0; g < 16; ++g) {
+        float s;
+        memcpy(&s, p + 4 * g, 4);
+        o[16 + g] = (uint8_t)(int8_t)std::lround(s / d);
+        uint32_t w[3] = {0, 0, 0};
+        for (int i = 0; i < 16; ++i) {
+          const uint32_t q = (uint32_t)((int)(int8_t)p[64 + 16 * g + i] + 32);
+          const int h = i / 4, j = i % 4;
+          w[h / 2] |= (q & 15) << (8 * j + 4 * (h % 2)), w[2] |= (q >> 4) << (8 * j + 2 * h);
+        }
+        memcpy(o + 32 + 12 * g, w, 12);
+      }
+    }
+  }
+  std::vector<cl_mem> dW, uW, u6W;
   for (int l = 0; l < NL; ++l) {
+    if (wf == 1) {
+      u6W.push_back(cl.buffer(CL_MEM_READ_ONLY, wu6.size() + 4096, nullptr));
+      CL_CHECK(clEnqueueWriteBuffer(cl.queue, u6W[l], CL_TRUE, 0, wu6.size(), wu6.data(), 0, nullptr, nullptr));
+    }
     dW.push_back(cl.buffer(CL_MEM_READ_ONLY, wd.size() + 4096, nullptr));
     uW.push_back(cl.buffer(CL_MEM_READ_ONLY, wu.size() + 4096, nullptr));
     CL_CHECK(clEnqueueWriteBuffer(cl.queue, dW[l], CL_TRUE, 0, wd.size(), wd.data(), 0, nullptr, nullptr));
@@ -155,19 +182,24 @@ static bool hc_part(ClRt& cl, const std::vector<int>& rows_in) {
                         {"both (the B-series above 1,280 threads)", 3},
                         {"ARC_HC_DOWN_AHEAD=1", 4},
                         {"ARC_HC_UP_RT=1", 5},
-                        {"ARC_HC_UP_RT=2", 6}};
+                        {"ARC_HC_UP_RT=2", 6},
+                        {"ARC_HC_Q6S=1", 7},
+                        {"ARC_HC_Q6S=1 with ARC_HC_UP1_QUANT=1", 8}};
+  const char* only = getenv("PK_HC_FORMS");  // (the forms to time, their places in the list above: "0,7,7,0")
   struct Defs {
-    bool on = false, cmb = false, tl = false, upq = false;
+    bool on = false, cmb = false, tl = false, upq = false, q6 = false;
     std::string dn, up;
   };
   auto defs_of = [&](int kind, int r) {
     Defs d;
     const bool one = r == 1;
-    if ((kind >= 1 && kind <= 3 && !one) || (kind >= 5 && one) || (kind == 4 && wf == 2)) return d;
+    if (((kind >= 1 && kind <= 3) || kind >= 7) && !one) return d;
+    if (kind >= 7 && wf != 1) return d;
+    if (((kind == 5 || kind == 6) && one) || (kind == 4 && wf == 2)) return d;
     d.on = true;
     const std::string rt = one ? std::string() : " -DHC_RT=" + std::to_string(r);
     if (one) {  // (one token: the combine inside the mixer (ARC_HC_CFUSE, on), the shape, every stream's dots first)
-      d.cmb = true, d.tl = kind == 1 || kind == 3, d.upq = kind == 2 || kind == 3;
+      d.cmb = true, d.tl = kind == 1 || kind == 3, d.upq = kind == 2 || kind == 3 || kind == 8;
       d.dn = wdef + shp + " -DHC_CMB" + (d.tl ? tail : std::string());
       d.up = wdef + upn + shp + " -DHC_CMB" + (d.upq ? " -DHC_UPQ" : "");
     } else {  // (a verification pass: the streams' norms from hc_combine_rms (ARC_HC_RINV, on), the up's plain form)
@@ -176,6 +208,10 @@ static bool hc_part(ClRt& cl, const std::vector<int>& rows_in) {
       d.up = rt + wdef + (kind >= 5 ? upn : std::string()) + (kind == 6 ? shp : skpc);
     }
     if (kind == 4) d.dn += " -DHC_WAHEAD";
+    if (kind >= 7) {
+      d.q6 = true;
+      d.up = " -DHC_Q6S" + d.up.substr(wdef.size());
+    }
     return d;
   };
   struct Ks {
@@ -188,7 +224,7 @@ static bool hc_part(ClRt& cl, const std::vector<int>& rows_in) {
     if (d.cmb) set_args(k.dn, 10, dmix, dlo, off, dcw);
     size_t g1[2] = {(size_t)256 * ((N + 15) / 16 - (d.tl ? 1 : 0)), (size_t)KS}, l1[2] = {256, 1};
     CL_CHECK(clEnqueueNDRangeKernel(cl.queue, k.dn, 2, nullptr, g1, l1, 0, nullptr, e1));
-    set_args(k.up, 0, dres, r0, dnw, drinv, dpart, n, dlo, lr, kp, e, hc, uW[l], dmix);
+    set_args(k.up, 0, dres, r0, dnw, drinv, dpart, n, dlo, lr, kp, e, hc, d.q6 ? u6W[l] : uW[l], dmix);
     if (d.cmb) set_args(k.up, 13, dcw);
     if (d.upq) set_args(k.up, d.cmb ? 14 : 13, daq, dasc, dab, mm);
     size_t g2 = d.upq ? (size_t)512 * (E / 32) : (size_t)256 * ((E + 15) / 16), l2 = d.upq ? 512 : 256;
@@ -232,7 +268,16 @@ static bool hc_part(ClRt& cl, const std::vector<int>& rows_in) {
   bool ok = true;
   // each row count's first form's outputs, for the others' check
   std::map<int, std::vector<std::vector<uint8_t>>> ref;
-  for (const Form& f : forms) {
+  std::vector<Form> run_forms(std::begin(forms), std::end(forms));
+  if (only) {
+    run_forms.clear();
+    std::stringstream ss(only);
+    for (std::string x; std::getline(ss, x, ',');) {
+      const int i = atoi(x.c_str());
+      if (i >= 0 && i < (int)std::size(forms)) run_forms.push_back(forms[i]);
+    }
+  }
+  for (const Form& f : run_forms) {
     std::vector<int> rs;
     for (int r : rows)
       if (defs_of(f.kind, r).on) rs.push_back(r);
@@ -283,7 +328,8 @@ static bool hc_part(ClRt& cl, const std::vector<int>& rows_in) {
       timed([&](int l, cl_event* e1, cl_event* e2) { launch(d, k, l, e1, e2); }, ta, tb);
       printf("  %4d | %7.1f / %7.1f | %6.1f (%4.0f) / %6.1f (%4.0f) | %8.1f / %7.1f | %7.1f us (%5.1f) |"
              " %6.1f us (%5.1f) | %6.1f | %s\n",
-             r, ea, eb, rd, gbs(bd, rd), ru, gbs(bu, ru), za, zb, ta, gbs(bd, ta), tb, gbs(bu, tb), ta + tb,
+             r, ea, eb, rd, gbs(bd, rd), ru, gbs(bu, ru), za, zb, ta, gbs(bd, ta), tb,
+             gbs(d.q6 ? bu / 320 * 224 : bu, tb), ta + tb,
              chk.c_str());
       std::ostringstream n;
       n << "  rows " << r << ": hc_down1" << (d.dn.empty() ? " (none)" : d.dn) << " | hc_up1"

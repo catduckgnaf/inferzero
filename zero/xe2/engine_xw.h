@@ -992,6 +992,181 @@
     for (cl_mem& b : bufs) free_buf(b);
     return ok;
   }
+  // ---- ARC_H8_W2=2 (opt-in, with ARC_H8_DENSE=1 in Qwen4's precise mode, 16-lane XMX): the two-plane H8 GEMM's three
+  // products (activations x weights, their residual x weights, activations x the weights' residual) in one launch
+  // (gemm_xw.cl -DXW_W2), which writes C once where the three launches read and wrote it each. The same sums; C to
+  // the last bit (xw_w2_check at the first use; a larger difference or a failed build keeps the three)
+  int xw_w2_ok_ = -1;  // (-1 not checked yet, 0 differs / fails, 1 checked)
+  static constexpr int kW2Tm = 32, kW2Nc = 1;  // (0 spills at 256 registers, ocloc bmg-g21)
+  // the operands of one two-plane GEMM: the weights and column scales, then their residual's; the activations and
+  // token scales, then theirs
+  struct W2In {
+    cl_mem wq, wh, wq2, wh2, aq, asc, aq2, asc2;
+  };
+  void xw_w2_run(const char* name, const W2In& in, int M, int N, int K, cl_mem C, int ldc, int c_off, int a, int rgroup,
+                 int s0, int s1, int wgy) {
+    const int nb = N / (16 * kW2Nc);
+    int wgx = xw_wgx();
+    while (wgx > 1 && nb % wgx) wgx /= 2;
+    while (wgx * wgy > 32 && wgy > 1) wgy /= 2;  // (a Xe-core's threads at 256 registers)
+    const bool d2 = x2d_ && !xw_emu_ && xw_2d_c();
+    cl_kernel k = kernel("xw", std::string(kGrf256) + "-DXW_W2 -DXW_TM=" + std::to_string(kW2Tm) + " -DXW_NC=" +
+                                   std::to_string(kW2Nc) + (wgx > 1 ? " -DXW_WGX=" + std::to_string(wgx) : "") +
+                                   (xw_emu_ ? " -DXW_EMU" : "") + xw_pf_defs() + (d2 ? " -DX2D" : ""),
+                         "gemm_xw_w2");
+    set_args(k, 0, in.wq, in.wh, in.wq2, in.wh2, in.aq, in.asc, in.aq2, in.asc2, C, M, N, K, ldc, c_off, a, rgroup, s0,
+             s1);
+    size_t gws[2] = {(size_t)16 * nb * (M / kW2Tm / wgy), (size_t)wgy}, lws[2] = {(size_t)16 * wgx, (size_t)wgy};
+    // (--prof: both weight planes and both activation planes read once, three products, C once)
+    const uint64_t kp = (uint64_t)(s1 - s0) * 256;
+    launch_bytes(2 * (uint64_t)N * (kp + 4) + 2 * (uint64_t)M * (kp + 4) + (uint64_t)M * N * 4 * (a ? 2 : 1),
+                 6ull * M * N * kp, true);
+    run(name, k, 2, gws, lws);
+  }
+  // ... on 8 lanes (gemm_xw8.cl -DXW_W2, the operands in the packed orders, through local memory): the tile, and the
+  // work-group's column x token sub-groups. ocloc dg2-g10 / arl-h at 256 registers: 0 spills. An A770's 4K prompt:
+  // 1,297 tok/s, 16 x 32 tiles (2, 4 x 8) 1,294, the next chunk read after the DPAS 1,282, three launches 1,272
+  struct W2Tile { int tm = 32, nc = 1, x = 8, y = 4; };
+  void xw_w2_run8(const char* name, const W2In& in, int M, int N, int K, cl_mem C, int ldc, int c_off, int a,
+                  int rgroup, int s0, int s1) {
+    const W2Tile t;
+    cl_kernel k = kernel("xw8", std::string(kGrf256) + "-DXW_W2 -DXW_SLM -DXW_PACKA -DXW_PACKW -DXW_TM=" +
+                                    std::to_string(t.tm) + " -DXW_NC=" + std::to_string(t.nc) + " -DXW_WGX=" +
+                                    std::to_string(t.x) + " -DXW_WGY=" + std::to_string(t.y) +
+                                    (xw_emu_ ? " -DXW_EMU" : "") + xw_dpasw_opt(t.x), "gemm_xw8_w2");
+    set_args(k, 0, in.wq, in.wh, in.wq2, in.aq, in.asc, in.aq2, C, M, N, K, ldc, c_off, a, rgroup, s0, s1);
+    size_t gws[2] = {(size_t)8 * (N / (16 * t.nc)) * (M / t.tm / t.y), (size_t)t.y};
+    size_t lws[2] = {(size_t)8 * t.x, (size_t)t.y};
+    const uint64_t kp = (uint64_t)(s1 - s0) * 256;
+    launch_bytes(2 * (uint64_t)N * (kp + 4) + 2 * (uint64_t)M * (kp + 4) + (uint64_t)M * N * 4 * (a ? 2 : 1),
+                 6ull * M * N * kp, true);
+    run(name, k, 2, gws, lws);
+  }
+  // (a shape it takes: whole work-groups, both operands in the packed order, a piece's sum of two products in an int32)
+  bool xw_w2_fits8(const GpuWeight& w, int Mp, int a) const {
+    const W2Tile t;
+    return xw_pack_a(Mp, w.K) && xw_pack_w(w, Mp) && !xw_wgl_on() && Mp % (t.tm * t.y) == 0 &&
+           w.N % (16 * t.nc * t.x) == 0 && w.K / h8_splits(w.K, a) < 65000;
+  }
+  // h8_matmul's two-plane GEMM in one launch: true when taken; false: the caller runs the three
+  bool xw_w2_matmul(const char* name, const GpuWeight& w, int Mp, cl_mem C, int ldc, int c_off, int a, bool act32) {
+    if (h8_w2_env() != 2 || !h8_w2() || a == 2 || w.wq || !xw_ || w.K % 256) return false;
+    const bool l8 = xw_lanes() == 8;
+    if (l8 ? !xw_w2_fits8(w, Mp, a) : Mp % kW2Tm || w.N % (16 * kW2Nc) || p140_take(w, Mp)) return false;
+    XwRole xr(this, w.role);
+    if (xw_w2_ok_ < 0) {
+      xw_w2_ok_ = xw_w2_check() ? 1 : 0;
+      if (xw_w2_ok_)
+        LOG_INF("inferzero: the two-plane H8 GEMM's three products in one launch (ARC_H8_W2=2, results checked)\n");
+      else
+        LOG_WRN("inferzero: ARC_H8_W2=2: the one-launch form differs or does not build: three launches, as with =1\n");
+    }
+    if (!xw_w2_ok_) return false;
+    W2In in{};
+    if (h8_prepare(w, in.wq, in.wh, l8 ? 1 : 0) != (l8 ? 1 : 0)) return false;  // (not in this order: the three)
+    in.wq2 = stage_r_[w.role], in.wh2 = from(stage_r_[w.role], (size_t)w.N * w.K);
+    const uint64_t act0 = h8_act_calls_;
+    h8_act(Mp, w.K, act32);
+    h8_input_check(act0, name);
+    in.aq = h8_aq_, in.asc = h8_asc_, in.aq2 = h8_aq2_, in.asc2 = h8_asc2_;
+    static const int wgy_max = getenv("ARC_GEMM_WGY") ? atoi(getenv("ARC_GEMM_WGY")) : 8;
+    int wgy = 1;
+    while (wgy < wgy_max && (Mp / kW2Tm) % (wgy * 2) == 0) wgy *= 2;
+    const int nsb = w.K / 256, splits = h8_splits(w.K, a);
+    for (int sp = 0; sp < splits; ++sp) {
+      const int s0 = nsb * sp / splits, s1 = nsb * (sp + 1) / splits, ac = sp == 0 ? a : 1;
+      if (l8) xw_w2_run8(name, in, Mp, w.N, w.K, C, ldc, c_off, ac, xw_rg(Mp), s0, s1);
+      else xw_w2_run(name, in, Mp, w.N, w.K, C, ldc, c_off, ac, xw_rg(Mp), s0, s1, wgy);
+    }
+    return true;
+  }
+  // the one launch against the three it replaces, through gemm_xw, on random H8R data, C written and added to
+  bool xw_w2_check() {
+    zrt::LaunchReal real_;  // (run for real under runz --spill-dry: zero/clrt.h)
+    const bool l8 = xw_lanes() == 8;
+    const W2Tile t8;
+    const int K = 2048, nsb = K / 256, tm = std::max(xw_tm(), kW2Tm), M = l8 ? std::max(256, 2 * t8.tm * t8.y) : 2 * tm;
+    const int N = l8 ? std::max(256, 32 * t8.nc * t8.x) : 16 * xw_nc() * 4, ldc = N + 32, pack = l8 ? 3 : 0;
+    uint32_t seed = 9191;
+    auto rnd = [&] { return seed = seed * 1664525u + 1013904223u; };
+    auto rndf = [&](float lo, float span) { return lo + (float)((rnd() >> 8) % 10000) * (span / 10000.0f); };
+    std::vector<cl_mem> bufs;
+    struct Soft { bool& f; bool was; ~Soft() { f = was; } } soft{cl_.soft_fail, cl_.soft_fail};
+    cl_.soft_fail = true;
+    bool ok = true;
+    try {
+      auto ints = [&](size_t n) {
+        std::vector<uint32_t> v(n);
+        for (auto& x : v) x = rnd() ^ (rnd() >> 16);
+        bufs.push_back(buf(n * 4, v.data()));
+        return bufs.back();
+      };
+      auto floats = [&](size_t n, float lo, float span) {
+        std::vector<float> v(n);
+        for (auto& x : v) x = rndf(lo, span);
+        bufs.push_back(buf(n * 4, v.data()));
+        return bufs.back();
+      };
+      const size_t wn = (size_t)N * K / 4, an = (size_t)M * K / 4;
+      W2In in{};
+      in.wq = ints(wn), in.wh = floats(N, 0.001f, 0.01f), in.wq2 = ints(wn), in.wh2 = floats(N, 0.000004f, 0.00004f);
+      in.aq = ints(an), in.asc = floats(M, 0.001f, 0.02f), in.aq2 = ints(an), in.asc2 = floats(M, 0.000004f, 0.00008f);
+      if (l8) {  // (both residuals in 1/254 of their value's step)
+        for (auto [from_b, to_b, n] : {std::tuple{in.wh, in.wh2, N}, std::tuple{in.asc, in.asc2, M}}) {
+          std::vector<float> v(n);
+          CL_CHECK(clEnqueueReadBuffer(cl_.queue, from_b, CL_TRUE, 0, v.size() * 4, v.data(), 0, nullptr, nullptr));
+          for (float& x : v) x /= 254.0f;
+          CL_CHECK(clEnqueueWriteBuffer(cl_.queue, to_b, CL_TRUE, 0, v.size() * 4, v.data(), 0, nullptr, nullptr));
+        }
+      }
+      std::vector<float> c0((size_t)M * ldc);
+      for (auto& x : c0) x = rndf(-50.0f, 100.0f);
+      const cl_mem bc = buf(c0.size() * 4);
+      bufs.push_back(bc);
+      for (int a : {0, 1}) {
+        std::vector<float> out[2];
+        for (int x = 0; x < 2; ++x) {
+          CL_CHECK(clEnqueueWriteBuffer(cl_.queue, bc, CL_TRUE, 0, c0.size() * 4, c0.data(), 0, nullptr, nullptr));
+          if (x == 0) {
+            xw_piece("xw_w2_check", in.wq, in.wh, in.aq, in.asc, M, N, K, bc, ldc, 16, a, 2, 0, nsb, 2, pack);
+            xw_piece("xw_w2_check", in.wq, in.wh, in.aq2, in.asc2, M, N, K, bc, ldc, 16, 1, 2, 0, nsb, 2, pack);
+            xw_piece("xw_w2_check", in.wq2, in.wh2, in.aq, in.asc, M, N, K, bc, ldc, 16, 1, 2, 0, nsb, 2, pack);
+          } else if (l8) {
+            xw_w2_run8("xw_w2_check", in, M, N, K, bc, ldc, 16, a, 2, 0, nsb);
+          } else {
+            xw_w2_run("xw_w2_check", in, M, N, K, bc, ldc, 16, a, 2, 0, nsb, 2);
+          }
+          out[x].resize(c0.size());
+          CL_CHECK(clEnqueueReadBuffer(cl_.queue, bc, CL_TRUE, 0, c0.size() * 4, out[x].data(), 0, nullptr, nullptr));
+        }
+        // (a last bit may differ: where gemm_xw fuses a product and its add into one rounding is the compiler's choice,
+        //  value by value; gemm_xw_w2 always fuses. 2^-20 of the largest value: a residual product is ~1,000x that)
+        float peak = 0.0f;
+        for (size_t i = 0; i < c0.size(); ++i) peak = std::max({peak, std::fabs(c0[i]), std::fabs(out[0][i])});
+        const float tol = peak / 1048576.0f;
+        size_t diff = 0, wrote = 0;
+        bool finite = true;
+        for (size_t i = 0; i < c0.size(); ++i) {
+          diff += !(std::fabs(out[0][i] - out[1][i]) <= tol);
+          wrote += out[0][i] != c0[i];
+          finite = finite && std::isfinite(out[0][i]);
+        }
+        if (diff || !wrote || !finite) {
+          LOG_WRN("inferzero: ARC_H8_W2=2 check %dx%d add %d: %zu of %zu values differ%s\n", M, N, a, diff, c0.size(),
+                  wrote && finite ? "" : " (or no output)");
+          ok = false;
+        }
+      }
+    } catch (const zrt::GpuWaitError&) {
+      for (cl_mem& b : bufs) free_buf(b);
+      throw;
+    } catch (const std::exception& e) {
+      LOG_WRN("inferzero: ARC_H8_W2=2: %s\n", e.what());
+      ok = false;
+    }
+    for (cl_mem& b : bufs) free_buf(b);
+    return ok;
+  }
   // ARC_GEMM_XW_NC=6 (96 columns, 16 lanes): N's first columns in 96-wide tiles, as many as leave a multiple of 64 for
   // the NC 4 kernel (the 27B's widths 1024, 5120, 17408 are not multiples of 96); -1: N has no such split
   static int xw_cols96(int N) {

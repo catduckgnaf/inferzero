@@ -43,6 +43,11 @@ lines, 50 kernel and GPU pairs. What it shows:
 - **Xe-LP (Iris Xe):** `gemm` up to 23 KB, `h8r_*` 13-14.5 KB, `gdn_recur` 7.3 KB, `attn_fa` 5 KB. These are
   256-register forms, and Xe-LP has no 256-register mode (`zero/clrt.h`, near line 609), so the forms Xe-LP takes need
   their own budget, not Xe-LPG's.
+- **Nemotron-H's `mamba_recur` (2026-12-23, ocloc 26.40):** no spill with 256 registers, the form it is built in, on
+  dg2-g10, bmg-g21, bmg-g31, mtl-h, arl-h, lnl-m and ptl-h. With 128 registers it has 172-318 scratch messages on all of
+  them but ptl-h (0). Xe-LP has only 128, so it should spill there: a known gap (slower, the results the same; this ocloc
+  does not build for Xe-LP, so it is not counted). Half the state values a pass would be the way out. The other Mamba-2
+  kernels, at 128 registers: 0, but `mamba_norm_quant`'s 5 messages on mtl-h.
 - **Every Qwen model on every family:** `gdn_conv` 1.0-1.9 KB and `attn_prep` 0.2-0.6 KB. Both fitted on 2026-12-02:
   the laptop's driver reports 0 for both (the 4B's spill scan: 0 of 61 forms); the other families' scans to come.
 - **The fused H8 norms on Alchemist and the 140T:** `rmsnorm_h8r`, `gated_norm_h8r` and `attn_gate_h8r` 1.3-1.5 KB

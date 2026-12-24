@@ -15,7 +15,9 @@ namespace hcrows {
 // (2026-12-22, #125: a UD-IQ2_XXS file's up projections are Q4_K; f32 rows before). (The numbers index
 // Engine::hc_rows_n_)
 enum class Form { Q8 = 0, Q8S = 1, BF16 = 2, F32 = 3, Q4S = 4 };
-constexpr int kQ8sBytes = 320, kQ4sBytes = 192;
+// Q6S: a Q8S matrix's values in 224 bytes a superblock (ARC_HC_Q6S; the choice between the two is the GPU kind's, not
+// the values': Form says Q8S for both)
+constexpr int kQ8sBytes = 320, kQ4sBytes = 192, kQ6sBytes = 224;
 using Src = std::vector<const GgufTensor*>;  // (the tensors whose rows stand one below the other; null: none)
 
 inline bool bf16_exact(const float* v, size_t n) {
@@ -61,6 +63,33 @@ inline bool q8s_sb(const uint8_t* sb, uint8_t* d) {
     }
   }
   return true;
+}
+// one Q6_K superblock as Q6S: its scale d (f32), its 16 sub-block scales (int8) from byte 16, then from byte 32 each
+// sub-block's 16 steps q (0..63) in three words: value 4 h + j's low 4 bits in word h / 2 at 8 j + 4 (h % 2), its high
+// 2 in word 2 at 8 j + 2 h (kernels/ops_flashnext.cl hc_q6). For matrices q8s_sb holds exactly
+inline void q6s_sb(const uint8_t* sb, uint8_t* d) {
+  DecodedSB o;
+  decode_sb(GGML_Q6_K, sb, o);
+  memset(d, 0, 32);
+  memcpy(d, &o.d, 4);
+  memcpy(d + 16, o.sc6, 16);
+  for (int g = 0; g < 16; ++g) {
+    uint32_t w[3] = {0, 0, 0};
+    for (int i = 0; i < 16; ++i) {
+      const uint32_t q = (uint32_t)o.q[16 * g + i];
+      const int h = i / 4, j = i % 4;
+      w[h / 2] |= (q & 15) << (8 * j + 4 * (h % 2));
+      w[2] |= (q >> 4) << (8 * j + 2 * h);
+    }
+    memcpy(d + 32 + 12 * g, w, 12);
+  }
+}
+inline void q6s_rows(const GgufTensor& t, std::vector<uint8_t>& out) {
+  const int sbb = gguf_sb_bytes(t.type);
+  const int64_t nsb = (int64_t)(t.nelements() / 256);
+  out.resize((size_t)nsb * kQ6sBytes);
+#pragma omp parallel for
+  for (int64_t s = 0; s < nsb; ++s) q6s_sb(t.data + (size_t)s * sbb, out.data() + (size_t)s * kQ6sBytes);
 }
 // one Q4_K superblock as Q4S: 8 scales d x sc, 8 mins dmin x m (f32, one each per 32 values), then the 256 values'
 // 4-bit steps in order (value 2 i in byte i's low half, 2 i + 1 in its high one). d x sc and dmin x m hold at most 17
