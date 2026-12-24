@@ -63,7 +63,7 @@ MODELS
   inkling  Inkling 2 Mini (Unsloth UD-IQ4_XS; text only) + its DSpark drafter  16.2 GB (~31 GB of disk with its expert file)
   glimmer  Muse Glimmer 1.5 30B (Unsloth UD-IQ4_XS, new) + its DFlash2 drafter + image encoder  20.7 GB
   nb3b     Nanbeige4.3 3B (Xylolabs Q6_K, new)             3.4 GB
-  spark    Spark-X2.6 4B (XHToken Q4_K_M, new)             3.5 GB
+  spark    Spark-X2.6 4B (XHToken Q4_K_M, new; drafter)    4.8 GB
   9b   Qwen3.5 9B (Unsloth UD-Q4_K_XL, MTP)                6.1 GB
   4b   Qwen3.5 4B (Unsloth UD-Q4_K_XL, MTP)                3.0 GB
   g12  Gemma 4 12B (Google QAT Q4_0) + image projector + drafter  7.4 GB

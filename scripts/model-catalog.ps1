@@ -36,10 +36,12 @@ $ArcModels = @(
     repo = "Xylolabs/Nanbeige4.3-3B-GGUF"; gb = 3.4; ram = 16
     plain = "A small model that thinks before it answers and calls tools; text only. 16 GB laptops."
     files = @("Nanbeige4.3-3B-Q6_K.gguf") },
-  [pscustomobject]@{ key = "spark"; name = "Spark-X2.6 4B (small and new; text only)"
-    repo = "XHToken/Spark-X2.6-4B-GGUF"; gb = 3.5; ram = 16
+  # (its DSpark drafter from a repository of its own, put beside the model, where the server finds it)
+  [pscustomobject]@{ key = "spark"; name = "Spark-X2.6 4B (small and new; text only; drafter)"
+    repo = "XHToken/Spark-X2.6-4B-GGUF"; gb = 4.8; ram = 16
     plain = "A small model for agents: tool calls, thinking at two strengths; text only. 16 GB laptops."
-    files = @("Spark-X2.6-4B-Q4_K_M.gguf") },
+    files = @("Spark-X2.6-4B-Q4_K_M.gguf", "Spark-X2.6-4B-DSpark.gguf")
+    drafter = @{ repo = "XHToken/Spark-X2.6-4B-DSpark-GGUF"; file = "Spark-X2.6-4B-DSpark.gguf" } },
   # (two GGUF parts in the repository's IQ3_S folder; the first start writes its 56 GB expert file, so `disk` counts
   #  both; serverz --pack then makes a package and the parts can go to a backup disk. Its image projector: bartowski's
   #  f16, put next to the parts, where the server looks for it)

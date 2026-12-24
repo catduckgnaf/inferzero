@@ -96,8 +96,15 @@
   // draft is one pass over a block of dfl_B_ rows [token, mask...] at positions pos..: 5 layers (pre-norm attention and
   // MLP, each wrapped in a two-tap grouped dynamic causal conv, keys = context + block, non-causal), the target's
   // output head, then the candidate selector (top-k per position, a greedy path through bilinear codebook scores).
+  // DSpark drafters in the same GGUF form (llama.cpp's arch dflash with markov_w1 / _w2: Spark-X2.6's, 2026-12-24) run
+  // the same pass with what their file has: no convs, heads of 256 dims without q / k norms, a sigmoid gate a head,
+  // a gelu FFN, each target layer's features normed before fc, one context window for the whole block (its first
+  // row's), a draft from the token's own row too, and in the selector's place a Markov step: the row's logits + w2
+  // w1[previous token], with a confidence for each draft (dfl_select)
  public:
   bool dfl_ = false;
+  bool dfl_dspark() const { return dfl_ && dfl_markov_; }
+  const char* dfl_name() const { return dfl_markov_ ? "DSpark" : "DFlash2"; }
   int dfl_top_k() const { return dfl_topk_; }  // (a tensor split's exchange buffer: TpEngine)
   // A layer split (zero/mgpu/engine_pp.h, 2026-12-21): the drafter, its head and its rings on the last stage (GPU 0,
   // the output head's); every stage captures the features of its own target layers, with their fc columns only, into
@@ -161,19 +168,33 @@
            rk = nullptr, rv = nullptr;
     // (the convs' base kernels' second sides, dfl_base_sides: the conv after the attention / the MLP)
     cl_mem abase1 = nullptr, mbase1 = nullptr;
+    GpuWeight hg;  // (DSpark: the output's gate, a value a head; empty: none)
   };
   std::vector<DflLayer> dfl_l_;
   std::vector<GpuWeight> dfl_fc_;  // fc columns of each target layer (E x E)
   GpuWeight dfl_hproj_;
   cl_mem dfl_hnorm_ = nullptr, dfl_norm_ = nullptr;
+  cl_mem dfl_fcn_ = nullptr;  // (DSpark: the norms' weights of the target layers' features before fc, [targets][E])
   std::vector<int> dfl_tl_;
   bool dfl_causal_ = false;   // (the drafter's is_causal: a block row reads the block rows up to its own)
+  bool dfl_markov_ = false;   // (DSpark: the Markov step in the selector's place; dfl_pred_q_ = w1, dfl_succ_q_ = w2)
+  bool dfl_gelu_ = false;     // (the FFN's gate through gelu, in the target's form, not silu)
+  int dfl_hd_ = 128;          // (dims a head: 128 or 256)
+  int dfl_row0_ = 1;          // (the block's first row that gives a draft: 0 with DSpark's sample_from_anchor)
+  std::vector<float> dfl_conf_;  // (DSpark's confidence head: E + rank weights and the bias; empty: none)
+  int dfl_nd() const { return dfl_B_ - dfl_row0_; }  // (the most drafts a block gives)
+  // the build options of the drafter's own kernels (ops_dflash.cl); empty for DFlash2, whose kernels stay as built
+  std::string dfl_defs() const {
+    return (dfl_hd_ != 128 ? " -DDFL_HD=" + std::to_string(dfl_hd_) : std::string()) +
+           (dfl_markov_ ? " -DDFL_NO_QKNORM -DDFL_BLOCK_WIN" : "");
+  }
   int dfl_B_ = 8, dfl_K_ = 2, dfl_G_ = 16, dfl_mask_ = 0, dfl_topk_ = 16, dfl_rank_ = 256, dfl_win_ = 2048, dfl_R_ = 4096;
   int dfl_nh_ = 32, dfl_nkv_ = 8, dfl_F_ = 0, dfl_cap_lo_ = 0, dfl_cap_base_ = 0, dfl_cap_end_ = 0;
   float dfl_theta_ = 1e7f, dfl_eps_ = 1e-6f;
   std::vector<cl_mem> dfl_acc_;  // fc accumulators of the captured chunks
   cl_mem dfl_x_ = nullptr, dfl_h_ = nullptr, dfl_t_ = nullptr, dfl_dyn_ = nullptr, dfl_q_ = nullptr, dfl_k_ = nullptr,
-         dfl_v_ = nullptr, dfl_o_ = nullptr, dfl_gu_ = nullptr, dfl_hp_ = nullptr, dfl_ck_ = nullptr, dfl_cv_ = nullptr;
+         dfl_v_ = nullptr, dfl_o_ = nullptr, dfl_gu_ = nullptr, dfl_hp_ = nullptr, dfl_ck_ = nullptr, dfl_cv_ = nullptr,
+         dfl_g_ = nullptr;
   // the selector codebooks (host) from the mapped drafter file: bf16 (safetensors) or Q8_0 rows (a GGUF drafter)
   plat::FileMap dfl_fm_;  // (the safetensors file mapped, src/platform.h)
   const uint8_t* dfl_base_ = nullptr;
@@ -206,7 +227,8 @@
     dfl_fc_.clear();
     dfl_tl_.clear();
     dfl_hproj_ = GpuWeight{};
-    dfl_hnorm_ = dfl_norm_ = nullptr;
+    dfl_hnorm_ = dfl_norm_ = dfl_fcn_ = nullptr;
+    dfl_conf_.clear();
     dfl_close();
     dfl_ = false;
     opt.dflash.clear();
@@ -300,9 +322,10 @@
   // 16, engine_alloc.h batch_rows_; dfl_attn keeps up to win - 1 context + the block's scores in local memory, 4160)
   void dfl_check_config() {
     const int E = hp.n_embd;
-    if (dfl_B_ < 2 || dfl_B_ > 16 || dfl_K_ != 2 || E % dfl_G_ || dfl_F_ % 256 || dfl_win_ < 1 ||
+    if (dfl_B_ < 2 || dfl_B_ > 16 || dfl_K_ != (dfl_markov_ ? 0 : 2) || dfl_G_ < 1 || E % dfl_G_ || dfl_F_ <= 0 ||
+        dfl_F_ % 256 || dfl_win_ < 1 ||
         dfl_win_ + 64 > dfl_R_ || dfl_win_ - 1 + dfl_B_ > 4096 + 64 || dfl_tl_.empty() ||
-        dfl_nh_ <= 0 || dfl_nkv_ <= 0 || dfl_nh_ % dfl_nkv_ || dfl_nh_ * 128 > 8192 ||
+        dfl_nh_ <= 0 || dfl_nkv_ <= 0 || dfl_nh_ % dfl_nkv_ || dfl_nh_ * dfl_hd_ > 8192 || dfl_nh_ * dfl_hd_ % 256 ||
         dfl_topk_ < 1 || dfl_topk_ > 64 || dfl_mask_ < 0 || dfl_mask_ >= hp.n_vocab ||
         dfl_rank_ < 1 || dfl_rank_ > 1024)  // (dflash_draft: the selector's rows on the stack, float ph[1024])
       throw std::runtime_error("DFlash: unsupported drafter configuration");
@@ -312,12 +335,13 @@
   // a drafter layer's context ring (K and V of dfl_R_ positions), after its weights, which it checks
   void dfl_layer_rings(DflLayer& D) {
     const int E = hp.n_embd;
-    const size_t rb = (size_t)dfl_R_ * dfl_nkv_ * 128 * 4;
+    const size_t rb = (size_t)dfl_R_ * dfl_nkv_ * dfl_hd_ * 4;
     D.rk = buf(rb);
     D.rv = buf(rb);
     fill(D.rk, rb);
     fill(D.rv, rb);
-    if (D.q.N != dfl_nh_ * 128 || D.k.N != dfl_nkv_ * 128 || D.akp.N != 2 * dfl_K_ * (E / dfl_G_) || D.gate.N != dfl_F_)
+    if (D.q.N != dfl_nh_ * dfl_hd_ || D.k.N != dfl_nkv_ * dfl_hd_ || D.v.N != D.k.N ||
+        D.akp.N != 2 * dfl_K_ * (E / dfl_G_) || D.gate.N != dfl_F_)
       throw std::runtime_error("DFlash: unexpected layer shape");
     clFinish(cl_.queue);
   }
@@ -332,18 +356,18 @@
     const int nl = ext == ".gguf" ? load_dflash_gguf(path) : load_dflash_st(path);
     has_mtp = dfl_ = true;
     if (opt.tp_rank > 0) {
-      zlog::eprintf("DFlash2 drafter: GPU %d runs the head over its vocabulary rows (the drafter on GPU 0)\n",
-                    opt.tp_rank);
+      zlog::eprintf("%s drafter: GPU %d runs the head over its vocabulary rows (the drafter on GPU 0)\n",
+                    dfl_name(), opt.tp_rank);
       return;
     }
     if (!pp_last()) {  // (a layer split's earlier stage: the features of its target layers, passed on)
       int here = 0;
       for (size_t i = 0; i < dfl_tl_.size(); ++i) here += dfl_fc_here(i) ? 1 : 0;
-      zlog::eprintf("DFlash2 drafter: layers %d-%d capture %d of its %zu target layers\n", pp_lo(), pp_hi() - 1, here,
-                    dfl_tl_.size());
+      zlog::eprintf("%s drafter: layers %d-%d capture %d of its %zu target layers\n", dfl_name(), pp_lo(), pp_hi() - 1,
+                    here, dfl_tl_.size());
       return;
     }
-    zlog::eprintf("DFlash2 drafter: %d layers, block %d%s, %zu target layers, %s\n", nl, dfl_B_,
+    zlog::eprintf("%s drafter: %d layers, block %d%s, %zu target layers, %s\n", dfl_name(), nl, dfl_B_,
                   dfl_causal_ ? " (causal)" : "", dfl_tl_.size(), path.c_str());
   }
   // a matrix of the GGUF drafter, stored as the model's own weights are (make_weight, the file's type)
@@ -362,25 +386,41 @@
   }
   // the GGUF form; returns its layer count. Names (llama.cpp's): fc, enc.output_norm (z-lab's hidden_norm),
   // output_norm, selector_hidden / _predecessor / _successor, blk.N.attn_q / k / v / output, _q_norm / _k_norm,
-  // attn_norm / ffn_norm (input / post-attention norms), ffn_gate / up / down, attn_ / ffn_conv_proj and _conv_base
+  // attn_norm / ffn_norm (input / post-attention norms), ffn_gate / up / down, attn_ / ffn_conv_proj and _conv_base.
+  // A DSpark drafter's: fc_norm, markov_w1 / _w2, conf_proj, blk.N.attn_gate; no selector, convs or q / k norms
   int load_dflash_gguf(const std::string& path) {
     dfl_gf_ = std::make_unique<GgufFile>(path);
     const GgufFile& d = *dfl_gf_;
     auto I = [&](const char* k, int64_t def = -1) { return (int)d.get_int(std::string("dflash.") + k, def); };
     const int E = hp.n_embd;
-    if (d.get_str("general.architecture") != "dflash" || !d.find("selector_hidden.weight") ||
-        !d.find("selector_predecessor.weight") || !d.find("selector_successor.weight") ||
-        d.find("markov_w1.weight"))
-      throw std::runtime_error("DFlash: " + path + " is not a DFlash2 drafter (arch dflash, the selector's tensors)");
-    if (I("embedding_length") != E || I("attention.key_length") != 128 || I("attention.value_length", 128) != 128)
+    dfl_markov_ = d.find("markov_w1.weight") != nullptr;
+    // (Inkling 2's DSpark drafter has markov_w1 too, but another graph (joint_proj, no fc): zero/engine_dspark.h)
+    auto has = [&](const char* n) { return d.find(n) != nullptr; };
+    const bool form = dfl_markov_ ? has("markov_w2.weight") && has("fc.weight") && has("blk.0.attn_gate.weight")
+                                  : has("selector_hidden.weight") && has("selector_predecessor.weight") &&
+                                        has("selector_successor.weight");
+    if (d.get_str("general.architecture") != "dflash" || !form)
+      throw std::runtime_error("DFlash: " + path + " is not a DFlash2 or DSpark drafter this engine reads (arch dflash "
+                               "with the selector's tensors, or with markov_w1 / markov_w2, fc and a gate a head)");
+    dfl_hd_ = I("attention.key_length");
+    if (I("embedding_length") != E || dfl_hd_ != (dfl_markov_ ? 256 : 128) ||
+        I("attention.value_length", dfl_hd_) != dfl_hd_)
       throw std::runtime_error("DFlash: drafter does not match this model");
     const int nl = I("block_count");
     dfl_B_ = I("block_size", 8);
-    dfl_K_ = I("conv_kernel_size", 2);
+    dfl_K_ = dfl_markov_ ? 0 : I("conv_kernel_size", 2);
     dfl_G_ = I("conv_group_size", 16);
     dfl_mask_ = (int)d.get_int("tokenizer.ggml.mask_token_id", d.get_int("dflash.mask_token_id", -1));
-    dfl_topk_ = I("selector_top_k", 16);
+    // (DSpark: the Markov step over the row's 64 largest logits, not the whole vocabulary: w2 is read on the CPU)
+    dfl_topk_ = dfl_markov_ ? 64 : I("selector_top_k", 16);
     dfl_rank_ = I("selector_rank", 256);
+    if (dfl_markov_) {
+      const GgufTensor& w1 = d.get("markov_w1.weight");
+      dfl_rank_ = w1.dims.size() == 2 && w1.dims[0] <= 1024 ? (int)w1.dims[0] : 0;
+      dfl_row0_ = d.get_int("dflash.sample_from_anchor", 1) != 0 ? 0 : 1;
+      dfl_gelu_ = d.get_str("dflash.hidden_activation", "gelu").rfind("gelu", 0) == 0;
+      dfl_R_ = 1024;  // (its window is 512 where DFlash2's are 2,048: a quarter of the rings' memory)
+    }
     // (a GGUF's dflash.target_layers count the hidden states from the embeddings as 0, so l is the output of layer
     //  l - 1; the safetensors config's target_layer_ids are the layers themselves. Muse Glimmer's 52 layers: the
     //  reference's ids 1 13 25 37 49, its GGUF's 2 14 26 38 50. Read one layer late until 2026-12-23; chaples55, #249)
@@ -390,7 +430,7 @@
     dfl_nkv_ = I("attention.head_count_kv");
     dfl_F_ = I("feed_forward_length");
     const int64_t sw = d.get_int("dflash.attention.sliding_window", 2048);
-    dfl_win_ = sw > 0 ? (int)std::min<int64_t>(sw, dfl_R_ - 64) : 2048;
+    dfl_win_ = sw > 0 ? (int)std::min<int64_t>(sw, dfl_R_ - 64) : std::min(2048, dfl_R_ - 64);
     dfl_causal_ = d.get_int("dflash.attention.causal", d.get_int("dflash.is_causal", 0)) != 0;
     dfl_eps_ = (float)d.get_float("dflash.attention.layer_norm_rms_epsilon", 1e-6);
     dfl_theta_ = (float)d.get_float("dflash.rope.freq_base", 1e7);
@@ -422,6 +462,10 @@
     const size_t rb = (fcf ? fcq.size() : (size_t)fc.nbytes) / (size_t)E;
     if (rb % nt) throw std::runtime_error("DFlash: fc.weight's rows do not split into its target layers");
     const size_t cb = rb / nt;
+    if (d.find("fc_norm.weight")) {
+      if (d.get("fc_norm.weight").nelements() != nt * E) throw std::runtime_error("DFlash: unexpected fc_norm.weight");
+      dfl_fcn_ = f32_from(d, "fc_norm.weight");
+    }
     for (size_t i = 0; i < nt; ++i) {
       if (!dfl_fc_here(i)) {  // (a layer split: another stage's target layer)
         dfl_fc_.push_back(GpuWeight{});
@@ -434,10 +478,12 @@
     if (!pp_last()) return nl;  // (a layer split's earlier stage: its features only)
     dfl_hnorm_ = f32_from(d, "enc.output_norm.weight");
     dfl_norm_ = f32_from(d, "output_norm.weight");
-    dfl_hproj_ = dfl_gw(d.get("selector_hidden.weight"));
+    if (!dfl_markov_) dfl_hproj_ = dfl_gw(d.get("selector_hidden.weight"));
     // (the codebooks: a row of rank values per vocabulary entry, read on the CPU where they lie in the mapping; Q8_0
     //  in the Q8_0 file, a K-quant in a Q4_K_M one (#261: refused before), any type dequant_row reads in whole blocks)
-    const GgufTensor* cbk[2] = {&d.get("selector_predecessor.weight"), &d.get("selector_successor.weight")};
+    // (DSpark's Markov matrices are the same: w1 a row for the previous token, w2 one for each candidate)
+    const GgufTensor* cbk[2] = {&d.get(dfl_markov_ ? "markov_w1.weight" : "selector_predecessor.weight"),
+                                &d.get(dfl_markov_ ? "markov_w2.weight" : "selector_successor.weight")};
     const uint32_t ct = cbk[0]->type;
     const bool ct_ok = ct == GGML_Q8_0 || ct == GGML_Q4_0 || ct == GGML_Q4_K || ct == GGML_Q5_K || ct == GGML_Q6_K ||
                        ct == GGML_F16 || ct == GGML_BF16 || ct == GGML_F32;
@@ -454,13 +500,19 @@
     dfl_succ_q_ = cbk[1]->data;
     dfl_cb_type_ = ct;
     dfl_cb_rb_ = crb;
-    if (dfl_hproj_.N != dfl_rank_ || dfl_hproj_.K != E) throw std::runtime_error("DFlash: unexpected selector_hidden");
+    if (!dfl_markov_ && (dfl_hproj_.N != dfl_rank_ || dfl_hproj_.K != E))
+      throw std::runtime_error("DFlash: unexpected selector_hidden");
     auto host = [&](const std::string& n) {
       const GgufTensor& t = d.get(n);
       std::vector<float> v(t.nelements());
       dequant_row(t.type, t.data, (int)v.size(), v.data());
       return v;
     };
+    if (dfl_markov_ && d.find("conf_proj.weight")) {
+      dfl_conf_ = host("conf_proj.weight");
+      if (dfl_conf_.size() != (size_t)E + dfl_rank_) throw std::runtime_error("DFlash: unexpected conf_proj");
+      dfl_conf_.push_back(d.find("conf_proj.bias") ? host("conf_proj.bias").at(0) : 0.0f);
+    }
     dfl_l_.resize(nl);
     for (int l = 0; l < nl; ++l) {
       DflLayer& D = dfl_l_[l];
@@ -472,15 +524,23 @@
       D.gate = dfl_gw(d.get(p + "ffn_gate.weight"));
       D.up = dfl_gw(d.get(p + "ffn_up.weight"));
       D.down = dfl_gw(d.get(p + "ffn_down.weight"));
-      D.akp = dfl_gw(d.get(p + "attn_conv_proj.weight"));
-      D.mkp = dfl_gw(d.get(p + "ffn_conv_proj.weight"));
       D.in_norm = f32_from(d, p + "attn_norm.weight");
       D.post_norm = f32_from(d, p + "ffn_norm.weight");
-      D.qn = f32_from(d, p + "attn_q_norm.weight");
-      D.kn = f32_from(d, p + "attn_k_norm.weight");
-      dfl_base_sides(host(p + "attn_conv_base"), p + "attn_conv_base", D.abase, D.abase1);
-      dfl_base_sides(host(p + "ffn_conv_base"), p + "ffn_conv_base", D.mbase, D.mbase1);
-      const int QW = dfl_nh_ * 128;
+      if (dfl_markov_) {
+        D.hg = dfl_gw(d.get(p + "attn_gate.weight"));
+        if (D.hg.N != dfl_nh_ || D.hg.K != E) throw std::runtime_error("DFlash: unexpected " + p + "attn_gate.weight");
+        if (d.find(p + "attn_q_norm.weight") || d.find(p + "attn_conv_proj.weight"))
+          throw std::runtime_error("DFlash: a DSpark drafter with q / k norms or convs is not supported");
+        D.qn = D.kn = dfl_norm_;  // (the kernels' argument, not read: DFL_NO_QKNORM)
+      } else {
+        D.akp = dfl_gw(d.get(p + "attn_conv_proj.weight"));
+        D.mkp = dfl_gw(d.get(p + "ffn_conv_proj.weight"));
+        D.qn = f32_from(d, p + "attn_q_norm.weight");
+        D.kn = f32_from(d, p + "attn_k_norm.weight");
+        dfl_base_sides(host(p + "attn_conv_base"), p + "attn_conv_base", D.abase, D.abase1);
+        dfl_base_sides(host(p + "ffn_conv_base"), p + "ffn_conv_base", D.mbase, D.mbase1);
+      }
+      const int QW = dfl_nh_ * dfl_hd_;
       if (D.q.K != E || D.o.N != E || D.o.K != QW || D.up.N != dfl_F_ || D.down.N != E || D.down.K != dfl_F_ ||
           D.mkp.N != D.akp.N)
         throw std::runtime_error("DFlash: " + path + ": unexpected layer shape in " + p);
@@ -564,7 +624,7 @@
     const int nv = (dfl_win_ + M - 1) / M + 1;  // chunks overlapping the last dfl_win_ positions of a prompt
     if (opt.tp_rank > 0) {  // (a tensor split's other shards: the draft rows from GPU 0 and their head's logits)
       dfl_x_ = buf(R * E * 4);
-      dfl_lg_.resize((size_t)(dfl_B_ - 1) * n_logits());
+      dfl_lg_.resize((size_t)dfl_nd() * n_logits());
       return;
     }
     for (int i = 0; i < nv; ++i) dfl_acc_.push_back(buf((size_t)M * E * 4));
@@ -572,17 +632,19 @@
     dfl_x_ = buf(R * E * 4);
     dfl_h_ = buf(R * E * 4);
     dfl_t_ = buf(R * E * 4);
-    dfl_dyn_ = buf(R * 2 * dfl_K_ * (E / dfl_G_) * 4);
-    dfl_q_ = buf(R * dfl_nh_ * 128 * 4);
-    dfl_o_ = buf(R * dfl_nh_ * 128 * 4);
-    dfl_k_ = buf(R * dfl_nkv_ * 128 * 4);
-    dfl_v_ = buf(R * dfl_nkv_ * 128 * 4);
+    const size_t QW = (size_t)dfl_nh_ * dfl_hd_, KW = (size_t)dfl_nkv_ * dfl_hd_;
+    if (dfl_K_ > 0) dfl_dyn_ = buf(R * 2 * dfl_K_ * (E / dfl_G_) * 4);
+    if (dfl_markov_) dfl_g_ = buf(R * dfl_nh_ * 4);
+    dfl_q_ = buf(R * QW * 4);
+    dfl_o_ = buf(R * QW * 4);
+    dfl_k_ = buf(R * KW * 4);
+    dfl_v_ = buf(R * KW * 4);
     dfl_gu_ = buf(R * 2 * dfl_F_ * 4);
-    dfl_hp_ = buf(R * dfl_rank_ * 4);
-    dfl_ck_ = buf((size_t)M * dfl_nkv_ * 128 * 4);
-    dfl_cv_ = buf((size_t)M * dfl_nkv_ * 128 * 4);
-    dfl_lg_.resize((size_t)(dfl_B_ - 1) * hp.n_vocab);
-    dfl_hph_.resize((size_t)(dfl_B_ - 1) * dfl_rank_);
+    if (!dfl_markov_) dfl_hp_ = buf(R * dfl_rank_ * 4);
+    dfl_ck_ = buf((size_t)M * KW * 4);
+    dfl_cv_ = buf((size_t)M * KW * 4);
+    dfl_lg_.resize((size_t)dfl_nd() * hp.n_vocab);
+    dfl_hph_.resize((size_t)dfl_nd() * (dfl_markov_ ? E : dfl_rank_));  // (DSpark: the rows the confidence reads)
   }
   // the positions whose features this pass keeps: the last dfl_win_ of [p0, p0 + n)
   void dfl_window(int p0, int n) {
@@ -631,14 +693,24 @@
         aq_ = hc_gate_, asc_ = from(hc_gate_, os), absum_ = from(hc_gate_, ob);
       }
     }
-    quant_rows(hp.hc ? hco_ : x_, E, Mp, T, a32);
+    if (dfl_fcn_) {  // (DSpark: this target layer's features normed first, its row of fc_norm)
+      float eps = dfl_eps_;
+      int rr = 0, EE = E, MM = Mp, TT = T, wh = 0, aa = a32;
+      set_args(k_rmsnorm_, 0, hp.hc ? hco_ : x_, rr, from(dfl_fcn_, (size_t)li * E * 4), EE, MM, TT, eps, aq_, asc_,
+               absum_, big_, wh, aa);
+      size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
+      run("dfl_fc", k_rmsnorm_, 2, gws, lws);
+      h8_last_K_ = -1;  // (new rows in aq_, as quant_rows says)
+    } else {
+      quant_rows(hp.hc ? hco_ : x_, E, Mp, T, a32);
+    }
     linear("dfl_fc", dfl_fc_[li], Mp, from(dfl_acc_[v], (size_t)r * E * 4), E, 0, li > 0 ? 1 : 0, a32);
   }
   // the context K / V of rows r0 .. r0 + n of accumulator v (positions p0 ..) into every drafter layer's ring
   void dfl_commit(int v, int r0, int n, int p0, cl_mem src = nullptr) {
     if (n <= 0 || !pp_last() || opt.tp_rank > 0) return;  // (a split: the drafter's rings on GPU 0 alone)
     if (!src) src = dfl_acc_[v];
-    const int saved = cur_T_, E = hp.n_embd, KW = dfl_nkv_ * 128;
+    const int saved = cur_T_, E = hp.n_embd, KW = dfl_nkv_ * dfl_hd_;
     for (int c0 = 0; c0 < n; c0 += max_chunk) {
       const int T = std::min(max_chunk, n - c0), Mp = T >= 128 ? std::min((T + 127) / 128 * 128, max_chunk) : (T + 15) / 16 * 16;
       cur_T_ = T;
@@ -650,13 +722,13 @@
         size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
         run("dfl_ctx", k_rmsnorm_, 2, gws, lws);
       }
-      float eps = dfl_eps_, ts = std::pow(dfl_theta_, -2.0f / 128);
+      float eps = dfl_eps_, ts = std::pow(dfl_theta_, -2.0f / dfl_hd_);
       int pp = p0 + c0, kw = KW, R = dfl_R_;
       for (auto& D : dfl_l_) {
         linear("dfl_ctx", D.k, Mp, dfl_ck_, KW, 0, 0, a32);
         linear("dfl_ctx", D.v, Mp, dfl_cv_, KW, 0, 0, a32);
         {
-          cl_kernel k = kernel("ops", "", "dfl_norm_rope");
+          cl_kernel k = kernel("ops", dfl_defs(), "dfl_norm_rope");
           set_args(k, 0, dfl_ck_, kw, D.kn, eps, pp, ts);
           size_t gws[2] = {(size_t)16 * dfl_nkv_, (size_t)T}, lws[2] = {16, 1};
           run("dfl_ctx", k, 2, gws, lws);
@@ -776,14 +848,17 @@
   }
   std::vector<int> dflash_draft(int tok, int max_drafts) {
     const int E = hp.n_embd, B = dfl_B_, saved = cur_T_, start = pos, F = dfl_F_;
-    const int QW = dfl_nh_ * 128, KW = dfl_nkv_ * 128, ldd = 2 * dfl_K_ * (E / dfl_G_);
+    const int QW = dfl_nh_ * dfl_hd_, KW = dfl_nkv_ * dfl_hd_, ldd = 2 * dfl_K_ * (E / dfl_G_);
+    const bool conv = dfl_K_ > 0;  // (DFlash2's; DSpark's layers read the normed rows as they are)
+    const std::string defs = dfl_defs();
+    const size_t xo = (size_t)dfl_row0_ * E * 4;  // (the first draft row's bytes in dfl_x_)
     const bool split = tp_on() && tp_;  // (a tensor split: the block on GPU 0, its draft rows to every shard)
     if (split && opt.tp_rank != 0) {
-      const int nh = std::min(B - 1, std::max(1, max_drafts));
+      const int nh = std::min(dfl_nd(), std::max(1, max_drafts));
       dfl_xs_.resize((size_t)nh * E);
       tp_bcast0(dfl_xs_.data(), nh * E);
-      CL_CHECK(clEnqueueWriteBuffer(cl_.queue, dfl_x_, CL_TRUE, (size_t)E * 4, (size_t)nh * E * 4, dfl_xs_.data(), 0,
-                                    nullptr, nullptr));
+      CL_CHECK(clEnqueueWriteBuffer(cl_.queue, dfl_x_, CL_TRUE, xo, (size_t)nh * E * 4, dfl_xs_.data(), 0, nullptr,
+                                    nullptr));
       return dflash_head(tok, max_drafts, split);
     }
     cur_T_ = B;
@@ -795,18 +870,21 @@
       }
       CL_CHECK(clEnqueueWriteBuffer(cl_.queue, dfl_x_, CL_TRUE, 0, (size_t)B * E * 4, x_host_.data(), 0, nullptr, nullptr));
     }
-    float eps = dfl_eps_, ts = std::pow(dfl_theta_, -2.0f / 128);
+    float eps = dfl_eps_, ts = std::pow(dfl_theta_, -2.0f / dfl_hd_);
     for (auto& D : dfl_l_) {
       // attention, wrapped in the conv: prepare (input), finish (output) with the second half of its dynamic kernel
-      dfl_norm(dfl_x_, 0, D.in_norm, B, dfl_h_);
-      dfl_linear(D.akp, dfl_dyn_, ldd, 0, B);
-      dfl_conv(dfl_h_, D.abase, 0, dfl_t_, B);
-      quant_rows(dfl_t_, E, 16, B, 1);
+      dfl_norm(dfl_x_, 0, D.in_norm, B, conv ? dfl_h_ : nullptr);
+      if (conv) {
+        dfl_linear(D.akp, dfl_dyn_, ldd, 0, B);
+        dfl_conv(dfl_h_, D.abase, 0, dfl_t_, B);
+        quant_rows(dfl_t_, E, 16, B, 1);
+      }
+      if (D.hg.N) dfl_linear(D.hg, dfl_g_, dfl_nh_, 0, B);
       dfl_linear(D.q, dfl_q_, QW, 0, B);
       dfl_linear(D.k, dfl_k_, KW, 0, B);
       dfl_linear(D.v, dfl_v_, KW, 0, B);
       {
-        cl_kernel k = kernel("ops", "", "dfl_norm_rope");
+        cl_kernel k = kernel("ops", defs, "dfl_norm_rope");
         int ld = QW, p0 = start;
         set_args(k, 0, dfl_q_, ld, D.qn, eps, p0, ts);
         size_t gws[2] = {(size_t)16 * dfl_nh_, (size_t)B}, lws[2] = {16, 1};
@@ -819,53 +897,66 @@
       // (both kernels: the window within the context ring, win + 64 <= R, and dfl_attn's 4160 scores, win - 1 + B,
       //  checked once at load, dfl_check_config: a drafter outside them is dropped there with one line)
       if (dfl_attn_tiled() && dfl_nh_ % dfl_nkv_ == 0 && dfl_nh_ / dfl_nkv_ <= 8) {  // (ops_dflash.cl dfl_attn_t)
-        cl_kernel k = kernel("ops", "-DDFT_G=" + std::to_string(dfl_nh_ / dfl_nkv_), "dfl_attn_t");
+        // (a head of 256 dims fills the registers four of 64 would: one query head a work-group there)
+        const int hg = dfl_hd_ == 128 ? dfl_nh_ / dfl_nkv_ : 1;
+        cl_kernel k = kernel("ops", "-DDFT_G=" + std::to_string(hg) + defs, "dfl_attn_t");
         int R = dfl_R_, st = start, rows = B, win = dfl_win_, nh = dfl_nh_, nkv = dfl_nkv_;
         int causal = dfl_causal_ ? 1 : 0;
         set_args(k, 0, dfl_q_, dfl_k_, dfl_v_, D.rk, D.rv, R, st, rows, win, nh, nkv, dfl_o_, causal);
-        size_t gws[2] = {128, (size_t)B * nkv}, lws[2] = {128, 1};  // (a work-group a block row and KV head)
+        size_t gws[2] = {128, (size_t)B * (nh / hg)}, lws[2] = {128, 1};  // (a work-group a block row and hg heads)
         run("dfl_attn", k, 2, gws, lws);
       } else {
-        cl_kernel k = kernel("ops", "", "dfl_attn");
+        cl_kernel k = kernel("ops", defs, "dfl_attn");
         int R = dfl_R_, st = start, rows = B, win = dfl_win_, nh = dfl_nh_, nkv = dfl_nkv_;
         int causal = dfl_causal_ ? 1 : 0;
         set_args(k, 0, dfl_q_, dfl_k_, dfl_v_, D.rk, D.rv, R, st, rows, win, nh, nkv, dfl_o_, causal);
-        size_t gws[2] = {128, (size_t)B * dfl_nh_}, lws[2] = {128, 1};
+        size_t gws[2] = {(size_t)dfl_hd_, (size_t)B * dfl_nh_}, lws[2] = {(size_t)dfl_hd_, 1};
         run("dfl_attn", k, 2, gws, lws);
       }
-      quant_rows(dfl_o_, QW, 16, B, 1);
+      if (D.hg.N) {  // (DSpark: each head's output times its gate, quantized; the target's own kernel for it)
+        cl_kernel k = kernel("ops", " -DGATE_HD=" + std::to_string(dfl_hd_) + " -DGATE_HEAD", "attn_gate_quant");
+        int ldg = dfl_nh_, K = QW, MM = 16, TT = B, a32 = 1;
+        set_args(k, 0, dfl_o_, dfl_g_, ldg, K, MM, TT, aq_, asc_, absum_, a32);
+        size_t gws[2] = {256, 16}, lws[2] = {256, 1};
+        run("dfl", k, 2, gws, lws);
+        h8_last_K_ = -1;  // (new rows in aq_, as quant_rows says)
+      } else {
+        quant_rows(dfl_o_, QW, 16, B, 1);
+      }
       dfl_linear(D.o, dfl_t_, E, 0, B);
-      dfl_conv(dfl_t_, D.abase1, 1, dfl_h_, B);
-      dfl_add(dfl_x_, dfl_h_, B);
+      if (conv) dfl_conv(dfl_t_, D.abase1, 1, dfl_h_, B);
+      dfl_add(dfl_x_, conv ? dfl_h_ : dfl_t_, B);
       // MLP, wrapped the same way
-      dfl_norm(dfl_x_, 0, D.post_norm, B, dfl_h_);
-      dfl_linear(D.mkp, dfl_dyn_, ldd, 0, B);
-      dfl_conv(dfl_h_, D.mbase, 0, dfl_t_, B);
-      quant_rows(dfl_t_, E, 16, B, 1);
+      dfl_norm(dfl_x_, 0, D.post_norm, B, conv ? dfl_h_ : nullptr);
+      if (conv) {
+        dfl_linear(D.mkp, dfl_dyn_, ldd, 0, B);
+        dfl_conv(dfl_h_, D.mbase, 0, dfl_t_, B);
+        quant_rows(dfl_t_, E, 16, B, 1);
+      }
       dfl_linear(D.gate, dfl_gu_, 2 * F, 0, B);
       dfl_linear(D.up, dfl_gu_, 2 * F, F, B);
       {
-        int FF = F, MM = 16, TT = B, a32 = 1, fused = 0, gelu = 0;
+        int FF = F, MM = 16, TT = B, a32 = 1, fused = 0, gelu = dfl_gelu_ ? 1 : 0;
         set_args(k_swiglu_, 0, dfl_gu_, FF, MM, TT, aq_, asc_, absum_, a32, fused, gelu);
         run_rows_quant("dfl", F, B, 16);
       }
       dfl_linear(D.down, dfl_t_, E, 0, B);
-      dfl_conv(dfl_t_, D.mbase1, 1, dfl_h_, B);
-      dfl_add(dfl_x_, dfl_h_, B);
+      if (conv) dfl_conv(dfl_t_, D.mbase1, 1, dfl_h_, B);
+      dfl_add(dfl_x_, conv ? dfl_h_ : dfl_t_, B);
     }
     cur_T_ = saved;
     if (split) {
-      const int nh = std::min(B - 1, std::max(1, max_drafts));
+      const int nh = std::min(dfl_nd(), std::max(1, max_drafts));
       dfl_xs_.resize((size_t)nh * E);
-      CL_CHECK(clEnqueueReadBuffer(cl_.queue, dfl_x_, CL_TRUE, (size_t)E * 4, (size_t)nh * E * 4, dfl_xs_.data(), 0,
-                                   nullptr, nullptr));
+      CL_CHECK(clEnqueueReadBuffer(cl_.queue, dfl_x_, CL_TRUE, xo, (size_t)nh * E * 4, dfl_xs_.data(), 0, nullptr,
+                                   nullptr));
       tp_bcast0(dfl_xs_.data(), nh * E);
     }
     return dflash_head(tok, max_drafts, split);
   }
-  // the drafts' rows 1 .. B-1 (dfl_x_): final norm, the target's head, the selector's projection, the selector
+  // the drafts' rows dfl_row0_ .. B-1 (dfl_x_): final norm, the target's head, the selector's projection, the selector
   std::vector<int> dflash_head(int tok, int max_drafts, bool split) {
-    const int saved = cur_T_, nd = dfl_B_ - 1;
+    const int saved = cur_T_, nd = dfl_nd();
     // (a model with a logit softcap: a copy of the head's description, so the cap stays out of its GEMVs (head_defs);
     //  the drafts' logits as llama.cpp's DFlash2 has them, the scale and cap its drafter's own keys. In passes of up
     //  to 8 rows, the head GEMVs' most: a block of 16 has 15 draft rows, whose GEMM would decode the whole head into
@@ -883,12 +974,14 @@
     const GpuWeight& hw = dh ? draft_head_ : hp.softcap > 0.0f ? head_nocap : lm_head_;
     const int nh = std::min(nd, std::max(1, max_drafts)), nl = dh ? draft_head_.N : n_logits();
     const bool one = dfl_gemv_form() == 1 && !hw.wq, sel = dfl_hproj_.N > 0;
+    const bool conf = !dfl_conf_.empty();  // (DSpark on GPU 0: its confidence reads the normed rows)
+    const size_t E4 = (size_t)hp.n_embd * 4;
     {
       const Mt16 m16(*this, one);
       for (int r0 = 0; r0 < nh; r0 += one ? 16 : 8) {
         const int n = std::min(one ? 16 : 8, nh - r0);
         cur_T_ = n;
-        dfl_norm(dfl_x_, 1 + r0, dfl_norm_, n, nullptr);
+        dfl_norm(dfl_x_, dfl_row0_ + r0, dfl_norm_, n, conf ? from(dfl_h_, r0 * E4) : nullptr);
         const cl_mem lg = r0 ? from(logits_, (size_t)r0 * nl * 4) : logits_;
         linear("dfl_head", hw, 16, lg, nl, 0, 0, true);
         if (sel)
@@ -900,6 +993,8 @@
     if (sel)
       CL_CHECK(clEnqueueReadBuffer(cl_.queue, dfl_hp_, CL_TRUE, 0, (size_t)nh * dfl_rank_ * 4, dfl_hph_.data(), 0,
                                    nullptr, nullptr));
+    if (conf)
+      CL_CHECK(clEnqueueReadBuffer(cl_.queue, dfl_h_, CL_TRUE, 0, nh * E4, dfl_hph_.data(), 0, nullptr, nullptr));
     cur_T_ = saved;
     // each draft row's top-K candidates (logit, token), its largest logit and its sum of exponentials over the
     // vocabulary (this GPU's rows of it on a tensor split)
@@ -928,7 +1023,9 @@
   // The candidate selector: for each draft row, its candidates' score = logit + <pred[prev] * h, succ[cand]>, a greedy
   // path. Drafts are kept while the drafter's own probability of the chosen path stays >= ARC_DFL_P (each draft
   // verified costs more rows in the main model's pass: an unlikely tail is cheaper not to check). mx / z: each row's
-  // largest logit and sum of exponentials over the whole vocabulary
+  // largest logit and sum of exponentials over the whole vocabulary.
+  // DSpark: score = logit + <w1[prev], w2[cand]>, and the drafter's own confidence (the probability that the model
+  // takes the draft, sigmoid of its confidence head on the row and w1[prev]) in the place of that probability
   std::vector<int> dfl_select(int tok, int nh, const std::vector<std::vector<std::pair<float, int>>>& cand,
                               const float* mx, const double* z) {
     static const double min_p = getenv("ARC_DFL_P") ? atof(getenv("ARC_DFL_P")) : 0.3;  // (code 11.4 -> 11.6, prose up)
@@ -937,10 +1034,19 @@
     const int rk = dfl_rank_;
     double path_p = 1.0;
     for (int t = 0; t < nh && !cand[t].empty(); ++t) {
-      const float* h = &dfl_hph_[(size_t)t * rk];
+      const float* h = &dfl_hph_[(size_t)t * (dfl_markov_ ? hp.n_embd : rk)];
       float ph[1024], sv[1024];
       dfl_cb_row(false, prev, ph);
-      for (int r = 0; r < rk; ++r) ph[r] *= h[r];
+      double conf = 0.0;
+      if (!dfl_conf_.empty()) {
+        const size_t E = hp.n_embd;
+        double s = dfl_conf_[E + rk];
+        for (size_t e = 0; e < E; ++e) s += (double)dfl_conf_[e] * h[e];
+        for (int r = 0; r < rk; ++r) s += (double)dfl_conf_[E + r] * ph[r];
+        conf = 1.0 / (1.0 + std::exp(-s));
+      }
+      if (!dfl_markov_)
+        for (int r = 0; r < rk; ++r) ph[r] *= h[r];
       double best = -1e300;
       int bt = cand[t][0].second;
       float lb = cand[t][0].first;
@@ -951,7 +1057,7 @@
         if (sc > best) best = sc, bt = c, lb = v;
       }
       if (min_p > 0) {
-        path_p *= std::exp((double)lb - mx[t]) / z[t];
+        path_p *= !dfl_conf_.empty() ? conf : std::exp((double)lb - mx[t]) / z[t];
         if (t > 0 && path_p < min_p) break;  // (the first draft always goes)
       }
       out.push_back(bt);
@@ -1349,7 +1455,7 @@
     }
     if (dfl_used_) {
       if (mtp_block_) mtp_sync_rows(tok);
-      max_drafts = std::clamp(max_drafts, 1, std::clamp(opt.mtp_drafts, 1, std::min(kMaxDrafts, dfl_B_ - 1)));
+      max_drafts = std::clamp(max_drafts, 1, std::clamp(opt.mtp_drafts, 1, std::min(kMaxDrafts, dfl_nd())));
       if (pos + 1 + max_drafts > ctx) max_drafts = std::max(1, ctx - pos - 1);
       return dflash_draft(tok, max_drafts);
     }

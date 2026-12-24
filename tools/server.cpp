@@ -528,7 +528,10 @@ class Server {
       r.set("speech_reserve_bytes", (double)speech_reserve_);
       r.set("gpus", gpus_);
       r.set("mtp", eng_.has_mtp);  // (any drafter, as before; drafter says which)
-      r.set("drafter", !eng_.has_mtp ? "none" : eng_.dfl_ ? "dflash2" : eng_.dsp_on() ? "dspark" : "mtp");
+      r.set("drafter", !eng_.has_mtp                        ? "none"
+                       : eng_.dfl_dspark() || eng_.dsp_on() ? "dspark"
+                       : eng_.dfl_                          ? "dflash2"
+                                                            : "mtp");
       r.set("mtp_drafts", eng_.opt.mtp_drafts);
       {  // (the web UI's controls follow the model: its thinking switch, Qwen3.8's effort levels, the GGUF's sampling)
         const std::string& tpl = eng_.gguf().get_str("tokenizer.chat_template");
@@ -1717,6 +1720,7 @@ static int server_main(int argc, char** argv) {
             "                        laptop; Qwen4's, incoai / RadixArk Qwen4-35B-A3B-DFlash2: with --draft dflash,\n"
             "                        the -df entry). With --ctx auto, a --dflash drafter that leaves no room for any\n"
             "                        context is dropped (a warning; the model runs without it)\n"
+            "                        Spark-X2.6: its DSpark drafter's .gguf (found next to the model with --mtp)\n"
             "  --no-dflash           no DFlash2 drafter (--mtp: the model's MTP block only)\n"
             "  --dspark FILE         Inkling 2: speculative decoding with its DSpark drafter (unsloth's\n"
             "                        dspark-Inkling-2-Mini-Q8_0.gguf; 3 drafts per step), for greedy requests\n"

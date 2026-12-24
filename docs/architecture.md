@@ -108,7 +108,8 @@ zero/       the engine: engine.h (the forward passes, dispatch) with its parts, 
             to text), kernels/ (gemm.cl DP4a / int8 XMX GEMM, gemm_x8.cl its 8-lane XMX form, gemm_xw.cl /
             gemm_xw8.cl the wide-tile H8 GEMM on 16 / 8 lanes, h8.cl + rot.cl H8's rotation, gemm_x16.cl f16 XMX
             GEMM (ARC_X16), decode.cl JIT decode + GEMV (decode_moe.cl: MoE experts), ops*.cl norms / DeltaNet /
-            attention / quantization / encoders / Flash Next / DFlash2 / DeepSeek in parts (a kernel builds from its
+            attention / quantization / encoders / Flash Next / DFlash2 (and Spark-X2.6's DSpark drafter, the same
+            path: engine_drafters.h) / DeepSeek in parts (a kernel builds from its
             part and the ones before it: KernelParts in clrt.h), attn_x.cl / attn_fx.cl / attn_fxq.cl / gdn_x.cl
             attention and DeltaNet on XMX, moe.cl expert routing and GEMMs, tp.cl the multi-GPU sums,
             whisper.cl / asr.cl speech),

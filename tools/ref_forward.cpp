@@ -1571,6 +1571,7 @@ static int emb_first = 0, emb_rows = 0;  // (the rows REF_EMB set)
 #include "ref_inkling2.h"  // (Inkling 2: inkling2_layers)
 #include "ref_glimmer.h"   // (Muse Glimmer: glimmer_layers)
 #include "ref_nanbeige.h"  // (Nanbeige4.3: nanbeige_layers)
+#include "ref_dspark.h"    // (its DSpark drafter, REF_DSPARK: dspark_report)
 #include "ref_spark.h"     // (Spark-X2.6: spark_layers)
 
 // The output head on n rows of xs: the logits, soft-capped, V per row. Inkling 2's head has more rows than its
@@ -1670,6 +1671,9 @@ int main(int argc, char** argv) {
   const bool glim = A == "muse-glimmer";
   if (glim) glimmer_layers(toks, x);  // (x: the output norm's result)
   if (A == "nanbeige") nanbeige_layers(toks, x);
+  std::unique_ptr<DsparkRef> dspark;
+  if (const char* df = getenv("REF_DSPARK"); df && A == "spark2_5") dspark = std::make_unique<DsparkRef>(df);
+  DSP = dspark.get();
   if (A == "spark2_5") spark_layers(toks, x);
   for (int il = 0; il < nl && A != "gemma4" && A != "qwen4exp" && A != "deepseek41" && !ink && !glim &&
                    A != "nanbeige" && A != "spark2_5"; ++il) {
@@ -1893,6 +1897,14 @@ int main(int argc, char** argv) {
   const std::vector<float> on =
       f.find("output_norm.weight") && !ink && !glim ? vecf("output_norm.weight") : std::vector<float>();
   auto out_norm = [&](float* v) { if (!on.empty()) rmsnorm(v, E, on.data(), eps); };
+  if (dspark) {
+    const GgufTensor& te = f.get("token_embd.weight");
+    const size_t er = te.nbytes / te.dims[1];
+    auto embed = [&](int t, float* o) { dequant_row(te.type, te.data + (size_t)t * er, E, o); };
+    auto rows = [&](std::vector<float>& xs, int n, int v, std::vector<float>& l) { head(xs, n, v, l); };
+    dspark_report(*dspark, toks, x, V, embed, out_norm, rows);
+    return 0;
+  }
   if (getenv("REF_PPL")) {
     // perplexity-style scoring of this chunk: negative log-likelihood of tokens T/2+1 .. T-1
     std::vector<float> xs(x.begin() + (size_t)(T / 2) * E, x.end() - E), lg;

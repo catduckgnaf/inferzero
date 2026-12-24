@@ -315,13 +315,16 @@
 - `--dflash DIR` (inferzero: `serverz`, `runz`): speculative decoding with a DFlash2 block drafter, `DIR` being
   the folder with its `config.json` and `model.safetensors` (the snapshot folder of `hf download
   z-lab/Qwen3.8-27B-DFlash2` for the 27B, `hf download incoai/Qwen3.6-35B-A3B-DFlash2` for the 35B), or a drafter's
-  `.gguf` file (Muse Glimmer: `dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf` from unsloth's Muse-Glimmer-1.5-30B-GGUF). It drafts a
+  `.gguf` file (Muse Glimmer: `dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf` from unsloth's Muse-Glimmer-1.5-30B-GGUF;
+  Spark-X2.6: `Spark-X2.6-4B-DSpark.gguf` from XHToken's Spark-X2.6-4B-DSpark-GGUF, a DSpark drafter in the same form,
+  up to 7 drafts a step, cut where its own confidence falls). It drafts a
   block of 7 tokens per pass from the main model's hidden states. The model's MTP block stays loaded and each step
   picks the drafter: DFlash2 while its drafts are accepted, else MTP. Greedy answers are identical to plain decoding.
   A `.gguf` drafter is read in llama.cpp's DFlash2 form (`dflash.*` keys, Q8_0 weights). A drafter that cannot be
   read (another kind of file, a missing `config.json`) logs one line and the model runs without it; `--ctx auto`
   drops a drafter that leaves no room for the smallest context, with one warning.
-  With `--mtp` and no `--dflash`, the server looks for a drafter itself: first a `dflash-*.gguf` next to the model
+  With `--mtp` and no `--dflash`, the server looks for a drafter itself: first a `.gguf` with `dflash` or `dspark` in
+  its name next to the model
   whose `dflash.*` keys fit it (its width, the layers it reads; one named after the model first, then the Q8_0
   file), then a DFlash2 repository in the Hugging Face cache. `--no-dflash` turns that off.
   A model with a DFlash2 drafter is also listed with one drafter only: `<id>-nodf` drafts with the MTP block only,

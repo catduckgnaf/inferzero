@@ -95,6 +95,7 @@ inline void spark_layers(const std::vector<int>& toks, std::vector<float>& x) {
     matmul(p + "ffn_down.weight", g, T, d);
     for (size_t i = 0; i < x.size(); ++i) x[i] += d[i];
     dump_last();
+    if (DSP) DSP->tap(il, x);
     zlog::eprintf("\rlayer %d/%d", il + 1, nl);
   }
   if (df) {

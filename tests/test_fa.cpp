@@ -5,7 +5,7 @@
 // byte too. Then attn_prep sized to the heads (the attention plan's AttnPrep::Sized: -DPREP_HD, -DROPE_NORM, a layer
 // without RoPE, -DPREP_RING; its float and int8 rows), attn_gate_quant at 128-dim heads, and the int8 attention
 // (attn_q8, attn_split) over a ring smaller than the positions against a flat cache, with a window and chunks longer
-// than it.
+// than it. The block drafter's own kernels (dfl_norm_rope, dfl_attn, dfl_attn_t) in DFlash2's form and DSpark's.
 // usage: test_fa [kernel_file]
 #include "../src/clrt.h"
 #include "../src/quants.h"
@@ -624,6 +624,91 @@ int main(int argc, char** argv) {
            "rows), %d not the flat cache's bytes, %d off the CPU (worst rel err %.2e; a window one key off: %.2e at "
            "best) %s\n", win, chunk, cap, steps, bad_ring, bad_ref, worst, nearest_off, ok ? "OK" : "FAIL");
     fails += !ok;
+  }
+  // The block drafter (ops_dflash.cl) against the CPU: DFlash2's form (128 dims, q / k norms, a window a row, causal or
+  // not) and DSpark's (256 dims, no norms, the first row's window for the whole block: Spark-X2.6), the context ring
+  // smaller than the positions
+  for (int form = 0; form < 3; ++form) {
+    const bool spark = form == 2;
+    const int HD = spark ? 256 : 128, NH = 8, NKV = 2, G = NH / NKV, rows = 7, R = 96, win = 64, start = 150;
+    const int causal = form == 1, KVW = NKV * HD;
+    const std::string defs = spark ? " -DDFL_HD=256 -DDFL_NO_QKNORM -DDFL_BLOCK_WIN" : "";
+    const std::string base = "-cl-std=CL3.0 -cl-mad-enable", heads = spark ? "1" : std::to_string(G);
+    cl_program pr = cl.build(src, base + defs), pt = cl.build(src, base + " -DDFT_G=" + heads + defs);
+    auto rnd = [&](size_t n, float s) {
+      std::vector<float> v(n);
+      for (auto& x : v) x = nd(rng) * s;
+      return v;
+    };
+    std::vector<float> q = rnd((size_t)rows * NH * HD, 1.0f), kb = rnd((size_t)rows * KVW, 1.0f);
+    const std::vector<float> vb = rnd(kb.size(), 1.0f), rk = rnd((size_t)R * KVW, 1.0f), rv = rnd(rk.size(), 1.0f);
+    const std::vector<float> w = rnd(HD, 0.2f);
+    auto buf = [&](const std::vector<float>& v) { return cl.buffer(CL_MEM_READ_WRITE, v.size() * 4, v.data()); };
+    auto read = [&](cl_mem b, size_t n) {
+      std::vector<float> v(n);
+      CL_CHECK(clEnqueueReadBuffer(cl.queue, b, CL_TRUE, 0, n * 4, v.data(), 0, nullptr, nullptr));
+      return v;
+    };
+    // (the norm and the rotation, on the q rows)
+    std::vector<double> qr(q.size());
+    for (int i = 0; i < rows; ++i)
+      for (int h = 0; h < NH; ++h) {
+        const float* s = &q[((size_t)i * NH + h) * HD];
+        double* o = &qr[((size_t)i * NH + h) * HD];
+        double ss = 0;
+        for (int d = 0; d < HD; ++d) ss += (double)s[d] * s[d];
+        const double r = spark ? 1.0 : 1.0 / std::sqrt(ss / HD + 1e-6);
+        for (int d = 0; d < HD / 2; ++d) {
+          const double th = (start + i) * std::pow(10000.0, -2.0 * d / HD), c = std::cos(th), sn = std::sin(th);
+          const double a = s[d] * r * (spark ? 1.0 : w[d]), b = s[d + HD / 2] * r * (spark ? 1.0 : w[d + HD / 2]);
+          o[d] = a * c - b * sn, o[d + HD / 2] = a * sn + b * c;
+        }
+      }
+    cl_mem bq = buf(q), bw = buf(w), bkb = buf(kb), bvb = buf(vb), brk = buf(rk), brv = buf(rv);
+    {
+      cl_kernel k = cl.kernel(pr, "dfl_norm_rope");
+      int ld = NH * HD, p0 = start;
+      float eps = 1e-6f, ts = std::pow(10000.0f, -2.0f / HD);
+      set_args(k, 0, bq, ld, bw, eps, p0, ts);
+      size_t gws[2] = {(size_t)16 * NH, (size_t)rows}, lws[2] = {16, 1};
+      CL_CHECK(clEnqueueNDRangeKernel(cl.queue, k, 2, nullptr, gws, lws, 0, nullptr, nullptr));
+      q = read(bq, q.size());
+      const double e = rel_err(q, qr);
+      printf("dfl_norm_rope HD %d%s: rel err %.1e %s\n", HD, spark ? " no norm" : "", e, e < 1e-4 ? "OK" : "FAIL");
+      fails += !(e < 1e-4);
+    }
+    std::vector<double> ref(q.size(), 0.0);
+    for (int i = 0; i < rows; ++i)
+      for (int h = 0; h < NH; ++h) {
+        const int g = h / G, lo = std::max(0, start + (spark ? 0 : i) - win + 1), nc = start - lo;
+        const int nk = nc + (causal ? i + 1 : rows);
+        std::vector<double> s(nk, 0.0);
+        double mx = -1e300, z = 0;
+        auto at = [&](const std::vector<float>& ring, const std::vector<float>& blk, int k) {
+          return (k < nc ? &ring[(size_t)((lo + k) % R) * KVW] : &blk[(size_t)(k - nc) * KVW]) + g * HD;
+        };
+        for (int k = 0; k < nk; ++k) {
+          const float* kr = at(rk, kb, k);
+          for (int d = 0; d < HD; ++d) s[k] += (double)q[((size_t)i * NH + h) * HD + d] * kr[d];
+          mx = std::max(mx, s[k] /= std::sqrt((double)HD));
+        }
+        for (int k = 0; k < nk; ++k) z += s[k] = std::exp(s[k] - mx);
+        for (int k = 0; k < nk; ++k)
+          for (int d = 0; d < HD; ++d) ref[((size_t)i * NH + h) * HD + d] += s[k] / z * at(rv, vb, k)[d];
+      }
+    for (int tiled = 0; tiled < 2; ++tiled) {
+      cl_kernel k = cl.kernel(tiled ? pt : pr, tiled ? "dfl_attn_t" : "dfl_attn");
+      cl_mem bo = cl.buffer(CL_MEM_READ_WRITE, q.size() * 4, nullptr);
+      int RR = R, st = start, rw = rows, wn = win, nh1 = NH, nk1 = NKV, ca = causal;
+      set_args(k, 0, bq, bkb, bvb, brk, brv, RR, st, rw, wn, nh1, nk1, bo, ca);
+      const size_t l0 = tiled ? 128 : HD, hg = tiled ? atoi(heads.c_str()) : 1;
+      size_t gws[2] = {l0, (size_t)rows * (NH / hg)}, lws[2] = {l0, 1};
+      CL_CHECK(clEnqueueNDRangeKernel(cl.queue, k, 2, nullptr, gws, lws, 0, nullptr, nullptr));
+      const double e = rel_err(read(bo, q.size()), ref);
+      printf("%s HD %d%s%s: rel err %.1e %s\n", tiled ? "dfl_attn_t" : "dfl_attn", HD, causal ? " causal" : "",
+             spark ? " block window" : "", e, e < 1e-4 ? "OK" : "FAIL");
+      fails += !(e < 1e-4);
+    }
   }
   printf(fails ? "test_fa: %d FAILED\n" : "test_fa: all passed\n", fails);
   return fails ? 1 : 0;

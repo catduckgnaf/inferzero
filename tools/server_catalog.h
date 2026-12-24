@@ -709,22 +709,30 @@ static bool dflash_fits(const Json& cfg, int64_t n_embd, int64_t n_layer, bool s
     if (!i.is_number() || i.as_int() < 0 || i.as_int() >= n_layer) return false;
   return same_version && !ids.empty();
 }
+// a drafter's file or repository by its name: DFlash2, or DSpark in the same GGUF form (Spark-X2.6's)
+static bool dflash_named(const std::string& lower) {
+  return lower.find("dflash") != std::string::npos || lower.find("dspark") != std::string::npos;
+}
 static bool dflash_gguf_fits(const std::filesystem::path& p, int64_t n_embd, int64_t n_layer, int64_t n_vocab,
                              const std::string& ver) {
   const std::string fn = lower_ascii(p.filename().string());
-  if (lower_ascii(p.extension().string()) != ".gguf" || fn.find("dflash") == std::string::npos) return false;
+  if (lower_ascii(p.extension().string()) != ".gguf" || !dflash_named(fn)) return false;
   try {
     const GgufFile g(p.string());
     if (g.get_str("general.architecture", "") != "dflash") return false;
-    if (!g.find("selector_hidden.weight") || !g.find("selector_predecessor.weight") ||
-        !g.find("selector_successor.weight"))
+    // (as Engine::load_dflash_gguf reads them: DSpark's Markov matrices, fc and a gate a head, or the selector's)
+    const bool dspark = g.find("markov_w1.weight") != nullptr;
+    const int64_t hd = dspark ? 256 : 128;
+    if (dspark ? !g.find("markov_w2.weight") || !g.find("fc.weight") || !g.find("blk.0.attn_gate.weight")
+               : !g.find("selector_hidden.weight") || !g.find("selector_predecessor.weight") ||
+                     !g.find("selector_successor.weight"))
       return false;
-    if (g.get_int("dflash.embedding_length", 0) != n_embd || g.get_int("dflash.attention.key_length", 128) != 128 ||
-        g.get_int("dflash.attention.value_length", 128) != 128)
+    if (g.get_int("dflash.embedding_length", 0) != n_embd || g.get_int("dflash.attention.key_length", 128) != hd ||
+        g.get_int("dflash.attention.value_length", hd) != hd)
       return false;
     const int64_t ntl = g.get_int("dflash.num_target_layers", 0);
     if (ntl > 0 && ntl != n_layer) return false;
-    const auto& pred = g.get("selector_predecessor.weight");
+    const auto& pred = g.get(dspark ? "markov_w1.weight" : "selector_predecessor.weight");
     if (n_vocab > 0 && (pred.dims.size() != 2 || (int64_t)pred.dims[1] < n_vocab ||
                         (int64_t)pred.dims[1] > n_vocab + 4096))
       return false;
@@ -825,7 +833,7 @@ static std::string find_dflash(const std::string& model, bool* on_request) {
           if (e.is_regular_file(ec)) consider_gguf(e.path());
         continue;
       }
-      if (dn.find("dflash") == std::string::npos) continue;
+      if (!dflash_named(dn)) continue;
       const std::string dv = qwen_version(dn);
       if (!ver.empty() && !dv.empty() && dv != ver) continue;  // (a drafter for another Qwen version)
       for (const auto& s : dir_list(d.path() / "snapshots")) {
@@ -1597,9 +1605,9 @@ static std::map<std::string, bool> model_words(const ModelInfo& m) {
   //  not MoE, Gemma, Flash Next or Qwen3; whether the GPU takes H8 is the launchers' PC words)
   // (moe_std, 2026-11-22: a standard Qwen MoE (qwen35moe: the 35B-A3B), not Flash Next or Gemma 4's: the layer
   //  split's model word, which Flash Next's "moe" would wrongly let in)
-  // (dflash, 2026-12-21: drafts with a DFlash2 GGUF and has no MTP block (Muse Glimmer): the MTP block's switches are
-  //  not its, and its Drafting is Off or DFlash2)
-  const bool glim = m.arch == "muse-glimmer";
+  // (dflash, 2026-12-21: drafts with a DFlash2 or DSpark GGUF and has no MTP block (Muse Glimmer, Spark-X2.6): the MTP
+  //  block's switches are not its, and its Drafting is Off or DFlash2)
+  const bool glim = m.arch == "muse-glimmer" || m.dflash_only;
   return {{"dense", !m.moe}, {"moe", m.moe}, {"moe_std", m.moe && m.arch == "qwen35moe"}, {"qsa", m.qsa},
           {"flashnext", m.flashnext}, {"mtp", m.mtp && !glim}, {"dflash", m.mtp && glim},
           {"h8", !m.moe && m.arch == "qwen35"}};

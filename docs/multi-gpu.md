@@ -856,6 +856,8 @@ q-heads each. What differs:
   kv-head's rows out of the other two (the unit `HeadQkv` in `zero/mgpu/tp_rules.h`).
 - **The gate has one row a head**, 16 in all: whole on every GPU, each reading its own heads' values.
 - **The window layers' rings** are kept on every GPU for its kv-heads, as Muse Glimmer's are.
+- **Its DSpark drafter** runs as DFlash2 does ("DFlash2 on the tensor split" above): the drafter on GPU 0, the output
+  head over every GPU's rows, the Markov step on GPU 0.
 
 ## Experts in RAM (GPUs with memory of their own)
 

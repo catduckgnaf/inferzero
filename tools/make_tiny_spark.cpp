@@ -13,7 +13,12 @@
 // --byte-vocab: the first 256 tokens are the bytes, so any text encodes (serverz tests). --mats-type T, --tensor-type
 // SUBSTR=T, --scale S: as make_tiny_glimmer's.
 //
+// --dspark FILE: a tiny DSpark drafter for the model too, laid out as Spark-X2.6-4B-DSpark.gguf (arch dflash: 2 layers,
+// a block of 7 with drafts from its first row, 3 target layers, a gate a head, fc_norm, the Markov matrices and the
+// confidence head; BF16). Random weights: its drafts test the machinery, they are not good guesses.
+//
 // usage: make_tiny_spark OUT.gguf [--seed N] [--byte-vocab] [--mats-type T] [--tensor-type SUBSTR=T] [--scale S]
+//                        [--dspark FILE]
 #include "tiny_gguf.h"  // (Rng, the encoders, Model: the GGUF writer)
 #include <cstdio>
 #include <cstdlib>
@@ -34,16 +39,18 @@ MatTypes g_types;     // (--mats-type T, --tensor-type SUBSTR=T)
 int main(int argc, char** argv) {
   if (argc < 2 || !strcmp(argv[1], "-h") || !strcmp(argv[1], "--help")) {
     LOG_ERR("usage: make_tiny_spark OUT.gguf [--seed N] [--byte-vocab] [--mats-type T] [--tensor-type SUBSTR=T] "
-            "[--scale S]\n");
+            "[--scale S] [--dspark FILE]\n");
     return 2;
   }
   const std::string out = argv[1];
+  std::string dspark;
   uint64_t seed = 2604;
   bool byte_vocab = false;
   for (int i = 2; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--seed" && i + 1 < argc) seed = strtoull(argv[++i], nullptr, 10);
     else if (a == "--scale" && i + 1 < argc) g_init = std::max(0.01, atof(argv[++i]));
+    else if (a == "--dspark" && i + 1 < argc) dspark = argv[++i];
     else if (a == "--byte-vocab") byte_vocab = true;
     else {
       std::string err;
@@ -134,6 +141,67 @@ int main(int argc, char** argv) {
     const bool mt = g_types.all != kNoType;
     printf("%s: %d layers (window %d), n_embd %d, %d q / %d kv heads of %d, FFN %d, vocabulary %d%s%s\n", out.c_str(),
            NL, SWA, E, H, HKV, D, FF, NV, mt ? ", matrices " : "", mt ? ggml_type_name(g_types.all) : "");
+    if (!dspark.empty()) {
+      const int DL = 2, DH = 16, DKV = 4, DF = 512, DR = 32, DB = 7;
+      const std::vector<int64_t> taps = {1, 3, 4};  // (counted from the embeddings: the layers 0, 2 and 3)
+      const uint64_t nt = taps.size(), uDQ = (uint64_t)DH * D, uDK = (uint64_t)DKV * D;
+      const uint32_t BF = GGML_BF16;
+      Model d;
+      const std::string q = "dflash.";
+      d.str("general.architecture", "dflash");
+      d.str("general.name", "Spark-X2.6 tiny DSpark drafter (random weights, inferzero test)");
+      d.u32("general.alignment", 32);
+      d.u32(q + "block_count", DL);
+      d.u32(q + "context_length", 4096);
+      d.u32(q + "embedding_length", E);
+      d.u32(q + "feed_forward_length", DF);
+      d.u32(q + "attention.head_count", DH);
+      d.u32(q + "attention.head_count_kv", DKV);
+      d.u32(q + "attention.key_length", D);
+      d.u32(q + "attention.value_length", D);
+      d.f32(q + "rope.freq_base", 10000.0);
+      d.u32(q + "rope.dimension_count", D);
+      d.f32(q + "attention.layer_norm_rms_epsilon", 1e-6);
+      d.u32(q + "vocab_size", NV);
+      d.u32(q + "attention.sliding_window", SWA);
+      d.arr(q + "attention.sliding_window_pattern", 5, std::vector<int64_t>{1, 1});
+      d.u32(q + "block_size", DB);
+      d.arr(q + "target_layers", 5, taps);
+      d.b(q + "sample_from_anchor", true);
+      d.b(q + "attention.causal", false);
+      d.str(q + "hidden_activation", "gelu");
+      d.u32("tokenizer.ggml.mask_token_id", s0 + 2);
+      const uint64_t uR = DR, uDF = DF;
+      F fn;
+      for (uint64_t i = 0; i < nt; ++i) {
+        const F n = normw(E);
+        fn.insert(fn.end(), n.begin(), n.end());
+      }
+      d.tensor("fc.weight", mat(E, E * (int)nt), BF, S{uE, uE * nt});
+      d.tensor("fc_norm.weight", fn, F32, S{nt, uE});
+      d.tensor("enc.output_norm.weight", normw(E), F32, S{uE});
+      d.tensor("output_norm.weight", normw(E), F32, S{uE});
+      d.tensor("markov_w1.weight", mat(NV, DR, 2.0), BF, S{uV, uR});
+      d.tensor("markov_w2.weight", mat(NV, DR, 2.0), BF, S{uV, uR});
+      d.tensor("conf_proj.weight", mat(1, E + DR), BF, S{1, uE + uR});
+      d.tensor("conf_proj.bias", F{0.5f}, F32, S{1});
+      for (int il = 0; il < DL; ++il) {
+        const std::string b = "blk." + std::to_string(il) + ".";
+        d.tensor(b + "attn_norm.weight", normw(E), F32, S{uE});
+        d.tensor(b + "attn_q.weight", mat(DH * D, E), BF, S{uDQ, uE});
+        d.tensor(b + "attn_k.weight", mat(DKV * D, E), BF, S{uDK, uE});
+        d.tensor(b + "attn_v.weight", mat(DKV * D, E), BF, S{uDK, uE});
+        d.tensor(b + "attn_gate.weight", mat(DH, E), BF, S{(uint64_t)DH, uE});
+        d.tensor(b + "attn_output.weight", mat(E, DH * D), BF, S{uE, uDQ});
+        d.tensor(b + "ffn_norm.weight", normw(E), F32, S{uE});
+        d.tensor(b + "ffn_gate.weight", mat(DF, E), BF, S{uDF, uE});
+        d.tensor(b + "ffn_up.weight", mat(DF, E), BF, S{uDF, uE});
+        d.tensor(b + "ffn_down.weight", mat(E, DF), BF, S{uE, uDF});
+      }
+      d.write(dspark);
+      printf("%s: a DSpark drafter, %d layers, a block of %d, %zu target layers\n", dspark.c_str(), DL, DB,
+             taps.size());
+    }
   } catch (const std::exception& e) {
     LOG_ERR("make_tiny_spark: %s\n", e.what());
     return 1;
