@@ -127,7 +127,7 @@
   `repeat_penalty` / `repeat_last_n`, `logit_bias`, `seed` (0 is a seed too), `stop`, `max_tokens`; `logprobs` /
   `top_logprobs`; `top_k` 0 or less: no top-k (not sent: the model's own default);
   `presence_penalty` not sent: 1.5 during the reasoning on Qwen and Inkling 2 (against endless reasoning), 0 on Muse
-  Glimmer, Gemma 4 and DeepSeek-V4.1; 0 for the answer;
+  Glimmer, Gemma 4, DeepSeek-V4.1 and Nanbeige4.3; 0 for the answer;
   `n` > 1 (without streaming; `/v1/completions` takes `n` too); `response_format` `json_object` / `json_schema` (sampling is constrained, so the answer
   always parses and fits the schema: types, properties / required / additionalProperties, items, prefixItems
   (`items: false`: none past them), minItems / maxItems, enum, const, anyOf / oneOf, allOf (object parts merged into
@@ -202,6 +202,8 @@
     system prompt is processed again once a day;
   - tool calls are not forced or held to their schema yet (`tool_choice` `required` is taken as `auto`), and
     `tool_choice` `none` leaves the tools out of the prompt.
+- Nanbeige4.3's chat format (`src/chat_nanbeige.h`, its GGUF template written out in C++): thinking on or off, and tool
+  calls in Qwen's tags, held to their schema as Qwen's are.
 - Prefix reuse: consecutive requests that share a prefix (agent loops) only process the new tokens.
   `"cache_prompt": false` in a request (llama.cpp's option, e.g. for benchmarks) evaluates the whole prompt: no
   cached prefix, saved conversation or prefix file is used for it.

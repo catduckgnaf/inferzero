@@ -32,6 +32,10 @@ $ArcModels = @(
       "not yet on every card. 32 GB laptops."
     files = @("Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf", "dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf",
       "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf") },
+  [pscustomobject]@{ key = "nb3b"; name = "Nanbeige4.3 3B (small and new; text only)"
+    repo = "Xylolabs/Nanbeige4.3-3B-GGUF"; gb = 3.4; ram = 16
+    plain = "A small model that thinks before it answers and calls tools; text only. 16 GB laptops."
+    files = @("Nanbeige4.3-3B-Q6_K.gguf") },
   # (two GGUF parts in the repository's IQ3_S folder; the first start writes its 56 GB expert file, so `disk` counts
   #  both; serverz --pack then makes a package and the parts can go to a backup disk. Its image projector: bartowski's
   #  f16, put next to the parts, where the server looks for it)

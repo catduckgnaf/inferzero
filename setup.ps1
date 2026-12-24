@@ -1,8 +1,8 @@
 # inferzero setup: everything needed on this laptop, in one command. Safe to run again: done steps are skipped.
 #
 #   setup                        check the requirements, build, choose models to download, connect Pi
-#   setup -Models 27b,4b         download these without asking (27b 35b 35b-gsq qwen4 inkling glimmer flash 9b 4b g12
-#                                g31 e4b whisper asr, all, none)
+#   setup -Models 27b,4b         download these without asking (27b 35b 35b-gsq qwen4 inkling glimmer nb3b
+#                                flash 9b 4b g12 g31 e4b whisper asr, all, none)
 #   setup -Tests                 also build the test tools and run the regression tests (needs the 4B model)
 #   setup -NoPi                  leave Pi alone
 #   setup -Yes                   do not ask (the downloads of the models given with -Models)
@@ -28,8 +28,8 @@ setup: everything inferzero needs on this laptop, in one command. Safe to run ag
 
 USAGE
   setup                          check, build, ask which models to download, connect Pi
-  setup -Models 27b,4b           download these without asking: 27b 35b 35b-gsq qwen4 inkling glimmer flash 9b 4b g12
-                                 g31 e4b, whisper asr (speech to text), or all / none
+  setup -Models 27b,4b           download these without asking: 27b 35b 35b-gsq qwen4 inkling glimmer nb3b
+                                 flash 9b 4b g12 g31 e4b, whisper asr (speech to text), or all / none
   setup -Tests                   also build the test tools and run the regression tests (needs the 4B model)
   setup -NoPi                    leave Pi alone
   setup -Yes                     do not ask: downloads go ahead (with -Models: those models;
@@ -62,6 +62,7 @@ MODELS
   qwen4    Qwen4 35B-A3B (Unsloth UD-IQ4_XS, MTP; experimental) + image projector  32.9 GB (~51 GB of disk with its expert file)
   inkling  Inkling 2 Mini (Unsloth UD-IQ4_XS; text only) + its DSpark drafter  16.2 GB (~31 GB of disk with its expert file)
   glimmer  Muse Glimmer 1.5 30B (Unsloth UD-IQ4_XS, new) + its DFlash2 drafter + image encoder  20.7 GB
+  nb3b     Nanbeige4.3 3B (Xylolabs Q6_K, new)             3.4 GB
   9b   Qwen3.5 9B (Unsloth UD-Q4_K_XL, MTP)                6.1 GB
   4b   Qwen3.5 4B (Unsloth UD-Q4_K_XL, MTP)                3.0 GB
   g12  Gemma 4 12B (Google QAT Q4_0) + image projector + drafter  7.4 GB
@@ -238,8 +239,8 @@ if ($Models) {
     foreach ($k in $Models) {
       Test-Removed $k
       if (-not ($catalog | Where-Object { $_.key -eq $k })) {
-        Bad "unknown model '$k'" ("use 27b 35b 35b-gsq qwen4 inkling glimmer flash 9b 4b g12 g31 e4b whisper asr, " +
-          "all or none")
+        Bad "unknown model '$k'" ("use 27b 35b 35b-gsq qwen4 inkling glimmer nb3b flash 9b 4b g12 g31 e4b " +
+          "whisper asr, all or none")
       }
     }
     $want = $Models
@@ -250,7 +251,7 @@ if ($Models) {
   foreach ($k in $want) {
     Test-Removed $k
     if (-not ($catalog | Where-Object { $_.key -eq $k })) {
-      Bad "unknown model '$k'" "use 27b 35b 35b-gsq qwen4 inkling glimmer flash 9b 4b g12 g31 e4b whisper asr"
+      Bad "unknown model '$k'" "use 27b 35b 35b-gsq qwen4 inkling glimmer nb3b flash 9b 4b g12 g31 e4b whisper asr"
     }
   }
 }

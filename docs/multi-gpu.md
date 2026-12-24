@@ -841,6 +841,13 @@ against the f32 reference (`--kl-ref`, chunk 512):
 
 **Not yet:** the speed, which needs the cards; what Glimmer lacks on one GPU too.
 
+## Nanbeige4.3 (nanbeige, 2026-12-24)
+
+Split by the rules of Qwen's dense models: attention by kv-head, the FFN by columns, two sums a layer. Its layers run
+twice, so a token has 88 sums, 2 for each of the 44 runs. Every GPU keeps its kv-heads' cache for both runs and one
+copy of its share of the weights. `--split layer` cuts the 44 runs, not the 22 layers of the file: a stage holds the
+weights of the runs it makes.
+
 ## Experts in RAM (GPUs with memory of their own)
 
 Experts are read from the SSD unbuffered (no Windows file cache), so a machine with a large RAM never used it for
