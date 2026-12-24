@@ -16,6 +16,8 @@
 //   type the engine reads, CONTRIBUTING.md 3.2); the router, the indexer's proj and the conv stay F32 as in the file.
 // --tensor-type SUBSTR=T: the matrices whose name holds SUBSTR of type T (after --mats-type; the last match wins).
 // --scale S: every matrix drawn S times its default size.
+// --real-widths: the real file's widths (n_embd 3,072, FFN 12,288, 24 recurrent heads, 16 q heads, experts 768 x 4,096,
+//   10 a token) with the layers above and 32 experts: buffer sizes, kernel limits and splits as with the real model.
 // --byte-vocab: tokens 0..255 are GPT-2's byte characters, so text encodes (serverz tests).
 // --drafter FILE: also the model's drafter, a file of its own as the real mtp-NemoChonk-*.gguf: one block after the
 //   model's (attention with the indexer, experts, the nextn.* tensors), Q8_0 with its experts in MXFP4 (--mats-type /
@@ -25,7 +27,7 @@
 //   model's vocabulary then ends with [IMG] and [IMG_END] too.
 //
 // usage: make_tiny_nemochonk OUT.gguf [--seed N] [--mats-type T] [--tensor-type SUBSTR=T] [--top-k N] [--scale S]
-//                            [--byte-vocab] [--drafter FILE] [--mmproj FILE]
+//                            [--real-widths] [--byte-vocab] [--drafter FILE] [--mmproj FILE]
 #include "tiny_gguf.h"  // (Rng, the encoders, Model: the GGUF writer)
 #include <cstdio>
 #include <cstdlib>
@@ -38,9 +40,14 @@ namespace {
 
 using namespace tiny_gguf;
 
-const int E = 512, NL = 8, H = 4, D = 256, IH = 4, ID = 128, FF = 1024, NV = 512;
-const int GH = 4, GK = 128, GV = 64, GR = 3;              // (recurrent: heads, k, v, updates a token)
-const int NE = 16, NU = 4, DL = 256, FE = 512;            // (experts: their count, used, latent width, FFN)
+const int NL = 8, D = 256, IH = 4, ID = 128, NV = 512;
+const int GK = 128, GV = 64, GR = 3;            // (recurrent: k, v, updates a token)
+int E = 512, H = 4, FF = 1024, GH = 4;          // (GH: the recurrent layers' heads)
+int NE = 16, NU = 4, DL = 256, FE = 512;        // (experts: their count, used, latent width, FFN)
+void real_widths() {
+  E = 3072, H = 16, FF = 12288, GH = 24;
+  NE = 32, NU = 10, DL = 768, FE = 4096;
+}
 const char* const LAYERS[NL] = {"R-", "RE", "AE", "R", "RE", "AE", "R", "R-"};
 double g_init = 1.0;                // (--scale S)
 uint32_t g_mats_type = kNoType;     // (--mats-type T)
@@ -66,7 +73,7 @@ uint32_t chonk_type(const std::string& name, uint32_t type, const std::vector<ui
 int main(int argc, char** argv) {
   if (argc < 2 || !strcmp(argv[1], "-h") || !strcmp(argv[1], "--help")) {
     LOG_ERR("usage: make_tiny_nemochonk OUT.gguf [--seed N] [--mats-type T] [--tensor-type SUBSTR=T] "
-            "[--top-k N] [--scale S] [--byte-vocab] [--drafter FILE] [--mmproj FILE]\n");
+            "[--top-k N] [--scale S] [--real-widths] [--byte-vocab] [--drafter FILE] [--mmproj FILE]\n");
     return 2;
   }
   const std::string out = argv[1];
@@ -78,6 +85,7 @@ int main(int argc, char** argv) {
     const std::string a = argv[i];
     if (a == "--seed" && i + 1 < argc) seed = strtoull(argv[++i], nullptr, 10);
     else if (a == "--scale" && i + 1 < argc) g_init = std::max(0.01, atof(argv[++i]));
+    else if (a == "--real-widths") real_widths();
     else if (a == "--byte-vocab") byte_vocab = true;
     else if (a == "--drafter" && i + 1 < argc) drafter = argv[++i];
     else if (a == "--mmproj" && i + 1 < argc) mmproj = argv[++i];
@@ -183,7 +191,7 @@ int main(int argc, char** argv) {
 
     const uint32_t F32 = GGML_F32, Q4K = GGML_Q4_K, Q5K = GGML_Q5_K, Q6K = GGML_Q6_K, Q8 = GGML_Q8_0;
     const uint64_t uE = E, uD = (uint64_t)H * D, uGK = GH * GK, uGV = GH * GV;
-    const uint64_t uF = FF, uV = NV, uFE = FE, uDL = DL;
+    const uint64_t uF = FF, uV = NV, uFE = FE, uDL = DL, uNE = NE, uGH = GH;
     // the streams, as the converter writes them: read sigmoid(x), write 2 sigmoid(x), mix diag(1 - f sigmoid(x))
     auto sig = [&](double c) { return (float)(c / (1.0 + std::exp(-rng.normal()))); };
     auto three = [&](double c) { return F{sig(c), sig(c), sig(c)}; };
@@ -213,13 +221,13 @@ int main(int argc, char** argv) {
     };
     auto experts = [&](Model& w, const std::string& b, uint32_t up, uint32_t down, uint32_t q5) {
       w.tensor(b + "ffn_pre_exp_norm.weight", normw(E), F32, S{uE});
-      w.tensor(b + "ffn_gate_inp.weight", mat(NE, E), F32, S{NE, uE});
-      w.tensor(b + "exp_probs_b.bias", normw(NE, 0.0), F32, S{NE});
+      w.tensor(b + "ffn_gate_inp.weight", mat(NE, E), F32, S{uNE, uE});
+      w.tensor(b + "exp_probs_b.bias", normw(NE, 0.0), F32, S{uNE});
       w.tensor(b + "ffn_latent_down.weight", mat(DL, E), Q8, S{uDL, uE});
       w.tensor(b + "ffn_latent_up.weight", mat(E, DL), Q8, S{uE, uDL});
       w.tensor(b + "ffn_routed_norm.weight", normw(DL), F32, S{uDL});
-      w.tensor(b + "ffn_up_exps.weight", mat(NE * FE, DL), up, S{NE, uFE, uDL});
-      w.tensor(b + "ffn_down_exps.weight", mat(NE * DL, FE), down, S{NE, uDL, uFE});
+      w.tensor(b + "ffn_up_exps.weight", mat(NE * FE, DL), up, S{uNE, uFE, uDL});
+      w.tensor(b + "ffn_down_exps.weight", mat(NE * DL, FE), down, S{uNE, uDL, uFE});
       w.tensor(b + "ffn_up_shexp.weight", mat(FE, E), q5, S{uFE, uE});
       w.tensor(b + "ffn_down_shexp.weight", mat(E, FE), q5, S{uE, uFE});
     };
@@ -239,10 +247,10 @@ int main(int argc, char** argv) {
         w.tensor(b + "attn_output.weight", mat(E, GH * GV), Q6K, S{uE, uGV});
         w.tensor(b + "attn_gate.weight", mat(GH * GV, E), Q6K, S{uGV, uE});
         w.tensor(b + "ssm_conv1d.weight", normw((size_t)C * 4, 0.3, 0.5), F32, S{(uint64_t)C, 4});
-        w.tensor(b + "ssm_alpha.weight", mat(GH, E), Q8, S{GH, uE});
-        w.tensor(b + "ssm_beta.weight", mat(GH * GR, E), Q8, S{GH * GR, uE});
-        w.tensor(b + "ssm_a.weight", normw(GH, -0.5), F32, S{GH});
-        w.tensor(b + "ssm_dt.bias", normw(GH, -2.0, 0.5), F32, S{GH});
+        w.tensor(b + "ssm_alpha.weight", mat(GH, E), Q8, S{uGH, uE});
+        w.tensor(b + "ssm_beta.weight", mat(GH * GR, E), Q8, S{uGH * GR, uE});
+        w.tensor(b + "ssm_a.weight", normw(GH, -0.5), F32, S{uGH});
+        w.tensor(b + "ssm_dt.bias", normw(GH, -2.0, 0.5), F32, S{uGH});
         w.tensor(b + "ssm_norm.weight", normw(GH * GV), F32, S{uGV});
       } else {
         attention(w, b, Q5K, Q6K);

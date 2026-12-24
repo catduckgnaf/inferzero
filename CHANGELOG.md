@@ -1,6 +1,6 @@
 # Changelog
 
-## 2026-12-24: released as 2026.12.24.01
+## Unreleased
 
 - **First step of NemoChonk (Mistral 5 Nano) on the GPU: the text path, on one GPU or split over several.** The
   shared layers gained what it needs: three linear residual streams, a DeltaNet with three updates a token, latent
@@ -63,6 +63,13 @@
 - **The expert file and packages (`serverz --pack`) take experts without a gate matrix** (NemoChonk's: up and down
   only). A record is then the up rows and the down rows; other models' files keep their layout, so none is written
   again.
+- **NemoChonk's DeltaNet with its products made ahead, opt-in** (`ARC_GDN_AHEAD=1`), and the same for 8-lane XMX
+  (Alchemist, the Arc 140T; `gdn_ahead8.cl`), there for Qwen3.5 / 3.6 / 3.8 and Qwen4 too. Not run on a GPU yet: the
+  kernels' text run on the CPU is within 0.00001 of the rule computed token by token in f64, and it compiles for these
+  GPUs without spills. Off by default until its speed and KL are measured; the B-series default for Qwen is unchanged.
+
+## 2026-12-24: released as 2026.12.24.01
+
 - **Experts in Q4_K, Q5_K and Q2_K are unpacked faster, opt-in** (`ARC_W8_FAST=3`, WitcherWanderer's PR #304), and those
   no token of a prompt chose are skipped. On a Pro B70 in Qwen4's fast mode, a 4K prompt is 2.6 % faster with UD-IQ4_XS
   and 4.4 % with UD-Q4_K_XL; on an A770 4 % with UD-IQ4_XS. The answers are the same, and it takes no extra GPU memory.
