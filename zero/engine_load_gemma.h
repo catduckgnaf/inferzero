@@ -244,12 +244,16 @@
       out_hc_down_ = load_hc_down("output_hc_down.weight", "");
       out_hc_up_ = load_hc_up("output_hc_up.weight");
     } else {
+      if (hp.hc_lin) out_hcl_ = load_stream_read("hc_head_read.weight");
       // (Hparams::logit_scale, Muse Glimmer's: in the norm's weights, so the head's input and its logits are scaled)
-      out_norm_ = load_f32("output_norm.weight", hp.logit_scale);
+      out_norm_ = hp.one_mixer ? load_norm_pad("output_norm.weight") : load_f32("output_norm.weight", hp.logit_scale);
     }
     // lm_head is only ever a GEMV on the last token: keep just the raw rows.
     const GgufTensor& lt_full = f_.find("output.weight") ? f_.get("output.weight") : *tok_embd_;
-    const GgufTensor& lt = tp_head(lt_full);
+    std::vector<uint8_t> lt_rows;
+    GgufTensor lt_pad;  // (rows of n_embd_file values padded to n_embd)
+    if (hp.n_embd_file) lt_pad = padded_tensor(tp_head(lt_full), lt_rows);
+    const GgufTensor& lt = hp.n_embd_file ? lt_pad : tp_head(lt_full);
     lm_head_.N = (int)lt.dims[1];
     lm_head_.K = (int)lt.dims[0];
     // (ARC_HEAD_Q=q4_0 / q5_0, 2026-11-24, Inkling 2's I2 step 5, opt-in with its own KL run: the head requantized

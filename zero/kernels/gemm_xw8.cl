@@ -136,6 +136,175 @@ inline int8 xw8_mad(int8 a, int8 b, int8 c) {
 #define xw8_mad(a, b, c) intel_sub_group_i8_i8_matrix_mad_k32((a), (b), (c))
 #endif
 
+#ifdef XW_W2
+// -DXW_W2 (ARC_H8_W2=2 on 8 lanes, zero/xe2/engine_xw.h xw_w2_run8): the three products of the two-plane H8 GEMM in one
+// launch, as gemm_xw.cl's XW_W2 on 16 lanes: the activations (aq, asc) x the weights (wq, wh), the activations'
+// residual (aq2) x the weights, and the activations x the weights' residual (wq2). Both residuals are in 1/254 of
+// their value's step (h8.cl -DQ2_FIX, rot_pack_res), so their two products have one scale and share one sum: two sets
+// of accumulators, not three. |sum| <= 2 x 127 x 127 x K: the host keeps a piece of K below 66,000 values. The
+// operands in the packed orders (XW_PACKA, XW_PACKW), a work-group's chunk of all four copied to local memory once
+// and double-buffered, as the big tile below: a sub-group copies its unit of each plane (XW_WGX x XW_WGY divides the
+// units of a plane), reads what its tile needs, and runs a half (32 values) at a time, so only half of B is held.
+#if !defined(XW_WGY) || XW_WGX * XW_WGY > 32
+#error "XW_W2: XW_WGY, up to 32 sub-groups a work-group"
+#endif
+#define W2_AW (XW_WGY * XW_TG * 128)  // words of a plane of A a chunk
+#define W2_BW (XW_WGX * XW_NC * 256)  // ... of B
+#define W2_NS (XW_WGX * XW_WGY)
+#define W2_AU (W2_AW / 64 / W2_NS)  // units of 64 words of a plane a sub-group copies
+#define W2_BU (W2_BW / 64 / W2_NS)
+#if W2_AU < 1 || W2_BU < 1 || W2_AU * W2_NS * 64 != W2_AW || W2_BU * W2_NS * 64 != W2_BW
+#error "XW_W2: the sub-groups must divide each plane's units"
+#endif
+#define W2_UPS (2 * (W2_AU + W2_BU))
+#pragma OPENCL EXTENSION cl_intel_split_work_group_barrier : enable
+#ifdef XW_EMU
+#define W2_ARRIVE()
+#define W2_WAIT() barrier(CLK_LOCAL_MEM_FENCE)
+#else
+#define W2_ARRIVE() intel_work_group_barrier_arrive(CLK_LOCAL_MEM_FENCE)
+#define W2_WAIT() intel_work_group_barrier_wait(CLK_LOCAL_MEM_FENCE)
+#endif
+#define W2_RD(p) as_int8(intel_sub_group_block_read8((__local const uint*)(p)))
+#if defined(XS_DPASW) && !defined(XW_EMU)  // (a fused pair, sx even and odd: each reads half of the token operand)
+#define W2_A int4
+#define W2_RDA(p) as_int4(intel_sub_group_block_read4((__local const uint*)((p) + (sx & 1) * 32)))
+#define W2_MAD(a, b, c) intel_sub_group_i8_i8_split_matrix_mad_k32((a), (b), (c))
+#else
+#define W2_A int8
+#define W2_RDA(p) W2_RD(p)
+#define W2_MAD(a, b, c) xw8_mad((a), (b), (c))
+#endif
+#if XW_NC == 1
+#define W2_T uint2
+#define W2_CRD(p) intel_sub_group_block_read2(p)
+#define W2_CWR(p, v) intel_sub_group_block_write2((p), (v))
+#elif XW_NC == 2
+#define W2_T uint4
+#define W2_CRD(p) intel_sub_group_block_read4(p)
+#define W2_CWR(p, v) intel_sub_group_block_write4((p), (v))
+#else
+#error "XW_W2: XW_NC 1 or 2"
+#endif
+#define W2_LOAD()                                             \
+  _Pragma("unroll") for (int i = 0; i < W2_UPS; ++i) {         \
+    st[i] = intel_sub_group_block_read8(src[i]);               \
+    src[i] += i < 2 * W2_AU ? 128 : 256;                       \
+  }
+#define W2_STORE(b)                                           \
+  _Pragma("unroll") for (int i = 0; i < W2_UPS; ++i)           \
+      intel_sub_group_block_write8((__local uint*)(xs[b] + dst[i]), st[i]);
+
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void gemm_xw8_w2(__global const uint* restrict wq, __global const uint* restrict wh,
+                          __global const uint* restrict wq2, __global const uint* restrict aq,
+                          __global const float* restrict asc, __global const uint* restrict aq2,
+                          __global float* restrict C, int M, int N, int K, int ldc, int c_off, int accumulate,
+                          int rgroup, int s_begin, int s_end) {
+  __local uint xs[2][2 * W2_AW + 2 * W2_BW];  // (A, A's residual, B, B's residual)
+  const int sx = (int)get_local_id(0) / SG, sy = (int)get_local_id(1), sid = sy * XW_WGX + sx;
+  const int NB = N / (LS * XW_NC * XW_WGX), rows = M / (XW_TM * XW_WGY);
+  const int w = get_group_id(0), grp = w / (rgroup * NB), rem = w % (rgroup * NB);
+  const int rin = min(rgroup, rows - grp * rgroup);
+  const int cb = rem / rin, row = grp * rgroup + rem % rin;
+  const int m0 = (row * XW_WGY + sy) * XW_TM, g0 = (cb * XW_WGX + sx) * XW_NC, nch = K / 64;
+  const int ch0 = s_begin * 4, ch1 = s_end * 4;
+
+  // (unit u of a plane of A: half u % 2 of the work-group's token group u / 2; of B: quarter u % 4 of its column group
+  //  u / 4; in local memory at u * 64 of the plane)
+  __global const uint* src[W2_UPS];
+  int dst[W2_UPS];
+#pragma unroll
+  for (int i = 0; i < W2_AU; ++i) {
+    const int u = sid + i * W2_NS;
+    const size_t at = ((size_t)(row * XW_WGY * XW_TG + (u >> 1)) * nch + ch0) * 128 + (u & 1) * 64;
+    src[i] = aq + at, src[W2_AU + i] = aq2 + at;
+    dst[i] = u * 64, dst[W2_AU + i] = W2_AW + u * 64;
+  }
+#pragma unroll
+  for (int i = 0; i < W2_BU; ++i) {
+    const int u = sid + i * W2_NS;
+    const size_t at = ((size_t)(cb * XW_WGX * XW_NC + (u >> 2)) * nch + ch0) * 256 + (u & 3) * 64;
+    src[2 * W2_AU + i] = wq + at, src[2 * W2_AU + W2_BU + i] = wq2 + at;
+    dst[2 * W2_AU + i] = 2 * W2_AW + u * 64, dst[2 * W2_AU + W2_BU + i] = 2 * W2_AW + W2_BW + u * 64;
+  }
+
+  int8 x0[XW_TG][XW_NH], x1[XW_TG][XW_NH];
+#pragma unroll
+  for (int t = 0; t < XW_TG; ++t)
+#pragma unroll
+    for (int h = 0; h < XW_NH; ++h) x0[t][h] = x1[t][h] = (int8)(0);
+
+  uint8 st[W2_UPS];
+  if (ch0 < ch1) {  // (the same for the whole work-group: its barriers stay uniform)
+    W2_LOAD()
+    W2_STORE(0)
+    W2_ARRIVE();
+  }
+  for (int ch = ch0; ch < ch1; ++ch) {
+    const int cur = (ch - ch0) & 1;
+    const bool more = ch + 1 < ch1;
+    if (more) { W2_LOAD() }
+    W2_WAIT();  // (this chunk's stores and the other buffer's reads done)
+    __local const uint* xa = xs[cur] + sy * XW_TG * 128;
+    __local const uint* xb = xs[cur] + 2 * W2_AW + sx * XW_NC * 256;
+#pragma unroll
+    for (int f = 0; f < 2; ++f) {  // (the chunk's values 0..31, then 32..63)
+      int8 b[XW_NH], r[XW_NH];
+#pragma unroll
+      for (int h = 0; h < XW_NH; ++h) {
+        const int o = (h / 2) * 256 + f * 128 + (h & 1) * 64;
+        b[h] = W2_RD(xb + o), r[h] = W2_RD(xb + W2_BW + o);
+      }
+#pragma unroll
+      for (int t = 0; t < XW_TG; ++t) {
+        const W2_A a = W2_RDA(xa + t * 128 + f * 64), q = W2_RDA(xa + W2_AW + t * 128 + f * 64);
+#pragma unroll
+        for (int h = 0; h < XW_NH; ++h) x0[t][h] = W2_MAD(a, b[h], x0[t][h]);
+#pragma unroll
+        for (int h = 0; h < XW_NH; ++h) x1[t][h] = W2_MAD(a, r[h], x1[t][h]);
+#pragma unroll
+        for (int h = 0; h < XW_NH; ++h) x1[t][h] = W2_MAD(q, b[h], x1[t][h]);
+      }
+    }
+    if (more) { W2_STORE(cur ^ 1) }
+    W2_ARRIVE();
+  }
+  if (ch0 < ch1) W2_WAIT();  // (the last arrive's)
+
+  // ---- C: a row at a time, its columns in one block message; the products added in the three launches' order
+  float av[XW_TG], dc[XW_NH];
+#pragma unroll
+  for (int t = 0; t < XW_TG; ++t)
+    av[t] = as_float(intel_sub_group_block_read((__global const uint*)(asc + m0 + 8 * t)));
+#pragma unroll
+  for (int h = 0; h < XW_NH; ++h)
+    dc[h] = as_float(intel_sub_group_block_read(wh + (size_t)(g0 + h / 2) * LS + (h & 1) * SG));
+#pragma unroll
+  for (int t = 0; t < XW_TG; ++t) {
+#pragma unroll
+    for (int p = 0; p < 8; ++p) {
+      const float as = BCAST(av[t], p);
+      __global uint* cp = (__global uint*)(C + c_off + (size_t)(m0 + 8 * t + p) * ldc + (size_t)g0 * LS);
+      W2_T o;
+      uint* ow = (uint*)&o;
+      if (accumulate) o = W2_CRD(cp);
+#pragma unroll
+      for (int h = 0; h < XW_NH; ++h) {
+        const int8 v0 = x0[t][h], v1 = x1[t][h];
+        const int i0[8] = {v0.s0, v0.s1, v0.s2, v0.s3, v0.s4, v0.s5, v0.s6, v0.s7};
+        const int i1[8] = {v1.s0, v1.s1, v1.s2, v1.s3, v1.s4, v1.s5, v1.s6, v1.s7};
+        const float s0 = as * dc[h];
+        float v = accumulate ? fma(s0, (float)i0[p], as_float(ow[h])) : s0 * (float)i0[p];
+        v = fma(s0 * (1.0f / 254.0f), (float)i1[p], v);
+        ow[h] = as_uint(v);
+      }
+      W2_CWR(cp, o);
+    }
+  }
+}
+
+#else  // XW_W2
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void gemm_xw8(__global const uint* restrict wq, __global const uint* restrict wh,
                        __global const char* restrict aq, __global const float* restrict asc,
@@ -802,3 +971,4 @@ __kernel void gemm_xw8(__global const uint* restrict wq, __global const uint* re
   }
 #endif
 }
+#endif  // XW_W2

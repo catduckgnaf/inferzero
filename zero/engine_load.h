@@ -66,13 +66,18 @@
     {
       const char* g = getenv("ARC_CONV_GRF");
       const bool big = g != nullptr && std::string(g) == "256";
+      // (the DeltaNet's shape where it is not Qwen's, ops.cl GDN_STEPS: one place for all its kernels)
+      if (hp.gdn_steps > 1)
+        gdn_defs_ = " -DGDN_STEPS=" + std::to_string(hp.gdn_steps) + " -DGDN_VD=" + std::to_string(hp.gdn_vd()) +
+                    (hp.gdn_decay_min < 0.0f ? " -DGDN_DMIN=" + flt_def(hp.gdn_decay_min) : std::string());
       const std::string co = (big ? std::string("-cl-intel-256-GRF-per-thread ") : std::string()) + "-DCT=" +
-                             std::to_string(conv_ct_);
+                             std::to_string(conv_ct_) + gdn_defs_;
       k_gdn_conv_ = kernel("ops", co, "gdn_conv");
       k_gdn_conv1_ = kernel("ops", co + " -DCONV_UPD", "gdn_conv");
     }
     k_conv_upd_ = p("conv_state_update");
-    const std::string gn = hp.hc ? "-DGATE_SIGMOID" : h8f_defs_;
+    const std::string gn = hp.hc ? "-DGATE_SIGMOID"
+                                 : h8f_defs_ + gdn_defs_ + (hp.gdn_gate_first ? " -DGNORM_GATE_FIRST" : "");
     k_gnorm_ = kernel("ops", gn, "gated_norm_quant");
     // (a prompt chunk's own, over 8 rows, chunk_grf: the same two kernels where it asks for no other register file)
     k_conv_upd_c_ = kernel("ops", chunk_grf(9), "conv_state_update");
@@ -106,15 +111,17 @@
                                   [](const gemm::AttnLayer& a) { return a.ring; });
     if (ring && kv_v4r())  // (attn_prep: V4R's window copy follows the position, not a ring)
       throw std::runtime_error("ARC_KV_V4R: not built for a model whose layers keep K / V in a ring");
-    // (a gate of its own, -DGATE_SEP: q's rows without it, and attn_gate_quant reads it after k and v; no gate,
-    //  -DGATE_NONE: q's rows the same, and attn_gate_quant only quantizes; -DNO_QKNORM: q and k as projected)
-    const std::string gate_sep = !sized || hp.attn_gate == gemm::AttnGate::Joined ? ""
-                                 : hp.attn_gate == gemm::AttnGate::None           ? " -DGATE_NONE"
-                                                                                  : " -DGATE_SEP";
+    // (a gate of its own, -DGATE_SEP: q's rows without it, and attn_gate_quant reads it after k and v (the sized prep
+    //  alone); no gate, -DGATE_NONE: q's rows the same, and attn_gate_quant only quantizes; -DNO_QKNORM: q and k as
+    //  projected)
+    const std::string gate = hp.attn_gate == gemm::AttnGate::Own    ? " -DGATE_SEP"
+                             : hp.attn_gate == gemm::AttnGate::None ? " -DGATE_NONE"
+                                                                    : "";
+    const std::string attn_form = gate + (hp.qk_norm ? "" : " -DNO_QKNORM");
     const std::string prep_defs = sized ? " -DPREP_HD=" + std::to_string(hp.head_dim) +
                                               (hp.rope_norm ? " -DROPE_NORM" : "") + (ring ? " -DPREP_RING" : "") +
-                                              gate_sep + (hp.qk_norm ? "" : " -DNO_QKNORM")
-                                        : "";
+                                              attn_form
+                                        : attn_form;
     k_attn_prep_ = kernel("ops", sb_opt(256) + kv8_ring_opt() + v4r_opt() + prep_defs, "attn_prep");
     // (ARC_ROPE_TAB=1 / 0, else the kind's, gemm::GpuDefaults::rope_tab: the rotary angles from one table a pass,
     //  qrope_table, in place of every layer's own cos / sin / pow; bit-identical. Not for a batched pass's rows or an
@@ -129,9 +136,10 @@
       qrope_tab_ = buf((size_t)max_chunk * hp.n_rot * 4);  // (n_rot 64: 256 bytes a row, 2 MB at a chunk of 8,192)
     }
     // (the sized prep's heads: the gate read at their size, -DGATE_HD)
-    k_attn_gate_ = kernel("ops", h8f_defs_ + v4r_opt() + (sized ? " -DGATE_HD=" + std::to_string(hp.head_dim) : "") +
-                                     gate_sep, "attn_gate_quant");
-    k_gdn_gates_ = p("gdn_gates");
+    k_attn_gate_ = kernel("ops", h8f_defs_ + v4r_opt() +
+                                     (sized ? " -DGATE_HD=" + std::to_string(hp.head_dim) : "") +
+                                     gate, "attn_gate_quant");
+    k_gdn_gates_ = kernel("ops", gdn_defs_, "gdn_gates");
     const std::string big = "-cl-intel-256-GRF-per-thread -DGQ=" + std::to_string(gq());
     k_attn_ = kernel("ops", "-cl-intel-256-GRF-per-thread -DGQ=" + std::to_string(fa_gq()) + fa_vb_def() + fa_u1_def() + attn_fa_defs(), "attn_fa");
     // (ARC_GDN_PF=2..8, opt-in: gdn_recur keeps that many tokens' operands in flight, bit-identical; kernels/ops.cl)
@@ -141,7 +149,9 @@
     const int gdn_l1 = xe2_gdn_l1pf();
     // (ARC_GDN_FUSE2=1, opt-in: token t's second pass and t + 1's first in one sweep, bit-identical; not with ARC_GDN_PF)
     static const bool gdn_f2 = getenv("ARC_GDN_FUSE2") && atoi(getenv("ARC_GDN_FUSE2")) != 0;
-    const std::string gpf = (gdn_pf > 1 ? " -DGDN_PF=" + std::to_string(gdn_pf) : std::string()) +
+    // (those three are forms of the one-update loop)
+    const std::string gpf = hp.gdn_steps > 1 ? gdn_defs_ :
+                            (gdn_pf > 1 ? " -DGDN_PF=" + std::to_string(gdn_pf) : std::string()) +
                             (gdn_l1 > 1 ? " -DGDN_L1PF=" + std::to_string(gdn_l1) : std::string()) +
                             (gdn_f2 && gdn_pf <= 1 ? " -DGDN_FUSE2" : "");
     gdn_recur_defs_ = big + gpf;  // (ARC_GDN_NORM_EPI's form adds to these, engine_qwen.h)
@@ -554,6 +564,7 @@
       w.w8_mins = true;
       w.gemm_qtype = 100 + w8_variant_mins(type);
     }
+    if (per32_min_type(type) && w8_mins_on()) w.gemm_qtype = kGemmQ8M;  // (kernel() builds their decode -DPMIN)
     const size_t qb = w8_bytes_q(N, K), hb = w8_bytes_h(N, K);
     if (!absent && (w8_resident || w8_part_take(role, qb + hb))) {
       w.wq = buf(qb);
@@ -605,6 +616,7 @@
   GpuWeight load_w(const std::string& name) {
     const GgufTensor& t = mat(T(name));
     const int K = (int)t.dims[0], N = (int)t.dims[1];
+    if (hp.n_embd_file && (K % 256 || padded_rows(N) != N)) return load_w_pad(name, padded_rows(N));
     up_name_ = name;
     if (float_type(t.type)) {
       note_requant(t.type);
@@ -640,18 +652,30 @@
     return out;
   }
   void load_gdn_in(Layer& L, const std::string& p) {
-    if (hp.hc && fn_ab32() && !tp_on()) {
+    if (hp.streams() && fn_ab32() && !tp_on()) {
       const GgufTensor &alpha = T(p + "ssm_alpha.weight"), &beta = T(p + "ssm_beta.weight");
-      const int E = hp.n_embd, N = hp.ssm_nv;
-      if (alpha.nelements() != (uint64_t)N * E || beta.nelements() != (uint64_t)N * E)
+      const int E = hp.n_embd, N = hp.ssm_nv, R = hp.gdn_steps;  // (a beta an update)
+      if (alpha.nelements() != (uint64_t)N * E || beta.nelements() != (uint64_t)R * N * E)
         throw std::runtime_error("unexpected DeltaNet gate projection shape");
       const size_t nv = (size_t)N * E;
-      std::vector<float> values(opt.dry ? 0 : 2 * nv);
+      std::vector<float> values(opt.dry ? 0 : (1 + R) * nv);
       if (!opt.dry) {
         dequant_row(alpha.type, alpha.data, N * E, values.data());
-        dequant_row(beta.type, beta.data, N * E, values.data() + nv);
+        dequant_row(beta.type, beta.data, R * N * E, values.data() + nv);
       }
-      L.ab_f32 = buf(2 * nv * sizeof(float), values.data());
+      L.ab_f32 = buf((1 + R) * nv * sizeof(float), values.data());
+    }
+    if (!f_.find(p + "attn_qkv.weight")) {  // (q, k and v matrices of their own, NemoChonk: layer_gdn's rows)
+      const int E = hp.n_embd, cq = hp.ssm_nk * hp.ssm_d_state, R = hp.gdn_steps;
+      const struct { GpuWeight& w; const char* name; int N; } in[] = {
+          {L.wq, "attn_q.weight", cq}, {L.wk, "attn_k.weight", R * cq}, {L.wv, "attn_v.weight", R * hp.ssm_d_inner},
+          {L.z, "attn_gate.weight", hp.ssm_d_inner}};
+      for (const auto& i : in) {
+        i.w = load_w(p + i.name);
+        expect(i.w, i.N, E, p + i.name);
+      }
+      if (!L.ab_f32) L.ab = load_q8_concat(p + "ssm_alpha.weight", p + "ssm_beta.weight");
+      return;
     }
     GgufTensor q8q, q8z;
     HostRows kq, kz;
@@ -858,15 +882,19 @@
   //  KL on 480 tokens of markdown 0.0415 (the fast mode) -> 0.0033, prose 0.0109 -> 0.0073, at about 60 % of the fast
   //  mode's prompt speed. ARC_FN_PRECISE=0 / serverz --fast: the fast mode)
   // The modes, ARC_FN_PRECISE (the user, 2026-12-22: "make faster precise as default"): 0 the fast mode; 1 precise
-  // with the f16 K/V cache (Qwen4's default until 2026-12-22; serverz --precise-f16); 2 precise with Qwen4's int8 K/V
+  // with the f16 K/V cache (Qwen4's default until 2026-12-22; serverz --precise-f16); 2 precise with the int8 K/V
   // cache, four 64-dim scale blocks a row and a f16 window of the last 128 tokens (the faster precise mode of #233;
-  // serverz --precise, --faster-precise). Unset: 2 on Qwen4; Flash Next's precise mode keeps the f16 cache (its int8
-  // one never checked in precise mode), so 2 is 1 there. ARC_KV8_PRECISE, the switch of before, where ARC_FN_PRECISE
-  // is unset: =1 as 2, =0 as 1 (a line at load)
+  // serverz --faster-precise). The same on Qwen4 and Flash Next (since 2026-12-24; before, 2 ran as 1 on Flash Next).
+  // Unset, or "on" (serverz --precise): the model's own, 2 on Qwen4, 1 on Flash Next, whose KL with the int8 cache has
+  // not been measured (2 with ARC_FN_QWEN4=1). ARC_KV8_PRECISE, the switch of before, where ARC_FN_PRECISE is unset:
+  // =1 as 2, =0 as 1 (a line at load)
   // (fn_mode_env: the switches' value, in engine_slots.h with the other public ones the server reads)
+  // (Nemotron-H has the precise mode only: one int8 pass gave KL 0.0405 on 480 tokens of code, 92.2 % the same top
+  //  token, with its attention in float already; the two passes 0.00045 and 100 %. IQ4_XS, 2026-12-24)
   int fn_mode() const {
+    if (hp.one_mixer) return 1;
     const int m = opt.fn_precise >= 0 ? opt.fn_precise : fn_mode_env();  // (EngineOptions::fn_precise: a variant's)
-    return m >= 0 ? m : hp.qwen4 ? 2 : 1;
+    return m >= 0 && m != kFnPreciseOwn ? m : q4_forms() ? 2 : 1;
   }
   bool fn_precise() const { return fn_mode() != 0; }
   // (each of precise mode's parts alone, for measuring which one carries the default mode's error (the plan's F1,
@@ -883,7 +911,24 @@
   //  token-by-token path gives 0.17 and H8 0.023)
   bool w8_mins_on() const {
     static const int env = getenv("ARC_W8_MINS") ? atoi(getenv("ARC_W8_MINS")) : -1;
-    return env == 1 || (hp.hc && fn_precise() && env != 0);
+    return env == 1 || (two_pass_model() && fn_precise() && env != 0);
+  }
+  // whether this load has a Q4_1 / Q5_1 weight in that form, the model's or its GGUF drafter's: only then the start
+  // builds and checks its XMX tile (xmx_check; without the check these types run on DP4a)
+  bool w8_mins_held() const {
+    if (!w8_mins_on()) return false;
+    auto in = [](const GgufFile& f) {
+      for (const GgufTensor& t : f.tensors)
+        if (per32_min_type(t.type)) return true;
+      return false;
+    };
+    if (in(f_)) return true;
+    if (opt.dflash.size() < 5 || opt.dflash.compare(opt.dflash.size() - 5, 5, ".gguf") != 0) return false;
+    try {
+      return in(GgufFile(opt.dflash));
+    } catch (const std::exception&) {
+      return false;  // (load_dflash says what is wrong with the file)
+    }
   }
   // ARC_FN_KV16=1 (a test, 2026-11-21, the user for manoreken2's stray words, #4): only precise mode's attention part,
   // the K / V cache in f16 and the scores in f32, the default mode otherwise (one pass, the default experts and H8):
@@ -981,6 +1026,12 @@
     }
     return v;
   }
+  // ARC_HC_Q6S=1 / 0, else the kind's (gemm::GpuDefaults::hc_q6s): the Q6_K mixer rows kept as 6-bit steps, 224 bytes a
+  // superblock, not as int8 with f32 scales, 320 (2026-12-24): the same values, the same sums bit for bit
+  bool hc_q6s() const {
+    static const int env = getenv("ARC_HC_Q6S") ? (atoi(getenv("ARC_HC_Q6S")) != 0 ? 1 : 0) : -1;
+    return env >= 0 ? env == 1 : gemm_defaults().hc_q6s;
+  }
   GpuWeight hc_mixer_weight(const hcrows::Src& src, int N, int K) {
     const auto values = [&] { return hc_rows_f32(src, N, K); };
     const auto q8_weight = [&] {
@@ -997,14 +1048,15 @@
     const bool q4 = form == hcrows::Form::Q4S;
     if (form != hcrows::Form::Q8S && !q4) return hc_exact_weight(values, N, K, form == hcrows::Form::BF16);
     GpuWeight w;
-    w.type = q4 ? kHcQ4S : kHcQ8S;
+    w.type = q4 ? kHcQ4S : hc_q6s() ? kHcQ6S : kHcQ8S;
     w.N = N;
     w.K = K;
     const size_t bytes = (size_t)N * (K / 256) * raw_sb_bytes(w.type);
     w.raw = buf(bytes + kRawSlack, nullptr);
     if (!w.raw) return w;  // (a load on paper)
     std::vector<uint8_t> rows;
-    hcrows::exact_rows(*src[0], &rows);
+    if (w.type == kHcQ6S) hcrows::q6s_rows(*src[0], rows);
+    else hcrows::exact_rows(*src[0], &rows);
     CL_CHECK(clEnqueueWriteBuffer(cl_.queue, w.raw, CL_TRUE, 0, bytes, rows.data(), 0, nullptr, nullptr));
     return w;
   }
@@ -1013,6 +1065,7 @@
     return type == GGML_F32    ? " -DHC_F32"
            : type == GGML_BF16 ? " -DHC_BF16"
            : type == (int)kHcQ8S ? " -DHC_Q8S"
+           : type == (int)kHcQ6S ? " -DHC_Q6S"
            : type == (int)kHcQ4S ? " -DHC_Q4S"
                                  : "";
   }
@@ -1166,6 +1219,7 @@
       Layer& L = layers_[il - lb];
       L.il = il;
       L.att = attn_layer(il);  // (its window, ring and RoPE: layer_attn's)
+      L.ffn = il < (int)hp.ffn_kind.size() ? hp.ffn_kind[il] : 0;
       if (hp.loop_layers > 0 && il - hp.loop_layers >= lb) {  // (a later run of a layer loaded above)
         share_loop_weights(L, layers_[il - hp.loop_layers - lb]);
         if (!tp_att_idle_) alloc_kv(L);
@@ -1191,6 +1245,10 @@
           if (L.ple_key.N != hp.hce() || L.ple_key.K != hp.n_embd || L.ple_value.N != hp.n_embd)
             throw std::runtime_error("unexpected PLE block shape");
         }
+      } else if (hp.one_mixer) {
+        L.attn_norm = load_norm_pad(p + "attn_norm.weight");  // (zero/engine_nemotron.h)
+      } else if (hp.hc_lin) {
+        load_streams(L, p);  // (zero/engine_streams.h)
       } else {
         L.attn_norm = load_vec(p + "attn_norm.weight", hp.n_embd);
         // (the FFN's input norm: Qwen3.5's post_attention_norm; ffn_norm where post_attention_norm is a norm of the
@@ -1202,36 +1260,48 @@
           L.ffn_out_norm = load_vec(p + "post_ffw_norm.weight", hp.n_embd);
         }
       }
-      if (hp.recurrent(il)) {
+      if (hp.recurrent(il) && hp.mamba2) {
+        load_mamba(L, p);
+      } else if (hp.recurrent(il)) {
         load_gdn_in(L, p);
-        L.ssm_out = load_w(p + "ssm_out.weight");
-        expect(L.ssm_out, hp.n_embd, -1, p + "ssm_out.weight");
+        const std::string so = p + (L.wq.N ? "attn_output.weight" : "ssm_out.weight");
+        L.ssm_out = load_w(so);
+        expect(L.ssm_out, hp.n_embd, -1, so);
         L.dt_bias = load_f32(p + "ssm_dt.bias");
-        L.ssm_a = load_f32(p + "ssm_a");
+        L.ssm_a = load_f32(p + (L.wq.N ? "ssm_a.weight" : "ssm_a"));
         L.conv_w = load_f32(p + "ssm_conv1d.weight");
         L.ssm_norm = load_f32(p + "ssm_norm.weight");
         L.conv_state = buf(conv_bytes());
-        L.S = buf((size_t)hp.ssm_nv * hp.ssm_d_state * hp.ssm_d_state * 4);
+        L.S = buf(state_bytes());
         if ((opt.mtp || copy_on()) && !hp.gemma) {
           const size_t g0 = gpu_bytes, rows = 1 + kMaxDrafts;
-          L.S_next = buf((size_t)hp.ssm_nv * hp.ssm_d_state * hp.ssm_d_state * 4);
+          L.S_next = buf(state_bytes());
           L.conv_pre = buf(conv_bytes());
           L.xin = buf(rows * hp.conv_dim() * 4);
           L.qkvin = buf(rows * hp.conv_dim() * 4);
-          L.abin = buf(rows * 2 * hp.ssm_nv * 4);
+          L.abin = buf(rows * hp.gdn_nab() * 4);
           const size_t rb = gpu_bytes - g0;
           mem_mtp_ += rb;  // (the state of a verification pass, for rejected drafts)
           mem_mtp_rb_ += rb;
         }
-      } else if (!tp_att_idle_) {
+      } else if (hp.attends(il) && !tp_att_idle_) {
         load_attn(L, p);
       }
       // (ARC_TP_ATT_KVSPLIT: a shard past the kv-heads (tp_att_idle_) skips the attention, tp_attn_idle, so it loads
       //  neither the layer's attention weights nor its KV cache; ctx_bytes counts none, and the expert cache and
       //  --ctx auto get the room. hp.n_head_kv stays 1 there, so no kernel changes. The KV walkers (kv_layers,
       //  zero_context, the slots' roles) skip the layers without buffers, as every shard still takes part. #202)
-      if (hp.moe) {
-        load_moe(L, p);
+      if (hp.moe_layer(il)) {
+        if (hp.one_mixer) load_moe_plain(L, p);
+        else if (hp.n_embd_exp > 0) load_moe_latent(L, p);  // (zero/engine_streams.h)
+        else load_moe(L, p);
+      } else if (hp.ffn_relu2) {  // (no gate matrix; or no FFN at all)
+        if (L.ffn) {
+          L.up = load_w(p + "ffn_up.weight");
+          L.down = load_w(p + "ffn_down.weight");
+          expect(L.up, hp.n_ff, hp.n_embd, p + "ffn_up.weight");
+          expect(L.down, hp.n_embd, hp.n_ff, p + "ffn_down.weight");
+        }
       } else if ((hp.qwen3 || (float_type(f_.get(p + "ffn_gate.weight").type) && !getenv("ARC_NO_GU_FLT"))) &&
                  f_.get(p + "ffn_gate.weight").type == f_.get(p + "ffn_up.weight").type) {
         L.gate = load_w_stack({p + "ffn_gate.weight", p + "ffn_up.weight"});  // (rows [gate | up], L.up empty: layer_ffn)
@@ -1244,7 +1314,7 @@
         expect(L.gate, hp.n_ff, hp.n_embd, p + "ffn_gate.weight");
         expect(L.up, hp.n_ff, hp.n_embd, p + "ffn_up.weight");
       }
-      if (!hp.moe) expect(L.down, hp.n_embd, hp.n_ff, p + "ffn_down.weight");
+      if (!hp.moe && !hp.ffn_relu2) expect(L.down, hp.n_embd, hp.n_ff, p + "ffn_down.weight");
       clFinish(cl_.queue);
     }
     // (the norm between two runs of the layers is the head's own, which only the last stage of a layer split loads)

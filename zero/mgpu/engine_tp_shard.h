@@ -66,6 +66,7 @@
   struct TpGlobal { int nk = 0, nv = 0, nh = 0, nkv = 0, ff = 0, ffs = 0, vocab = 0; };
   TpGlobal tpg_;
   using TpRange = std::pair<int64_t, int64_t>;
+  bool tp_dense_whole_ = false;  // (only the routed experts are split: every other part whole on every shard)
   TpRange tpk_, tpkv_, tpf_, tpf_sh_, tpv_;  // this shard's heads, FFN / shared-expert columns, vocabulary
   TpRange tpe_{0, 0};               // (MoE) this shard's routed experts
   bool tp_sh_split_ = false;        // (ARC_TP_SH_SPLIT: shared expert columns divided by 256-column tiles)
@@ -197,9 +198,10 @@
       e.hp.n_head_kv = e.tpg_.nkv;
       e.hp.n_ff = e.tpg_.ff;
       e.hp.n_ff_shexp = e.tpg_.ffs;
+      const int vd = e.hp.gdn_vd();
       e.hp.ssm_nk = e.tpg_.nk;
       e.hp.ssm_nv = e.tpg_.nv;
-      e.hp.ssm_d_inner = e.tpg_.nv * e.hp.ssm_d_state;
+      e.hp.ssm_d_inner = e.tpg_.nv * vd;
     }
     ~MtpDims() {
       if (!sw) return;
@@ -230,7 +232,7 @@
     double w = 0;
     for (const GgufTensor& t : f_.tensors)
       if (t.name.compare(0, mp.size(), mp) == 0 && t.name.find("_exps.") == std::string::npos) w += (double)stored_bytes(t);
-    if (mtp_pin_ && (f_.find(mp + "ffn_gate_exps.weight") || f_.find(mp + "ffn_gate_up_exps.weight")))
+    if (mtp_pin_ && ExpertStore::has_experts(f_, mp))
       w += (double)pin_bytes(hp.n_layer);
     const double pk = hp.hc && hp.n_layer < (int)hp.qsa_ratio.size() && hp.qsa_ratio[hp.n_layer] > 0
                           ? (double)qsa_blocks(ctx) * hp.qsa_dim * 4.0 + 64.0
@@ -273,16 +275,21 @@
     //  q-head (tp_rules' AttnGate); each block's output summed before its output norm (block_out); each shard keeps
     //  its own rings, their snapshots and rewinds through the mirrored calls (engine_rings.h))
     const bool glim = hp.arch == "muse-glimmer";
+    // (latent experts, NemoChonk, 2026-12-23: the routed experts split, their sum in the latent space added over the
+    //  GPUs; everything else whole on every shard, tp_dense_whole_: about a tenth of its weights)
+    // (Nemotron-H MoE the same: its experts work at the model's own width, their sum goes into the residual)
+    const bool lat = hp.n_embd_exp > 0 && moe;
+    tp_dense_whole_ = lat;
     if (hp.inkling && !ink)
       throw std::runtime_error("multi-GPU (--gpus): Inkling 2 splits with its experts streamed (the default); "
                                "ARC_INK_RESIDENT=1 and ARC_ZERO_NO_STREAM run on one GPU");
     // (Nanbeige4.3: dense, attention on every layer, by kv-heads; its layers run twice from one copy of the weights)
     const bool nanb = hp.arch == "nanbeige";
-    if ((hp.arch != "qwen35" && !(hp.arch == "qwen35moe" && moe) && !fn && !ds && !ink && !glim && !nanb) ||
+    if ((hp.arch != "qwen35" && !(hp.arch == "qwen35moe" && moe) && !fn && !ds && !ink && !glim && !lat && !nanb) ||
         (hp.hc && !fn) || hp.gemma || hp.qwen3)
       throw std::runtime_error("multi-GPU (--gpus) runs Qwen3.5 / 3.6 / 3.8 models (dense, the 35B-A3B MoE, Flash "
-                               "Next), DeepSeek-V4.1, Inkling 2 (its experts streamed), Muse Glimmer and Nanbeige4.3 "
-                               "only for now (this is " + hp.arch + ")" +
+                               "Next), DeepSeek-V4.1, Inkling 2 (its experts streamed), Muse Glimmer, NemoChonk, "
+                               "Nemotron-H MoE and Nanbeige4.3 only for now (this is " + hp.arch + ")" +
                                (hp.gemma ? "; Gemma 4 splits by layers: --split layer" : ""));
     if (r < 0 || r >= N) throw std::runtime_error("tensor parallel: bad rank");
     tpg_ = {hp.ssm_nk, hp.ssm_nv, hp.n_head, hp.n_head_kv, hp.n_ff, hp.n_ff_shexp, hp.n_vocab};
@@ -292,11 +299,13 @@
                                  "); try " + (N > 2 ? "2" : "1"));
     };
     // (k-heads in pairs: a pair's 2 x 128 v-values are one 256-value block of ssm_out's columns)
-    if (!ds && !ink && !glim && !nanb)
+    if (!ds && !ink && !glim && !lat && !nanb)
       need(hp.ssm_nk > 0 && hp.ssm_nk % 2 == 0 && hp.ssm_nk / 2 >= N && hp.ssm_nv % hp.ssm_nk == 0, "DeltaNet heads");
     // (MoE: fewer kv-heads than GPUs keeps the attention whole on every shard, it is a small part of the weights; or
     //  divides it by q-head where that splits evenly, see tp_att_qsplit_)
-    tp_att_whole_ = moe && hp.n_head_kv < N;
+    // (latent experts: always whole, as tp_dense_whole_ says: tp_out adds nothing up for them. Nemotron-H's 2 kv-heads
+    //  were divided over 2 GPUs and their halves never summed, until 2026-12-24)
+    tp_att_whole_ = moe && (hp.n_head_kv < N || lat);
     {
       const int nkv = hp.n_head_kv, hpg_g = nkv > 0 ? hp.n_head / nkv : 0;
       // (opt-in until B60s measure it: it adds a sum per attention layer, which costs more than it saves at short
@@ -305,7 +314,8 @@
       //  whole, and its attention output goes through the same summed hco_ as over 2 GPUs (tp_out_hc); not
       //  DeepSeek-V4.1: its attention stays whole on every GPU, attn_q_a / q_b are not sliced and its output has no
       //  sum, so the split refused the load or would add partial outputs; audit 2026-11-14)
-      const bool want = getenv("ARC_TP_ATT_QSPLIT") && atoi(getenv("ARC_TP_ATT_QSPLIT")) != 0 && (!hp.hc || fn) && !hp.ds41;
+      const bool want = getenv("ARC_TP_ATT_QSPLIT") && atoi(getenv("ARC_TP_ATT_QSPLIT")) != 0 && (!hp.hc || fn) &&
+                        !hp.ds41 && !lat;
       // (the GPUs go to the kv-heads as evenly as they divide, the first kv-heads one GPU more, and each kv-head's
       //  q-heads over its GPUs as evenly as they divide: every GPU holds one kv-head and a whole number of its q-heads,
       //  so the kernels see an ordinary model of one kv-head. 35B / Qwen4 over 4: 4 q-heads of one kv-head each; over
@@ -337,7 +347,8 @@
         tpq_ = {(int64_t)g * hpg_g + q.first, (int64_t)g * hpg_g + q.second};
         tpkv_ = {g, g + 1};
       }
-      const bool kvs = getenv("ARC_TP_ATT_KVSPLIT") && atoi(getenv("ARC_TP_ATT_KVSPLIT")) != 0 && !hp.hc && !hp.ds41;
+      const bool kvs = getenv("ARC_TP_ATT_KVSPLIT") && atoi(getenv("ARC_TP_ATT_KVSPLIT")) != 0 && !hp.hc && !hp.ds41 &&
+                       !lat;
       if (tp_att_whole_ && kvs && nkv > 0 && nkv < N && hp.n_head % nkv == 0 && (hpg_g * hp.head_dim) % 256 == 0) {
         tp_att_whole_ = false;
         tp_att_kv_ = true;
@@ -360,11 +371,12 @@
       need(hp.n_ff % 256 == 0 && hp.n_ff / 256 >= N, "FFN width");
     }
     need(hp.n_vocab % 16 == 0 && hp.n_vocab / 16 >= N, "vocabulary");  // (each GPU some rows of it: MG8)
-    // (a model without DeltaNet has no such heads to share out: ARC_TP_WEIGHTS refused it)
-    tpk_ = hp.ssm_nk > 0 ? tp_range(hp.ssm_nk, 2, N, r) : TpRange{0, 0};
+    // (a model without DeltaNet has no such heads to share out: ARC_TP_WEIGHTS refused it; latent experts: whole on
+    //  every GPU)
+    tpk_ = lat ? TpRange{0, hp.ssm_nk} : hp.ssm_nk > 0 ? tp_range(hp.ssm_nk, 2, N, r) : TpRange{0, 0};
     tpf_sh_ = {0, tpg_.ffs};
     static const bool want_sh_split = getenv("ARC_TP_SH_SPLIT") && atoi(getenv("ARC_TP_SH_SPLIT")) != 0;
-    if (want_sh_split && moe && !hp.gemma && !hp.inkling && tpg_.ffs >= 512 && tpg_.ffs % 256 == 0) {
+    if (want_sh_split && moe && !hp.gemma && !hp.inkling && !lat && tpg_.ffs >= 512 && tpg_.ffs % 256 == 0) {
       tp_sh_split_ = true;
       tpf_sh_ = tp_range(tpg_.ffs, 256, N, r);
       hp.n_ff_shexp = (int)(tpf_sh_.second - tpf_sh_.first);
@@ -380,13 +392,15 @@
             : tp_att_kv_ ? TpRange{tp_att_idle_ ? 0 : r, tp_att_idle_ ? 1 : r + 1}
             : tp_att_qsplit_ ? tpkv_  // (set with tpq_ above)
                              : tp_range(hp.n_head_kv, 1, N, r);
-    tpf_ = moe ? TpRange{0, 0} : tp_range(hp.n_ff, 256, N, r);
+    // (latent experts: the dense layers' FFN whole)
+    tpf_ = lat ? TpRange{0, hp.n_ff} : moe ? TpRange{0, 0} : tp_range(hp.n_ff, 256, N, r);
     if (moe) tpe_ = tp_range(hp.n_expert, 1, N, r);
     tpv_ = tp_range(hp.n_vocab, 16, N, r);
     const int hpg = hp.n_head / hp.n_head_kv;
+    const int vd = hp.gdn_vd();  // (a head's values: ssm_d_state, or half of it for NemoChonk)
     hp.ssm_nk = (int)(tpk_.second - tpk_.first);
     hp.ssm_nv = tpg_.nk > 0 ? hp.ssm_nk * (tpg_.nv / tpg_.nk) : 0;  // (DeepSeek-V4.1: no DeltaNet)
-    hp.ssm_d_inner = hp.ssm_nv * hp.ssm_d_state;
+    hp.ssm_d_inner = hp.ssm_nv * vd;
     hp.n_head_kv = (int)(tpkv_.second - tpkv_.first);
     hp.n_head = tp_att_qsplit_ ? (int)(tpq_.second - tpq_.first) : hp.n_head_kv * hpg;
     hp.n_ff = (int)(tpf_.second - tpf_.first);
@@ -445,6 +459,7 @@
   void tp_moe_combine(int T) {
     const int E = hp.n_embd;
     if (!tp_part_) tp_part_ = buf((size_t)max_chunk * E * 4);
+    if (hp.n_embd_exp > 0) return tp_moe_combine_latent(T);
     // (Inkling 2: no shared expert; the experts' sum alone into ink_mo_, which its FFN conv then reads whole)
     int N = E, nu = hp.n_expert_used,
         shared = hp.inkling ? 0 : tp_sh_split_ ? (hp.n_ff_shexp > 0 ? 1 : 0) : opt.tp_rank == 0 ? 1 : 0;
@@ -454,6 +469,20 @@
     if (hp.inkling) tp_sum_into(ink_mo_, T, true);
     else if (hp.hc || hp.ds41) tp_reduce_hc(T);
     else tp_reduce(T);
+  }
+
+  // the latent experts' combine: this shard's experts, rows of n_embd_exp, summed over the shards into lat_ (the shared
+  // expert is whole on every shard). The sum adds rows of n_embd: the latent rows, one after the other, fill the first
+  // of them, the last one's rest zeros
+  void tp_moe_combine_latent(int T) {
+    int N = hp.n_embd_exp, nu = hp.n_expert_used, shared = 0;
+    const int rows = (int)(((size_t)T * N + hp.n_embd - 1) / hp.n_embd);
+    fill(tp_part_, (size_t)rows * hp.n_embd * 4);
+    set_args(k_tp_moe_combine_, 0, tp_part_, msh_, sgate_, my_, minv_, N, nu, shared);
+    size_t gws[2] = {((size_t)N + 255) / 256 * 256, (size_t)T}, lws[2] = {256, 1};
+    run("moe_combine", k_tp_moe_combine_, 2, gws, lws);
+    if (hp.one_mixer) tp_sum_into(x_, rows, false);  // (the residual's own width: added to it)
+    else tp_sum_into(lat_, rows, true);
   }
 
   // rows `rows` (empty: all) and columns `cols` (empty: all; whole blocks of the type) of a 1-D or 2-D tensor
@@ -503,6 +532,7 @@
   int tp_blocks(int il, bool plan, tp_rules::Block* out) const {
     using B = tp_rules::Block;
     int n = 0;
+    if (tp_dense_whole_) return 0;
     if (il < hp.n_layer && !hp.ds41 && hp.recurrent(il)) out[n++] = B::DeltaNet;
     else if (!tp_att_whole_ && (plan ? tpg_.nkv > 0 : il <= hp.n_layer)) {
       out[n++] = B::Attention;
@@ -646,7 +676,7 @@
   // (tp_out), Flash Next's block output (tp_out_hc), or any buffer a block reads the whole output from
   void tp_out_to(const char* name, const GpuWeight& w, int Mp, int act32, cl_mem dst, bool add) {
     // (attention kept whole on every shard: its output is the same everywhere, added as in one piece)
-    if (!tp_on() || (tp_att_whole_ && !strcmp(name, "gemm_o")))
+    if (!tp_on() || tp_dense_whole_ || (tp_att_whole_ && !strcmp(name, "gemm_o")))
       return linear(name, w, Mp, dst, hp.n_embd, 0, add ? 1 : 0, act32);
     if (dst == x_ && add && tpo_ && tpo_out(name, w, Mp, act32)) return;  // (ARC_TP_OVERLAP: the sum on the sum thread)
     if (!tp_part_) tp_part_ = buf((size_t)max_chunk * hp.n_embd * 4);
@@ -726,7 +756,7 @@
   // to a scratch buffer and are packed back, the kernels stay as they are.
   void gdn_ab(const Layer& L, int Mp, int act32, cl_mem out = nullptr) {
     if (!out) out = gb_;
-    const int nab = 2 * hp.ssm_nv;
+    const int nab = hp.gdn_nab();
     if (L.ab.N == nab) return linear("gemm_ab", L.ab, Mp, out, nab, 0, 0, act32);
     if (!tp_ab_) tp_ab_ = buf((size_t)max_chunk * L.ab.N * 4);
     linear("gemm_ab", L.ab, Mp, tp_ab_, L.ab.N, 0, 0, act32);

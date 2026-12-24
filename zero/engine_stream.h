@@ -231,6 +231,11 @@
     return on;
   }
   bool xtier_complement(const XCache& x, uint64_t ram) const { return xtier_complement_env() && ram < xtier_share(x); }
+  // (float experts, BF16 / F16 / F32, written as Q8_0 records: ExpertStore::float_to_q8. Inkling 2 and NemoChonk;
+  //  a package of theirs alike, zero/gguf_pack.h)
+  // (the experts' down rows where the file has fewer: ExpertStore::down_rows)
+  uint32_t down_pad() const { return hp.n_embd_file ? (uint32_t)hp.n_embd : 0; }
+  bool float_experts_q8() const { return hp.inkling || hp.n_embd_exp > 0; }
   void open_experts() {
     xc_ = std::make_unique<XCache>();
     const std::vector<std::string> pre = expert_prefixes();
@@ -248,6 +253,7 @@
         }
       }
     xc_->st.float_to_q8 = float_experts_q8();
+    xc_->st.down_rows = down_pad();
     // (Qwen4 with --mtp-model: its own block's layer left out above, so an expert file of its own, ExpertStore::fp_extra)
     if (mtp_own_) xc_->st.fp_extra = "the MTP head of " + std::filesystem::path(mtp_file_->path).filename().string();
     xc_->st.open_or_build(f_, path_, pre, hp.n_expert);
@@ -600,6 +606,7 @@
   void plan_cache_layout(XCache& x) {
     x.st.n_expert = hp.n_expert;
     x.st.float_to_q8 = float_experts_q8();
+    x.st.down_rows = down_pad();
     x.st.layout(f_, expert_prefixes());
     const std::vector<char> keep = expert_keep();
     x.plan(hp.n_layer + 1, hp.n_expert, xstage_records(), keep.empty() ? nullptr : &keep);
@@ -1246,10 +1253,11 @@
       snprintf(m, sizeof m, " | RAM tier %.2f GB, %llu records from it", x.st.ram_bytes() / 1e9, (unsigned long long)x.st.ram_hits.load());
       r += m;
       if (x.st.complement()) {  // (ARC_XTIER_COMP: experts the cache dropped copied in, records reused, none left)
-        snprintf(m, sizeof m, " (complement: %llu demoted, %llu reused, %llu evicted, %llu not kept: tier full, %llu on prompts)",
+        snprintf(m, sizeof m, " (complement: %llu demoted, %llu reused, %llu evicted, %llu not kept: tier full, "
+                 "%llu on prompts; %llu copied in and left there)",
                  (unsigned long long)x.st.comp_demoted.load(), (unsigned long long)x.st.comp_reused.load(),
                  (unsigned long long)x.st.comp_evicted.load(), (unsigned long long)x.st.comp_lost.load(),
-                 (unsigned long long)x.st.comp_scan.load());
+                 (unsigned long long)x.st.comp_scan.load(), (unsigned long long)x.st.comp_kept.load());
         r += m;
         // (issue #133: room of the tier the complement does not get: bytes allocated but holding no expert (and how
         //  many records of each size they hold now), the most bytes at once in records waiting to be published or given
@@ -1321,45 +1329,60 @@
     return i == 0 ? 0 : i == 1 ? (int)li.part[0] : (int)(li.part[0] + li.part[1]);
   }
   // decode_w8 of experts [e0, e0 + G) of matrix i from their records (moe_gemm)
-  void decode_w8_x(const Layer& L, int i, int e0, int G, int N, int K, const char* extra = "") {  // (extra: -DW8_NV16)
+  void decode_w8_x(const Layer& L, int i, int e0, int G, int N, int K, const char* extra = "",
+                   cl_mem tstart = nullptr) {  // (extra: -DW8_NV16 / -DW8_MINS)
     const uint32_t type = L.ex_type[i];
     const int nsb = K / 256;
     if (N % 16) throw std::runtime_error("decode_w8_x: N = " + std::to_string(N) + " is not a multiple of 16");
-    const bool sl = !w8_requant(type) && nsb <= 16 && N % 16 == 0 &&
-                    16 * nsb * raw_padded_sb_bytes(type) <= 32768 && type != GGML_IQ1_M && type != GGML_IQ1_S;
+    static const bool by_type = getenv("ARC_PROF_W8TYPE") != nullptr;
+    const std::string nm = by_type ? std::string("decode_w8_x_") + ggml_type_name(type) : std::string("decode_w8");
+    const int wf = w8_fast_mode();
+    const bool mins = std::string(extra).find("W8_MINS") != std::string::npos;
+    const size_t sb_b = raw_padded_sb_bytes(type);
+    const bool rq_t = !mins && (type == GGML_Q4_K || type == GGML_Q5_K || type == GGML_Q2_K);
+    const bool sl_rq = (wf & 1) != 0 && rq_t && nsb <= 16 && N % 16 == 0 && 16 * nsb * sb_b <= 32768;
+    const bool skip_e = (wf & 2) != 0 && tstart != nullptr;
+    const bool sl = (!w8_requant(type) && nsb <= 16 && N % 16 == 0 && 16 * nsb * sb_b <= 32768 &&
+                     type != GGML_IQ1_M && type != GGML_IQ1_S) || sl_rq;
+    if (wf > 0) w8_fast_log(wf);
     cl_mem tab = xc_->xtab[L.il];
     int NN = G * N, xo = xoff(L, i);
     if (sl) {
+      const int sl_ng = sl_rq && nsb <= 4 && N % 32 == 0 && 32 * nsb * sb_b <= 32768 ? 2 : 1;
       cl_kernel k = kernel("decode", w8dec_grf() + "-DXCACHE -DQT=" + std::to_string(type) + " -DSL_NSB=" +
-                                         std::to_string(nsb) + extra, "decode_w8_sl");
+                                         std::to_string(nsb) +
+                                         (sl_ng > 1 ? " -DSL_NG=" + std::to_string(sl_ng) : std::string()) +
+                                         (sl_rq ? " -DW8_SL_RQ" : "") + (skip_e ? " -DW8_TSTART" : "") + extra,
+                           "decode_w8_sl");
       set_args(k, 0, tab, NN, K, tabs_, moe_wq_, moe_wh_, tab, e0, N, xo);
-      size_t g1 = (size_t)NN * nsb, l1 = (size_t)16 * nsb;
-      run("decode_w8", k, 1, &g1, &l1);
+      if (skip_e) set_args(k, 10, tstart);
+      size_t g1 = (size_t)NN * nsb, l1 = (size_t)16 * sl_ng * nsb;
+      run(nm.c_str(), k, 1, &g1, &l1);
       return;
     }
     size_t lx = 256;
-    while (NN % lx) lx /= 2;
-    cl_kernel k = kernel("decode", w8sb_grf(type, std::string(extra).find("W8_MINS") != std::string::npos) + "-DXCACHE -DQT=" +
-                                         std::to_string(type) + extra + w8sb_defs(), "decode_w8_sb");
+    while ((skip_e ? (size_t)N : (size_t)NN) % lx) lx /= 2;
+    cl_kernel k = kernel("decode", w8sb_grf(type, mins) + "-DXCACHE -DQT=" +
+                                         std::to_string(type) + (skip_e ? " -DW8_TSTART" : "") + extra + w8sb_defs(),
+                         "decode_w8_sb");
     set_args(k, 0, tab, NN, K, tabs_, moe_wq_, moe_wh_, tab, e0, N, xo);
+    if (skip_e) set_args(k, 10, tstart);
     size_t gws[2] = {(size_t)NN, (size_t)nsb}, lws[2] = {lx, 1};
-    run("decode_w8", k, 2, gws, lws);
+    run(nm.c_str(), k, 2, gws, lws);
   }
-  // (float experts, BF16 / F16 / F32, written as Q8_0 records: ExpertStore::float_to_q8. Inkling 2's, and those in a
-  //  latent space)
-  bool float_experts_q8() const { return hp.inkling || hp.n_embd_exp > 0; }
   // layer L's standard experts (hp.moe_std): their types, and their rows on the GPU unless they are streamed
   void load_experts(Layer& L, const std::string& p) {
     const char* names[3] = {"gate", "up", "down"};
     const int E = hp.exp_embd();
-    const uint64_t per_expert = (uint64_t)hp.n_ff_exp * E;  // weights of one expert matrix
+    const uint64_t Ef = hp.n_embd_file ? (uint64_t)hp.n_embd_file : (uint64_t)E;  // (the file's width)
+    const uint64_t per_expert = (uint64_t)hp.n_ff_exp * Ef;  // weights of one expert matrix
     for (int i = hp.expert_gate() ? 0 : 1; i < 3; ++i) {
       const GgufTensor& t = f_.get(p + "ffn_" + names[i] + "_exps.weight");
       const uint32_t type = float_experts_q8() && stream_ && ExpertStore::is_float_type(t.type) ? (uint32_t)GGML_Q8_0
                                                                                                 : t.type;
       const uint64_t K = t.dims.empty() ? 0 : t.dims[0];  // (the shape tested below before anything else of it)
       if (t.dims.size() != 3 || t.dims[2] != (uint64_t)hp.n_expert || t.nelements() != per_expert * hp.n_expert ||
-          K != (i == 2 ? (uint64_t)hp.n_ff_exp : (uint64_t)E) ||
+          K != (i == 2 ? (uint64_t)hp.n_ff_exp : Ef) ||
           // (every 32-value block type: rows padded with zero blocks as for Gemma 4 26B's (pad_small_block_rows, the
           //  expert file and pin_mtp_experts alike). Flash Next's MTP head files have Q4_0 or Q8_0 experts; Q8_0 was
           //  refused here, "unexpected expert tensor blk.48.ffn_down_exps.weight" (gee456, issue #31, 2026-11-17))
@@ -1370,13 +1393,13 @@
       if (K % 256 && !stream_) throw std::runtime_error("this model runs with expert streaming only");
       if (!stream_) L.ex_q[i] = upload_padded(t.type, t.data, t.nbytes);
       else
-        stream_bytes_ += t.dims[1] * t.dims[2] * (padded_k((int)K) / 256) * raw_padded_sb_bytes(type);
+        stream_bytes_ += ExpertStore::rec_rows(t.dims[1], i, down_pad()) * t.dims[2] * (padded_k((int)K) / 256) *
+                         raw_padded_sb_bytes(type);
       L.ex_type[i] = type;
     }
     if (!hp.expert_gate()) L.ex_type[0] = L.ex_type[1];  // (no gate matrix: the plan's type rules read up's)
     if (L.ex_type[0] != L.ex_type[1]) throw std::runtime_error("MoE: gate and up experts of different types");
   }
-
   void load_moe(Layer& L, const std::string& p) {
     const int E = hp.n_embd, NR = hp.router_rows();
     const size_t nv = (size_t)NR * E;
@@ -1476,9 +1499,9 @@
       L.down_sh = load_w_pad(p + "ffn_down_shexp.weight", E);
       if (L.gate_sh.N != Fs || L.down_sh.K != Fs) throw std::runtime_error("unexpected shared expert shape");
     }
+    if (hp.moe_std) return load_experts(L, p);
     const char* names[3] = {"gate", "up", "down"};
     const uint64_t per_expert = (uint64_t)hp.n_ff_exp * E;  // weights of one expert matrix
-    if (hp.moe_std) return load_experts(L, p);
     for (int i = 0; i < 3; ++i) {
       const GgufTensor& q = f_.get(p + "ffn_" + names[i] + "_exps.weight");
       const GgufTensor& s = f_.get(p + "ffn_" + names[i] + "_exps.scale");
@@ -1661,7 +1684,7 @@
       // (also float ones of the gated attention (a BF16 GGUF: Xiaomi-OCR-0): rows [q + gate | k | v] as layer_attn reads
       //  them, one GEMV for the three)
       const bool stack = (hp.qwen3 || (float_type(f_.get(p + "attn_q.weight").type) && !getenv("ARC_NO_QKV_FLT"))) &&
-                         f_.get(p + "attn_q.weight").type == f_.get(p + "attn_k.weight").type &&
+                         !hp.n_embd_file && f_.get(p + "attn_q.weight").type == f_.get(p + "attn_k.weight").type &&
                          f_.get(p + "attn_q.weight").type == f_.get(p + "attn_v.weight").type;
       {
         if (stack) {
@@ -1683,10 +1706,11 @@
           expect(L.wk, -1, hp.n_embd, p + "attn_k.weight");
           expect(L.wv, -1, hp.n_embd, p + "attn_v.weight");
         }
-        // (q and k as projected, Hparams::qk_norm false: a buffer for the prep's arguments, never read)
-        L.q_norm = hp.qk_norm ? load_f32(p + "attn_q_norm.weight") : L.attn_norm;
-        L.k_norm = hp.qk_norm ? load_f32(p + "attn_k_norm.weight") : L.attn_norm;
-        if (hp.qwen3) {  // (float attention: f32 K / f16 V rows [kv head][ctx][hd], no int8 copy; see q2_init)
+        if (hp.qk_norm) {
+          L.q_norm = load_f32(p + "attn_q_norm.weight");
+          L.k_norm = load_f32(p + "attn_k_norm.weight");
+        }
+        if (float_attn_model()) {  // (float attention: f16 K / V rows [kv head][ctx][hd], no int8 copy; see q2_init)
           const size_t kvb = (size_t)hp.n_head_kv * ctx * hp.head_dim;
           L.nkv = hp.n_head_kv;
           L.hd = hp.head_dim;
@@ -1705,18 +1729,29 @@
         alloc_kv(L);
       }
     }
-    if ((hp.hc || hp.qsa_own) && L.il < (int)hp.qsa_ratio.size() && hp.qsa_ratio[L.il] > 0) {
+    if ((hp.hc || hp.qsa_own || hp.qsa_ln) && L.il < (int)hp.qsa_ratio.size() && hp.qsa_ratio[L.il] > 0) {
       L.qr = hp.qsa_ratio[L.il];
-      L.ix = load_q8_concat(p + "indexer.k_proj.weight", p + "indexer.q_proj.weight");
+      if (hp.qsa_ln) {  // (NemoChonk's: the query matrix on input rows of its own, zero/engine_qwen.h qsa_ix_rows)
+        L.ix = load_w(p + "indexer.attn_k.weight");
+        L.ixq = load_w(p + "indexer.attn_q_b.weight");
+        expect(L.ix, hp.qsa_dim, hp.n_embd, p + "indexer.attn_k.weight");
+        expect(L.ixq, hp.qsa_heads * hp.qsa_dim, hp.n_embd, p + "indexer.attn_q_b.weight");
+        L.ix_kb = load_vec(p + "indexer.k_norm.bias", hp.qsa_dim);
+        L.ix_qb = load_vec(p + "indexer.q_norm.bias", hp.n_embd);
+        L.ix_w = load_vec(p + "indexer.proj.weight", hp.qsa_heads * hp.n_embd);
+      } else {
+        L.ix = load_q8_concat(p + "indexer.k_proj.weight", p + "indexer.q_proj.weight");
+      }
       L.ix_kn = load_f32(p + "indexer.k_norm.weight");
       L.ix_qn = load_f32(p + "indexer.q_norm.weight");
       if (hp.qsa_own) {
         if (!f_.find(p + "indexer.k_norm.pre_weight")) throw std::runtime_error("QSA indexer: no indexer.k_norm.pre_weight");
         L.ix_kp = load_f32(p + "indexer.k_norm.pre_weight");
       }
-      if (L.ix.N != (1 + hp.qsa_heads) * hp.qsa_dim) throw std::runtime_error("unexpected QSA indexer shape");
+      const int ldx = (1 + hp.qsa_heads) * hp.qsa_dim;
+      if (!hp.qsa_ln && L.ix.N != ldx) throw std::runtime_error("unexpected QSA indexer shape");
       L.pk = buf((size_t)qsa_blocks(ctx) * hp.qsa_dim * 4 + 64);
-      L.ixsv = buf((size_t)(1 + kMaxDrafts) * L.ix.N * 4);
+      L.ixsv = buf((size_t)(1 + kMaxDrafts) * ldx * 4);
       L.qsa_i = qsa_n_++;
       // (its tail page: the QR - 1 raw keys, then 16 bytes, the incomplete block's first member's rotary positions less
       //  its cache position: ops_flashnext.cl QSA_TAIL_POS, fix/qsa-mrope; both inside the 4 KB page qsa_tail_off gives)

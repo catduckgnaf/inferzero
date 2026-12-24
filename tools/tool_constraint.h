@@ -10,6 +10,7 @@
 // Qwen 3.x: after <tool_call>: <function=NAME> then <parameter=KEY> VALUE </parameter> blocks, </function>
 // </tool_call>; a string value is the raw text, other types are JSON (checked with jcon against the schema).
 #pragma once
+#include "../src/chat_nemochonk.h"
 #include "../src/json.h"
 #include "json_constraint.h"
 #include <cstring>
@@ -433,6 +434,78 @@ class QwenCall : public ToolCon {
     if (i >= s.size()) return PARTIAL;
     return literal(s, i, t);
   }
+};
+
+// NemoChonk (src/chat_nemochonk.h): after [TOOL_CALLS]: NAME[ARGS] and the arguments as JSON (jcon against the
+// tool's schema), then the end of the turn or the next [TOOL_CALLS]. No marker closes a call, so the text after the
+// first [TOOL_CALLS] is one run of calls to the answer's end.
+class NemoCall : public ToolCon {
+ public:
+  explicit NemoCall(const Json& tools) : ToolCon(tools) {
+    for (const auto& t : tools_) args_.push_back(std::make_unique<jcon::Checker>(t.second, true));
+  }
+  const char* open() const override { return "[TOOL_CALLS]"; }
+  const char* close() const override { return "</s>"; }
+  bool special_ok(const std::string& piece) const override {
+    return piece == close() || piece == open() || piece == "[ARGS]";
+  }
+  // The call so far: the calls complete in it are not read again, and the open one's checker keeps its members
+  void set_prefix(const std::string& p) override {
+    prefix_ = p;
+    from_ = 0;
+    size_t i = 0, a = 0;
+    const jcon::Checker* c = nullptr;
+    while (args_at(p, i, a, c) == DONE) {
+      const size_t e = nemochonk::json_end(p, a);
+      if (e == std::string::npos) {
+        const_cast<jcon::Checker*>(c)->set_prefix(p.substr(a));
+        return;
+      }
+      if (p.compare(e, strlen(open()), open()) != 0) return;
+      from_ = i = e + strlen(open());
+    }
+  }
+  Res check(const std::string& s) const override {
+    size_t i = from_ && s.compare(0, prefix_.size(), prefix_) == 0 ? from_ : 0;
+    for (;;) {
+      size_t a = 0;
+      const jcon::Checker* c = nullptr;
+      Res r = args_at(s, i, a, c);
+      if (r != DONE) return r;
+      const size_t e = nemochonk::json_end(s, a);
+      r = c->check(s.substr(a, e == std::string::npos ? std::string::npos : e - a));
+      if (e == std::string::npos || r != DONE) return e == std::string::npos ? r : FAIL;
+      if (e == s.size()) return DONE;
+      size_t j = e;
+      if (literal(s, j, close()) == DONE) return j == s.size() ? DONE : FAIL;
+      j = e;
+      r = literal(s, j, open());
+      if (r != DONE) return r;
+      i = j;
+    }
+  }
+
+ private:
+  // NAME[ARGS] at s[i]: where the arguments start and the tool's checker
+  Res args_at(const std::string& s, size_t i, size_t& a, const jcon::Checker*& c) const {
+    const size_t m = s.find("[ARGS]", i);
+    const std::string name = s.substr(i, m == std::string::npos ? std::string::npos : m - i);
+    if (m == std::string::npos) {  // (the name, or the marker, still being written)
+      for (const auto& t : tools_)
+        if ((t.first + "[ARGS]").compare(0, name.size(), name) == 0) return PARTIAL;
+      return FAIL;
+    }
+    for (size_t k = 0; k < tools_.size(); ++k)
+      if (tools_[k].first == name) {
+        a = m + strlen("[ARGS]");
+        c = args_[k].get();
+        return DONE;
+      }
+    return FAIL;
+  }
+  std::vector<std::unique_ptr<jcon::Checker>> args_;
+  std::string prefix_;
+  size_t from_ = 0;
 };
 
 // One sampling step inside an open call: whether a token's text keeps the call valid (the predicate of

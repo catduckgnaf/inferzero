@@ -7,11 +7,16 @@
     const int nh_a = std::max(hp.n_head, mtp_g_nh_), nkv_a = std::max(hp.n_head_kv, mtp_g_nkv_), ff_a = std::max(hp.n_ff, mtp_g_ff_);
     const int maxK = aq_max_k();
     const int ldq = hp.ds41 ? 2 * hp.n_ff_shexp : nh_a * hp.head_dim * 2 + 2 * nkv_a * hp.head_dim;
-    const int big_w = std::max({hp.conv_dim(), 2 * ff_a, ldq});
+    const int big_w = std::max({hp.conv_dim(), 2 * ff_a, ldq,
+                                hp.mamba2 ? mamba_p() : 0, hp.one_mixer ? hp.n_ff_shexp : 0});
     x_ = buf(M * hp.hce() * 4);
     aq_ = buf(M * maxK * (q2mm_ ? 2 : 1) + h8f_off_ * 4);  // (h8f_off_: ARC_H8_FLOAT's float copy, zero/engine_h8.h)
     x16_reserve(M, maxK);  // (the f16 XMX GEMM's activations, when it is on: zero/xe2/engine_xe2.h)
     h8_reserve(M, maxK);   // (the H8 GEMM's rotated activations and staged scales, ARC_H8=1: zero/engine_h8.h)
+    if (hp.hc_lin) hco_ = buf(M * hp.n_embd * 4);
+    if ((hp.hc_lin || hp.one_mixer) && hp.moe) {
+      hcm_ = buf(M * hp.n_embd * 4);
+    }
     if (hp.hc) {
       hc_xn_ = buf(M * hp.hce() * 4);
       hc_gate_ = buf(M * hp.hce() * 4);
@@ -37,6 +42,7 @@
     if (stage_qsa_count() > 0) {
       qsa_ixo_ = buf(M * (size_t)(1 + hp.qsa_heads) * hp.qsa_dim * 4);
       qsa_qx_ = buf(M * (size_t)hp.qsa_heads * hp.qsa_dim * 4);
+      if (hp.qsa_ln) qsa_hw_ = buf(M * (size_t)hp.qsa_heads * 4);
       qsa_sc_ = buf((size_t)256 * qsa_blocks(ctx) * 4 + 64);
       qsa_mask_ = buf(M * (size_t)qsa_mask_words(ctx) * 4 + 64);
       if (attn_plan().qsl) qsa_tl_ = buf((size_t)8 * qsa_tls(ctx) * 4);
@@ -89,7 +95,7 @@
       z_ = buf(z_bytes);
     }
     if (has_qz_) {
-      const size_t C = hp.conv_dim(), Di = hp.ssm_d_inner, nab = 2 * hp.ssm_nv;
+      const size_t C = hp.conv_dim(), Di = hp.ssm_d_inner, nab = hp.gdn_nab();
       qz_out_ = buf((C + Di + nab + 64) * 4);
       if (!opt.dry) {
         cl_int err;
@@ -107,11 +113,11 @@
       o_ = buf(M * std::max(hp.ssm_d_inner, nhd) * 4);
       qrope_ = buf(M * nhd * 4);
     }
-    gb_ = buf(std::max<size_t>(M * 2 * hp.ssm_nv * 4, 64));
+    gb_ = buf(std::max<size_t>(M * hp.gdn_nab() * 4, 64));
     qi_ = buf(M * nhd);
     if (frows_) qf_ = buf(M * nh_a * hp.head_dim * 4);  // (the f32 queries of attn_fa_g)
     qsc_ = buf(M * nh_a * (hp.head_dim / 64) * 4);  // q scales per 64-dim block
-    if (hp.hc && !opt.attn_int8) fa_part_ = buf((size_t)8 * nh_a * 64 * (hp.head_dim + 2) * 4);
+    if (hp.streams() && !opt.attn_int8) fa_part_ = buf((size_t)8 * nh_a * 64 * (hp.head_dim + 2) * 4);
     if (hp.swa_rings) {  // (RoPE tables per layer type: sliding / global)
       rope_tab_[0] = buf(M * (hp.hd_swa / 2) * 8);
       rope_tab_[1] = buf(M * (hp.hd_full / 2) * 8);
@@ -192,6 +198,13 @@
         // (ARC_INK_MOE_GEMM's NVFP4 in the Q8_16 form: 16 header words a row and superblock, not 10)
         const size_t hw = ink_moe_gemm_on() && hp.inkling ? 16 : 10;
         moe_wh_ = buf(w8_bytes_h((int)(G * rows), (int)(F * E_exp / rows)) / 10 * hw);
+        if (moe_one_asked()) {  // (ARC_MOE_ONE's activation rows: a chunk's inputs or its slots', two passes' both)
+          const size_t rows1 = std::max((size_t)M, (size_t)S), bytes1 = std::max((size_t)M * E_exp, (size_t)S * F);
+          moe1_r2_ = bytes1;
+          moe1_aq_ = buf(bytes1 * (q2_ ? 2 : 1));
+          moe1_sc_ = buf(rows1 * 4);
+          if (moe_one_res()) moe1_wr_ = buf(G * F * E_exp / 2);  // (4 bits a value)
+        }
         if (moe_gemm_pad_on() && !opt.dry) {
           static std::once_flag said;
           std::call_once(said, [] {
@@ -244,6 +257,7 @@
         stage_q_[r] = buf(stage_have_q_[r] = stage_need_q_[r]);
         stage_h_[r] = buf(stage_have_h_[r] = stage_need_h_[r]);
       }
+    h8_w2_reserve();  // (ARC_H8_W2's residual planes: zero/engine_h8.h)
     if (hp.ds41) alloc_ds41();
     if (hp.inkling) alloc_inkling();
     // (DeepSeek-V4.1: with ARC_DS_LM only, zero/engine_ds41.h; not Inkling; lm_late: once the cache's size is known)
@@ -264,7 +278,10 @@
     return lm_prompts() && !hp.inkling && (!hp.ds41 || ds_lm_on());
   }
   // tokens per layer-major prompt segment (Flash Next: 8192, its residual rows are 4 streams wide)
-  int lm_seg_for(int c) const { return std::max(max_chunk, std::min(c, hp.ds41 ? ds_lm_seg() : hp.hc ? 8192 : small_plan_ ? small_seg_ : 16384) / max_chunk * max_chunk); }  // (small_plan_: plan_tight)
+  int lm_seg_for(int c) const {  // (small_plan_: plan_tight)
+    const int top = hp.ds41 ? ds_lm_seg() : hp.streams() ? 8192 : small_plan_ ? small_seg_ : 16384;
+    return std::max(max_chunk, std::min(c, top) / max_chunk * max_chunk);
+  }
   // Prompts longer than a chunk go layer by layer (forward_layer_major) with just-in-time or streamed weights, and,
   // since 2026-11-14, on a dense split model with resident weights when ARC_TP_OVERLAP=1 (or ARC_TP_LM=1, layer by
   // layer without the overlap, to measure the two apart): the overlap hides the sums behind the next chunk only in

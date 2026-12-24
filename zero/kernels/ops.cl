@@ -104,6 +104,15 @@ inline void quant_store16(const float* v, int s, int m, int M, int K, __global c
   }
 #endif
 }
+// the squared ReLU with a soft clamp (Hparams::ffn_relu2); moe.cl's MOE_ACT is the same formula (keep both equal)
+inline float relu2(float x) {
+#if defined(SWI_RELU2) && SWI_RELU2 == 2  // (Nemotron-H: without the clamp)
+  const float r = fmax(x, 0.0f);
+#else
+  const float r = fmax(16.0f * tanh(x * 0.0625f), 0.0f);
+#endif
+  return r * r;
+}
 // superblock s of row m of y = silu(gate) * up (or gelu_tanh(gate) * up; with `fused` gr holds y already), quantized:
 // swiglu_quant's body, and moe_gateup_q's -DGU_SWQ row (decode_moe.cl). gr: the row, [gate | up] (2F) or y (F)
 inline void swiglu_sb(__global const float* gr, int F, int s, int m, int M, bool valid, int fused, int gelu,
@@ -118,13 +127,20 @@ inline void swiglu_sb(__global const float* gr, int F, int s, int m, int M, bool
     for (int i = 0; i < 16; ++i) v[i] = 0.0f;
   } else {
     const float16 g = vload16(0, gr + base);
-    const float gv[16] = {g.s0, g.s1, g.s2, g.s3, g.s4, g.s5, g.s6, g.s7, g.s8, g.s9, g.sa, g.sb, g.sc, g.sd, g.se, g.sf};
+    const float gv[16] = {g.s0, g.s1, g.s2, g.s3, g.s4, g.s5, g.s6, g.s7,
+                          g.s8, g.s9, g.sa, g.sb, g.sc, g.sd, g.se, g.sf};
     if (fused) {
+#ifdef SWI_RELU2  // (NemoChonk, Hparams::ffn_relu2: max(16 tanh(x / 16), 0)^2 of a gate-less FFN's rows)
+#pragma unroll
+      for (int i = 0; i < 16; ++i) v[i] = relu2(gv[i]);
+#else
 #pragma unroll
       for (int i = 0; i < 16; ++i) v[i] = gv[i];
+#endif
     } else {
       const float16 u = vload16(0, gr + F + base);
-      const float uv[16] = {u.s0, u.s1, u.s2, u.s3, u.s4, u.s5, u.s6, u.s7, u.s8, u.s9, u.sa, u.sb, u.sc, u.sd, u.se, u.sf};
+      const float uv[16] = {u.s0, u.s1, u.s2, u.s3, u.s4, u.s5, u.s6, u.s7,
+                            u.s8, u.s9, u.sa, u.sb, u.sc, u.sd, u.se, u.sf};
       if (gelu) {
 #pragma unroll
         for (int i = 0; i < 16; ++i) v[i] = gelu_tanh(gv[i]) * uv[i];
@@ -171,8 +187,10 @@ __kernel void rmsnorm_quant(__global const float* x, int row_off, __global const
     float v[16];
     if (valid) {  // (one vector load per lane and array, the row flag tested once; the same arithmetic)
       const float16 xa = vload16(0, xr + base), wa = vload16(0, w + base);
-      const float xv[16] = {xa.s0, xa.s1, xa.s2, xa.s3, xa.s4, xa.s5, xa.s6, xa.s7, xa.s8, xa.s9, xa.sa, xa.sb, xa.sc, xa.sd, xa.se, xa.sf};
-      const float wv[16] = {wa.s0, wa.s1, wa.s2, wa.s3, wa.s4, wa.s5, wa.s6, wa.s7, wa.s8, wa.s9, wa.sa, wa.sb, wa.sc, wa.sd, wa.se, wa.sf};
+      const float xv[16] = {xa.s0, xa.s1, xa.s2, xa.s3, xa.s4, xa.s5, xa.s6, xa.s7,
+                            xa.s8, xa.s9, xa.sa, xa.sb, xa.sc, xa.sd, xa.se, xa.sf};
+      const float wv[16] = {wa.s0, wa.s1, wa.s2, wa.s3, wa.s4, wa.s5, wa.s6, wa.s7,
+                            wa.s8, wa.s9, wa.sa, wa.sb, wa.sc, wa.sd, wa.se, wa.sf};
 #pragma unroll
       for (int i = 0; i < 16; ++i) v[i] = xv[i] * r * wv[i];
     } else {
@@ -190,6 +208,53 @@ __kernel void rmsnorm_quant(__global const float* x, int row_off, __global const
 #endif
     quant_store16(v, s, m, M, K, aq, asc, absum, act32);
   }
+}
+
+// ---- residual streams with small matrices (zero/engine_streams.h, Hparams::hc_lin): 3 streams of K values a row.
+// stream_read: y = rmsnorm(rd.x s0 + rd.y s1 + rd.z s2) * w, f32 into hout and quantized for the next GEMM
+// (-DSTREAM_F32:
+// the f32 rows alone). Work-group and grid as rmsnorm_quant's
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void stream_read(__global const float* x, int row_off, float4 rd, __global const float* w, int K, int M,
+                          int M_valid, float eps, __global float* hout, __global char* aq, __global float* asc,
+                          __global ushort* absum, int act32) {
+  const int m = get_group_id(1);
+  const bool valid = m < M_valid;
+  __global const float* xr = x + (size_t)(m + row_off) * 3 * K;
+  float ss = 0.0f;
+  if (valid)
+    for (int i = get_local_id(0); i < K; i += get_local_size(0)) {
+      const float s = rd.x * xr[i] + rd.y * xr[K + i] + rd.z * xr[2 * K + i];
+      ss += s * s;
+    }
+  ss = work_group_reduce_add(ss);
+  const float r = rsqrt(ss / K + eps);
+  const int lane = get_sub_group_local_id();
+  for (int s = get_group_id(0) * get_num_sub_groups() + get_sub_group_id(); s < K / 256;
+       s += get_num_groups(0) * get_num_sub_groups()) {
+    const int base = s * 256 + 16 * lane;
+    float16 y = 0.0f;
+    if (valid) {
+      y = rd.x * vload16(0, xr + base) + rd.y * vload16(0, xr + K + base) + rd.z * vload16(0, xr + 2 * K + base);
+      y = y * r * vload16(0, w + base);
+      vstore16(y, 0, hout + (size_t)m * K + base);
+    }
+#ifndef STREAM_F32
+    const float v[16] = {y.s0, y.s1, y.s2, y.s3, y.s4, y.s5, y.s6, y.s7,
+                         y.s8, y.s9, y.sa, y.sb, y.sc, y.sd, y.se, y.sf};
+    quant_store16(v, s, m, M, K, aq, asc, absum, act32);
+#endif
+  }
+}
+// stream_write: s = mix s + write u for the 3 streams of row m; mw: mix [3][3], then write [3]. grid (K / 8, M)
+__kernel void stream_write(__global float* x, __global const float* u, float16 mw, int K) {
+  const int i = get_global_id(0) * 8;
+  const size_t m = get_global_id(1);
+  __global float* s = x + m * 3 * K + i;
+  const float8 a = vload8(0, s), b = vload8(0, s + K), c = vload8(0, s + 2 * K), r = vload8(0, u + m * K + i);
+  vstore8(mw.s9 * r + mw.s0 * a + mw.s1 * b + mw.s2 * c, 0, s);
+  vstore8(mw.sa * r + mw.s3 * a + mw.s4 * b + mw.s5 * c, 0, s + K);
+  vstore8(mw.sb * r + mw.s6 * a + mw.s7 * b + mw.s8 * c, 0, s + 2 * K);
 }
 
 // x[m] += rmsnorm(t[m]) * w at eps: an attention's or FFN's output norm added to the residual stream
@@ -379,8 +444,10 @@ __kernel void rmsnorm_h8r(__global const float* x, int row_off, __global const f
     float v[16];
     if (valid) {
       const float16 xa = vload16(0, xr + base), wa = vload16(0, w + base);
-      const float xv[16] = {xa.s0, xa.s1, xa.s2, xa.s3, xa.s4, xa.s5, xa.s6, xa.s7, xa.s8, xa.s9, xa.sa, xa.sb, xa.sc, xa.sd, xa.se, xa.sf};
-      const float wv[16] = {wa.s0, wa.s1, wa.s2, wa.s3, wa.s4, wa.s5, wa.s6, wa.s7, wa.s8, wa.s9, wa.sa, wa.sb, wa.sc, wa.sd, wa.se, wa.sf};
+      const float xv[16] = {xa.s0, xa.s1, xa.s2, xa.s3, xa.s4, xa.s5, xa.s6, xa.s7,
+                            xa.s8, xa.s9, xa.sa, xa.sb, xa.sc, xa.sd, xa.se, xa.sf};
+      const float wv[16] = {wa.s0, wa.s1, wa.s2, wa.s3, wa.s4, wa.s5, wa.s6, wa.s7,
+                            wa.s8, wa.s9, wa.sa, wa.sb, wa.sc, wa.sd, wa.se, wa.sf};
 #pragma unroll
       for (int i = 0; i < 16; ++i) v[i] = xv[i] * r * wv[i];
     } else {
@@ -540,6 +607,21 @@ __kernel void wh_gelu_quant(__global const float* ff, int F, __global const half
 #else
 #define CSTATE_T __global const float*
 #endif
+// -DGDN_STEPS=R (NemoChonk, 3; Hparams::gdn_steps): R updates of the state a token, each with its own k, v and beta.
+// The conv's rows are then [q (nk*128) | k of update 0 (nk*128), 1, .. | v of update 0 (nv*GDN_VD), 1, ..] and the
+// gates' [alpha nv | beta of update 0 (nv), 1, ..]; -DGDN_VD=D: values of D dims a head (a state of D x 128). Unset:
+// one update and 128 dims, Qwen's, the same code as before the options
+#ifndef GDN_STEPS
+#define GDN_STEPS 1
+#endif
+#ifndef GDN_VD
+#define GDN_VD 128
+#endif
+#ifdef GDN_DMIN  // (the decay's exponent kept in [GDN_DMIN, 0]: Hparams::gdn_decay_min)
+#define GDN_EXPO(x) clamp((x), (float)(GDN_DMIN), 0.0f)
+#else
+#define GDN_EXPO(x) (x)
+#endif
 // ---- gdn_conv_tok begin (the text up to "gdn_conv_tok end" is also put in front of decode.cl for the one-token GEMV
 // whose epilogue runs the conv, -DGDN_CONV: zero/engine_setup.h kernel(); one copy of the arithmetic for both)
 // One token of a 128-channel group for this lane's 8 channels (c0 = group * 128 + lane * 8; a sub-group of 16): the
@@ -600,7 +682,7 @@ __kernel void gdn_conv(__global const float* qkv, CSTATE_T cstate, __global cons
     const int tt = m0 - 3 + t;
     h[t] = tt >= 0 ? vload8(0, qkv + (size_t)tt * C + c0) : vload8(0, cstate + (size_t)(tt + 3) * C + c0);
   }
-  const bool qk = hg < 2 * nqk;
+  const bool qk = hg < (1 + GDN_STEPS) * nqk;
   const float qscale = hg < nqk ? rsqrt(128.0f) : 1.0f;
   float8 xs[CT];
 #pragma unroll
@@ -657,15 +739,15 @@ __kernel void conv_state_update(__global const float* qkv, __global float* cstat
 #undef CONV_PRE
 
 // In place: ab[m] = [alpha | beta] (raw projections) -> [decay | beta] with
-// decay = exp(softplus(alpha + dt_bias) * ssm_a), beta = sigmoid(beta). n = M_valid * 2 * nv.
+// decay = exp(softplus(alpha + dt_bias) * ssm_a), beta = sigmoid(beta). n = M_valid * (1 + GDN_STEPS) * nv.
 __kernel void gdn_gates(__global float* ab, __global const float* dt_bias, __global const float* ssm_a, int nv, int n) {
   const int i = get_global_id(0);
   if (i >= n) return;
-  const int c = i % (2 * nv);
+  const int c = i % ((1 + GDN_STEPS) * nv);
   const float x = ab[i];
   if (c < nv) {
     const float a = x + dt_bias[c];
-    ab[i] = exp((a > 20.0f ? a : log(1.0f + exp(a))) * ssm_a[c]);
+    ab[i] = exp(GDN_EXPO((a > 20.0f ? a : log(1.0f + exp(a))) * ssm_a[c]));
   } else {
     ab[i] = 1.0f / (1.0f + exp(-x));
   }
@@ -695,7 +777,7 @@ __kernel void gdn_gates(__global float* ab, __global const float* dt_bias, __glo
 #define GDN_BETA(x) (1.0f / (1.0f + exp(-(x))))
 inline float gdn_decay(float x, float b, float sa) {
   const float a = x + b;
-  return exp((a > 20.0f ? a : log(1.0f + exp(a))) * sa);
+  return exp(GDN_EXPO((a > 20.0f ? a : log(1.0f + exp(a))) * sa));
 }
 #else
 #define GDN_DECAY(x) (x)
@@ -724,9 +806,9 @@ __kernel void gdn_recur(__global const float* x, int C, __global const float* ab
   __local float gn_t[3][16];
 #endif
   const int col = get_global_id(0), lane = get_sub_group_local_id();
-  const int h = col / 128, j = col % 128, kh = h % nk, jb = j - lane;
+  const int h = col / GDN_VD, j = col % GDN_VD, kh = h % nk, jb = j - lane;
   // the first token's operands are requested before the state, so their latency hides under the state loads
-  const int qo = kh * 128, ko = nk * 128 + kh * 128, vo = 2 * nk * 128 + h * 128 + jb;
+  const int qo = kh * 128, ko = nk * 128 + kh * 128, vo = (1 + GDN_STEPS) * nk * 128 + h * GDN_VD + jb;
   uint8 kn0 = 0, kn1 = 0, qn0 = 0, qn1 = 0;
   uint vn = 0;
   float dn = 0.0f, bn = 0.0f;
@@ -763,7 +845,7 @@ __kernel void gdn_recur(__global const float* x, int C, __global const float* ab
   }
 #else
   // 32 bytes per lane and message (vload16 = two d32x8 messages): all 16 state loads fit the 16 send tokens
-  __global const float* sp = S + ((size_t)h * 128 + j) * 128;
+  __global const float* sp = S + ((size_t)h * GDN_VD + j) * 128;
 #pragma unroll
   for (int i = 0; i < 128; i += 16) {
     const float16 v16 = vload16(i / 16, sp);
@@ -990,6 +1072,67 @@ __kernel void gdn_recur(__global const float* x, int C, __global const float* ab
 #undef GDN_LOADQ
 #undef GDN_LOAD_K1
 #undef GDN_LOAD_Q1
+#elif GDN_STEPS > 1
+  // R updates a token: the state decayed once, before the first; update r with its own k, v and beta, S += beta (v -
+  // S k) k^T; read once, after the last, with q. The next update's k, v and beta are requested before this one's
+  // arithmetic, as the one-update loop requests the next token's; q with the token's first k
+  const int nab = (1 + GDN_STEPS) * nv;
+  for (int t = 0; t < M_valid; ++t) {
+    const uint8 q0 = qn0, q1 = qn1;
+    float decay = GDN_DECAY(dn);
+#pragma unroll
+    for (int r = 0; r < GDN_STEPS; ++r) {
+      const float kr[16] = {as_float(kn0.s0), as_float(kn0.s1), as_float(kn0.s2), as_float(kn0.s3),
+                            as_float(kn0.s4), as_float(kn0.s5), as_float(kn0.s6), as_float(kn0.s7),
+                            as_float(kn1.s0), as_float(kn1.s1), as_float(kn1.s2), as_float(kn1.s3),
+                            as_float(kn1.s4), as_float(kn1.s5), as_float(kn1.s6), as_float(kn1.s7)};
+      const float v = as_float(vn), beta = GDN_BETA(bn);
+      const int rn = r + 1 < GDN_STEPS ? r + 1 : 0, tn = r + 1 < GDN_STEPS ? t : t + 1;
+      if (tn < M_valid) {
+        __global const float* nrow = x + (size_t)tn * C;
+        __global const float* nk_r = nrow + ko + rn * nk * 128;
+        kn0 = intel_sub_group_block_read8((__global const uint*)nk_r);
+#if GW == 8
+        kn1 = intel_sub_group_block_read8((__global const uint*)(nk_r + 64));
+#endif
+        vn = intel_sub_group_block_read((__global const uint*)(nrow + vo + rn * nv * GDN_VD));
+        bn = ab[(size_t)tn * nab + (1 + rn) * nv + h];
+        if (rn == 0) {
+          qn0 = intel_sub_group_block_read8((__global const uint*)(nrow + qo));
+#if GW == 8
+          qn1 = intel_sub_group_block_read8((__global const uint*)(nrow + qo + 64));
+#endif
+          dn = ab[(size_t)tn * nab + h];
+        }
+      }
+      float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+#pragma unroll
+      for (int i = 0; i < 128; i += 4) {
+        if (r == 0) { s[i] *= decay; s[i + 1] *= decay; s[i + 2] *= decay; s[i + 3] *= decay; }
+        a0 = fma(s[i], BCW(kr[i / GW], i % GW), a0);
+        a1 = fma(s[i + 1], BCW(kr[(i + 1) / GW], (i + 1) % GW), a1);
+        a2 = fma(s[i + 2], BCW(kr[(i + 2) / GW], (i + 2) % GW), a2);
+        a3 = fma(s[i + 3], BCW(kr[(i + 3) / GW], (i + 3) % GW), a3);
+      }
+      const float d = (v - ((a0 + a1) + (a2 + a3))) * beta;
+#pragma unroll
+      for (int i = 0; i < 128; ++i) s[i] = fma(BCW(kr[i / GW], i % GW), d, s[i]);
+    }
+    const float qr[16] = {as_float(q0.s0), as_float(q0.s1), as_float(q0.s2), as_float(q0.s3),
+                          as_float(q0.s4), as_float(q0.s5), as_float(q0.s6), as_float(q0.s7),
+                          as_float(q1.s0), as_float(q1.s1), as_float(q1.s2), as_float(q1.s3),
+                          as_float(q1.s4), as_float(q1.s5), as_float(q1.s6), as_float(q1.s7)};
+    float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 128; i += 4) {
+      b0 = fma(s[i], BCW(qr[i / GW], i % GW), b0);
+      b1 = fma(s[i + 1], BCW(qr[(i + 1) / GW], (i + 1) % GW), b1);
+      b2 = fma(s[i + 2], BCW(qr[(i + 2) / GW], (i + 2) % GW), b2);
+      b3 = fma(s[i + 3], BCW(qr[(i + 3) / GW], (i + 3) % GW), b3);
+    }
+    intel_sub_group_block_write((__global uint*)(o + (size_t)t * nv * GDN_VD + h * GDN_VD + jb),
+                                as_uint((b0 + b1) + (b2 + b3)));
+  }
 #else
   for (int t = 0; t < M_valid; ++t) {
     // (element i of q / k: register i / GW of lane i % GW, as the sub-group block reads lay them out)
@@ -1069,7 +1212,7 @@ __kernel void gdn_recur(__global const float* x, int C, __global const float* ab
     vstore8(bitselect(r, hi, hm), 0, so0 + 128 + 16 * q);
   }
 #else
-  __global float* so = Sout + ((size_t)h * 128 + j) * 128;
+  __global float* so = Sout + ((size_t)h * GDN_VD + j) * 128;
 #pragma unroll
   for (int i = 0; i < 128; i += 16)
     vstore16((float16)(s[i], s[i + 1], s[i + 2], s[i + 3], s[i + 4], s[i + 5], s[i + 6], s[i + 7], s[i + 8], s[i + 9],
@@ -1121,8 +1264,10 @@ __kernel void gdn_recur(__global const float* x, int C, __global const float* ab
       ss = gn_t[2][L] + gn_t[2][L ^ 4];
       const float r = rsqrt(ss / 128.0f + geps);
       const float16 wa = vload16(0, gw + d0), za = vload16(0, gz + base);
-      const float wv[16] = {wa.s0, wa.s1, wa.s2, wa.s3, wa.s4, wa.s5, wa.s6, wa.s7, wa.s8, wa.s9, wa.sa, wa.sb, wa.sc, wa.sd, wa.se, wa.sf};
-      const float zv[16] = {za.s0, za.s1, za.s2, za.s3, za.s4, za.s5, za.s6, za.s7, za.s8, za.s9, za.sa, za.sb, za.sc, za.sd, za.se, za.sf};
+      const float wv[16] = {wa.s0, wa.s1, wa.s2, wa.s3, wa.s4, wa.s5, wa.s6, wa.s7,
+                            wa.s8, wa.s9, wa.sa, wa.sb, wa.sc, wa.sd, wa.se, wa.sf};
+      const float zv[16] = {za.s0, za.s1, za.s2, za.s3, za.s4, za.s5, za.s6, za.s7,
+                            za.s8, za.s9, za.sa, za.sb, za.sc, za.sd, za.se, za.sf};
 #pragma unroll
       for (int i = 0; i < 16; ++i) v[i] = v[i] * r * wv[i] * GNE_GATE(zv[i]);
       // (quant_store16 for lane L, row 0)
@@ -1233,8 +1378,29 @@ __kernel void gated_norm_quant(__global const float* o, __global const float* z,
     float v[16];
     if (valid) {  // (the row flag tested once, vector loads; the same arithmetic. `valid` is the work-group's)
       const float16 oa = vload16(0, o + (size_t)m * K + base);
-      const float ov[16] = {oa.s0, oa.s1, oa.s2, oa.s3, oa.s4, oa.s5, oa.s6, oa.s7, oa.s8, oa.s9, oa.sa, oa.sb, oa.sc, oa.sd, oa.se, oa.sf};
+      const float ov[16] = {oa.s0, oa.s1, oa.s2, oa.s3, oa.s4, oa.s5, oa.s6, oa.s7,
+                            oa.s8, oa.s9, oa.sa, oa.sb, oa.sc, oa.sd, oa.se, oa.sf};
       float ss = 0.0f;
+#ifdef GNORM_GATE_FIRST
+      // (-DGNORM_GATE_FIRST, NemoChonk, Hparams::gate_first: the gate before the norm, GDN_VD-dim heads, w over the
+      //  whole row: y = rmsnorm_head(o * gate(z)) * w)
+      const float16 za = vload16(0, z + (size_t)m * K + base), wa = vload16(0, w + base);
+      const float wv[16] = {wa.s0, wa.s1, wa.s2, wa.s3, wa.s4, wa.s5, wa.s6, wa.s7,
+                            wa.s8, wa.s9, wa.sa, wa.sb, wa.sc, wa.sd, wa.se, wa.sf};
+      const float zv[16] = {za.s0, za.s1, za.s2, za.s3, za.s4, za.s5, za.s6, za.s7,
+                            za.s8, za.s9, za.sa, za.sb, za.sc, za.sd, za.se, za.sf};
+#pragma unroll
+      for (int i = 0; i < 16; ++i) {
+        v[i] = ov[i] * GDN_GATE(zv[i]);
+        ss += v[i] * v[i];
+      }
+#pragma unroll
+      for (int x = 1; x < GDN_VD / 16; x *= 2) ss += intel_sub_group_shuffle_xor(ss, x);
+      const float r = rsqrt(ss / (float)GDN_VD + eps);
+#pragma unroll
+      for (int i = 0; i < 16; ++i) v[i] = v[i] * r * wv[i];
+    } else {
+#else
 #pragma unroll
       for (int i = 0; i < 16; ++i) {
         v[i] = ov[i];
@@ -1245,11 +1411,14 @@ __kernel void gated_norm_quant(__global const float* o, __global const float* z,
       ss += intel_sub_group_shuffle_xor(ss, 4);
       const float r = rsqrt(ss / 128.0f + eps);
       const float16 wa = vload16(0, w + d0), za = vload16(0, z + (size_t)m * K + base);
-      const float wv[16] = {wa.s0, wa.s1, wa.s2, wa.s3, wa.s4, wa.s5, wa.s6, wa.s7, wa.s8, wa.s9, wa.sa, wa.sb, wa.sc, wa.sd, wa.se, wa.sf};
-      const float zv[16] = {za.s0, za.s1, za.s2, za.s3, za.s4, za.s5, za.s6, za.s7, za.s8, za.s9, za.sa, za.sb, za.sc, za.sd, za.se, za.sf};
+      const float wv[16] = {wa.s0, wa.s1, wa.s2, wa.s3, wa.s4, wa.s5, wa.s6, wa.s7,
+                            wa.s8, wa.s9, wa.sa, wa.sb, wa.sc, wa.sd, wa.se, wa.sf};
+      const float zv[16] = {za.s0, za.s1, za.s2, za.s3, za.s4, za.s5, za.s6, za.s7,
+                            za.s8, za.s9, za.sa, za.sb, za.sc, za.sd, za.se, za.sf};
 #pragma unroll
       for (int i = 0; i < 16; ++i) v[i] = v[i] * r * wv[i] * GDN_GATE(zv[i]);
     } else {
+#endif
 #pragma unroll
       for (int i = 0; i < 16; ++i) v[i] = 0.0f;
     }
@@ -1275,7 +1444,8 @@ __kernel void gated_norm_h8r(__global const float* o, __global const float* z, _
     float v[16];
     if (valid) {  // (gated_norm_quant's arithmetic, unchanged)
       const float16 oa = vload16(0, o + (size_t)m * K + base);
-      const float ov[16] = {oa.s0, oa.s1, oa.s2, oa.s3, oa.s4, oa.s5, oa.s6, oa.s7, oa.s8, oa.s9, oa.sa, oa.sb, oa.sc, oa.sd, oa.se, oa.sf};
+      const float ov[16] = {oa.s0, oa.s1, oa.s2, oa.s3, oa.s4, oa.s5, oa.s6, oa.s7,
+                            oa.s8, oa.s9, oa.sa, oa.sb, oa.sc, oa.sd, oa.se, oa.sf};
       float ss = 0.0f;
 #pragma unroll
       for (int i = 0; i < 16; ++i) {
@@ -1287,8 +1457,10 @@ __kernel void gated_norm_h8r(__global const float* o, __global const float* z, _
       ss += intel_sub_group_shuffle_xor(ss, 4);
       const float r = rsqrt(ss / 128.0f + eps);
       const float16 wa = vload16(0, w + d0), za = vload16(0, z + (size_t)m * K + base);
-      const float wv[16] = {wa.s0, wa.s1, wa.s2, wa.s3, wa.s4, wa.s5, wa.s6, wa.s7, wa.s8, wa.s9, wa.sa, wa.sb, wa.sc, wa.sd, wa.se, wa.sf};
-      const float zv[16] = {za.s0, za.s1, za.s2, za.s3, za.s4, za.s5, za.s6, za.s7, za.s8, za.s9, za.sa, za.sb, za.sc, za.sd, za.se, za.sf};
+      const float wv[16] = {wa.s0, wa.s1, wa.s2, wa.s3, wa.s4, wa.s5, wa.s6, wa.s7,
+                            wa.s8, wa.s9, wa.sa, wa.sb, wa.sc, wa.sd, wa.se, wa.sf};
+      const float zv[16] = {za.s0, za.s1, za.s2, za.s3, za.s4, za.s5, za.s6, za.s7,
+                            za.s8, za.s9, za.sa, za.sb, za.sc, za.sd, za.se, za.sf};
 #pragma unroll
       for (int i = 0; i < 16; ++i) v[i] = v[i] * r * wv[i] * GDN_GATE(zv[i]);
     } else {

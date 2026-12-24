@@ -900,7 +900,7 @@ static std::string ctx_cache_file() {
 //  worked out in one mode is not reused in the other. Audit 2026-11-14. Only Flash Next files: the mode is theirs, and
 //  the other models' keys stay as they were now that it is on by default)
 static bool precise_model(const std::string& model, int opt_precise = -1) {  // (opt_precise: EngineOptions::fn_precise)
-  static const bool env = !getenv("ARC_FN_PRECISE") || atoi(getenv("ARC_FN_PRECISE")) != 0;
+  static const bool env = Engine::fn_mode_env() != 0;
   try {
     const GgufFile g(model);
     if (g.get_str("general.architecture", "") != "qwen4exp") return false;
@@ -922,13 +922,17 @@ static std::string hc_rows_tag(const std::string& model) {
   //  since a Q8_0 file's own blocks are used, 2026-12-11: 1 GiB less on the GSQ-RCO files)
   return std::string(Engine::hc_bf16_env() ? "|hcb" : "|hcq") + (Engine::hc_q8exact_env() ? "8f" : "");
 }
-// (Qwen4's precise mode with the int8 KV cache, its default since 2026-12-22 (Engine::fn_mode): in the context key
-//  and the saved states' folder, as ARC_KV8_PRECISE was, so a size worked out with the f16 cache is not reused)
+// (precise mode with the int8 KV cache, Qwen4's default since 2026-12-22, Flash Next's with ARC_FN_PRECISE=2
+//  (Engine::fn_mode): in the context key and the saved states' folder, as ARC_KV8_PRECISE was, so a size
+//  worked out with the f16 cache is not reused)
 static bool kv8_model(const std::string& model, const EngineOptions& eo) {
   const int m = eo.fn_precise >= 0 ? eo.fn_precise : Engine::fn_mode_env();
-  if (!eo.attn_int8 || (m >= 0 && m != 2)) return false;
+  const bool own = m < 0 || m == Engine::kFnPreciseOwn;  // (the model's own default)
+  if (!eo.attn_int8 || (!own && m != 2)) return false;
   try {
-    return qwen4_file(GgufFile(model));
+    const GgufFile g(model);
+    const bool fn = g.get_str("general.architecture", "") == "qwen4exp";
+    return own ? qwen4_file(g) || (fn && Engine::fn_qwen4_env()) : fn;
   } catch (const std::exception&) {
     return false;
   }
@@ -1501,7 +1505,8 @@ static AutoCtx mtp_trade_chunk(EngineOptions& eo, AutoCtx a, Probe probe, bool s
 // but took 2.5 GB of its expert cache. ARC_MOE_BIG_CHUNK=1: 16,384 first (cjm801's B390, #75: 1,166 -> 1,714 tok/s at
 // 16K), =0: off (4,096).
 // Qwen4 in its fast mode too since 2026-12-13, by the same rule: a B70 with every expert on the GPU, a 16K prompt 3,154
-// -> 3,344 tok/s (WitcherWanderer, #122), 1.19 GiB more buffers. Its precise mode has not been timed: 4,096
+// -> 3,344 tok/s (WitcherWanderer, #122), 1.19 GiB more buffers. Its precise mode has not been timed: 4,096. Flash
+// Next's fast mode the same with ARC_MOE_BIG_CHUNK=1 (2026-12-24; the switch did nothing there before)
 static int moe_big_chunk_env() {
   static const int v = getenv("ARC_MOE_BIG_CHUNK") ? atoi(getenv("ARC_MOE_BIG_CHUNK")) : -1;
   return v;
@@ -1511,8 +1516,11 @@ static bool moe_big_chunk_model(const std::string& model, int opt_precise) {
   try {
     const GgufFile g(model);
     if (g.get_str("inferzero.expert_format", "") == "gsq2-v1") return false;
-    if (qwen4_file(g)) return !precise_model(model, opt_precise);
-    return g.get_str("general.architecture", "") == "qwen35moe";
+    const std::string arch = g.get_str("general.architecture", "");
+    // (Qwen4 and Flash Next: the fast mode; Flash Next, not timed with it, only with the switch at 1)
+    if (arch == "qwen4exp")
+      return !precise_model(model, opt_precise) && (qwen4_file(g) || moe_big_chunk_env() == 1);
+    return arch == "qwen35moe";
   } catch (const std::exception&) {
     return false;
   }
@@ -1648,8 +1656,8 @@ static bool apply_variant(EngineOptions& eo, const std::string& option, const st
   if (option == "qsa") eo.qsa = v != 0 ? 1 : 0;
   else if (option == "mtp_vocab") eo.mtp_vocab = std::max(0, v);
   else if (option == "h8_q2") eo.h8_q2 = v != 0 ? 1 : 0;
-  else if (option == "fn_precise")  // (-fast:0, the fast mode; 1 Qwen4's f16 KV cache, else the default precise mode)
-    eo.fn_precise = value == "0" || value == "off" ? 0 : value == "1" ? 1 : 2;
+  else if (option == "fn_precise")  // (-fast:0, the fast mode; 1 f16 KV, 2 int8 KV, else the model's own)
+    eo.fn_precise = value == "0" || value == "off" ? 0 : value == "1" ? 1 : value == "2" ? 2 : Engine::kFnPreciseOwn;
   else return false;
   return true;
 }

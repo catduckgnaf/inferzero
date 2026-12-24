@@ -1222,6 +1222,18 @@ planned to 0.01 GiB of the memory limit (fixed in .10, and since .11 a GPU out o
 run again. "The capital of France is" continues differently over 3 and 4 GPUs ("Paris." and the end) than over 1
 and 2: the parts of a sum are added in another order, and the second token is a near-tie.
 
+## NemoChonk (nemochonk, 2026-12-23)
+
+- **Tensor split** (`--gpus N`): the routed experts are divided, `tpe_`'s ranges as for the 35B. Everything else is
+  whole on every GPU (`tp_dense_whole_`): the DeltaNet and attention layers, the dense FFNs, the shared expert, the
+  latent matrices. One sum per MoE layer, in the experts' latent space (768 values a token instead of 3,072), ahead of
+  the norm that follows the experts (`tp_moe_combine_latent`).
+- **Layer split** (`--split layer`): the three residual streams of a token go to the next GPU. A stage can hold no MoE
+  layer; its expert cache is then empty.
+- **Checked** on a small random model with simulated GPUs (`ARC_TP_SIM=1`) over 2, 3 and 4: the layer split's logits
+  are the same bits as one GPU's; the tensor split's KL against the f32 reference is 0.00000 in precise mode, as on
+  one GPU. No speeds measured yet.
+
 ## Drivers measured
 
 - **Linux compute-runtime 26.44 against 26.40** (catduckgnaf, #131, 2026-12-06): 3 x Arc Pro B50, tensor split with

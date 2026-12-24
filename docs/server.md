@@ -202,6 +202,20 @@
     system prompt is processed again once a day;
   - tool calls are not forced or held to their schema yet (`tool_choice` `required` is taken as `auto`), and
     `tool_choice` `none` leaves the tools out of the prompt.
+- NemoChonk's chat format (`src/chat_nemochonk.h`, its GGUF template written out in C++):
+  - `reasoning_effort` is `low`, `high` (when none is given, and for `medium`) or `max` (`xhigh` too); any other word is
+    answered with a 400. The model always reasons: a request that turns thinking off (`none`, `enable_thinking` false)
+    gets `low`. `/props` says so (`thinking_always`, `reasoning_effort_default`), and the web UI shows no "Off" for
+    it;
+  - a JSON schema (`response_format`) also goes into the prompt's settings, as the template does;
+  - tool calls are held to the tools' schemas, and `tool_choice` `required` or a named function is forced;
+  - an image in a user message needs its encoder, which is not there yet.
+- Nemotron-H's chat format (`src/chat_nemotron.h`, its GGUF template written out in C++; the model itself is not ready
+  to use yet):
+  - thinking on or off, as Qwen's; tool calls have Qwen's form and are held to the tools' schemas the same way;
+  - earlier turns keep their reasoning, the template's default; `chat_template_kwargs.preserve_thinking` false (or its
+    own name for it, `truncate_history_thinking` true) drops it before the last user message;
+  - the prompt starts with the start token when the file asks for it (`add_bos_token`), as in llama.cpp.
 - Nanbeige4.3's chat format (`src/chat_nanbeige.h`, its GGUF template written out in C++): thinking on or off, and tool
   calls in Qwen's tags, held to their schema as Qwen's are.
 - Prefix reuse: consecutive requests that share a prefix (agent loops) only process the new tokens.
@@ -343,14 +357,14 @@
 - Qwen3.8 Flash Next (inferzero only): pass the first part (`...-IQ3_S-00001-of-00002.gguf`) with `-m`; part 2
   must sit next to it (or use the packaged single file); context up to 262,144 with `--ctx`. The precise mode is
   the default since 2026-11-22 (KL under 0.015); `--fast` (or `ARC_FN_PRECISE=0`) is the opt-in fast mode, prompts
-  ~1.7x as fast and less exact on markdown and code (KL up to ~0.05). Qwen4 takes the same two modes; its precise
-  mode keeps an int8 KV cache since 2026-12-22 (`--faster-precise` asks for it by name; four 64-dim scale blocks a
-  row, the last 128 tokens also in f16 for generation with one slot), about 0.6 GiB less at 64K than f16, KL under
-  0.015, and it keeps saved conversations and system prompts
+  ~1.7x as fast and less exact on markdown and code (KL up to ~0.05). Qwen4 takes the same modes; its precise
+  mode keeps an int8 KV cache since 2026-12-22 (`--faster-precise`, which Flash Next takes too, its KL not measured
+  yet; four 64-dim scale blocks a row, the last 128 tokens also in f16 for generation with one slot), about 0.6 GiB
+  less at 64K than f16, KL under 0.015, and it keeps saved conversations and system prompts
   ([options.md](options.md#faster-precise-mode---faster-precise)).
-  `--precise-f16` (`zero-server start -PreciseF16`, `ARC_FN_PRECISE=1`) is the f16 cache of before: a little closer to
-  full precision, more memory, no saved conversations. Flash Next's MTP head comes as a file of its own
-  (`--mtp-model`, above). Its speed and KL: the tables above and "Supported models"; running it:
+  `--precise-f16` (`zero-server start -PreciseF16`, `ARC_FN_PRECISE=1`) is the f16 cache, Flash Next's default: a
+  little closer to full precision, more memory, no saved conversations. Flash Next's MTP head comes as a file of its
+  own (`--mtp-model`, above). Its speed and KL: the tables above and "Supported models"; running it:
   [USAGE.md, section 3](../USAGE.md#3-managing-the-server); where its time goes and what was tried: QUEUE F21.13 /
   F21.15.
 
@@ -404,8 +418,8 @@ comes with every package and has over 16K. The first run fills the expert cache,
 To compare two versions, give both the same copy of the file: it changes with the kernels.
 
 `--mtp` turns on speculative decoding, `--ctx N` sets the context; with `ARC_PROF_LAYERS=8` the profile is split
-into groups of 8 layers. `--precise-f16` runs Qwen4's precise mode with the f16 KV cache (its default keeps the int8
-one), as in the server.
+into groups of 8 layers. `--precise-f16` runs Qwen4's and Flash Next's precise mode with the f16 KV cache,
+`--faster-precise` with the int8 one, as in the server.
 `runz MODEL --text-file docs\architecture.md --kernel-kit` times each kernel's forms on the real model; it refuses on
 discrete cards for now (`ARC_KIT_DISCRETE=1` runs it there, for a check), after it hung B-series cards (#123).
 

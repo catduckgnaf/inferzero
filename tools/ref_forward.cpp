@@ -284,6 +284,20 @@ static void matmul_had(const GgufTensor& t, const std::vector<float>& X0, int T,
   }
 }
 
+// One weight row as f32. REF_WHELD ("all" or substrings of names, REF_WHELDX = names left out): as the engine holds it
+// on the GPU, for the types it does not keep exactly: Q4_1 / Q5_1 / NVFP4 in decode32's per-32 int8, the float types
+// as Q8_0 rows (load_w, ExpertStore::float_to_q8). A control: what those roundings alone do to the logits.
+static void weight_row(const std::string& name, uint32_t type, const uint8_t* row, size_t rb, int K, float* w) {
+  if (name_sel("REF_WHELD", name) && !name_sel("REF_WHELDX", name)) {
+    if (gpu_per32_row(type, row, K, w)) return;
+    if (type == GGML_F32 || type == GGML_F16 || type == GGML_BF16) {
+      dequant_row(GGML_Q8_0, requant_rows_q8_0(type, row, rb, 1, K).data(), K, w);
+      return;
+    }
+  }
+  dequant_row(type, row, K, w);
+}
+
 // Y[T][N] = X[T][K] * W^T ; W from GGUF (any supported type).
 static void matmul(const std::string& name, const std::vector<float>& X0, int T, std::vector<float>& Y) {
   const GgufTensor& t = F->get(name);
@@ -308,7 +322,7 @@ static void matmul(const std::string& name, const std::vector<float>& X0, int T,
     std::vector<int8_t> wq(nn ? K : 0);
 #pragma omp for schedule(dynamic, 16)
     for (int n = 0; n < N; ++n) {
-      dequant_row(t.type, t.data + (size_t)n * rb, K, w.data());
+      weight_row(name, t.type, t.data + (size_t)n * rb, rb, K, w.data());
       if (n >= N - nn && npu16) {  // (the NPU's columns in f16)
         if (wq8) round_int8(w.data(), (size_t)K, 32, 1);
         f16_round(w.data(), K);
@@ -1571,6 +1585,8 @@ static int emb_first = 0, emb_rows = 0;  // (the rows REF_EMB set)
 #include "ref_inkling2.h"  // (Inkling 2: inkling2_layers)
 #include "ref_glimmer.h"   // (Muse Glimmer: glimmer_layers)
 #include "ref_nanbeige.h"  // (Nanbeige4.3: nanbeige_layers)
+#include "ref_nemochonk.h"  // (NemoChonk: nemochonk_layers)
+#include "ref_nemotron.h"   // (Nemotron-H MoE: nemotron_layers)
 
 // The output head on n rows of xs: the logits, soft-capped, V per row. Inkling 2's head has more rows than its
 // vocabulary (vocab_size, padded); llama.cpp drops the padding, and so does this. Other models: V = its rows, as is.
@@ -1597,8 +1613,8 @@ int main(int argc, char** argv) {
   if (argc > 1 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))) {
     printf("%s"
            "The f32 CPU reference forward pass (dequantized weights, f32 activations) for runz's KL checks; Qwen3 /\n"
-           "Qwen3.5 / Qwen3.6 (dense and MoE), Gemma 4, Flash Next, DeepSeek-V4.1, Inkling 2 and Muse Glimmer GGUFs\n"
-           "and inferzero packages.\n"
+           "Qwen3.5 / Qwen3.6 (dense and MoE), Gemma 4, Flash Next, DeepSeek-V4.1, Inkling 2, Muse Glimmer and\n"
+           "NemoChonk GGUFs and inferzero packages.\n"
            "Prints the next token's top 10.\n"
            "  IDS            the prompt's token ids, \"1,2,3\", or @FILE holding them\n"
            "  OUT.logprobs   writes the next token's log-probs (f32 x vocab); - for none\n"
@@ -1667,9 +1683,14 @@ int main(int argc, char** argv) {
   if (ink) inkling2_layers(toks, x);  // (x: the output norm's result)
   const bool glim = A == "muse-glimmer";
   if (glim) glimmer_layers(toks, x);  // (x: the output norm's result)
-  if (A == "nanbeige") nanbeige_layers(toks, x);
-  for (int il = 0; il < nl && A != "gemma4" && A != "qwen4exp" && A != "deepseek41" && !ink && !glim &&
-                   A != "nanbeige"; ++il) {
+  const bool chonk = A == "nemochonk";
+  if (chonk) nemochonk_layers(toks, x);  // (x: the output norm's result)
+  const bool nemo = A == "nemotron_h_moe";
+  if (nemo) nemotron_layers(toks, x);  // (x: the output norm's result)
+  const bool nanb = A == "nanbeige";
+  if (nanb) nanbeige_layers(toks, x);
+  const bool own = ink || glim || chonk || nemo || nanb;  // (its layers and output norm ran above)
+  for (int il = 0; il < nl && A != "gemma4" && A != "qwen4exp" && A != "deepseek41" && !own; ++il) {
     const std::string p = "blk." + std::to_string(il) + ".";
     auto an = vecf(p + "attn_norm.weight");
     h = x;
@@ -1888,7 +1909,7 @@ int main(int argc, char** argv) {
   }
   // (qwen4exp: no output norm, the final hyper-connection mixer is one)
   const std::vector<float> on =
-      f.find("output_norm.weight") && !ink && !glim ? vecf("output_norm.weight") : std::vector<float>();
+      f.find("output_norm.weight") && !own ? vecf("output_norm.weight") : std::vector<float>();
   auto out_norm = [&](float* v) { if (!on.empty()) rmsnorm(v, E, on.data(), eps); };
   if (getenv("REF_PPL")) {
     // perplexity-style scoring of this chunk: negative log-likelihood of tokens T/2+1 .. T-1

@@ -1489,8 +1489,8 @@ static int run_main(int argc, char** argv) {
             "                        cost little, but one request runs at about one card's speed. --tensor-split\n"
             "                        a,b,...: each GPU's share of the layers\n"
             "  --attn-f32           f32 attention (f16 K/V)      --act256    one activation scale per 256 values (not 32)\n"
-            "  --precise-f16        Qwen4 precise mode with the f16 KV cache, its default before 2026-12-22\n"
-            "                        (ARC_FN_PRECISE=1); --faster-precise: the int8 one, the default now (=2)\n"
+            "  --precise-f16        Qwen4 / Flash Next's precise mode with the f16 KV cache (ARC_FN_PRECISE=1), Flash\n"
+            "                        Next's default; --faster-precise: the int8 one (=2), Qwen4's default\n"
             "  --fast               Qwen4 / Flash Next's fast mode (ARC_FN_PRECISE=0), as serverz --fast\n"
             "  --npu on|off|force    the NPU computes part of each prompt chunk next to the GPU (27B, Gemma 12B; force: any\n"
             "                        Qwen3.5 / 3.6 / 3.8 or Gemma 4 model; default off, or ARC_NPU)\n"
@@ -1634,8 +1634,8 @@ static int run_main(int argc, char** argv) {
     else if (a == "--driver-reserve-gb" && i + 1 < argc) plat::set_env("ARC_DRIVER_RESERVE_GB", argv[++i]);  // (Engine::driver_slack)
     else if (a == "--act256") eo.act32_all = false;
     else if (a == "--attn-f32") eo.attn_int8 = false;
-    else if (a == "--faster-precise") plat::set_env("ARC_FN_PRECISE", "2");  // (Qwen4's default precise mode)
-    else if (a == "--precise-f16") plat::set_env("ARC_FN_PRECISE", "1");  // (Qwen4 precise mode with the f16 KV cache)
+    else if (a == "--faster-precise") plat::set_env("ARC_FN_PRECISE", "2");  // (precise mode, the int8 KV cache)
+    else if (a == "--precise-f16") plat::set_env("ARC_FN_PRECISE", "1");  // (precise mode, the f16 KV cache)
     else if (a == "--fast") plat::set_env("ARC_FN_PRECISE", "0");  // (Qwen4 / Flash Next's fast mode, serverz's too)
     else if (a == "--npu") {  // the NPU next to the GPU for prompt chunks (zero/npu): on, off, force
       const std::string v = next();

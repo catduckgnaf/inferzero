@@ -32,6 +32,8 @@ $rules = @(
     'test_hc, golden Qwen4'),
   @('^moe_xw8\.cl$', '.', 'item 7 (8-lane XMX: the 140T, Alchemist)',
     'ExpertTiles strategy, the experts'' wide tile', 'contributors (A770, 140T)'),
+  @('^moe_one\.cl$', '.', 'item 7',
+    'ExpertTiles strategy, the experts with one scale a column and a token', 'KL against f32 (prompt), the B580'),
   @('^moe\.cl$', '^moe_(gateup|down)$', 'item 7', 'deleted once no supported model uses GSQ legacy (owner: the 35B 2-bit GSQ file)', 'golden with a GSQ file'),
   @('^moe\.cl$', '.', 'item 7', 'ExpertTiles prologue / epilogue: routing, scan, scatter, combine (every MoE model and the TP shards use them)', 'golden 35B / Inkling, test_route'),
   @('^ops\.cl$', '^wh_', 'Phase 3: encoders', 'stays Whisper''s; moves to the encoder''s file (names table)', 'contributor with Whisper'),

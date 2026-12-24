@@ -43,18 +43,19 @@
     if (!L.ab_f32) return gdn_ab(L, Mp, act32, out);
     // (the f32 strategy's gemv_bf16 at any rows, zero/gemm/strategies/f32.h; f32 rows: fn_ab32)
     gemm::F32In a;
-    a.in = hco_, a.ld_in = hp.n_embd, a.K = hp.n_embd, a.w = L.ab_f32, a.wtype = (int)GGML_F32, a.N = 2 * hp.ssm_nv;
+    a.in = hco_, a.ld_in = hp.n_embd, a.K = hp.n_embd, a.w = L.ab_f32, a.wtype = (int)GGML_F32, a.N = hp.gdn_nab();
     a.C = out ? out : gb_, a.ldc = a.N, a.T = cur_T_, a.Mp = Mp, a.tiles_from = INT_MAX;
     linear_f32("gemm_ab", a);
   }
   void layer_gdn(Layer& L, int T, int Mp) {
-    const int E = hp.n_embd, C = hp.conv_dim(), nv = hp.ssm_nv, nk = hp.ssm_nk, Di = hp.ssm_d_inner;
-    float eps = hp.eps;
+    const int E = hp.n_embd, C = hp.conv_dim(), nv = hp.ssm_nv, nk = hp.ssm_nk, Di = hp.ssm_d_inner, nab = hp.gdn_nab();
+    const bool one = hp.gdn_steps == 1;  // (one update a token, Qwen's: the fused and chunked forms below are its)
+    float eps = hp.eps, eps_l2 = hp.gdn_l2_eps >= 0.0f ? hp.gdn_l2_eps : hp.eps;
     const int a_in = act32_for(false);
     // (ARC_GDN_SPEC_FUSE=1, opt-in: the pass's GEMVs write straight into the rows verify_done replays from, so the
     //  copies in seq below are gone; direct_ab needs the stacked qz's ab rows, or no split, whose pack reads pad
     //  rows a saved buffer must not hold)
-    const bool spec_fuse = spec_ && gdn_spec_fuse_on();
+    const bool spec_fuse = one && spec_ && gdn_spec_fuse_on();
     const bool direct_qkv = spec_fuse && batch_.empty() && L.qkvin && L.xin && T > 1 && T <= 1 + kMaxDrafts;
     const bool direct_ab = direct_qkv && L.abin && (!tp_on() || L.qz_ab);
     // (one token with the stacked weights: one GEMV, the outputs are views of qz_out_)
@@ -90,7 +91,17 @@
         if (why) std::call_once(said, [&] { zlog::eprintf("inferzero: ARC_GDN_CONV_EPI: the separate gdn_conv kept: %s\n", why); });
       }
     };
-    if (cur_T_ == 1 && L.qz.raw) {
+    if (L.wq.N) {
+      // (q, k, v and the gate matrices of their own, each with its type: the conv's row [q | k | v], see ops.cl
+      //  GDN_STEPS; the input rows made by the caller, Hparams::streams)
+      const int cq = nk * hp.ssm_d_state, ck = cq * hp.gdn_steps;
+      H8Share sh(this);
+      linear("gemm_q", L.wq, Mp, bigc, C, 0, false, a_in);
+      linear("gemm_k", L.wk, Mp, bigc, C, cq, false, a_in);
+      linear("gemm_v", L.wv, Mp, bigc, C, cq + ck, false, a_in);
+      linear("gemm_z", L.z, Mp, zc, Di, 0, false, a_in);
+      gdn_ab_input(L, Mp, a_in, gbc);
+    } else if (cur_T_ == 1 && L.qz.raw) {
       if (!hp.hc) rmsnorm_quant(x_, 0, L.attn_norm, E, Mp, T, a_in);
       std::optional<zrt::LaunchGroup> lg;  // (#135: the stacked qkvz and the ab gates, dense_group_ok)
       if (!L.qz_ab && dense_group_ok(T, {&L.qz, &L.ab})) dense_group(lg);
@@ -134,12 +145,13 @@
     // (ARC_GDN_NORM_EPI=1, Phase 2 item 3 step 3: gated_norm_quant in gdn_recur's epilogue, -DGNORM_EPI, one generated
     //  token: one launch fewer a DeltaNet layer. Where gated_norm_quant would run as itself, with its options (-DH8F,
     //  -DGATE_SIGMOID): not H8's rows (gated_norm_h8r), not a split model, a batched or verification pass)
-    const bool h8out = !hp.hc && h8_out_ok(L.ssm_out, Di, Mp, T);
-    const bool norm_epi = gdn_norm_epi_on() && fuse && T == 1 && cur_T_ == 1 && batch_.empty() && !tp_on() && !h8out &&
+    const bool h8out = !hp.streams() && h8_out_ok(L.ssm_out, Di, Mp, T);
+    const bool norm_epi = one && gdn_norm_epi_on() && fuse && T == 1 && cur_T_ == 1 && batch_.empty() && !tp_on() &&
+                          !h8out &&
                           Di == nv * 128 && Di % 256 == 0 && wide_rows(T);  // (row 0 only, as its wide launch)
     bool norm_done = false;
     if (!fuse_gates) {
-      int n = T * 2 * nv;
+      int n = T * nab;
       set_args(k_gdn_gates_, 0, gbc, L.dt_bias, L.ssm_a, nv, n);
       size_t g1 = ((size_t)n + 255) / 256 * 256, l1 = 256;
       run("gdn_gates", k_gdn_gates_, 1, &g1, &l1);
@@ -147,13 +159,14 @@
     // (a batched pass: per sequence, on its rows of the buffers and its slot's states)
     auto seq = [&](int r0, int Tq) {
       cl_mem bq = from(bigc, (size_t)r0 * C * 4), cq = direct_qkv ? L.xin : from(conv_out_, (size_t)r0 * C * 4),
-             gq = from(gbc, (size_t)r0 * 2 * nv * 4), oq = from(o_, (size_t)r0 * Di * 4);
+             gq = from(gbc, (size_t)r0 * nab * 4), oq = from(o_, (size_t)r0 * Di * 4);
       if (!conv_done) {
         const bool upd1 = fuse && Tq == 1;
         const cl_kernel kc = upd1 ? k_gdn_conv1_ : k_gdn_conv_;
-        set_args(kc, 0, bq, L.conv_state, L.conv_w, C, nk, Tq, eps, cq);
+        set_args(kc, 0, bq, L.conv_state, L.conv_w, C, nk, Tq, eps_l2, cq);
         size_t gws[2] = {(size_t)C / 128 * 16, (size_t)(Tq + conv_ct_ - 1) / conv_ct_}, lws[2] = {64, 1};
         tp_conv_lws(C, lws[0]);  // (multi-GPU: a shard's channel groups, zero/mgpu/engine_tp_shard.h)
+        while (gws[0] % lws[0]) lws[0] /= 2;  // (channel groups in no multiple of 4)
         run("gdn_conv", kc, 2, gws, lws);
         size_t g1 = ((size_t)C + 255) / 256 * 256, l1 = 256;  // (conv_state_update checks c < C)
         if (spec_) {  // (verification pass: what verify_done() needs to replay the accepted tokens)
@@ -167,7 +180,7 @@
             CL_CHECK(clEnqueueCopyBuffer(cl_.queue, cq, L.xin, 0, 0, (size_t)Tq * C * 4, 0, nullptr, nullptr));
           }
           if (!direct_ab)
-            CL_CHECK(clEnqueueCopyBuffer(cl_.queue, gq, L.abin, 0, 0, (size_t)Tq * 2 * nv * 4, 0, nullptr, nullptr));
+            CL_CHECK(clEnqueueCopyBuffer(cl_.queue, gq, L.abin, 0, 0, (size_t)Tq * nab * 4, 0, nullptr, nullptr));
         }
         if (!upd1) {
           // (ARC_GDN_SPEC_FUSE=1: the update saves the 3 history rows in L.conv_pre as it writes the new ones,
@@ -181,12 +194,12 @@
       }
       // (ARC_GDN_AHEAD: in pieces, their small products made ahead in big_, whose rows the conv and its history have
       //  read. Not a batched pass: big_ holds the other sequences' rows)
-      if (gdna_ && fuse && batch_.empty() && Tq >= kGdnAheadMin) {
+      if (one && gdna_ && fuse && batch_.empty() && Tq >= kGdnAheadMin) {
         gdna_run(cq, C, gq, nk, nv, L.S, Tq, oq, L.dt_bias, L.ssm_a, big_, gdn_ahead());
         return;
       }
       // (mode 3 without XMX, or its check failed: gdn_recur, not gdn_chunk, which the 125H runs 10-14x slower)
-      if (gdn_chunk_on() && !spec_ && Tq >= kGdnChunkMin && (gdn_chunk_mode() != 3 || gdnx_)) {
+      if (one && gdn_chunk_on() && !spec_ && Tq >= kGdnChunkMin && (gdn_chunk_mode() != 3 || gdnx_)) {
         // (ARC_GDN_CHUNK=1, QUEUE F33.1: the chunked rule, 4 work-items per state row; a prompt only, a verification
         //  pass keeps gdn_recur, whose S_next / replay it was made with)
         // (3: on XMX, gdn_chunk_x (16-lane DPAS, Xe2 / Xe3) or gdn_chunk_x8 (8 lanes, the Arc 140T), else gdn_recur;
@@ -222,7 +235,7 @@
           set_args(k, 11, zc, L.ssm_norm, eps, mp, aq_, asc_, absum_, a32, gnorm_cnt_);
           norm_done = true;
         }
-        size_t g1 = (size_t)nv * 128, l1 = 64;  // (64: -DGNORM_EPI's 4 work-groups a superblock)
+        size_t g1 = (size_t)nv * hp.gdn_vd(), l1 = 64;  // (64: -DGNORM_EPI's 4 work-groups a superblock)
         launch_bytes(gdn_bytes(L.S, Tq, C, nv, Di));
         run("gdn_recur", k, 1, &g1, &l1);
       }
@@ -248,7 +261,7 @@
       if (wide_rows(T)) run_rows_wide("gated_norm_quant", kn, Di, T);
       else run("gated_norm_quant", kn, 2, gws, lws);
     }
-    if (hp.hc) tp_out_hc("gemm_ssm_out", L.ssm_out, Mp, a_out);  // (Flash Next: the block output, into hco_)
+    if (hp.streams()) tp_out_hc("gemm_ssm_out", L.ssm_out, Mp, a_out);  // (Flash Next: the block output, into hco_)
     else tp_out("gemm_ssm_out", L.ssm_out, Mp, a_out);
   }
 
@@ -258,16 +271,36 @@
   bool qsa_prepare(Layer& L, int T, int Mp, int a_in) {
     if (hp.qsa_off) return false;  // (Flash Next with full attention: dense, see engine_setup.h)
     const int ldx = (1 + hp.qsa_heads) * hp.qsa_dim;
-    if (qsa_ix_for_ != &L) linear("qsa_ix", L.ix, Mp, qsa_ixo_, ldx, 0, 0, a_in);
+    if (qsa_ix_for_ != &L) qsa_ix_rows(L, T, Mp, a_in);
     qsa_ix_for_ = nullptr;
     if (spec_) CL_CHECK(clEnqueueCopyBuffer(cl_.queue, qsa_ixo_, L.ixsv, 0, 0, (size_t)T * ldx * 4, 0, nullptr, nullptr));
     return qsa_seq(L, 0, T, pos, rope_shift, use_rpos_);
+  }
+  // the indexer's rows of a pass, [key | query a head]: one product over the block input. With LayerNorms
+  // (Hparams::qsa_ln) the query matrix reads the input normed by itself, quantized over aq_, which the caller's own
+  // products have read by then; and each head's weight a row, in f32
+  void qsa_ix_rows(Layer& L, int T, int Mp, int a_in) {
+    const int ldx = (1 + hp.qsa_heads) * hp.qsa_dim;
+    linear("qsa_ix", L.ix, Mp, qsa_ixo_, ldx, 0, 0, a_in);
+    if (!hp.qsa_ln) return;
+    gemm::F32In a;
+    a.in = hco_, a.ld_in = hp.n_embd, a.K = hp.n_embd, a.w = L.ix_w, a.wtype = (int)GGML_F32, a.N = hp.qsa_heads;
+    a.C = qsa_hw_, a.ldc = a.N, a.T = T, a.Mp = Mp, a.tiles_from = INT_MAX;
+    linear_f32("qsa_ix", a);
+    cl_kernel k = kernel("ops", "", "layernorm_quant");
+    int E = hp.n_embd;
+    float eps = hp.qsa_eps;
+    set_args(k, 0, hco_, L.ix_qn, L.ix_qb, E, Mp, T, eps, aq_, asc_, absum_, a_in);
+    size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
+    run("qsa", k, 2, gws, lws);
+    h8_last_K_ = -1;
+    linear("qsa_ix", L.ixq, Mp, qsa_ixo_, ldx, hp.qsa_dim, 0, a_in);
   }
   // the build options of the QSA kernels for layer L (the QSA 27B: -DQSA_PRE, -DQSA_OWN; see qsa_seq), and the
   // pre-norm weight they read (Flash Next: a stand-in, never read)
   std::string qsa_defs(const Layer& L) const {
     return "-DQR=" + std::to_string(L.qr) + " -DQH=" + std::to_string(hp.qsa_heads) + (L.ix_kp ? " -DQSA_PRE" : "") +
-           (hp.qsa_own ? " -DQSA_OWN" : "");
+           (hp.qsa_own ? " -DQSA_OWN" : "") + (hp.qsa_ln ? " -DQSA_LN" : "");
   }
   // qsa_select's bins counted in runs and found by a scan (-DQSA_SCAN, the same mask): ARC_QSA_SCAN=0 / 1, else
   // the kind's GpuDefaults::qsa_scan
@@ -285,14 +318,14 @@
     const int n = (std::max(nv, 1) + 2047) / 2048 * 2048;
     return (uint64_t)n * 4 + 2048 <= slm ? n : 0;
   }
-  cl_mem qsa_kp(const Layer& L) const { return L.ix_kp ? L.ix_kp : L.ix_kn; }
+  cl_mem qsa_kp(const Layer& L) const { return L.ix_kp ? L.ix_kp : L.ix_kb ? L.ix_kb : L.ix_kn; }
   // every QSA layer's tail as after the verification pass's first `rows` rows at position p0: from the tail before the
   // pass (restored by the caller) and the pass's own indexer rows (L.ixsv), the kernel the pass ran. Flash Next's
   // hc_rollback and the QSA 27B's qsa_rollback
   void qsa_tails_from_pass(int p0, int rows) {
     if (hp.qsa_off) return;  // (full attention: no tails kept)
     for (auto& L : layers_) {
-      if (!L.qtail) continue;
+      if (!L.qtail || L.qr == 1) continue;  // (a key a block: no incomplete block)
       cl_kernel k = kernel("ops", qsa_defs(L), "qsa_tail");
       int ld = L.ix.N, pp = p0, tt = rows, rs = rope_shift, ur = 0;  // (a verification pass: text rows)
       float eps = hp.eps;
@@ -335,8 +368,9 @@
     //  pooled or kept in the tail; -DQSA_OWN, a query's own block selected besides its top blocks. Flash Next: neither)
     const cl_mem kp = qsa_kp(L);
     const cl_mem ixo = from(qsa_ixo_, (size_t)r0x * ldx * 4);
-    float eps = hp.eps, ts = std::pow(hp.rope_base, -2.0f / hp.n_rot);
+    float eps = hp.qsa_ln ? hp.qsa_eps : hp.eps, ts = hp.n_rot ? std::pow(hp.rope_base, -2.0f / hp.n_rot) : 0.0f;
     int p0 = pos0, ld = ldx, nr = hp.n_rot;
+    const cl_mem hw = hp.qsa_ln ? from(qsa_hw_, (size_t)r0x * H * 4) : nullptr;  // (-DQSA_LN: the heads' weights)
     const cl_mem rp = ur && rpos_ ? rpos_ : qsc_;  // (a stand-in when unused, as attn_prep's)
     if (!rpos_) ur = 0;
     struct alignas(16) Int4 { int x, y, z, w; } sect = {hp.rope_sect[0], hp.rope_sect[1], hp.rope_sect[2], hp.rope_sect[3]};
@@ -352,8 +386,8 @@
     const bool dense = b1 <= ntop && !qsa_always;  // every row sees at most ntop blocks
     // (sparse, without the 27B's QSA_PRE: the tail and the indexer queries in one launch, qsa_tq, the same values; the
     //  plan's qsl=0 keeps the two launches. Step 2 of the decode attention, 2026-12-09)
-    const bool tq = !dense && !L.ix_kp && attn_plan().qsl;
-    if (!tq) {
+    const bool tq = !dense && !L.ix_kp && QR > 1 && attn_plan().qsl;
+    if (!tq && QR > 1) {  // (a key a block: no tail)
       cl_kernel k = kernel("ops", defs, "qsa_tail");
       int tt = T;
       set_args(k, 0, ixo, ld, p0, tt, L.qtail, kp, eps, rs, rp, ur);
@@ -387,11 +421,13 @@
         cl_kernel k = kernel("ops", defs + " -DQRT=" + std::to_string(qrt), "qsa_score_rt");
         int RR = R;
         set_args(k, 0, qsa_qx_, L.pk, rr, p0, RR, qsa_sc_, lds);
+        if (hw) set_args(k, 7, hw);
         size_t gws[2] = {(size_t)(lds + 63) / 64 * 64, (size_t)(R + qrt - 1) / qrt}, lws[2] = {64, 1};
         run("qsa_score", k, 2, gws, lws);
       } else {
         cl_kernel k = kernel("ops", defs, "qsa_score");
         set_args(k, 0, qsa_qx_, L.pk, rr, p0, qsa_sc_, lds);
+        if (hw) set_args(k, 6, hw);
         size_t gws[2] = {(size_t)(lds + 63) / 64 * 64, (size_t)R}, lws[2] = {64, 1};
         run("qsa_score", k, 2, gws, lws);
       }
@@ -508,12 +544,14 @@
     }
   }
 
-  // Qwen3 dense's (qwen3 / qwen3vl): NEOX RoPE over the whole 128-dim head, V as projected, q scaled by 1/sqrt(d)
+  // Qwen3 dense's (qwen3 / qwen3vl): NEOX RoPE over the whole 128-dim head, V as projected, q scaled by 1/sqrt(d);
+  // Nemotron-H's the same without positions and norms
   FloatAttnLayer qwen3_attn() const {
     FloatAttnLayer d;
     d.a = {hp.n_head, hp.n_head_kv, hp.head_dim, ctx, 0, kf16_};
     d.v_mode = 2;
-    d.rope_base = hp.rope_base;
+    d.plain = !hp.qk_norm;
+    d.rope_base = d.plain ? 0.0f : hp.rope_base;
     d.q_scale = 1.0f / std::sqrt((float)hp.head_dim);
     return d;
   }
@@ -784,7 +822,7 @@
   }
   void layer_attn(Layer& L, int T, int Mp) {
     qsa_ix_for_ = nullptr;  // (no indexer rows carried in from another layer, qsa_prepare)
-    if (hp.qwen3 || hp.gemma) return layer_float_attn(L, T, Mp);
+    if (float_attn_model() || hp.gemma) return layer_float_attn(L, T, Mp);
     // (the attention plan's sized prep, AttnPrep::Sized: attn_prep built at the model's head size, zero/engine_load.h;
     //  a layer's window, ring and RoPE from Layer::att: lwin keys a query sees (0: all), K / V in lcap rows (a ring,
     //  att_cap, or the context's), n_rot 0 without RoPE. Every model but Muse Glimmer: 0, ctx and its n_rot, as before)
@@ -798,19 +836,22 @@
     const bool joined = hp.attn_gate == gemm::AttnGate::Joined, own_gate = hp.attn_gate == gemm::AttnGate::Own;
     const int qn = joined ? nh * hd * 2 : nh * hd, ldq = qn + 2 * nkv * hd + (own_gate ? nh * hd : 0);
     const int a_in = act32_for(false);
+    // (without q / k norms, attn_prep -DNO_QKNORM: the weights a stand-in, never read)
+    const cl_mem qnw = hp.qk_norm ? L.q_norm : qsc_, knw = hp.qk_norm ? L.k_norm : qsc_;
     if (!L.wk.N) {  // (q, k, v stacked: float weights, see load_attn; a gate of its own after them)
-      if (!hp.hc) rmsnorm_quant(x_, 0, L.attn_norm, E, Mp, T, a_in);
+      if (!hp.streams()) rmsnorm_quant(x_, 0, L.attn_norm, E, Mp, T, a_in);
       linear("gemm_qkv", L.wq, Mp, big_, ldq, 0, false, a_in);
       if (own_gate) linear("gemm_attn_gate", L.wg, Mp, big_, ldq, qn + 2 * nkv * hd, false, a_in);
     } else {
       H8Share sh(this);  // (one rotation of the input for the three, engine_h8.h; with ARC_H8_NORM made by the norm)
-      if (!hp.hc) rmsnorm_h8(x_, 0, L.attn_norm, E, Mp, T, a_in, L.wq);
+      if (!hp.streams()) rmsnorm_h8(x_, 0, L.attn_norm, E, Mp, T, a_in, L.wq);
       // (#135: q, k and v, their columns of big_'s rows, in one launch group (dense_group_ok), and with them Flash Next
       //  / Qwen4's QSA indexer, which reads the same rows: made here, qsa_prepare then skips it. The indexer moves only
       //  with ARC_ZE_UNORDERED=1, so the launch order without it is as before)
-      // (no group with a separate gate (Muse Glimmer): #135's groups are of q, k and v alone)
+      // (no group with a separate gate (Muse Glimmer) or without one: #135's groups cover the Qwen / Qwen4 / Flash Next
+      //  layers only)
       std::optional<zrt::LaunchGroup> lg;
-      if (!own_gate && (dense_group_ok(T, {&L.wq, &L.wk, &L.wv}) || (T > 8 && group_h8_test())))
+      if (joined && (dense_group_ok(T, {&L.wq, &L.wk, &L.wv}) || (T > 8 && group_h8_test())))
         dense_group(lg);
       linear("gemm_q", L.wq, Mp, big_, ldq, 0, false, a_in);
       linear("gemm_k", L.wk, Mp, big_, ldq, qn, false, a_in);
@@ -824,17 +865,18 @@
     if (!batch_.empty()) {  // a batched pass: each sequence's rows with its slot's caches and position (T <= 8)
       // (attn_prep computes its own angles here, ARC_ROPE_TAB or not: the table holds one run of positions)
       const cl_mem qi0 = qi_, qsc0 = qsc_, o0 = o_;
-      if (L.qr > 0 && !hp.qsa_off) linear("qsa_ix", L.ix, Mp, qsa_ixo_, (1 + hp.qsa_heads) * hp.qsa_dim, 0, 0, a_in);
+      if (L.qr > 0 && !hp.qsa_off) qsa_ix_rows(L, T, Mp, a_in);
       for (const BatchSeq& q : batch_) {
         point_to(q.slot);
-        float eps = hp.eps, theta_scale = std::pow(hp.rope_base, -2.0f / hp.n_rot), kq_scale = 1.0f / std::sqrt((float)hd);
-        int p0 = q.pos, nr = lrot, cx = lcap, f32a = hp.hc && !opt.attn_int8 ? 1 : 0, rs = q.rs, ur = 0,
+        float eps = hp.eps, kq_scale = 1.0f / std::sqrt((float)hd);
+        float theta_scale = hp.n_rot ? std::pow(hp.rope_base, -2.0f / hp.n_rot) : 0.0f;
+        int p0 = q.pos, nr = lrot, cx = lcap, f32a = hp.streams() && !opt.attn_int8 ? 1 : 0, rs = q.rs, ur = 0,
             Tq = q.n;
         struct alignas(16) Int4 { int x, y, z, w; } sect = {hp.rope_sect[0], hp.rope_sect[1], hp.rope_sect[2], hp.rope_sect[3]};
         qi_ = from(qi0, (size_t)q.row * nh * hd);
         qsc_ = from(qsc0, (size_t)q.row * nh * 4);
         o_ = from(o0, (size_t)q.row * nh * hd * 4);
-        set_args(k_attn_prep_, 0, from(big_, (size_t)q.row * ldq * 4), ldq, nh, nkv, L.q_norm, L.k_norm, Tq, p0, eps,
+        set_args(k_attn_prep_, 0, from(big_, (size_t)q.row * ldq * 4), ldq, nh, nkv, qnw, knw, Tq, p0, eps,
                  theta_scale, nr, kq_scale, qrope_, L.kc, L.vc, cx, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, f32a, rs, qsc_, ur, sect);
         size_t gws[2] = {(size_t)(nh + nkv) * 16, (size_t)Tq}, lws[2] = {16, 1};
         v4w_arg(k_attn_prep_, L);
@@ -848,13 +890,14 @@
       qsc_ = qsc0;
       o_ = o0;
     } else {
-      float eps = hp.eps, theta_scale = std::pow(hp.rope_base, -2.0f / hp.n_rot), kq_scale = 1.0f / std::sqrt((float)hd);
+      float eps = hp.eps, kq_scale = 1.0f / std::sqrt((float)hd);
+      float theta_scale = hp.n_rot ? std::pow(hp.rope_base, -2.0f / hp.n_rot) : 0.0f;
       int p0 = pos, nr = lrot, cx = lcap, f32a = opt.attn_int8 ? 0 : 1, rs = rope_shift, ur = use_rpos_;
       struct alignas(16) Int4 { int x, y, z, w; } sect = {hp.rope_sect[0], hp.rope_sect[1], hp.rope_sect[2], hp.rope_sect[3]};
       const bool tab = k_attn_prep_t_ && !ur;  // (ARC_ROPE_TAB: the angles' table in rpos's place)
       cl_kernel kp = tab ? k_attn_prep_t_ : k_attn_prep_;
       const cl_mem rp = tab ? qrope_table(p0 + rs, T, theta_scale) : rpos_ ? rpos_ : qsc_;
-      set_args(kp, 0, big_, ldq, nh, nkv, L.q_norm, L.k_norm, T, p0, eps, theta_scale, nr, kq_scale, qrope_, L.kc, L.vc,
+      set_args(kp, 0, big_, ldq, nh, nkv, qnw, knw, T, p0, eps, theta_scale, nr, kq_scale, qrope_, L.kc, L.vc,
                cx, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, f32a, rs, rp, ur, sect);
       size_t gws[2] = {(size_t)(nh + nkv) * 16, (size_t)T}, lws[2] = {16, 1};
       v4w_arg(kp, L);
@@ -880,7 +923,8 @@
     } else if (ar == gemm::AttnRoute::Fa && L.qr > 0) {
       attn_note(ar, T, qsa ? "float, sparse masks" : "float");
       // (the plan's fgate: only where attn_gate_quant would run below, not the H8 output's attn_gate_h8r, not V4R)
-      const bool fg = ap.fa_fgate && v4r_opt().empty() && (hp.hc || !h8_out_ok(L.wo, nh * hd, Mp, T));
+      const bool fg = ap.fa_fgate && joined && v4r_opt().empty() &&
+                      (hp.streams() || !h8_out_ok(L.wo, nh * hd, Mp, T));
       gated = qsa_float_attention(L, T, pos, qsa, Mp, fg ? act32_for(true) : -1);
     } else if (qsa) {
       cl_kernel kfx = T > 8 && kv8_sb(hd) == 1 ? attnfxq_kernel(L.qr) : nullptr;
@@ -934,7 +978,7 @@
     }
     const int a_out = act32_for(true);
     // (ARC_H8_OUT: the gate rotates its rows for wo, engine_h8.h; 256-dim heads, not the sized prep's)
-    if (!hp.hc && !sized && h8_out_ok(L.wo, nh * hd, Mp, T)) {
+    if (!hp.streams() && !sized && h8_out_ok(L.wo, nh * hd, Mp, T)) {
       H8Share sh(this);
       int K = nh * hd;
       cl_kernel k = h8_out_kernel("attn_gate_h8r", K, Mp, L.wo.role, v4r_opt());  // (ARC_KV_V4R: V's rotation undone)
@@ -952,7 +996,7 @@
       if (wide_rows(T)) run_rows_wide("attn_gate_quant", k_attn_gate_, K, T);
       else run("attn_gate_quant", k_attn_gate_, 2, gws, lws);
     }
-    if (hp.hc) tp_out_hc("gemm_o", L.wo, Mp, a_out);
+    if (hp.streams()) tp_out_hc("gemm_o", L.wo, Mp, a_out);
     else block_out("gemm_o", L.wo, Mp, a_out, L.attn_out_norm, T);
   }
 

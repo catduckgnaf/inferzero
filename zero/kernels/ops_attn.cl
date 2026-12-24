@@ -96,8 +96,8 @@ __kernel void rope_table_q(__global float* rt, int n_half, int pos0, float theta
 // -DPREP_RING: K / V at slot pos % ctx, a ring of ctx positions (a layer with a window)
 // -DGATE_SEP: the output gate is a matrix of its own (Muse Glimmer: its quant type differs from q's in the files), so
 // the row is q (nh * n) | k | v, the gate after them, read by attn_gate_quant -DGATE_SEP
-// -DGATE_NONE: no output gate (Nanbeige4.3), the row q | k | v; attn_gate_quant only quantizes the output
-// -DNO_QKNORM: q and k as projected, not RMS-normed (Nanbeige4.3; qn and kn are not read)
+// -DGATE_NONE: no output gate (Nanbeige4.3, NemoChonk), the row q | k | v; attn_gate_quant only quantizes the output
+// -DNO_QKNORM: q and k as projected, not RMS-normed (the same two; qn and kn are not read)
 #ifndef PREP_HD
 #define PREP_HD 256
 #endif

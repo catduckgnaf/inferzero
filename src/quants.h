@@ -765,6 +765,40 @@ inline std::vector<uint8_t> requant_rows_q8_0(uint32_t type, const uint8_t* data
   }
   return out;
 }
+// the per-32 int8 form decode32 (zero/kernels/decode.cl) gives the types it requantizes as it decodes, for every path:
+// Q5_1 / Q4_1 (s = max(|m|, |m + qmax d|) / 127, q = rint((d q + m) / s)) and NVFP4 (its per-16 scales folded per 32,
+// nvfp4_block32_w8). false for any other type: dequant_row is then the form
+template <typename F> inline bool gpu_per32_row(uint32_t type, const uint8_t* row, int K, F* out) {
+  if (type != GGML_Q5_1 && type != GGML_Q4_1 && type != GGML_NVFP4) return false;
+  for (int b = 0; b < K / 32; ++b) {
+    if (type == GGML_NVFP4) {
+      const uint8_t* p = row + (size_t)(b / 2) * 36;
+      const uint8_t sc[2] = {p[2 * (b % 2)], p[2 * (b % 2) + 1]};
+      int8_t q[32];
+      const float d = nvfp4_block32_w8(sc, p + 4 + 16 * (b % 2), q);
+      for (int i = 0; i < 32; ++i) out[b * 32 + i] = (F)((double)d * q[i]);
+      continue;
+    }
+    const bool q5 = type == GGML_Q5_1;
+    const uint8_t* p = row + (size_t)b * (q5 ? 24 : 20);
+    uint16_t hd, hm;
+    memcpy(&hd, p, 2);
+    memcpy(&hm, p + 2, 2);
+    const float bd = fp16_to_f32(hd), bm = fp16_to_f32(hm);
+    uint32_t qh = 0;
+    if (q5) memcpy(&qh, p + 4, 4);
+    const uint8_t* qs = p + (q5 ? 8 : 4);
+    const float vmax = std::fmax(std::fabs(bm), std::fabs(bm + (q5 ? 31.0f : 15.0f) * bd));
+    const float inv = vmax > 0.0f ? 127.0f / vmax : 0.0f, d = vmax / 127.0f;
+    for (int e = 0; e < 32; ++e) {
+      int q = (qs[e % 16] >> (e < 16 ? 0 : 4)) & 15;
+      if (q5) q |= (int)((qh >> e) & 1u) << 4;
+      const int i8 = std::clamp((int)std::rint((bd * (float)q + bm) * inv), -127, 127);
+      out[b * 32 + e] = (F)((double)d * i8);
+    }
+  }
+  return true;
+}
 // CPU version of the activation quantizer (must match zero/kernels/ops.cl quant_store16): int8 with absmax scale
 // per 256 elements (asc [K/256][M]) or per 32 (act32: asc [K/32][M]); absum [K/16][M] = sums per 16.
 inline void quantize_act_cpu(const float* x, int M, int K, int8_t* aq, float* asc, uint16_t* absum, bool act32 = false) {
@@ -827,6 +861,10 @@ inline bool is_w8_type(uint32_t t) {
 // Types with mins (Q2_K/Q4_K/Q5_K) are requantized to signed int8 by decode_w8_sb (no min term in the GEMM: 3x the
 // speed of the scales + mins variants 2/3, about 0.5 % weight error; the scales + mins form was less accurate end to
 // end, docs/archive/review_notes.md).
+// (Q4_1 / Q5_1 with their mins, zero/engine_load.h w8_mins_on: a float scale and min per 32, gemm.cl QTYPE 7 and
+//  decode.cl -DPMIN; requantized to int8 per block otherwise)
+constexpr int kGemmQ8M = 7;
+inline bool per32_min_type(uint32_t t) { return t == GGML_Q4_1 || t == GGML_Q5_1; }
 inline bool w8_requant(uint32_t t) { return t == GGML_Q2_K || t == GGML_Q4_K || t == GGML_Q5_K; }
 inline int w8_variant(uint32_t t) {
   if (is_per32_type(t)) return 4;  // per-32 f32 scales (the GEMM runs them as its native Q8_0 form)

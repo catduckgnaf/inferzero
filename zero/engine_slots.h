@@ -21,10 +21,13 @@
     }
     return n;
   }
-  // (ARC_FN_PRECISE's mode, -1 unset; ARC_KV8_PRECISE where it is unset: fn_mode, engine_load.h)
+  // (ARC_FN_PRECISE's mode, -1 unset; ARC_KV8_PRECISE where it is unset: fn_mode, engine_load.h. "on", serverz
+  //  --precise's: kFnPreciseOwn, precise with the K/V cache the model takes by default)
+  static constexpr int kFnPreciseOwn = 3;
   static int fn_mode_env() {
     static const int m = [] {
       if (const char* e = getenv("ARC_FN_PRECISE")) {
+        if (!strcmp(e, "on")) return kFnPreciseOwn;
         const int v = atoi(e);
         return v == 0 ? 0 : v == 2 ? 2 : 1;
       }
@@ -33,26 +36,40 @@
     }();
     return m;
   }
-  // (Qwen4's precise mode with the int8 K/V cache: ARC_FN_PRECISE=2, its default since 2026-12-22; not with
-  //  ARC_FN_KV16, and kv8_precise_on not with --attn-f32 either)
-  bool kv8_q4() const { return hp.qwen4 && fn_mode() == 2 && !fn_kv16(); }
-  bool kv8_precise_on() const { return kv8_q4() && opt.attn_int8; }
-  // int8 attention scale blocks per row: Gemma 4's rings and Qwen4's KV8 cache use one per 64 dims; other Qwen
+  // ARC_FN_QWEN4=1 (opt-in, 2026-12-24, the user: "Implement Qwen4 changes to QFN"): Flash Next takes what was held to
+  // Qwen4 until its KL is measured: the int8 K/V cache as precise mode's own default (fn_mode; ARC_FN_PRECISE=2 gives
+  // it without this switch too), and the GPU kind's defaults: hc_cnorm (bit for bit); with other logits gdn_ahead in
+  // every mode, h8_dense and qfx in the fast mode, precise_one's dense products in two planes (h8p_precise,
+  // ARC_H8_W2=2) in the precise ones; and a DFlash2 drafter's learned mix of the streams (dfl_mixed). Each one's own
+  // switch still wins. Not ARC_MOE_ONE, which does not take experts padded to 768 rows, nor the 4,096-token chunks of
+  // small cards (its larger experts need the cache), nor the image encoder's XMX forms (Flash Next magnifies the
+  // encoder's rounding)
+  static bool fn_qwen4_env() {
+    static const bool on = getenv("ARC_FN_QWEN4") && atoi(getenv("ARC_FN_QWEN4")) != 0;
+    return on;
+  }
+  bool q4_forms() const { return hp.qwen4 || (hp.hc && fn_qwen4_env()); }
+  // (precise mode with the int8 K/V cache, Qwen4 and Flash Next: ARC_FN_PRECISE=2, Qwen4's default since 2026-12-22,
+  //  Flash Next's when asked for or with ARC_FN_QWEN4=1; not with ARC_FN_KV16, and kv8_precise_on not with
+  //  --attn-f32 either)
+  bool kv8_hc() const { return hp.hc && fn_mode() == 2 && !fn_kv16(); }
+  bool kv8_precise_on() const { return kv8_hc() && opt.attn_int8; }
+  // int8 attention scale blocks per row: Gemma 4's rings and the precise KV8 cache use one per 64 dims; other Qwen
   // int8 caches keep one a row
   int kv8_sb(int hd) const {
-    return hp.swa_rings ? hd / 64 : (hp.qwen4 && kv8_precise_on() ? 4 : 1);
+    return hp.swa_rings ? hd / 64 : (kv8_precise_on() ? 4 : 1);
   }
-  // Qwen4 KV8 decode: the last 128 tokens' K/V stay in f16 in a ring of 1024 rows per kv head (single-slot only;
+  // KV8 decode: the last 128 tokens' K/V stay in f16 in a ring of 1024 rows per kv head (single-slot only;
   // multiple conversation slots keep int8 only, slots added after the load too: the ring is not a slot's state, and
   // two conversations shared it; runz --slots-check, 2026-12-22)
-  int kv8_win() const { return hp.qwen4 && kv8_precise_on() && opt.slots <= 1 && !kv8_win_off_ ? 128 : 0; }
+  int kv8_win() const { return kv8_precise_on() && opt.slots <= 1 && !kv8_win_off_ ? 128 : 0; }
   bool kv8_win_off_ = false;  // (add_slots: more than one slot)
   int kv8_ring() const { return kv8_win() > 0 ? 1024 : 0; }
   // KV cache bytes of the MTP block's attention layer (allocated with the block)
   // Qwen KV bytes per position and kv head: K and V int8 + their scales
   size_t kv_pos_bytes() const {
     if (!opt.attn_int8) return 4 * (size_t)hp.head_dim;  // (--attn-f32: f16 K and V rows, load_attn's kc / vc)
-    if (hp.qwen3) return (size_t)(kc_bytes() + 2) * hp.head_dim;  // (Qwen3 dense: f16 (or f32) K and f16 V rows only)
+    if (float_attn_model()) return (size_t)(kc_bytes() + 2) * hp.head_dim;  // (f16 (or f32) K and f16 V rows only)
     if (kv_v4r()) return (size_t)hp.head_dim + hp.head_dim / 2 + 8;  // (ARC_KV_V4R: V in 4 bits, load_attn)
     return 2 * (size_t)hp.head_dim + 2 * (size_t)kv8_sb(hp.head_dim) * 4;
   }
@@ -114,7 +131,7 @@
       //  none, #202)
       size_t nl = mtp_block_ ? 1 : 0, rows = mtp_block_ ? (size_t)c : 0;
       for (const Layer& L : layers_)
-        if (!hp.recurrent(L.il) && !tp_att_idle_) ++nl, rows += (size_t)att_cap(L.att, c);
+        if (hp.attends(L.il) && !tp_att_idle_) ++nl, rows += (size_t)att_cap(L.att, c);
       n += rows * hp.n_head_kv * kv_pos_bytes() + nl * v4w_bytes();  // (+ ARC_KV_V4R_WIN's window)
       // (a tensor split's MTP block, on GPU 0, keeps the whole model's kv-heads; the layers hold this shard's)
       if (mtp_block_ && mtp_g_nkv_ > hp.n_head_kv) n += (size_t)c * (mtp_g_nkv_ - hp.n_head_kv) * kv_pos_bytes();
@@ -979,9 +996,11 @@
     for (const Layer& L : layers_)
       if (hp.recurrent(L.il)) {
         n += state_bytes() + conv_bytes();
-        if (spec)
+        if (spec && hp.mamba2)
+          n += state_bytes() + conv_bytes() + (size_t)(1 + kMaxDrafts) * (hp.conv_dim() + mamba_p()) * 4;
+        else if (spec)
           n += state_bytes() + conv_bytes() + 2 * (size_t)(1 + kMaxDrafts) * hp.conv_dim() * 4 +
-               (size_t)(1 + kMaxDrafts) * 2 * hp.ssm_nv * 4;
+               (size_t)(1 + kMaxDrafts) * hp.gdn_nab() * 4;
       }
     n += qsa_tail_bytes();
     if (hp.hc && !has_ple() && spec && stage_qsa_count() > 0) n += qsa_bak_bytes();

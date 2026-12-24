@@ -59,11 +59,11 @@ enum class AttnRoute : int {
 // The prep of a layer_attn model's q / K / V rows (the norms, RoPE, int8 copies, the cache), both attn_prep: Fixed, its
 // Qwen3.5 form (256-dim heads, NEOX on the first n_rot dims, V4R, M-RoPE, ARC_ROPE_TAB, every route), or Sized, built
 // for the model's heads (-DPREP_HD: any head size a multiple of 64; -DROPE_NORM: consecutive pairs; n_rot 0 in a
-// layer without RoPE; -DPREP_RING: K / V in a ring; -DGATE_SEP: the output gate a matrix of its own; -DGATE_NONE: no
-// gate; -DNO_QKNORM: q and k as projected), whose routes are attn_q8 and the decode kernels
+// layer without RoPE; -DPREP_RING: K / V in a ring; -DGATE_SEP: the output gate a matrix of its own), whose routes are
+// attn_q8 and the decode kernels. Either without a gate (-DGATE_NONE) or with q and k as projected (-DNO_QKNORM)
 enum class AttnPrep : int { Fixed, Sized };
 // The output gate, a sigmoid factor of the attention's output: Joined, its values beside q's in the file's q matrix
-// (Qwen3.5: q | gate per head); Own, a matrix of its own (Muse Glimmer); None (Nanbeige4.3)
+// (Qwen3.5: q | gate per head); Own, a matrix of its own (Muse Glimmer); None (Nanbeige4.3, NemoChonk, Nemotron-H)
 enum class AttnGate : int { Joined, Own, None };
 // A layer's attention as the model's header describes it (Hparams::attn_layers, Layer::att): a sliding window of
 // `window` keys (a query at p sees p - window + 1 .. p; 0: every key before it), its K / V in a ring (key p at slot
@@ -158,8 +158,7 @@ struct AttnIn {
   bool nope = false;        // some layers without RoPE (Muse Glimmer's full-attention layers)
   bool window = false;      // some layers with a sliding window (AttnLayer::window: attn_q8 and the decode take it)
   bool ring = false;        // ... their K / V in a ring (AttnLayer::ring: attn_prep -DPREP_RING)
-  AttnGate gate = AttnGate::Joined;  // the output gate's form
-  bool qk_norm = true;      // q and k RMS-normed per head
+  AttnGate gate = AttnGate::Joined;  // the output gate's form (none: no matter to the routes)
 #ifdef _WIN32
   bool os_linux = false;    // Linux (a kind's fa_gq_linux; the driver differs by OS)
 #else
@@ -437,7 +436,7 @@ inline AttnPlan plan_attention(const AttnIn& in, const AttnEnv& env, std::string
   //      built for the head size, both with the window; attn_ps (256 dims) and the XMX forms (not checked at other
   //      sizes; attn_fx without a window) left out. Gemma 4, Inkling 2 and Qwen3 dense have their own: not read
   if (!in.gemma && !in.inkling && !in.qwen3 &&
-      (in.hd != 256 || in.rope_norm || in.nope || in.window || in.ring || in.gate != AttnGate::Joined || !in.qk_norm)) {
+      (in.hd != 256 || in.rope_norm || in.nope || in.window || in.ring || in.gate == AttnGate::Own)) {
     p.prep = AttnPrep::Sized;
     if (p.route_set && p.route != AttnRoute::Q8)
       note(std::string("route ") + attn_route_name(p.route) +

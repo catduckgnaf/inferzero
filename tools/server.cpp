@@ -22,6 +22,7 @@
 #include "../src/chat.h"
 #include "../src/chat_gemma4.h"
 #include "../src/chat_glimmer.h"  // (Muse Glimmer)
+#include "../src/chat_nemochonk.h"
 #include "../src/chat_inkling.h"  // (Inkling 2)
 #include "../src/chat_deepseek.h"  // (DeepSeek-V4.1)
 #include "../src/chat_nanbeige.h"  // (Nanbeige4.3)
@@ -314,13 +315,16 @@ class Server {
     q4_ = e.hp.qwen4;
     glim_ = e.hp.arch == "muse-glimmer";
     nanbeige_ = e.hp.arch == "nanbeige";
-    q38_ = !q4_ && !glim_ && !nanbeige_ &&
+    chonk_ = e.hp.arch == "nemochonk";
+    nemo_ = e.hp.arch == "nemotron_h_moe";
+    q38_ = !q4_ && !glim_ && !nanbeige_ && !chonk_ &&
            g.get_str("tokenizer.chat_template").find("reasoning_effort") != std::string::npos;
-    can_preserve_ = q4_ || nanbeige_ ||
+    can_preserve_ = q4_ || nanbeige_ || nemo_ ||
                     (!q38_ && g.get_str("tokenizer.chat_template").find("preserve_thinking") != std::string::npos);
     defaults_.temperature = (float)g.get_float("general.sampling.temp", 1.0);
     defaults_.top_p = (float)g.get_float("general.sampling.top_p", 0.95);
-    defaults_.top_k = (int)g.get_int("general.sampling.top_k", 20);
+    // (NemoChonk's file names a temperature, top_p and min_p and no top_k: none then, -1)
+    defaults_.top_k = (int)g.get_int("general.sampling.top_k", e.hp.arch == "nemochonk" ? -1 : 20);
     defaults_.min_p = (float)g.get_float("general.sampling.min_p", 0.0);
     ocr_ = ocr_model(g, model_id_);  // (tools/server_ocr.h)
     if (ocr_) zlog::eprintf("OCR mode: requests with an image get this model's own task prompts (tools/server_ocr.h)\n");
@@ -351,6 +355,10 @@ class Server {
       const int tid = tok_.token("<|eot|>");
       if (tid >= 0) stop_ids_.push_back(tid);
       think_close_ = "to=user<|message|>";
+    } else if (chonk_) {
+      // NemoChonk: its own format (src/chat_nemochonk.h); the turn ends with </s>, the end-of-generation token
+      im_start_ = tok_.token("[INST]");
+      think_close_ = nemochonk::kThinkEnd;
     } else if (e.hp.ds41) {
       // DeepSeek-V4.1: its own format (src/chat_deepseek.h); the answer ends with the end-of-sentence token
       ds41_ = true;
@@ -415,9 +423,11 @@ class Server {
     // (an OCR model: its own task prompt, tools/server_ocr.h; after the saved files became image parts: the web UI
     //  sends its images as files)
     if (ocr_) body = ocr_request(body);
+    const bool nemo_bos = nemo_ && eng_.gguf().get_int("tokenizer.ggml.add_bos_token", 0) != 0;
+    const std::string bos = (glim_ || chonk_ || nemo_bos) && tok_.bos >= 0 ? tok_.piece(tok_.bos) : std::string();
     return chatinput::render(body, tok_, {.gemma = jinja_.get(), .inkling = ink_, .ds41 = ds41_, .nanbeige = nanbeige_,
                                           .glimmer = glim_,
-                                          .bos = glim_ && tok_.bos >= 0 ? tok_.piece(tok_.bos) : std::string(),
+                                          .chonk = chonk_, .nemotron = nemo_, .bos = bos,
                                           .qwen38 = q38_, .qwen4 = q4_,
                                           .can_preserve = can_preserve_, .default_preserve = default_preserve_});
   }
@@ -526,7 +536,7 @@ class Server {
         // (Muse Glimmer: its template has no enable_thinking but a reasoning strength, and its renderer
         //  (src/chat_glimmer.h) a switch of its own: shown with its four levels. Without it the web UI hid the row and
         //  sent every message with thinking off, so Glimmer never reasoned there (casteng, #239))
-        r.set("thinking", glim_ || tpl.empty() || tpl.find("enable_thinking") != std::string::npos);
+        r.set("thinking", glim_ || chonk_ || tpl.empty() || tpl.find("enable_thinking") != std::string::npos);
         Json eff = Json::array();
         if (q38_)
           for (const char* e : {"low", "medium", "xhigh"}) eff.push(e);
@@ -534,11 +544,17 @@ class Server {
           for (const char* e : {"low", "high", "xhigh"}) eff.push(e);
         if (glim_)
           for (const char* e : {"low", "medium", "high", "xhigh"}) eff.push(e);
+        if (chonk_)
+          for (const char* e : nemochonk::kEfforts) eff.push(e);
         r.set("reasoning_effort", eff);
+        if (chonk_) {  // (no way to turn its reasoning off: the web UI shows no "off", and the level it starts at)
+          r.set("thinking_always", true);
+          r.set("reasoning_effort_default", "high");
+        }
         Json smp = Json::object();
         smp.set("temperature", (double)defaults_.temperature);
         smp.set("top_p", (double)defaults_.top_p);
-        smp.set("top_k", (double)defaults_.top_k);
+        smp.set("top_k", (double)std::max(defaults_.top_k, 0));
         smp.set("min_p", (double)defaults_.min_p);
         r.set("sampling", smp);
         r.set("think_budget", default_think_budget_);
@@ -594,6 +610,7 @@ class Server {
   bool q38_ = false, gemma_ = false, ink_ = false;  // (ink_: Inkling 2, src/chat_inkling.h)
   bool ds41_ = false, nanbeige_ = false;  // (DeepSeek-V4.1, Nanbeige4.3)
   bool glim_ = false;  // (Muse Glimmer, src/chat_glimmer.h)
+  bool chonk_ = false;  // (NemoChonk, src/chat_nemochonk.h)
   // The reasoning's presence penalty when a request sends none, by model family (one table, 2026-12-22); the answer
   // and its tool calls keep the request's value (0 by default). -1: the request's value in the reasoning too.
   // - Qwen's recommendation for thinking, against endless reasoning: the 35B once circled "Let's run." for 7,000
@@ -603,12 +620,15 @@ class Server {
   // - Muse Glimmer 0 (the user, 2026-12-22): its drafts are the model's own top tokens, which the penalty turns down.
   //   DFlash2 on the laptop, greedy, 256 tokens: 151 of 226 drafts accepted (67 %) with 1.5, 169 of 208 (81 %)
   //   without, 6.6 -> 8.35 tok/s (#122).
-  // - Gemma 4, DeepSeek-V4.1, and Nanbeige4.3: none (nothing measured there that asks for it).
+  // - Gemma 4, DeepSeek-V4.1, NemoChonk, Nemotron-H and Nanbeige4.3: none (nothing measured there that asks for it).
   struct ThinkPenalty { const char* family; float pp; };
   static constexpr ThinkPenalty kThinkPenalty[] = {
-      {"gemma", -1.0f}, {"deepseek-v4.1", -1.0f}, {"nanbeige", -1.0f}, {"muse-glimmer", 0.0f}, {"other", 1.5f}};
+      {"gemma", -1.0f}, {"deepseek-v4.1", -1.0f}, {"muse-glimmer", 0.0f}, {"nemochonk", -1.0f},
+      {"nemotron-h", -1.0f}, {"nanbeige", -1.0f},
+      {"other", 1.5f}};
   const char* family() const {
-    return gemma_ ? "gemma" : ds41_ ? "deepseek-v4.1" : nanbeige_ ? "nanbeige" : glim_ ? "muse-glimmer" : "other";
+    return gemma_ ? "gemma" : ds41_ ? "deepseek-v4.1" : glim_ ? "muse-glimmer" : chonk_ ? "nemochonk"
+           : nemo_ ? "nemotron-h" : nanbeige_ ? "nanbeige" : "other";
   }
   float think_penalty_default() const {
     for (const ThinkPenalty& t : kThinkPenalty)
@@ -1025,6 +1045,7 @@ class Server {
   int default_think_budget_ = -1;  // -1 = unlimited
   bool can_preserve_ = false;      // the template has Qwen3.6's preserve_thinking option
   bool default_preserve_ = false;  // --preserve-thinking (requests can override it: chat_template_kwargs)
+  bool nemo_ = false;              // Nemotron-H (src/chat_nemotron.h): the same default
   bool q4_ = false;                // Qwen4's template (src/chat.h render_qwen4): preserve_thinking on by default
  private:
 
@@ -1306,8 +1327,8 @@ static int server_main(int argc, char** argv) {
   int port = 8090;  // (the port zero-server, both launchers and Docker use; 8080 before 2026-11-19, launcher review)
   bool help_all = false;  // (--help all: every option; --help alone: the short page)
   bool swap = true, help = false, web_tools = true, terminal = true, precise = false, fast = false;
-  bool faster_precise = false;  // (--faster-precise: Qwen4 precise mode keeps the int8 KV cache, the default)
-  bool precise_f16 = false;     // (--precise-f16: Qwen4 precise mode with the f16 KV cache, ARC_FN_PRECISE=1)
+  bool faster_precise = false;  // (--faster-precise: precise mode with the int8 KV cache, Qwen4's default)
+  bool precise_f16 = false;     // (--precise-f16: precise mode with the f16 KV cache, ARC_FN_PRECISE=1)
   bool trust_proxy = false;  // (--trust-local-proxy, #109: tools/server_remote.h trusted_proxy)
   // (--no-webui / INFERZERO_NO_WEBUI=1: API only, src/http.h api_only; for use behind a reverse proxy)
   bool no_webui = getenv("INFERZERO_NO_WEBUI") && atoi(getenv("INFERZERO_NO_WEBUI")) != 0;
@@ -1463,7 +1484,7 @@ static int server_main(int argc, char** argv) {
     else if (a == "--act256") so.eo.act32_all = false;
     else if (a == "--precise") precise = true;
     else if (a == "--fast") fast = true;  // (Flash Next's fast mode, ARC_FN_PRECISE=0)
-    else if (a == "--faster-precise") faster_precise = true;  // (Qwen4 precise mode, ARC_FN_PRECISE=2)
+    else if (a == "--faster-precise") faster_precise = true;  // (ARC_FN_PRECISE=2)
     else if (a == "--precise-f16") precise_f16 = true;  // (ARC_FN_PRECISE=1)
     else if (a == "--npu") {  // (kept by every model switch: so.eo)
       std::string v = next();
@@ -1575,13 +1596,13 @@ static int server_main(int argc, char** argv) {
   if (!help) {
     // (--fast: Qwen4 / Flash Next's fast mode, as ARC_FN_PRECISE=0, read by the engine when it first loads such a
     //  model; for the whole process, so a model switch keeps it. Precise mode is the default since 2026-11-22:
-    //  --precise and --faster-precise, as ARC_FN_PRECISE=2 (Qwen4's int8 KV cache since 2026-12-22; Flash Next's f16
-    //  one), ask for it by name and win over --fast; --precise-f16, ARC_FN_PRECISE=1 (Qwen4's f16 KV cache), wins
-    //  over both)
+    //  --precise, ARC_FN_PRECISE=on (Qwen4's int8 KV cache, Flash Next's f16 one), and --faster-precise,
+    //  ARC_FN_PRECISE=2 (the int8 one on both), ask for it by name and win over --fast; --precise-f16,
+    //  ARC_FN_PRECISE=1 (the f16 one on both), wins over all)
     if (precise_f16) {
       plat::set_env("ARC_FN_PRECISE", "1");
     } else if (precise || faster_precise) {
-      plat::set_env("ARC_FN_PRECISE", "2");
+      plat::set_env("ARC_FN_PRECISE", faster_precise ? "2" : "on");
     } else if (fast) {
       plat::set_env("ARC_FN_PRECISE", "0");
       zlog::eprintf("fast mode: on (Qwen4 / Qwen3.8 Flash Next: one int8 pass, about 1.7x the prompt speed, KL up to "
@@ -1805,12 +1826,13 @@ static int server_main(int argc, char** argv) {
             "                        keys and values int8, Flash Next's f16). With ARC_XCPU (the CPU computing\n"
             "                        missed experts: the default on discrete 16-lane cards) the CPU's experts run\n"
             "                        one pass by default; ARC_XCPU_Q2=1: both (exact)\n"
-            "  --faster-precise      Qwen4's precise mode as it is by default since 2026-12-22 (ARC_FN_PRECISE=2):\n"
-            "                        the int8 KV cache, four 64-dim scale blocks a row, a f16 ring of the last 128\n"
-            "                        tokens' K/V for decode (single slot); about 0.6 GiB less at 64K than f16 and\n"
-            "                        more room for the expert cache. Saved states carry -kv8\n"
-            "  --precise-f16         Qwen4 precise mode with the f16 KV cache, the default before 2026-12-22\n"
-            "                        (ARC_FN_PRECISE=1); wins over --precise, --faster-precise and --fast\n"
+            "  --faster-precise      Qwen4 / Flash Next's precise mode, the int8 KV cache (ARC_FN_PRECISE=2; Qwen4's\n"
+            "                        default since 2026-12-22; Flash Next's KL with it is not measured yet): four\n"
+            "                        64-dim scale blocks a row, a f16 ring of the last 128 tokens' K/V for decode\n"
+            "                        (single slot); Qwen4 at 64K about 0.6 GiB less than f16, more room for the\n"
+            "                        expert cache. Saved states carry -kv8\n"
+            "  --precise-f16         the precise mode with the f16 KV cache, Flash Next's default and Qwen4's before\n"
+            "                        2026-12-22 (ARC_FN_PRECISE=1); wins over --precise, --faster-precise and --fast\n"
             "  GPU: picked at start: Xe2 / Xe3 GPUs (no 8-lane sub-groups) get 16-lane kernels, and XMX for the prompt\n"
             "  GEMMs when their results match the DP4a kernels' on a test (ARC_NO_XMX=1: DP4a; ARC_NO_SG8=1: 16 lanes).\n"
             "  Discrete cards also: prompt attention as flash attention on XMX (ARC_ATTN_FX=0: off; iGPUs with 16-lane\n"

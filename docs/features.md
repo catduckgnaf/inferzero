@@ -99,7 +99,7 @@ DFlash2, and the text is identical to plain decoding.
   positions 0.012-0.015, docs/before-after.md 2026-12-23), up to
   ~35 % faster generation on an 8 GB A750 at 64K; `--precise-f16`, the f16 KV cache of before (0.00560 / 0.00293);
   and `--fast`, opt-in (0.032; on an Arc 130T 0.02377 against
-  precise 0.01400, PR #256).
+  precise 0.01400, PR #256). Flash Next takes the same three; its int8 cache is opt-in, its KL not measured yet.
 - The same prompt gives the same logits bit for bit, run after run, whatever the expert cache size; every speed
   change is held to that (56 of 56 regression runs bit-identical).
 

@@ -88,6 +88,74 @@ PCs it fits) and `serverz --list-models` (each model's variants, each with its o
 The user's asks this follows: model options shown as part of a model, a tooltip on every option, which options need
 or exclude each other, options that can or can't be chosen, ease of use, Windows and Linux.
 
+## Choosing the GPUs from a list (design, 2026-12-25; not built)
+
+The user found today's way hard to use: a card is chosen by typing its number into Advanced > GPU order. In its place,
+on PCs with two or more GPUs, both launchers show this under the model:
+
+```
+Context:       [ Automatic v ]      Prompt chunk: [ Automatic v ]
+
+Run on:   [x] Arc Pro B70   32 GB   31 GB free   PCIe 5.0 x16   all on the GPU
+          [ ] Arc Pro B60   24 GB   23 GB free   PCIe 4.0 x4    5 GB in RAM, slower
+          [ ] Arc Pro B60   24 GB    3 GB free   PCIe 5.0 x8    too little free memory
+          128K context, chunks of 4,096: all on the GPU
+```
+
+(The numbers are examples.)
+
+- **Context and prompt chunk stand above the GPUs** (the user, 2026-12-25: they come first "because it affects how much
+  VRAM splits to memory tier"). They are chosen first; the GPUs are then judged for those values.
+- **Both start on Automatic:** each card is then shown with the context and chunk it would get by itself. With a value
+  set, that value holds, and the card's line says what no longer fits on it.
+- **Each card says where the model would be:** "all on the GPU", "N GB in RAM, slower", "part on the SSD, much slower",
+  or that it cannot run. A change of context, chunk, slots, drafting or images works the lines out again.
+- **The same calculation as the load's,** not one of the launcher's own: `serverz --plan-for` (docs/plan-for.md) takes
+  `--ctx` already. To be added: the prompt chunk, several sizes and kinds of card in one call, a layer split, and the
+  output as JSON. It runs in the background: the last lines stay, greyed, until the new ones are there.
+
+- **The GPUs have no Automatic** (the user, 2026-12-25: "run on not automatic, the possible automatic is for ctx and
+  chunk"). The user ticks the cards. The list opens with the cards used last for this model ticked, or the first time
+  with the one card a start uses today. With nothing ticked, Start is grey and says "Choose a GPU".
+- **A start without the window or the menu** (a script, `zero-server start`) uses the cards it uses today.
+- **With one GPU the list is not shown;** context and prompt chunk are.
+- **A card is shown by its name, memory, free memory and PCIe speed** (the user: "PCIe speeds should appear beside GPU
+  selection"). "slow link" where it matters for a split. A card that cannot run the model is grey, with the reason.
+- **Two alike cards** get what tells them apart: "(slot 1)", "(slot 2)" in the order of their PCI addresses.
+- **With two or more ticked, the user chooses the split and the main card,** both in the open, not in Advanced (the
+  user, 2026-12-25: "for tensor split and layer split, user need to chose which GPU for main and slave"):
+
+```
+Run on:   [x] Arc Pro B70   32 GB   31 GB free   PCIe 5.0 x16   (•) main
+          [x] Arc Pro B60   24 GB   23 GB free   PCIe 4.0 x4    ( ) main    2nd
+          [x] Arc Pro B60   24 GB   23 GB free   PCIe 5.0 x8    ( ) main    3rd
+Split:    (•) Tensor split: every card works on every token
+          ( ) Layer split: each card holds some of the layers
+```
+
+  - The first card ticked is the main one until the user picks another. The others follow in the order they were
+    ticked, and the list shows that order ("2nd", "3rd"). Unticking and ticking again puts a card last.
+  - Both splits take the same choice: main first, then the others, as `-MainGpu` with `-Gpus a,b` does today.
+  - Tensor split is selected at first, as today. A split that the model or the cards cannot run is grey, with the
+    reason. Each has one line that says when it suits: alike cards on fast links, or unlike cards and slow links.
+  - Main card, order and split are saved with the choice, per model.
+- **The last line sums it up** for the ticked cards together, before the start.
+- **In Advanced stay:** the port, the layer shares, the order as text (`-GpuOrder`, `--gpu-order`).
+- **The choice is saved per model by PCI address,** as numbers change when a card is added. A saved card that is
+  gone is left out, with a line that says so; if none is left, the first-time choice is ticked.
+- **Linux:** the same list in the full-screen menu, arrow keys and Space. The plain prompt asks one question, with
+  the ticked cards as Enter.
+
+**Where the values come from:** `serverz --list-gpus --json`, to be written: number, name, PCI address, total and free
+memory, PCIe link. It also serves the launchers of a PC whose driver lists cards in another order.
+- **PCIe on Linux:** `/sys/bus/pci`, `current_link_speed` / `_width`. Not the GPU's own entry, nor the port just above
+  it: on a B580 and an A770 both say 2.5 GT/s x1, the card's inner link. Go up while the parent is an Intel bridge on
+  the card and read the last one's (checked on the test box, 2026-12-24). A card at rest may report a lower
+  generation: not checked; `max_link_*` beside it tells.
+- **PCIe on Windows:** not checked on a discrete card. Until it is, the measured GB/s of `time_host_links`
+  (`zero/clrt.h`, kept in `gpu_order.txt`) is shown in its place. Sysman gives -1 for the link on Linux.
+- An integrated GPU says "built in".
+
 ## What changes for the user
 
 1. **One row per model file.** Today the Windows list has up to six rows for one file (MTP + images, MTP, images,

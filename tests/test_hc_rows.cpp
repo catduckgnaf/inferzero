@@ -179,6 +179,22 @@ static void forms() {
     eq = eq && sc * (float)(int8_t)out[i / 256 * 320 + 64 + i % 256] == v[i];
   }
   CHECK(eq);
+  // the Q6S bytes (ARC_HC_Q6S): the size, and every value back bit for bit as the kernels compute it (d x sc x q)
+  hcrows::q6s_rows(*at(q6), out);
+  CHECK(out.size() == (size_t)N * (K / 256) * hcrows::kQ6sBytes);
+  eq = true;
+  for (size_t i = 0; i < v.size(); ++i) {
+    const uint8_t* p = &out[i / 256 * 224];
+    const int g = (int)(i % 256 / 16), h = (int)(i % 16 / 4), j = (int)(i % 4);
+    float d;
+    uint32_t w[3];
+    memcpy(&d, p, 4);
+    memcpy(w, p + 32 + 12 * g, 12);
+    const int q = (int)((w[h / 2] >> (8 * j + 4 * (h % 2)) & 15) | (w[2] >> (8 * j + 2 * h) & 3) << 4) - 32;
+    const float back = d * (float)(int8_t)p[16 + g] * (float)q;
+    eq = eq && memcmp(&back, &v[i], 4) == 0;
+  }
+  CHECK(eq);
   // the Q4S bytes: the size, and every value back bit for bit as the kernels compute it (s x q - m)
   CHECK(hcrows::exact_rows(*at(q4), &out) && out.size() == (size_t)N * (K / 256) * hcrows::kQ4sBytes);
   dequant_row(GGML_Q4_K, q4.b.data(), N * K, v.data());

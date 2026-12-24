@@ -84,6 +84,11 @@ static int xcpu_threads() {
 // at all on the B-series, where the switch is on by default (#146, 2026-12-09)
 void xcpu_report() {
   if (!xcpu_on() || !hp.moe_std || hp.gemma || hp.inkling) return;
+  if (!hp.expert_gate()) {  // (xcpu_layer_ok takes none of its layers)
+    LOG_INF("CPU experts (ARC_XCPU): off for this model: its experts have no gate matrix, which the CPU's kernels do "
+            "not cover yet (they stay on the GPU)\n");
+    return;
+  }
   const char* nm[3] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
   int moe = 0, off = 0;
   std::vector<uint32_t> miss;
