@@ -8,7 +8,9 @@
 //  - a block of block_size rows [last token, mask ..], NeoX RoPE over the whole head, no q / k norms; every row reads
 //    the context the first one does (window positions) and the whole block; a sigmoid gate a head; a gelu FFN;
 //  - row i's draft = argmax(logits_i + w2 w1[previous token]), its confidence sigmoid(conf_proj [row_i; w1[prev]] + b).
-// usage: REF_DSPARK=drafter.gguf ref_forward model.gguf @ids   (REF_DSPARK_LIST=1: every position's drafts)
+// usage: REF_DSPARK=drafter.gguf ref_forward model.gguf @ids   (REF_DSPARK_LIST=1: every position's drafts;
+//        REF_DSPARK_Q=8 / 4: its float matrices as Q8_0 / Q4_0 rows, as the engine loads them without / with
+//        ARC_DFL_Q4=1, the gates Q8_0 in both)
 // Included by tools/ref_forward.cpp after its helpers, before ref_spark.h, whose layers give the features.
 #pragma once
 #include <algorithm>
@@ -54,8 +56,12 @@ static DsparkRef* DSP = nullptr;
 // the drafter's tensors through the helpers that read F
 struct DsparkFile {
   GgufFile* was;
-  explicit DsparkFile(DsparkRef& d) : was(F) { F = d.g.get(); }
-  ~DsparkFile() { F = was; }
+  explicit DsparkFile(DsparkRef& d) : was(F) {
+    static const int q = getenv("REF_DSPARK_Q") ? atoi(getenv("REF_DSPARK_Q")) : 0;
+    F = d.g.get();
+    DSP_Q = q == 4 ? GGML_Q4_0 : q == 8 ? GGML_Q8_0 : 0;
+  }
+  ~DsparkFile() { F = was, DSP_Q = 0; }
 };
 // NeoX RoPE over whole heads: v [heads][hd] at position p
 inline void dspark_rope(const DsparkRef& d, float* v, int heads, int p) {
@@ -134,7 +140,12 @@ void dspark_report(DsparkRef& d, const std::vector<int>& toks, const std::vector
         matmul(n + "attn_q.weight", h, d.B, q);
         matmul(n + "attn_k.weight", h, d.B, k);
         matmul(n + "attn_v.weight", h, d.B, v);
-        matmul(n + "attn_gate.weight", h, d.B, gt);
+        {
+          const uint32_t q = DSP_Q;
+          if (q) DSP_Q = GGML_Q8_0;
+          matmul(n + "attn_gate.weight", h, d.B, gt);
+          DSP_Q = q;
+        }
         for (int r = 0; r < d.B; ++r)
           dspark_rope(d, &q[(size_t)r * QW], d.nh, p + r), dspark_rope(d, &k[(size_t)r * KW], d.nkv, p + r);
         ao.assign((size_t)d.B * QW, 0.0f);

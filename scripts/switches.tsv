@@ -48,6 +48,7 @@ ARC_DFL_GEMV	drafting	no	docs	the default since 2026-12-21 (the DFlash2 drafter'
 ARC_DFL_MIN	drafting	no	docs	registry row
 ARC_DFL_MIX	drafting	no	docs	registry row
 ARC_DFL_P	drafting	no	docs	registry row
+ARC_DFL_Q4	drafting	no	kind	opt-in (a GGUF drafter's float matrices as Q4_0, not Q8_0: Spark-X's DSpark file; the drafts only, the answers unchanged): the box to measure, then the default where it wins
 ARC_DIST_KEEP	packaging and setup	no	docs	stays hidden: packaging
 ARC_DRIVER_RESERVE_GB	memory and the memory plan	no	kind,userdoc	stays: a user option
 ARC_DS_ATTN_GH	a model's own path: DeepSeek-V4.1	yes	docs	retire

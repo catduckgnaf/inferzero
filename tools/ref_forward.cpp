@@ -285,6 +285,7 @@ static void matmul_had(const GgufTensor& t, const std::vector<float>& X0, int T,
 }
 
 // Y[T][N] = X[T][K] * W^T ; W from GGUF (any supported type).
+static uint32_t DSP_Q = 0;
 static void matmul(const std::string& name, const std::vector<float>& X0, int T, std::vector<float>& Y) {
   const GgufTensor& t = F->get(name);
   const int K = (int)t.dims[0], N = (int)t.dims[1];
@@ -292,6 +293,8 @@ static void matmul(const std::string& name, const std::vector<float>& X0, int T,
   const std::vector<float> X = fake_quant(name, X0, K);
   const size_t rb = t.nbytes / N;
   const bool wq8 = name_sel("REF_WQ8", name);  // (REF_WQ8: the weight rows rounded as Q8_0, per 32 values)
+  // (DSP_Q, set by ref_dspark.h over the drafter's products: float rows as the engine loads them, Q8_0 or Q4_0)
+  const uint32_t dq = DSP_Q && (t.type == GGML_BF16 || t.type == GGML_F16 || t.type == GGML_F32) ? DSP_Q : 0;
   const int nn = npu_cols(name, N);
   const bool npu16 = nn && getenv("REF_NPU_F16") && atoi(getenv("REF_NPU_F16")) != 0;
   std::vector<int8_t> xq(nn && !npu16 ? (size_t)T * K : 0);
@@ -309,6 +312,7 @@ static void matmul(const std::string& name, const std::vector<float>& X0, int T,
 #pragma omp for schedule(dynamic, 16)
     for (int n = 0; n < N; ++n) {
       dequant_row(t.type, t.data + (size_t)n * rb, K, w.data());
+      if (dq) dequant_row(dq, requant_rows(dq, t.type, t.data + (size_t)n * rb, rb, 1, K).data(), K, w.data());
       if (n >= N - nn && npu16) {  // (the NPU's columns in f16)
         if (wq8) round_int8(w.data(), (size_t)K, 32, 1);
         f16_round(w.data(), K);

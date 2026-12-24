@@ -220,6 +220,8 @@ $overrides["MOE_RG_TH"] = "opt-in (=8; bit for bit; removes the 32-byte-register
 $overrides["MTP_AUTO"] = "stays: the server's drafting guard, on by default since 2026-12-10 (a slot drafts only while drafting is faster than plain decoding, measured per slot); =0 drafts at every step, as before"
 $overrides["DFL_ATTN"] = ("the default since 2026-12-21 (the DFlash2 drafter's attention split over the keys; " +
   "the drafts only, the answers unchanged; the laptop's Muse Glimmer 186 -> 13 ms a step); =0 the old dfl_attn")
+$overrides["DFL_Q4"] = "opt-in (a GGUF drafter's float matrices as Q4_0, not Q8_0: Spark-X's DSpark file; the drafts " +
+  "only, the answers unchanged): the box to measure, then the default where it wins"
 $overrides["DFL_GEMV"] = ("the default since 2026-12-21 (the DFlash2 drafter's 16-row products, where its weights " +
   "have no resident W8 form, as one pass of the 9-16-row many-row GEMV, each weight read once; the drafts only, " +
   "the answers unchanged); =2 two passes of 8 rows; =0 the prompt tile")

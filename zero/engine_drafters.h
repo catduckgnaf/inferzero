@@ -373,14 +373,23 @@
   // a matrix of the GGUF drafter, stored as the model's own weights are (make_weight, the file's type)
   // (a float matrix, BF16 / F16 / F32, requantized to Q8_0 rows as load_w makes them: AtomicChat's Glimmer drafter
   //  has 13 of its 81 tensors in BF16, refused before 2026-12-22, #122)
-  GpuWeight dfl_gw(const GgufTensor& t) {
+  // (ARC_DFL_Q4=1, opt-in: to Q4_0 rows, as dfl_w makes the safetensors form's: 18 bytes where Q8_0 has 34, read at
+  //  every draft block. Only which drafts are made can change, not the answers. fq: the type asked for, Q8_0 for
+  //  DSpark's gates, 16 rows whose bytes do not matter)
+  static uint32_t dfl_float_as() {
+    static const bool q4 = getenv("ARC_DFL_Q4") && atoi(getenv("ARC_DFL_Q4")) != 0;
+    return q4 ? GGML_Q4_0 : GGML_Q8_0;
+  }
+  GpuWeight dfl_gw(const GgufTensor& t, uint32_t fq = dfl_float_as()) {
     mat(t);
     const int N = (int)t.dims[1], K = (int)t.dims[0];
     if (float_type(t.type)) {
-      if (K % 32) throw std::runtime_error("DFlash: " + t.name + ": float rows not whole Q8_0 blocks");
+      if (K % 32) throw std::runtime_error("DFlash: " + t.name + ": float rows not whole Q8_0 / Q4_0 blocks");
       note_requant(t.type);
-      const std::vector<uint8_t> q = requant_rows_q8_0(t.type, t.data, t.nbytes / (size_t)N, N, K);
-      return make_weight(GGML_Q8_0, q.data(), q.size(), N, K);
+      const HostRows q = host_rows(matrix_bytes(fq, N, K), [&] {
+        return requant_rows(fq, t.type, t.data, t.nbytes / (size_t)N, N, K);
+      });
+      return make_weight(fq, q.data(), q.size(), N, K);
     }
     return make_weight(t.type, t.data, t.nbytes, N, K);
   }
@@ -450,14 +459,14 @@
     const size_t nt = dfl_tl_.size();
     if (fc.dims[0] != (uint64_t)E * nt || fc.dims[1] != (uint64_t)E || E % 256 || fc.nbytes % (size_t)E)
       throw std::runtime_error("DFlash: fc.weight is not " + std::to_string(E) + " x " + std::to_string(E * nt));
-    // (a float fc as Q8_0 rows first, as dfl_gw makes them; each target's columns are then whole blocks of them)
+    // (a float fc as Q8_0 or Q4_0 rows first, as dfl_gw makes them; each target's columns are then whole blocks)
     std::vector<uint8_t> fcq;
     const bool fcf = float_type(fc.type);
     if (fcf) {
       note_requant(fc.type);
-      fcq = requant_rows_q8_0(fc.type, fc.data, fc.nbytes / (size_t)E, E, (int)(E * nt));
+      fcq = requant_rows(dfl_float_as(), fc.type, fc.data, fc.nbytes / (size_t)E, E, (int)(E * nt));
     }
-    const uint32_t fct = fcf ? (uint32_t)GGML_Q8_0 : fc.type;
+    const uint32_t fct = fcf ? dfl_float_as() : fc.type;
     const uint8_t* fcd = fcf ? fcq.data() : fc.data;
     const size_t rb = (fcf ? fcq.size() : (size_t)fc.nbytes) / (size_t)E;
     if (rb % nt) throw std::runtime_error("DFlash: fc.weight's rows do not split into its target layers");
@@ -527,7 +536,7 @@
       D.in_norm = f32_from(d, p + "attn_norm.weight");
       D.post_norm = f32_from(d, p + "ffn_norm.weight");
       if (dfl_markov_) {
-        D.hg = dfl_gw(d.get(p + "attn_gate.weight"));
+        D.hg = dfl_gw(d.get(p + "attn_gate.weight"), GGML_Q8_0);
         if (D.hg.N != dfl_nh_ || D.hg.K != E) throw std::runtime_error("DFlash: unexpected " + p + "attn_gate.weight");
         if (d.find(p + "attn_q_norm.weight") || d.find(p + "attn_conv_proj.weight"))
           throw std::runtime_error("DFlash: a DSpark drafter with q / k norms or convs is not supported");
