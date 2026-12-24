@@ -75,6 +75,13 @@
     for (int il = 0; il < blocks; ++il)
       if (!hp.rec_layers[il] && f_.find("blk." + std::to_string(il) + ".indexer.attn_k.weight"))
         hp.qsa_ratio[il] = 1, ++hp.n_qsa;
+    if (mtp_ext_) {  // (the drafter's layer, from its own file, adopt_mtp_file: attention with the indexer, experts)
+      hp.rec_layers.push_back(0);
+      hp.ffn_kind.push_back(2);
+      const bool ix = f_.find("blk." + std::to_string(blocks) + ".indexer.attn_k.weight") != nullptr;
+      hp.qsa_ratio.push_back(ix);
+      hp.n_qsa += ix;
+    }
     qsa_topk_env();
     if (hp.n_qsa && qsa_env() == 0) {
       hp.qsa_off = true;

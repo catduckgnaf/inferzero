@@ -36,6 +36,8 @@
   // (Qwen4's precise mode with the int8 K/V cache: ARC_FN_PRECISE=2, its default since 2026-12-22; not with
   //  ARC_FN_KV16, and kv8_precise_on not with --attn-f32 either)
   bool kv8_q4() const { return hp.qwen4 && fn_mode() == 2 && !fn_kv16(); }
+  // (float attention's f16 KV cache: the suffix of its saved states' folder, the fast mode's apart)
+  const char* f16_layout() const { return opt.attn_int8 ? "" : fn_precise() ? "-f16" : "-f16-fast"; }
   bool kv8_precise_on() const { return kv8_q4() && opt.attn_int8; }
   // int8 attention scale blocks per row: Gemma 4's rings and Qwen4's KV8 cache use one per 64 dims; other Qwen
   // int8 caches keep one a row
@@ -647,7 +649,7 @@
   //  layer, 1 / 2 / 4 slots 44.6 / 42.5 / 44.9 tok/s in all, #151, 2026-12-10. Checked as every batched model is: runz
   //  --bench-batch, the batched steps' logits against each slot's alone, bit for bit)
   bool batch_ok() const {
-    return (!hp.hc || !has_mtp) && (opt.attn_int8 || (hp.hc && fn_precise())) && slot_ptrs_.size() > 1;
+    return (!hp.hc || !has_mtp) && (opt.attn_int8 || (hp.streams() && fn_precise())) && slot_ptrs_.size() > 1;
   }
   // (streamed experts: the host reads each token's routing from the GPU to pick the cache's hits; runz --spill-scan's
   //  passes without kernels (launch_dry) need the routing real, so not with these)
@@ -712,22 +714,14 @@
       } else if (mtp_block_) {  // as mtp_prefill for its row: hlast_, then the row's final hidden state, then the MTP block
         const size_t E4 = (size_t)hp.n_embd * 4;
         CL_CHECK(clEnqueueCopyBuffer(cl_.queue, hlast_, hfin_, 0, 0, E4, 0, nullptr, nullptr));
-        float eps = hp.eps;
-        int E = hp.n_embd, M = Mp, TT = 1, r0 = q.row, wh = 1, a32 = 1;
-        set_args(k_rmsnorm_, 0, x_, r0, out_norm_, E, M, TT, eps, aq_, asc_, absum_, hfin1_, wh, a32);
-        size_t gws[2] = {256, 1}, lws[2] = {256, 1};
-        run("mtp_concat", k_rmsnorm_, 2, gws, lws);
+        out_norm_rows("mtp_concat", q.row, 1, Mp, hfin1_);
         CL_CHECK(clEnqueueCopyBuffer(cl_.queue, hfin_, hlast_, E4, 0, E4, 0, nullptr, nullptr));
         mtp_rows(&toks[q.row], hfin_, 1, q.pos, false);
       }
       if (has_mtp && hlast_ && mtp_block_ && hp.hc) {
         // (done above: hlast_ holds the row's streams)
       } else if (has_mtp && hlast_) {  // (as head() leaves it: the normed hidden state of the row; the drafters start there)
-        float eps = hp.eps;
-        int E = hp.n_embd, M = Mp, TT = 1, r0 = q.row, wh = 1, a32 = 1;
-        set_args(k_rmsnorm_, 0, x_, r0, out_norm_, E, M, TT, eps, aq_, asc_, absum_, hlast_, wh, a32);
-        size_t gws[2] = {256, 1}, lws[2] = {256, 1};
-        run("rmsnorm_quant", k_rmsnorm_, 2, gws, lws);
+        out_norm_rows("rmsnorm_quant", q.row, 1, Mp, hlast_);
       }
       if (dfl_) dfl_commit(0, q.row, 1, q.pos);
     }
@@ -851,11 +845,7 @@
         const size_t W4 = mtp_hw() * 4;
         CL_CHECK(clEnqueueCopyBuffer(cl_.queue, x_, hver_, (size_t)q.row * W4, 0, (size_t)q.n * W4, 0, nullptr, nullptr));
       } else if (hver_) {  // (a tensor split's other shards hold no MTP block: none kept)
-        float eps = hp.eps;
-        int E = hp.n_embd, M = Mp, nn = q.n, r0 = q.row, wh = 1, a32 = 1;
-        set_args(k_rmsnorm_, 0, x_, r0, out_norm_, E, M, nn, eps, aq_, asc_, absum_, hver_, wh, a32);
-        size_t gws[2] = {256, (size_t)q.n}, lws[2] = {256, 1};
-        run("rmsnorm_quant", k_rmsnorm_, 2, gws, lws);
+        out_norm_rows("rmsnorm_quant", q.row, q.n, Mp, hver_);
       }
       if (dfl_ && !dfl_acc_.empty())  // (a tensor split's other shards hold no accumulator)
         CL_CHECK(clEnqueueCopyBuffer(cl_.queue, dfl_acc_[0], dfl_vrows_, (size_t)q.row * E4, 0, (size_t)q.n * E4, 0, nullptr, nullptr));

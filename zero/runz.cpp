@@ -1959,7 +1959,7 @@ static int run_main(int argc, char** argv) {
     std::string w = moe ? "moe" : "dense";
     if (moe && ar == "qwen35moe") w += " moe_std";
     if (eng.hp.qsa_heads > 0) w += " qsa";
-    if (ar == "qwen4exp") w += " flashnext";
+    if (ar == "qwen4exp" || ar == "nemochonk") w += " flashnext";
     // (mtp: the file's nextn block, as the catalog's nextn, whether or not this run drafts: has_mtp is set only with --mtp)
     if (eng.has_mtp || GgufFile(model).get_int(ar + ".nextn_predict_layers", 0) > 0) w += " mtp";
     if (!moe && ar == "qwen35") w += " h8";

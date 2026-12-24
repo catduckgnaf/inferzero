@@ -21,7 +21,6 @@
   size_t saved_size(int keep_from) {
     if (hp.inkling) return 0;  // (Inkling 2: its 48 cache slots and conv states are not saved yet, zero/engine_inkling.h)
     if (hp.ds41) return ds_saved_size();  // (DeepSeek-V4.1: a layout of its own, zero/engine_ds41.h)
-    if (!opt.attn_int8) return 0;
     std::vector<int32_t> hdr;
     std::vector<Seg> segs;
     save_layout(keep_from, hdr, segs);
@@ -43,7 +42,6 @@
   bool save_state(const Sink& out, int keep_from, bool host_snapshot = true) {
     if (hp.inkling) return false;  // (as saved_size)
     if (hp.ds41) return ds_save_state(out, host_snapshot);
-    if (!opt.attn_int8) return false;
     flush_mtp_pending();
     std::vector<int32_t> hdr;
     std::vector<Seg> segs;
@@ -63,7 +61,6 @@
     for (int i = 0; i < (int)snaps_.size(); ++i) drop_snapshot(i);
     drop_host_snapshot();
     if (hp.ds41) return ds_load_state(f);
-    if (!opt.attn_int8) return false;
     const auto kl = kv_layers();
     std::vector<int32_t> hdr(11);
     if (!get(f, hdr.data(), hdr.size() * 4)) return false;
@@ -242,7 +239,11 @@
   static constexpr int32_t kStateMagic = 0x53435241;  // "ARCS"
   // (3 since 2026-12-24 where the MTP's hidden row is wider than n_embd, Flash Next and Qwen4: version 2 kept only its
   //  first stream in the snapshots. Every other model's layout is version 2's, so its saved chats still load)
-  int32_t state_version() const { return has_mtp && mtp_hw() != (size_t)hp.n_embd ? 3 : 2; }
+  // (4 where the MTP layer has a sparse attention: its pooled keys are saved with the model's; without them the
+  //  drafter of a loaded chat longer than indexer.top_k chose its blocks from keys of another conversation)
+  int32_t state_version() const {
+    return mtp_block_ && mtp_.pk ? 4 : has_mtp && mtp_hw() != (size_t)hp.n_embd ? 3 : 2;
+  }
   struct HostSnap {
     int pos = -1;
     std::vector<std::vector<uint8_t>> S;  // per recurrent layer: state, conv state
@@ -396,8 +397,13 @@
     cl_mem b;
     size_t off, n;
   };
+  // (a float attention's cache, f16 K and V rows alone: the precise modes of Flash Next and NemoChonk, Qwen4's with
+  //  ARC_FN_PRECISE=1, --attn-f32; load_attn's kc / vc, kq .. vsc then stand-ins of 64 bytes. Gemma 4 and Qwen3 dense
+  //  keep rows of their own, frows_)
+  bool kv_f16_rows() const { return !opt.attn_int8 && !hp.gemma && !frows_; }
   // device ranges of a saved state, in stream order: per KV layer and kv head K, V, K scales, V scales (blocks
-  // [b0, b1) at their ring slots), the DeltaNet states, the GPU snapshots that hold a position, the MTP hidden state
+  // [b0, b1) at their ring slots), or its float K and V rows, the DeltaNet states, the GPU snapshots that hold a
+  // position, the MTP hidden state
   // (kv_only: the KV layers' ranges alone, att_segs)
   // (units: each KV range's piece in position order, the same for any ring size; att_take gathers by it)
   std::vector<Seg> state_segs(const std::vector<KvGeom>& kl, const std::vector<std::pair<int, int>>& br,
@@ -413,7 +419,8 @@
       const int nbc = k.cap / 16, b0 = br[i].first, n = br[i].second - br[i].first, s0 = b0 % nbc;
       const int first = std::min(n, nbc - s0);
       for (int g = 0; g < k.nkv; ++g)
-        for (int t = 0; t < (k.L->i8 ? 4 : 0); ++t) {  // (Gemma layers without the int8 copy: the float rows only)
+        // (Gemma layers without the int8 copy, a float attention's: the float rows only)
+        for (int t = 0; t < (k.L->i8 && !kv_f16_rows() ? 4 : 0); ++t) {
           cl_mem b = t == 0 ? k.L->kq : t == 1 ? k.L->vq : t == 2 ? k.L->ksc : k.L->vsc;
           // (ARC_KV_V4R: a V block is 8 bytes a dim, half of K's)
           const size_t unit = t < 2 ? (size_t)(t == 1 && kv_v4r() ? 8 : 16) * k.hd : (size_t)k.sb * 16 * 4;
@@ -422,10 +429,12 @@
           if (n > first) put({b, base * unit, (size_t)(n - first) * unit});
           ++u;
         }
-      if (frows_)  // (the float K / V rows attn_fa_g reads, [kv head][cap][hd], the same 16-row blocks)
+      // (the float K / V rows attn_fa_g and the float attention read, [kv head][cap][hd], the same 16-row blocks)
+      if (frows_ || kv_f16_rows())
         for (int g = 0; g < k.nkv; ++g)
           for (int t = 0; t < 2; ++t) {
-            const size_t unit = (size_t)16 * k.hd * (t == 0 ? kc_bytes() : 2), base = (size_t)g * nbc;
+            const size_t vb = t == 0 && frows_ ? kc_bytes() : 2;
+            const size_t unit = (size_t)16 * k.hd * vb, base = (size_t)g * nbc;
             cl_mem b = t == 0 ? k.L->kc : k.L->vc;
             if (first > 0) put({b, (base + s0) * unit, (size_t)first * unit});
             if (n > first) put({b, base * unit, (size_t)(n - first) * unit});
@@ -433,9 +442,13 @@
           }
     }
     if (kv_only) return v;
-    if (hp.n_qsa && !br.empty())  // QSA pooled keys of the blocks below the saved positions (the KV blocks' range)
-      for (auto& L : layers_)
+    if (hp.n_qsa && !br.empty()) {  // QSA pooled keys of the blocks below the saved positions (the KV blocks' range)
+      auto pooled = [&](const Layer& L) {
         if (L.pk) v.push_back({L.pk, 0, (size_t)std::min(qsa_blocks(ctx), br[0].second * 16 / L.qr) * hp.qsa_dim * 4});
+      };
+      for (auto& L : layers_) pooled(L);
+      if (mtp_block_) pooled(mtp_);
+    }
     for (auto& L : layers_)
       if (hp.recurrent(L.il)) {
         v.push_back({L.S, 0, state_bytes()});
@@ -467,9 +480,14 @@
     return v;
   }
   // (a saved state loads only into the same layout: ring caches (swa_rings), the 4-bit V copy, the two-pass mode's float K / V rows)
-  int state_flags() const { return (hp.swa_rings ? 1 : 0) | (frows_ ? 4 | 8 : 0) | (q2_ && !q2mm_ ? 16 : 0) | (g4_att8_ ? 32 : 0) | (hp.gemma && kf16_ ? 64 : 0) | (kv_v4r() ? 128 : 0); }  // (2: the removed
+  int state_flags() const {
+    return (hp.swa_rings ? 1 : 0) | (frows_ ? 4 | 8 : 0) | (q2_ && !q2mm_ ? 16 : 0) | (g4_att8_ ? 32 : 0) |
+           (hp.gemma && kf16_ ? 64 : 0) | (kv_v4r() ? 128 : 0) | (kv_f16_rows() ? 256 : 0);
+  }
+  // (2: the removed
   //  --v4; 8: int8 copies of the drafter's layers only; 16: Gemma's matmuls in one pass, E2B / E4B; 128: ARC_KV_V4R's
-  //  rotated 4-bit V, which a state saved without it, or loaded without it, must not be mixed with)
+  //  rotated 4-bit V, which a state saved without it, or loaded without it, must not be mixed with; 256: a float
+  //  attention's f16 rows in place of the int8 ones)
   // header and device ranges of save_state()
   void save_layout(int keep_from, std::vector<int32_t>& hdr, std::vector<Seg>& segs, bool host_snapshot = true) {
     const auto kl = kv_layers();
@@ -1076,7 +1094,7 @@
   // (mtp_x_): Flash Next's hc streams side by side (the residual before the head mixer), else n_embd after the norm
   size_t mtp_hw() const {
     const bool block = mtp_block_ || (tp_on() && opt.mtp && opt.mtp_block);  // (a split: GPU 0 alone holds the block)
-    return hp.streams() && block ? (size_t)hp.hce() : (size_t)hp.n_embd;
+    return hp.hc && block ? (size_t)hp.hce() : (size_t)hp.n_embd;  // (NemoChonk's reads the normed row, as Qwen's)
   }
   // MoE: router logits, routing, slots (token, expert pairs grouped by expert), expert activations and outputs
   std::string moe_src_;

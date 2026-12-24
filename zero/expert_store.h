@@ -400,6 +400,31 @@ struct ExpertStore {
   uint32_t down_rows = 0;
   static uint64_t rec_rows(uint64_t rows, int i, uint32_t down) { return i == 2 && down > rows ? down : rows; }
   uint32_t rec_type(uint32_t t) const { return float_to_q8 && is_float_type(t) ? (uint32_t)GGML_Q8_0 : t; }
+  // one expert's matrix in the record's form at dst (zeroed): `rows` rows of K values from src, stored as type st, in
+  // type ty: the same, or Q8_0 from a float one (float_to_q8). Rows of K % 256 values are padded with zeros to whole
+  // superblocks (padded_k). The expert file's build, and the drafter's experts pinned from its own file
+  static void put_rows(uint32_t ty, uint32_t st, const uint8_t* src, int rows, int K, uint8_t* dst) {
+    const size_t sbb = gguf_sb_bytes(ty), bp = raw_padded_sb_bytes(ty), nsr = (size_t)padded_k(K) / 256;
+    if (st != ty) {  // (a float source written as Q8_0 rows, row by row)
+      int blk = 0, bytes = 0;
+      ggml_block_info(st, blk, bytes);
+      const size_t srow = (size_t)(K / blk) * bytes;
+      std::vector<float> fr(nsr * 256, 0.0f);
+      for (int r = 0; r < rows; ++r) {
+        dequant_row(st, src + (size_t)r * srow, K, fr.data());
+        const std::vector<uint8_t> q = quantize_rows_q8_0(fr.data(), 1, (int)fr.size());
+        for (size_t s = 0; s < nsr; ++s) gpu_raw_sb(ty, q.data() + s * sbb, dst + ((size_t)r * nsr + s) * bp);
+      }
+      return;
+    }
+    std::vector<uint8_t> padded;
+    if (K % 256) {
+      padded.resize((size_t)rows * nsr * sbb);
+      pad_small_block_rows(ty, src, rows, K, padded.data());
+      src = padded.data();
+    }
+    for (size_t s = 0; s < (size_t)rows * nsr; ++s) gpu_raw_sb(ty, src + s * sbb, dst + s * bp);
+  }
   // The expert file's layout for a GGUF's MoE layers (n_expert set): each layer's record (its three matrices' rows in
   // the record's type, padded, rounded to kAlign) and place, and the file's size. Nothing is read or written:
   // open_or_build and the plan calculator (Engine::plan_expert_cache) take the same sizes
@@ -1161,44 +1186,10 @@ struct ExpertStore {
         for (int j = 0; j < ne; ++j) {
           uint8_t* dst = buf + (size_t)j * L.rec;
           for (int i = 0; i < 3; ++i) {
-            const uint32_t ty = L.type[i];
-            const size_t sbb = gguf_sb_bytes(ty), bp = raw_padded_sb_bytes(ty);
-            const size_t row_b = (size_t)padded_k((int)t[i]->dims[0]) / 256 * bp;
-            if (t[i]->type != ty) {  // (float_to_q8: a float source written as Q8_0 rows, row by row)
-              const int K = (int)t[i]->dims[0], rows = (int)m[i].rows;
-              const size_t row1 = (size_t)(e0 + j) * m[i].per + m[i].row0 - lo_row[i];
-              // (a row of K values is K / blk x bytes in the source; K not a multiple of 256 (the tiny file's FFN 128) padded
-              //  with zeros to padded_k, as the GPU form's whole superblocks are, pad_small_block_rows)
-              int sblk = 0, sbytes = 0;
-              ggml_block_info(t[i]->type, sblk, sbytes);
-              const size_t srow = (size_t)(K / sblk) * sbytes;
-              const int Kp = padded_k(K), nsr = Kp / 256;
-              std::vector<float> fr((size_t)Kp, 0.0f);
-              std::vector<uint8_t> q;
-              for (int r = 0; r < rows; ++r) {
-                dequant_row(t[i]->type, base[i] + (row1 + r) * srow, K, fr.data());
-                q = quantize_rows_q8_0(fr.data(), 1, Kp);
-                for (int sb = 0; sb < nsr; ++sb) gpu_raw_sb(ty, q.data() + (size_t)sb * sbb, dst + ((size_t)r * nsr + sb) * bp);
-              }
-              dst += L.part[i];
-              continue;
-            }
-            const size_t nsb = (size_t)m[i].rows * (row_b / bp);  // superblocks of one expert matrix
-            const int K = (int)t[i]->dims[0], rows = (int)m[i].rows;
             // the expert's first row of this matrix, counted from the first row `base[i]` holds
             const size_t row1 = (size_t)(e0 + j) * m[i].per + m[i].row0 - lo_row[i];
-            const uint8_t* src;
-            std::vector<uint8_t> padded;
-            if (K % 256) {  // rows padded to whole superblocks first
-              int blk = 0, bytes = 0;
-              ggml_block_info(ty, blk, bytes);
-              padded.resize(nsb * sbb);
-              pad_small_block_rows(ty, base[i] + row1 * (K / blk) * bytes, rows, K, padded.data());
-              src = padded.data();
-            } else {
-              src = base[i] + row1 * (K / 256) * sbb;
-            }
-            for (size_t s = 0; s < nsb; ++s) gpu_raw_sb(ty, src + s * sbb, dst + s * bp);
+            put_rows(L.type[i], t[i]->type, base[i] + row1 * sp[sp_of[i]].rowb, (int)m[i].rows, (int)t[i]->dims[0],
+                     dst);
             dst += L.part[i];
           }
         }

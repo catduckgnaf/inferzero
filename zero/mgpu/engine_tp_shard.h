@@ -224,7 +224,7 @@
   bool mtp_split_place(const std::string& mp) {
     const double GiB = 1073741824.0;
     if (opt.tp_rank != 0) {
-      if (!hp.hc && f_.find(mp + "nextn.shared_head_norm.weight"))
+      if (!hp.streams() && f_.find(mp + "nextn.shared_head_norm.weight"))
         shnorm_ = load_f32(mp + "nextn.shared_head_norm.weight");
       if (!opt.dry && mtp_trace_on()) zlog::eprintf("MTP_PLACEMENT rank=%d bytes=0 (not loaded here: the MTP layer is on rank 0)\n", opt.tp_rank);
       return false;
@@ -234,11 +234,12 @@
       if (t.name.compare(0, mp.size(), mp) == 0 && t.name.find("_exps.") == std::string::npos) w += (double)stored_bytes(t);
     if (mtp_pin_ && ExpertStore::has_experts(f_, mp))
       w += (double)pin_bytes(hp.n_layer);
-    const double pk = hp.hc && hp.n_layer < (int)hp.qsa_ratio.size() && hp.qsa_ratio[hp.n_layer] > 0
+    const double pk = hp.streams() && hp.n_layer < (int)hp.qsa_ratio.size() && hp.qsa_ratio[hp.n_layer] > 0
                           ? (double)qsa_blocks(ctx) * hp.qsa_dim * 4.0 + 64.0
                           : 0.0;
     const double kv = (double)tpg_.nkv * (double)((ctx + 15) / 16 * 16) * (double)kv_pos_bytes() + pk;
-    const double scratch = (double)max_chunk * ((double)mtp_hw() * 48 + (double)tpg_.ff * 24) + 0.12 * GiB;
+    const double hw = hp.hc_lin ? (double)hp.hce() : (double)mtp_hw();
+    const double scratch = (double)max_chunk * (hw * 48 + (double)tpg_.ff * 24) + 0.12 * GiB;
     const double sim = getenv("ARC_TP_SIM") && atoi(getenv("ARC_TP_SIM")) != 0 ? (double)opt.tp_size : 1.0;
     const double left = (double)device_mem() / sim - driver_slack() - (double)gpu_bytes;
     const bool fit = w + kv + scratch <= left;

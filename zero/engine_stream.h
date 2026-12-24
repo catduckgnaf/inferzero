@@ -1506,8 +1506,9 @@
     uint64_t sum = 0;
     for (int i = 0; i < 3; ++i) {
       m[i] = ExpertStore::src(f_, p, i);
-      li.type[i] = m[i].t->type;
-      li.part[i] = m[i].rows * (uint64_t)(padded_k((int)m[i].t->dims[0]) / 256) * raw_padded_sb_bytes(m[i].t->type);
+      // (a drafter file in BF16: Q8_0 records, as the expert file's, ExpertStore::float_to_q8)
+      li.type[i] = float_experts_q8() && ExpertStore::is_float_type(m[i].t->type) ? (uint32_t)GGML_Q8_0 : m[i].t->type;
+      li.part[i] = m[i].rows * (uint64_t)(padded_k((int)m[i].t->dims[0]) / 256) * raw_padded_sb_bytes(li.type[i]);
       sum += li.part[i];
     }
     li.rec = (sum + ExpertStore::kAlign - 1) / ExpertStore::kAlign * ExpertStore::kAlign;
@@ -1539,22 +1540,10 @@
         uint8_t* dst = (uint8_t*)host + (size_t)j * li.rec;
         for (int i = 0; i < 3; ++i) {
           const GgufTensor& t = *m[i].t;
-          const uint32_t ty = li.type[i];
-          const size_t sbb = gguf_sb_bytes(ty), bp = raw_padded_sb_bytes(ty), nsb = li.part[i] / bp;
-          const int K = (int)t.dims[0], rows = (int)m[i].rows;
-          const size_t row1 = (size_t)(e0 + j) * m[i].per + m[i].row0;
-          const uint8_t* src;
-          std::vector<uint8_t> padded;
-          if (K % 256) {
-            int blk = 0, bb = 0;
-            ggml_block_info(ty, blk, bb);
-            padded.resize(nsb * sbb);
-            pad_small_block_rows(ty, t.data + row1 * (K / blk) * bb, rows, K, padded.data());
-            src = padded.data();
-          } else {
-            src = t.data + row1 * (K / 256) * sbb;
-          }
-          for (size_t s = 0; s < nsb; ++s) gpu_raw_sb(ty, src + s * sbb, dst + s * bp);
+          int blk = 0, bb = 0;
+          ggml_block_info(t.type, blk, bb);
+          const size_t row1 = (size_t)(e0 + j) * m[i].per + m[i].row0, rowb = (size_t)t.dims[0] / blk * bb;
+          ExpertStore::put_rows(li.type[i], t.type, t.data + row1 * rowb, (int)m[i].rows, (int)t.dims[0], dst);
           dst += li.part[i];
         }
       }
@@ -1564,7 +1553,7 @@
     }
     xc_->pin(L.il, base, li.rec);
     zlog::eprintf("inferzero: MTP head experts on the GPU: %.2f GiB (%s)\n", bytes / 1073741824.0,
-            ggml_type_name(li.type[0]));
+            ggml_type_name(li.type[1]));
   }
 
   // Gemma 4 26B-A4B experts of layer L (see gemma_experts): router rows padded to router_rows() (zeros past the

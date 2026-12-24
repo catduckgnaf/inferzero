@@ -1113,7 +1113,10 @@
     // (--draft dflash without a DFlash2 folder still drafts with the block, as init() decides after this)
     // (qwen35: a fine-tune shipped without its nextn block takes its base model's, e.g. the Qwen3.8 27B
     //  GGUF's block: --mtp-model <base model .gguf>; drafts are verified, so the output stays the model's own)
-    if ((a != "qwen4exp" && a != "qwen35") || !opt.mtp || (!opt.mtp_block && !opt.dflash.empty())) return;
+    // (nemochonk: its drafter is always a file of its own, mtp-NemoChonk-*.gguf)
+    if ((a != "qwen4exp" && a != "qwen35" && a != "nemochonk") || !opt.mtp ||
+        (!opt.mtp_block && !opt.dflash.empty()))
+      return;
     // (a model with a block of its own keeps it, but for a head named with --mtp-model (2026-12-04, Qwen4 step 0
     //  part 2: unsloth's mtp-Qwen4-35B-A3B-Q8_0.gguf, the same block in Q8_0 where the model file has it in Q5_K):
     //  that head's blk.N.* then take the place of the file's own (mtp_own_), and nothing next to the model is looked
@@ -1324,6 +1327,8 @@
           mtp_.hc_down[b] = load_hc_down(hp_ + "_down.weight", hp_ + "_inject.weight");
           mtp_.hc_up[b] = load_hc_up(hp_ + "_up.weight");
         }
+      } else if (hp.hc_lin) {
+        load_streams_mtp(mtp_, mp);  // (zero/engine_streams.h)
       } else {
         mtp_.attn_norm = load_f32(mp + "attn_norm.weight");
         mtp_.post_norm = load_f32(mp + "post_attention_norm.weight");
@@ -1331,7 +1336,8 @@
       load_attn(mtp_, mp);
       if (hp.moe) {
         const uint64_t sb0 = stream_bytes_;
-        load_moe(mtp_, mp);
+        if (hp.hc_lin) load_moe_latent(mtp_, mp);
+        else load_moe(mtp_, mp);
         if ((mtp_ext_ || mtp_pin_) && stream_) {  // (not in the model's expert file: all of them on the GPU)
           stream_bytes_ = sb0;
           if (!opt.dry) pin_mtp_experts(mtp_);

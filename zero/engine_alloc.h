@@ -228,7 +228,9 @@
     if (has_mtp) {
       const size_t mb = mtp_block_ ? M : 1;  // (DFlash alone: no MTP block rows)
       const size_t hw = mtp_hw();  // (Flash Next: hc streams a row)
-      mtp_x_ = buf(mb * hw * 4);
+      const size_t xb = mb * (hp.hc_lin ? (size_t)hp.hce() : hw) * 4;  // (its layer's residual rows)
+      mtp_x_ = buf(xb);
+      if (hp.hc_lin) fill(mtp_x_, xb);  // (NemoChonk: only the first of a row's streams is written)
       mtp_e_ = buf(mb * hp.n_embd * 4);
       hfin_ = buf((mb + 1) * hw * 4);
       cl_buffer_region reg{hw * 4, mb * hw * 4};

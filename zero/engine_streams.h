@@ -46,6 +46,27 @@
     else run("stream_read", k, 2, gws, lws);
     h8_last_K_ = -1;
   }
+  static constexpr std::array<float, 3> kFirstStream = {1.0f, 0.0f, 0.0f};
+  // the drafter's layer (its MTP file has no streams): one residual, held in the first of the three, the others zero.
+  // The experts read the row the attention reads, before it adds to it, through a norm of their own
+  void load_streams_mtp(Layer& L, const std::string& p) {
+    L.ffn = 2;
+    for (int b = 0; b < 3; ++b) L.hcl_read[b] = kFirstStream;
+    for (int b = 0; b < 2; ++b) L.hcl_write[b] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0};  // (mix: identity; write: s0)
+    L.attn_norm = load_vec(p + "attn_norm.weight", hp.n_embd);
+    L.post_norm = load_vec(p + "ffn_norm.weight", hp.n_embd);
+    L.moe_norm = load_vec(p + "ffn_pre_exp_norm.weight", hp.n_embd);
+  }
+  // rows r0 .. r0 + n - 1 of the main model's residual x_ through the output norm, f32 into dst: what the drafters
+  // read of a row (NemoChonk: the head's read of the streams)
+  void out_norm_rows(const char* name, int r0, int n, int Mp, cl_mem dst) {
+    if (hp.hc_lin) return stream_read(out_hcl_, out_norm_, r0, n, Mp, -1, dst);
+    float eps = hp.eps;
+    int E = hp.n_embd, wh = 1, a32 = 1;
+    set_args(k_rmsnorm_, 0, x_, r0, out_norm_, E, Mp, n, eps, aq_, asc_, absum_, dst, wh, a32);
+    size_t gws[2] = {256, (size_t)n}, lws[2] = {256, 1};
+    run(name, k_rmsnorm_, 2, gws, lws);
+  }
   // the streams after a layer part, whose output rows are in hco_
   void stream_write(const std::array<float, 12>& mw, int T) {
     cl_kernel k = kernel("ops", "", "stream_write");

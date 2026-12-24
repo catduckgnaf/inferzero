@@ -1083,10 +1083,14 @@
     }
     x_ = mtp_x_;
     pos = p0;
-    linear("mtp_eh_proj", eh_proj_, Mp, x_, E, 0, 0, true);
-    layer_attn(mtp_, n, Mp);
-    if (hp.moe) layer_moe(mtp_, n, Mp);
-    else layer_ffn(mtp_, n, Mp);
+    linear("mtp_eh_proj", eh_proj_, Mp, x_, hp.hc_lin ? hp.hce() : E, 0, 0, true);
+    if (hp.hc_lin) {  // (NemoChonk: its residual in the first stream, load_streams_mtp)
+      layer_streams(mtp_, n, Mp);
+    } else {
+      layer_attn(mtp_, n, Mp);
+      if (hp.moe) layer_moe(mtp_, n, Mp);
+      else layer_ffn(mtp_, n, Mp);
+    }
     if (logits) {  // (only the drafts ask for logits here: the reduced head when ARC_MTP_VOCAB is on)
       head_rows(n - 1, 1, shnorm_, hout, draft_head_on() ? &draft_head_ : nullptr);
     }
@@ -1173,13 +1177,7 @@
     }
     const size_t E4 = (size_t)hp.n_embd * 4;
     CL_CHECK(clEnqueueCopyBuffer(cl_.queue, hlast_, hfin_, 0, 0, E4, 0, nullptr, nullptr));
-    {
-      float eps = hp.eps;
-      int E = hp.n_embd, M = Mp, TT = T, r0 = 0, wh = 1, a32 = 1;
-      set_args(k_rmsnorm_, 0, x_, r0, out_norm_, E, M, TT, eps, aq_, asc_, absum_, hfin1_, wh, a32);
-      size_t gws[2] = {256, (size_t)T}, lws[2] = {256, 1};
-      run("mtp_concat", k_rmsnorm_, 2, gws, lws);
-    }
+    out_norm_rows("mtp_concat", 0, T, Mp, hfin1_);
     CL_CHECK(clEnqueueCopyBuffer(cl_.queue, hfin_, hlast_, (size_t)T * E4, 0, E4, 0, nullptr, nullptr));
     mtp_rows(toks, hfin_, T, p0, false);
   }
@@ -1291,9 +1289,11 @@
   // token-outer verification GEMVs (16 Oct night), code answers: 27B 3 -> 7 drafts 12.6 -> 14.7 tok/s, 35B 3 -> 5
   // 34.2 -> 38.6; Indonesian prose equal (27B 7.0, 35B 23.4 / 23.1). 9B 2, 4B 3 (not re-measured); Gemma's drafter 2.
   // (Qwen3.8 Flash Next's MTP head, QUEUE F34, laptop, 128 code tokens: plain 6.65, 1 / 2 / 3 / 5 drafts 7.02 / 7.57 /
-  //  7.84 / 7.06 tok/s; a verification pass reads every row's experts, from the SSD here: 3)
+  //  7.84 / 7.06 tok/s; a verification pass reads every row's experts, from the SSD here: 3. NemoChonk's: 3, the
+  //  depth it was trained for)
   int mtp_block_drafts() const {
-    return hp.gemma ? (hp.moe ? 3 : 2) : hp.hc ? 3 : hp.moe ? 5 : hp.n_embd >= 5120 ? 7 : hp.n_embd <= 2560 ? 3 : 2;
+    return hp.gemma ? (hp.moe ? 3 : 2) : hp.streams() ? 3 : hp.moe ? 5
+           : hp.n_embd >= 5120 ? 7 : hp.n_embd <= 2560 ? 3 : 2;
   }
   // (Gemma 4's drafter: 3, also on a layer split's earlier stages, which verify what the last one drafted: opt.mtp is
   //  set there only when the last stage has the drafter, PpEngine::stage_options. Copy drafting alone: --mtp-drafts)
@@ -1429,9 +1429,9 @@
       mtp_rows(&d, mtp_h_, 1, pos + 1 + k, true, mtp_h_);
     }
     collect_profile();
-    // Emit rank-local draft IDs for the first 300 MTP steps. The GPU test harness compares
-    // these logs across tensor shards; keep the drafter itself free of cross-shard traffic.
-    if ((tp_on() || opt.pp_size > 1) && mtp_trace_on()) {
+    // Emit rank-local draft IDs for the first 300 MTP steps. The GPU test harness compares these logs across tensor
+    // shards, and one GPU's with ref_forward's (REF_MTP); keep the drafter itself free of cross-shard traffic.
+    if (mtp_trace_on()) {
       static int mtp_debug_trace_steps = 0;
       if (mtp_debug_trace_steps < 300) {
         std::string ids;
@@ -1519,7 +1519,7 @@
           cl_kernel kr = sf && gdn_fuse_ ? k_gdn_recur_g_ : k_gdn_recur_;
           set_args(kr, 0, L.xin, C, L.abin, nk, nv, L.S, rows, o_, L.S_next);
           if (sf && gdn_fuse_) set_args(kr, 9, L.dt_bias, L.ssm_a);
-          size_t g1 = (size_t)nv * 128, l1 = 64;
+          size_t g1 = (size_t)nv * hp.gdn_vd(), l1 = 64;  // (as layer_gdn's: a work-item a value of a head)
           run("gdn_recur", kr, 1, &g1, &l1);
           if (sf) {
             if (!k_conv_upd_src_) k_conv_upd_src_ = kernel("ops", "-DCONV_SRC", "conv_state_update");

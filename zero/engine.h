@@ -284,6 +284,7 @@ class Engine {
   friend class VisionQwen3VL;
   friend class VisionInkling2;
   friend class VisionGlimmer;
+  friend class VisionPixtral;
   friend class VisionGemma4V;
   friend class AudioGemma4A;
   friend class AudioQwen3A;
@@ -1680,8 +1681,9 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     if (!own && !hp.n_ple) {  // (the PLE layer's ids when it is here)
       pp_load(0, n, Mp, x_);
       if (has_ple()) ple_embed(std::vector<int>(n, hp.ple_img >= 0 ? hp.ple_img : (int)hp.ple_eos).data(), n);
-    } else if (hp.hc) {
-      // Flash Next: each row as hc_n copies, its residual streams (as embed lays out a token's), and the PLE n-gram
+    } else if (hp.streams()) {
+      // Flash Next, NemoChonk: each row as hc_n copies, its residual streams (as embed lays out a token's), and
+      // Flash Next's PLE n-gram
       // rows of <|image_pad|> (ple.image_token_id) for its id; a row of n_embd laid out as one stream put four image
       // rows into one row's streams, and the PLE block read the last text chunk's rows
       const int W = hp.hce(), E = hp.n_embd;
@@ -2996,7 +2998,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     //  verifying drafts together reach 4 x 8 rows; they threw here until 2026-12-21, runz --bench-batch --dflash)
     if (hp.softcap > 0.0f && !hp.gemma && n > 8) {
       const cl_mem lg0 = logits_;
-      const size_t hrow = (size_t)(hp.streams() ? hp.hce() : hp.n_embd) * 4;
+      const size_t hrow = (size_t)(hp.hc ? hp.hce() : hp.n_embd) * 4;
       for (int c = 0; c < n; c += 8) {
         logits_ = from(lg0, (size_t)c * nl * 4);
         head_rows(r0 + c, std::min(8, n - c), normw, hout ? from(hout, (size_t)c * hrow) : nullptr, hw);
@@ -3014,12 +3016,18 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     }
     if (hp.streams()) {  // Flash Next, NemoChonk: the final mixer of the streams is the output norm
       // (the MTP head reads the rows' residual streams before the mixer, hc * E floats each: QUEUE F34)
-      if (hout && mtp_block_) {
+      if (hout && mtp_block_ && hp.hc) {
         const size_t W4 = (size_t)hp.hce() * 4;
         CL_CHECK(clEnqueueCopyBuffer(cl_.queue, x_, hout, (size_t)r0 * W4, 0, (size_t)n * W4, 0, nullptr, nullptr));
       }
-      if (hp.hc_lin) stream_read(out_hcl_, normw, r0, n, 16, 1, hco_);
-      else  // (after the last FFN combine)
+      if (hp.hc_lin) {
+        // (NemoChonk's drafter: its only stream is the first; it reads the normed rows, the head's input)
+        stream_read(x_ == mtp_x_ ? kFirstStream : out_hcl_, normw, r0, n, 16, 1, hco_);
+        if (hout) {
+          const size_t E4 = (size_t)hp.n_embd * 4;
+          CL_CHECK(clEnqueueCopyBuffer(cl_.queue, hco_, hout, 0, 0, (size_t)n * E4, 0, nullptr, nullptr));
+        }
+      } else  // (after the last FFN combine)
         hc_mix(out_hc_norm_, out_hc_down_, out_hc_up_, n, 16, 1, r0, 2 * hp.n_layer - 1);
       linear(hw ? "lm_head_draft" : "lm_head", H, 16, logits_, nl, 0, 0, true);
       cur_T_ = saved;

@@ -1620,7 +1620,8 @@ int main(int argc, char** argv) {
            "  REF.logprobs   prints KL(REF || this) against such a file\n"
            "Environment: REF_ALL=1 writes the log-probs of every position (T x vocab), REF_COMPACT=K only each\n"
            "one's top K (runz --kl-ref's compact form), REF_ALL_FROM=N of positions\n"
-           "N..T-1 only; REF_PPL=1 prints the negative log-likelihood of the prompt's second half instead. The other\n"
+           "N..T-1 only; REF_PPL=1 prints the negative log-likelihood of the prompt's second half instead;\n"
+           "REF_MTP=FILE prints the drafts of NemoChonk's drafter (runz: ARC_MTP_TRACE=1). The other\n"
            "REF_* switches (debugging, simulated roundings) are described in tools/ref_forward.cpp.\n",
            usage);
     return 0;
@@ -1684,6 +1685,7 @@ int main(int argc, char** argv) {
   if (glim) glimmer_layers(toks, x);  // (x: the output norm's result)
   const bool chonk = A == "nemochonk";
   if (chonk) nemochonk_layers(toks, x);  // (x: the output norm's result)
+  if (const char* d = getenv("REF_MTP"); d && chonk) nemochonk_drafts(d, toks, x, V);
   const bool nemo = A == "nemotron_h_moe";
   if (nemo) nemotron_layers(toks, x);  // (x: the output norm's result)
   const bool own = ink || glim || chonk || nemo;  // (its layers and output norm ran above)
