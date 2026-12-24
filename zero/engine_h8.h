@@ -163,6 +163,8 @@
                             (src ? " -DSRC=" + std::to_string(src) : std::string()) + extra, name);
   }
   // H8R: a weight's column scales (N floats), computed once from its decoded form, then the weight rotated in place
+  // (this record and the two like it, h8_res_rot_ and h8_res_, are by GpuWeight::own(): one a buffer, not one a run of
+  //  a layer that runs again)
   std::map<const GpuWeight*, cl_mem> h8_col_;
   // (the resident copies (w.wq) rotated in place for H8R: their own record, not h8_col_'s entries, which the staged path
   //  also makes (its column scales, reused at each decode of the stage buffer). 2026-11-23, StealthDrifter's B580, #80:
@@ -174,14 +176,14 @@
     const int hb = h8_block(w.K);
     int K = w.K;
     size_t gws[2] = {(size_t)w.N / 16 * 256, (size_t)(w.K / hb)}, lws[2] = {256, 1};
-    auto it = h8_col_.find(&w);
+    auto it = h8_col_.find(w.own());
     if (it == h8_col_.end()) {
       const std::vector<uint32_t> zero((size_t)w.N, 0u);
       cl_mem col = buf(zero.size() * 4, zero.data());
       cl_kernel km = h8r_kernel(hb, w.gemm_qtype, "h8r_colmax");
       set_args(km, 0, wq, wh, col, K);
       run("h8_colmax", km, 2, gws, lws);
-      it = h8_col_.emplace(&w, col).first;
+      it = h8_col_.emplace(w.own(), col).first;
     }
     // (-DROT_BYVAL: rot.cl's lane stages value by value, the same results; without it ocloc 26.40 spilled 128 bytes on
     //  dg2-g10 / arl-h for SRC 100 in the packed order, an Alchemist owner's driver too, #99; 2026-12-04)
@@ -412,7 +414,9 @@
   // (and at start, after the buffers: one H8 prompt GEMM replayed end to end through the engine's own path (the norm and
   //  its quantization into aq_, h8_act, the GEMM) on random rows: input A, then B, then A again. A's two results must
   //  be equal bit for bit and B's clearly different, which a stale or misrouted input breaks; the GEMM kernels' own
-  //  start checks feed them from the host and could not see it. A failure stops the load with an error (not H8 turned
+  //  start checks feed them from the host and could not see it. Where layers run again (Nanbeige4.3), the second A is
+  //  through the later run's weight, whose buffers are the first's: a copy rotated once more would differ.
+  //  A failure stops the load with an error (not H8 turned
   //  off: the replay may have rotated a resident weight in place for H8, which the DP4a GEMMs would then read wrong);
   //  ARC_H8=0 runs without H8. The first layer's first H8 matrix, chunks of up to 256 tokens; dense Qwen only.
   //  ARC_H8_E2E=0: skipped)
@@ -439,10 +443,12 @@
       return x;
     };
     const std::vector<float> xa = rows(), xb = rows();
-    auto pass = [&](const std::vector<float>& x) {
+    const bool loops = hp.loop_layers > 0 && (int)layers_.size() > hp.loop_layers;
+    const GpuWeight* again = loops ? &layers_[hp.loop_layers].wq : w;
+    auto pass = [&](const std::vector<float>& x, const GpuWeight* by) {
       CL_CHECK(clEnqueueWriteBuffer(cl_.queue, x_, CL_TRUE, 0, x.size() * 4, x.data(), 0, nullptr, nullptr));
       rmsnorm_quant(x_, 0, L.attn_norm, E, Mp, Mp, a_in);
-      linear("h8_e2e", *w, Mp, C, N, 0, 0, a_in);
+      linear("h8_e2e", *by, Mp, C, N, 0, 0, a_in);
       std::vector<float> c((size_t)Mp * N);
       CL_CHECK(clEnqueueReadBuffer(cl_.queue, C, CL_TRUE, 0, c.size() * 4, c.data(), 0, nullptr, nullptr));
       return c;
@@ -466,7 +472,7 @@
         for (int r = 0; r < kRoles; ++r) e->stage_owner_[r] = nullptr, e->stage_h8_[r] = false;
       }
     } restore{this, had};
-    const std::vector<float> c1 = pass(xa), c2 = pass(xb), c3 = pass(xa);
+    const std::vector<float> c1 = pass(xa, w), c2 = pass(xb, w), c3 = pass(xa, again);
     double d = 0, n = 0;
     bool finite = true;
     for (size_t i = 0; i < c1.size(); ++i) {
@@ -523,18 +529,18 @@
   int h8_prepare(const GpuWeight& w, cl_mem& wq, cl_mem& hh, int packed = 0) {
     if (w.wq && h8_row() && !p140_res_) {  // (p140_res_: the resident copy stays unrotated for the short chunks)
       if (packed) throw std::logic_error("h8_prepare: a resident weight in the packed order");
-      if (!h8_res_rot_.count(&w)) {  // (rotate this resident copy once; h8r_weights reuses column scales it finds)
+      if (!h8_res_rot_.count(w.own())) {  // (rotate this resident copy once; h8r_weights reuses column scales it finds)
         hh = h8r_weights(w, w.wq, w.wh);
-        h8_res_rot_.insert(&w);
+        h8_res_rot_.insert(w.own());
       } else {
-        hh = h8_col_.at(&w);
+        hh = h8_col_.at(w.own());
       }
       wq = w.wq;
       return 0;
     }
     if (h8_row()) {
       wq = stage_q_[w.role];
-      auto it = h8_col_.find(&w);
+      auto it = h8_col_.find(w.own());
       // (the block order only from the one-pass decode: h8r_weights rotates in place, within each group's region)
       const bool one = it != h8_col_.end() && h8_dec_ok(w);
       const int order = packed > 1 && !one ? 1 : packed;
@@ -550,16 +556,16 @@
         stage_h8_[w.role] = true;
         stage_packed_[w.role] = order;
       } else {
-        hh = h8_col_.at(&w);
+        hh = h8_col_.at(w.own());
       }
       return order;
     }
     if (w.wq) {
-      auto it = h8_res_.find(&w);
+      auto it = h8_res_.find(w.own());
       if (it == h8_res_.end()) {
         cl_mem h = buf((size_t)w.N * (w.K / 256) * 4);
         h8_weights(w, w.wq, w.wh, h);
-        it = h8_res_.emplace(&w, h).first;
+        it = h8_res_.emplace(w.own(), h).first;
       }
       wq = w.wq;
       hh = it->second;

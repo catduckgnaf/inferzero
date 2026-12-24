@@ -54,8 +54,10 @@
   // chosen kernels; L keeps its own number, caches and attention form (load_attn's caches: alloc_kv)
   static void share_loop_weights(Layer& L, const Layer& S) {
     for (GpuWeight Layer::* w : {&Layer::wq, &Layer::wk, &Layer::wv, &Layer::wg, &Layer::wo, &Layer::gate, &Layer::up,
-                                 &Layer::down})
+                                 &Layer::down}) {
       L.*w = S.*w;
+      (L.*w).first = (S.*w).own();
+    }
     for (cl_mem Layer::* v : {&Layer::attn_norm, &Layer::post_norm, &Layer::q_norm, &Layer::k_norm,
                               &Layer::attn_out_norm, &Layer::ffn_out_norm})
       L.*v = S.*v;
