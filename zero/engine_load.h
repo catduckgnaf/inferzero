@@ -61,7 +61,7 @@
       if (!tabs_) tabs_ = buf(tabs.size() * 4, tabs.data());  // (once: a second build_kernels, H8 off, reuses it)
       return;
     }
-    k_swiglu_ = kernel("ops", h8f_defs_, "swiglu_quant");
+    k_swiglu_ = kernel("ops", h8f_defs_ + (hp.gelu_erf ? " -DGELU_ERF" : ""), "swiglu_quant");
     if (getenv("ARC_CT")) conv_ct_ = std::max(1, atoi(getenv("ARC_CT")));
     {
       const char* g = getenv("ARC_CONV_GRF");
@@ -111,13 +111,20 @@
                                   [](const gemm::AttnLayer& a) { return a.ring; });
     if (ring && kv_v4r())  // (attn_prep: V4R's window copy follows the position, not a ring)
       throw std::runtime_error("ARC_KV_V4R: not built for a model whose layers keep K / V in a ring");
-    // (a gate of its own, -DGATE_SEP: q's rows without it, and attn_gate_quant reads it after k and v)
-    const std::string gate_sep = sized && hp.attn_gate_sep ? " -DGATE_SEP" : "";
+    // (a gate of its own, -DGATE_SEP: q's rows without it, and attn_gate_quant reads it after k and v, one value a
+    //  head with -DGATE_HEAD (the sized prep alone); no gate, -DGATE_NONE: q's rows the same, and attn_gate_quant only
+    //  quantizes; -DNO_QKNORM: q and k as projected; -DROPE_HALVES: NEOX RoPE over each layer's own count of dims)
+    const std::string gate = hp.attn_gate == gemm::AttnGate::Own    ? " -DGATE_SEP"
+                             : hp.attn_gate == gemm::AttnGate::None ? " -DGATE_NONE"
+                             : hp.attn_gate == gemm::AttnGate::Head ? " -DGATE_HEAD"
+                                                                    : "";
+    const std::string attn_form = gate + (hp.qk_norm ? "" : " -DNO_QKNORM");
     const std::string prep_defs = sized ? " -DPREP_HD=" + std::to_string(hp.head_dim) +
-                                              (hp.rope_norm ? " -DROPE_NORM" : "") + (ring ? " -DPREP_RING" : "") +
-                                              (hp.attn_plain ? " -DPREP_PLAIN" : "") +
-                                              gate_sep
-                                        : hp.attn_plain ? " -DPREP_PLAIN" : "";
+                                              (hp.rope_norm     ? " -DROPE_NORM"
+                                               : hp.rope_halves ? " -DROPE_HALVES"
+                                                                : "") +
+                                              (ring ? " -DPREP_RING" : "") + attn_form
+                                        : attn_form;
     k_attn_prep_ = kernel("ops", sb_opt(256) + kv8_ring_opt() + v4r_opt() + prep_defs, "attn_prep");
     // (ARC_ROPE_TAB=1 / 0, else the kind's, gemm::GpuDefaults::rope_tab: the rotary angles from one table a pass,
     //  qrope_table, in place of every layer's own cos / sin / pow; bit-identical. Not for a batched pass's rows or an
@@ -131,10 +138,20 @@
       k_rope_tab_q_ = p("rope_table_q");
       qrope_tab_ = buf((size_t)max_chunk * hp.n_rot * 4);  // (n_rot 64: 256 bytes a row, 2 MB at a chunk of 8,192)
     }
+    // (ARC_KV_BLK=1, opt-in, bit-identical: a prompt chunk's K and V written a 16-key block at a time, attn_prep
+    //  -DKV_BLK, by prep_blocks' rule in layer_attn. Built as the text rows' attn_prep is, the angles' table included;
+    //  not with ARC_KV_V4R, whose V is in blocks of its own)
+    static const bool kv_blk = getenv("ARC_KV_BLK") && atoi(getenv("ARC_KV_BLK")) != 0;
+    if (kv_blk && opt.attn_int8 && !kv_v4r()) {
+      const std::string o = sb_opt(256) + kv8_ring_opt() + prep_defs + (k_attn_prep_t_ ? " -DROPE_TAB" : "");
+      k_attn_prep_b_ = kernel("ops", chunk_grf(9) + o + " -DKV_BLK", "attn_prep");
+      static std::atomic<bool> said{false};
+      if (!opt.dry && !said.exchange(true))
+        LOG_INF("inferzero: ARC_KV_BLK=1: a prompt chunk's K and V written a 16-key block at a time\n");
+    }
     // (the sized prep's heads: the gate read at their size, -DGATE_HD)
-    k_attn_gate_ = kernel("ops", h8f_defs_ + v4r_opt() + (hp.attn_plain ? " -DNO_GATE" : "") +
-                                     (sized ? " -DGATE_HD=" + std::to_string(hp.head_dim) : "") +
-                                     gate_sep, "attn_gate_quant");
+    gate_defs_ = (sized ? " -DGATE_HD=" + std::to_string(hp.head_dim) : "") + gate;
+    k_attn_gate_ = kernel("ops", h8f_defs_ + v4r_opt() + gate_defs_, "attn_gate_quant");
     k_gdn_gates_ = kernel("ops", gdn_defs_, "gdn_gates");
     const std::string big = "-cl-intel-256-GRF-per-thread -DGQ=" + std::to_string(gq());
     k_attn_ = kernel("ops", "-cl-intel-256-GRF-per-thread -DGQ=" + std::to_string(fa_gq()) + fa_vb_def() + fa_u1_def() + attn_fa_defs(), "attn_fa");
@@ -496,7 +513,12 @@
     //  #1), not a limit found; the room left after the context is the limit as on a discrete card, the user: "the
     //  resident can be set as big as memory allow", and the start line says how much it took (engine.h))
     const double room0 = room;
-    for (Layer& L : layers_)
+    for (Layer& L : layers_) {
+      // (a later run of the same layer: its matrices with the copies made for the first)
+      if (hp.loop_layers > 0 && L.il - hp.loop_layers >= layers_.front().il) {
+        share_loop_weights(L, *(&L - hp.loop_layers));
+        continue;
+      }
       for (GpuWeight* w : {&L.qkv, &L.z, &L.ssm_out, &L.ab, &L.wq, &L.wk, &L.wv, &L.wo, &L.gate, &L.up, &L.down}) {
         if (!w->raw || w->wq || w->type == GGML_Q8_0 || !is_w8_type(w->type) || w->role >= kRoles - 1) continue;
         const size_t qb = w8_bytes_q(w->N, w->K), hb = w8_bytes_h(w->N, w->K);
@@ -509,6 +531,7 @@
         w8_part_bytes_ += (double)(qb + hb);
         ++w8_part_n_;
       }
+    }
     if (w8_part_n_ == 0)
       zlog::eprintf("inferzero: ARC_W8_PARTIAL_GB=auto: no room for resident W8 (%.2f GiB left after the context)\n", room0 / GiB);
   }
@@ -1194,8 +1217,8 @@
     //  visits in segments, engine_inkling.h) and Gemma 4 (its rings by stage, pp_enter), not DeepSeek yet)
     const int lb = std::max(0, opt.pp_begin), le = opt.pp_end < 0 ? hp.n_layer : std::min(opt.pp_end, hp.n_layer);
     if ((lb > 0 || le < hp.n_layer) && (hp.ds41 || (hp.moe && !hp.moe_std && !hp.inkling && !hp.gemma) || lb >= le))
-      throw std::runtime_error("--split layer: Qwen's dense, standard MoE, Flash Next / Qwen4, Inkling 2 and Gemma 4 "
-                               "models only for now (not DeepSeek) and a non-empty range of layers");
+      throw std::runtime_error("--split layer: dense, standard MoE, Flash Next / Qwen4, Inkling 2 and Gemma 4 models "
+                               "only for now (not DeepSeek) and a non-empty range of layers");
     // (Gemma 4 drafts with its own drafter (--mtp-model), never DFlash2: --dflash returned unread before 2026-11-27,
     //  since load_weights_gemma4 returns before load_dflash. Refused, as DeepSeek-V4.1 and Inkling 2 refuse it. The
     //  server's automatic search skips Gemma, so only a drafter given by hand reaches here)
@@ -1213,7 +1236,12 @@
       L.il = il;
       L.att = attn_layer(il);  // (its window, ring and RoPE: layer_attn's)
       L.ffn = il < (int)hp.ffn_kind.size() ? hp.ffn_kind[il] : 0;
-      const std::string p = "blk." + std::to_string(il) + ".";
+      if (hp.loop_layers > 0 && il - hp.loop_layers >= lb) {  // (a later run of a layer loaded above)
+        share_loop_weights(L, layers_[il - hp.loop_layers - lb]);
+        if (!tp_att_idle_) alloc_kv(L);
+        continue;
+      }
+      const std::string p = "blk." + std::to_string(hp.file_layer(il)) + ".";
       if (hp.hc) {
         for (int b = 0; b < 2; ++b) {
           const std::string hp_ = p + (b ? "hc_ffn" : "hc_attn");
@@ -1241,7 +1269,7 @@
         L.attn_norm = load_vec(p + "attn_norm.weight", hp.n_embd);
         // (the FFN's input norm: Qwen3.5's post_attention_norm; ffn_norm where post_attention_norm is a norm of the
         //  attention's output, Hparams::post_norms, loaded with post_ffw_norm into Layer::attn_out_norm / ffn_out_norm)
-        const bool ffn_norm = hp.qwen3 || hp.post_norms;
+        const bool ffn_norm = hp.qwen3 || hp.post_norms || !f_.find(p + "post_attention_norm.weight");
         L.post_norm = load_vec(p + (ffn_norm ? "ffn_norm.weight" : "post_attention_norm.weight"), hp.n_embd);
         if (hp.post_norms) {
           L.attn_out_norm = load_vec(p + "post_attention_norm.weight", hp.n_embd);
@@ -1305,6 +1333,11 @@
       if (!hp.moe && !hp.ffn_relu2) expect(L.down, hp.n_embd, hp.n_ff, p + "ffn_down.weight");
       clFinish(cl_.queue);
     }
+    // (the norm between two runs of the layers is the head's own, which only the last stage of a layer split loads)
+    if (hp.loop_norm && !out_norm_ && std::any_of(layers_.begin(), layers_.end(), [&](const Layer& L) {
+          return loop_ends(L.il);
+        }))
+      out_norm_ = load_vec("output_norm.weight", hp.n_embd);
     // MTP (nextn) block: eh_proj + one gated-attention layer + FFN, sharing the output head
     const std::string mp = "blk." + std::to_string(hp.n_layer) + ".";
     const size_t g_mtp = gpu_bytes;

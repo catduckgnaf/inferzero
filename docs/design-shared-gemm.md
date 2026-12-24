@@ -313,16 +313,25 @@ It is an ops part in front of `ops_attn.cl` (`KernelParts::kOps`) and is put in 
     whose keys are kept in a ring). Its routes are `attn_q8` and the decode kernels, built for the head size, both
     with the layer's window; `attn_ps` (256 dims only) and the XMX forms stay off there until they are checked at
     other sizes (`attn_fx` has no window).
-  The model describes its heads (`Hparams::rope_norm`, `attn_gate_sep`, and each layer's `gemm::AttnLayer` in
-  `Hparams::attn_layers`: its window, its ring, RoPE or not), and the plan picks the form. `layer_attn` passes a
+  The model describes its heads (`Hparams::rope_norm`, `qk_norm`, `attn_gate`, and each layer's `gemm::AttnLayer` in
+  `Hparams::attn_layers`: its window, its ring, RoPE or not, and its own RoPE base and count of dims), and the plan picks the form. `layer_attn` passes a
   layer's (`Layer::att`) to `attn_prep` (its n_rot and the cache's rows), `attn_q8` and the decode kernels; every
   other model's are 0, the context and its n_rot, as before.
   `attn_gate_quant` reads the gate at the head size (`-DGATE_HD`). A model whose output gate is a matrix of its own
   (Muse Glimmer: its quant type differs from q's in the files, layer by layer) keeps it apart: `-DGATE_SEP`, q's rows
   without it, and the gate's own product (`Layer::wg`, its own type) writes it after k and v, where `attn_gate_quant
-  -DGATE_SEP` reads it. Qwen3.5's q | gate rows stay as they are in its files. Gemma 4, Inkling 2 and Qwen3 dense
-  keep their own preps for now and can move onto this one in their own turns.
+  -DGATE_SEP` reads it. Qwen3.5's q | gate rows stay as they are in its files. A model with no gate and no q / k norms
+  (Nanbeige4.3, NemoChonk, 2026-12-24) builds them with `-DGATE_NONE` and `-DNO_QKNORM`, in either form of the prep:
+  NemoChonk's 256-dim heads keep the fixed one and its routes. Spark-X2.6 (2026-12-24) has one gate value a head
+  (`AttnGate::Head`, `-DGATE_HEAD`: the gate's matrix has a row a head, whole on every shard of a split), q, k and v
+  in one matrix of the file (`attn_qkv`, one product; a split takes each shard's heads out of its three parts,
+  `tp_rules::Unit::HeadQkv`), and NEOX RoPE over 256 dims in its window layers and 64 in its full ones
+  (`Hparams::rope_halves`, `-DROPE_HALVES`: the pairs' lanes follow n_rot). Gemma 4, Inkling 2 and Qwen3 dense keep
+  their own preps for now and can move onto this one in their own turns.
   `tests/test_attn_plan.cpp` checks the rule on every kind, and `tests/test_fa.cpp` checks the kernels' new forms.
+- **Layers that run twice (2026-12-24, Nanbeige4.3).** `Hparams::loop_layers`: the file has that many layers and the
+  engine runs them again as further `Layer`s, whose weights are the first run's GPU buffers (`share_loop_weights`) and
+  whose KV caches are their own. Slots, snapshots, context sizing and the splits see plain layers.
 - **The rings (2026-12-19, Muse Glimmer's G4).** A ring layer's K / V rows are its window and a prompt chunk
   (`Engine::att_cap`, 16-aligned, at most the context: 6,144 at chunks of 4,096, 4,096 at 2,048), so a chunk's first
   query still sees its whole window while the chunk's keys are written. `load_attn` allocates them, `ctx_bytes` counts

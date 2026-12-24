@@ -18,6 +18,13 @@
 // over the tiles with the launch's y size as stride. Activation row of slot r: rowmap[r] (use_map) or r itself;
 // C row r (row stride ldc); rowscale[r] multiplies the result (use_scale: the routing weight).
 
+// the fused FFN's activation of the gate g: silu, or with -DFFN_GELU the exact gelu, as ops.cl's silu and gelu_erf
+#ifdef FFN_GELU
+#define FFN_ACT(g) (0.5f * (g) * (1.0f + erf((g) * 0.70710678118654752f)))
+#else
+#define FFN_ACT(g) ((g) / (1.0f + exp(-(g))))
+#endif
+
 #define SG 16
 #ifndef TM
 #define TM 16  // tokens per sub-group (16 or 32)
@@ -1039,7 +1046,7 @@ __kernel void gemm(__global const uint* restrict wq, __global const uint* restri
       const float es = esc_gu[e];
       v = gemm_situ(gate * es, v * es);
 #else
-      v *= gate / (1.0f + exp(-gate));
+      v *= FFN_ACT(gate);
 #endif
     }
     intel_sub_group_block_write(cp, as_uint(v));

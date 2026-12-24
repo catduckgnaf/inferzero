@@ -5,6 +5,8 @@
 #include "../src/chat_nemochonk.h"
 #include "../src/chat_nemotron.h"
 #include "../src/chat_inkling.h"
+#include "../src/chat_nanbeige.h"
+#include "../src/chat_spark.h"
 #include "../src/chat_jinja.h"
 #include "../src/log.h"
 #include "../src/tokenizer.h"
@@ -123,7 +125,7 @@ namespace chatinput {
 
   struct ModelTemplate {
     const JinjaChat* gemma = nullptr;
-    bool inkling = false, ds41 = false;
+    bool inkling = false, ds41 = false, nanbeige = false, spark = false;
     bool glimmer = false;  // (Muse Glimmer, src/chat_glimmer.h)
     bool chonk = false;    // (NemoChonk, src/chat_nemochonk.h)
     bool nemotron = false;  // (Nemotron-H, src/chat_nemotron.h)
@@ -165,7 +167,8 @@ namespace chatinput {
     if (kw["enable_thinking"].is_bool()) co.enable_thinking = kw["enable_thinking"].as_bool();
     const std::string effort = body["reasoning_effort"].str(kw["reasoning_effort"].str());
     if (effort == "none" || effort == "minimal" || effort == "off") co.enable_thinking = false;
-    else if (model.qwen4 || model.glimmer || model.chonk) co.reasoning_effort = effort;  // (their renderers map it)
+    else if (model.qwen4 || model.glimmer || model.spark || model.chonk)
+      co.reasoning_effort = effort;  // (each renderer maps it)
     else if (effort == "low") co.reasoning_effort = "low";
     else if (effort == "medium") co.reasoning_effort = "medium";
     else if (!effort.empty()) co.reasoning_effort = "xhigh";
@@ -214,15 +217,23 @@ namespace chatinput {
         if (kw["cutoff_date"].is_string()) go.cutoff_date = kw["cutoff_date"].as_string();
         return glimmer::render(msgs, rendered_tools, body["response_format"], go);
       }
+      auto warn_dropped = [&](bool one_only) {
+        if (const int k = chat::dropped_system(msgs, one_only))
+          LOG_WRN("inferzero: %d system message(s) after the start of the chat left out: this model's template takes "
+                  "them only as its first messages\n", k);
+      };
+      if (model.nanbeige) {
+        warn_dropped(true);
+        return nanbeige::render(msgs, rendered_tools, co);
+      }
+      if (model.spark) return spark::render(msgs, rendered_tools, co);
       if (model.gemma) return model.gemma->render(gemma_msgs, rendered_tools, true, co.enable_thinking);
       if (model.nemotron)
         return nemotron::render(msgs, rendered_tools,
                                 {.thinking = co.enable_thinking, .keep_reasoning = co.preserve_thinking,
                                  .bos = model.bos});
       if (model.qwen4) return chat::render_qwen4(msgs, rendered_tools, co);
-      if (const int k = chat::dropped_system(msgs, model.qwen38))
-        LOG_WRN("inferzero: %d system message(s) after the start of the chat left out: this model's template takes "
-                "them only as its first messages\n", k);
+      warn_dropped(model.qwen38);
       return chat::render(msgs, rendered_tools, co, model.qwen38);
     };
     if (raw_prompt) {

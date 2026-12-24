@@ -594,8 +594,9 @@ int main() {
           std::string("Inkling's prompt attention on XMX, ") + hw.what);
   }
   // The prep (2026-12-19, Muse Glimmer): heads other than 256 dims, NORM RoPE or layers without RoPE take attn_prep
-  // sized to the heads, whose prompt route is attn_q8 (attn_ps and the XMX forms left out, a route set by hand to one
-  // of them said and dropped); attn_q8's and the decode's values are those of 256-dim heads. Qwen3.5's heads keep the
+  // sized to the heads, whose prompt route is attn_q8 (attn_ps left out, set by hand said and dropped; the XMX forms
+  // where asked for, never a kind's default); attn_q8's and the decode's values are those of 256-dim heads. Qwen3.5's
+  // heads keep the
   // fixed form, and Gemma 4, Inkling 2 and Qwen3 dense (their own preps) are never planned for the sized one. (A gate
   // of its own, 2026-12-19: also the sized prep, at 256 dims too)
   for (const Hw& hw : hws) {
@@ -610,29 +611,41 @@ int main() {
         check(q.prep == gemm::AttnPrep::Fixed && q.fx == -1 &&
                   gemm::attn_plan_text(q, gemm::AttnRoute::Q8).find("prep") == std::string::npos,
               "Qwen3.5's heads keep attn_prep, " + at);
+        // (no output gate at 256 dims, NemoChonk: every route stays open, its kernels are built -DGATE_NONE)
+        gemm::AttnIn none = base;
+        none.gate = gemm::AttnGate::None;
+        const gemm::AttnPlan pn = gemm::plan_attention(none, env_of(Sw{}));
+        check(pn.prep == gemm::AttnPrep::Fixed &&
+                  gemm::attn_plan_text(pn, gemm::AttnRoute::Q8) == gemm::attn_plan_text(q, gemm::AttnRoute::Q8),
+              "no gate plans as Qwen3.5's heads, " + at);
         gemm::AttnIn g128 = base, norm = base, nope = base, gsep = base, wnd = base, rng = base;
-        g128.hd = 128, g128.fx_hd = 128, g128.rope_norm = true, g128.nope = true, g128.gate_sep = true;  // (Glimmer)
+        g128.hd = 128, g128.fx_hd = 128, g128.rope_norm = true, g128.nope = true;  // (Glimmer)
+        g128.gate = gemm::AttnGate::Own;
         g128.window = true, g128.ring = true;
         norm.rope_norm = true;
         nope.nope = true;
-        gsep.gate_sep = true;
+        gsep.gate = gemm::AttnGate::Own;
         wnd.window = true;  // (a sliding window: attn_fx has none, attn_q8 and the decode take it)
         rng.ring = true;    // (K / V in a ring: attn_prep -DPREP_RING)
-        for (const gemm::AttnIn* in : {&g128, &norm, &nope, &gsep, &wnd, &rng}) {
+        gemm::AttnIn spk = rng;  // (Spark-X: RoPE's halves by layer, a gate a head, no q / k norms, rings)
+        spk.window = true, spk.rope_halves = true, spk.gate = gemm::AttnGate::Head;
+        gemm::AttnIn hlv = base;
+        hlv.rope_halves = true;
+        for (const gemm::AttnIn* in : {&g128, &norm, &nope, &gsep, &wnd, &rng, &spk, &hlv}) {
           const std::string what = (in == &g128   ? "128-dim heads, "
                                     : in == &norm ? "NORM RoPE, "
                                     : in == &nope ? "layers without RoPE, "
                                     : in == &wnd  ? "a sliding window, "
                                     : in == &rng  ? "a ring, "
+                                    : in == &spk  ? "Spark-X, "
+                                    : in == &hlv  ? "RoPE's halves by layer, "
                                                   : "a gate of its own, ") +
                                    at;
           std::string notes;
           const gemm::AttnPlan p = gemm::plan_attention(*in, env_of(Sw{}), &notes);
           bool routes = true;
           for (int pos : {0, 20000})
-            for (int fxb = 0; fxb < 2; ++fxb)
-              for (int q8b = 0; q8b < 2; ++q8b)
-                routes = routes && gemm::attn_prompt_route(p, 512, pos, fxb, q8b) == gemm::AttnRoute::Q8;
+            routes = routes && gemm::attn_prompt_route(p, 512, pos, false, false) == gemm::AttnRoute::Q8;
           check(p.prep == gemm::AttnPrep::Sized && p.ps_pns == 0 && p.fx == 0 && !p.fx_kind && p.q8x == 0 &&
                     !p.q8x_kind && !p.qfx && routes && notes.empty() && p.hs == q.hs && p.tpw == q.tpw &&
                     16 * p.nsp * p.tpw <= 512 &&
@@ -646,11 +659,12 @@ int main() {
           s.plan = r;
           std::string notes;
           const gemm::AttnPlan p = gemm::plan_attention(g128, env_of(s), &notes);
-          const bool ps = r[0] == 'p';
-          check(p.prep == gemm::AttnPrep::Sized && p.fx == 0 && p.q8x == 0 && p.route == gemm::AttnRoute::Q8 &&
-                    p.ps_pns == 0 && gemm::attn_prompt_route(p, 512, 0, true, true) == gemm::AttnRoute::Q8 &&
-                    notes.find(ps ? "route ps left out" : " left out: the sized prep's routes are attn_q8") !=
-                        std::string::npos,
+          const bool ps = r[0] == 'p', fx = r[0] == 'f';
+          check(p.prep == gemm::AttnPrep::Sized && p.fx == (fx ? 1 : 0) && p.q8x == (ps || fx ? 0 : 1) &&
+                    p.ps_pns == 0 && !p.fx_kind && !p.q8x_kind &&
+                    gemm::attn_prompt_route(p, 512, 20000, fx, !ps && !fx) ==
+                        (ps ? gemm::AttnRoute::Q8 : fx ? gemm::AttnRoute::Fx : gemm::AttnRoute::Q8x) &&
+                    (ps ? notes.find("route ps left out") != std::string::npos : notes.empty()),
                 std::string("the sized prep with ARC_ATTN_PLAN=") + r + ", " + at + " (notes: " + notes + ")");
         }
         gemm::AttnIn gem = g128, ink = g128, q3 = g128, q4 = g128;

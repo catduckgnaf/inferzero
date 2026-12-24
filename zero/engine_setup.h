@@ -42,6 +42,8 @@
     if (a == "deepseek41") return load_hparams_ds41();
     if (a == "inkling2" || a == "inkling2_loop") return load_hparams_inkling();  // (zero/engine_inkling.h)
     if (a == "muse-glimmer") return load_hparams_glimmer();  // (zero/engine_glimmer.h)
+    if (a == "nanbeige") return load_hparams_nanbeige();  // (zero/engine_nanbeige.h)
+    if (a == "spark2_5") return load_hparams_spark();     // (zero/engine_spark.h)
     if (a == "nemochonk") return load_hparams_nemochonk();  // (zero/engine_nemochonk.h)
     if (a == "nemotron_h_moe") return load_hparams_nemotron();  // (zero/engine_nemotron.h)
     if (a != "qwen35" && a != "qwen35moe" && a != "qwen4exp") throw std::runtime_error("unsupported architecture: " + a);
@@ -581,7 +583,9 @@
     return t && w8_mins_on() ? defs + " -DPMIN" : defs;
   }
   cl_kernel kernel(const std::string& which, const std::string& defs0, const char* name) {
-    const std::string defs = pmin_defs(defs0);
+    // (the fused FFN's activation, -DFFN_GELU: every prompt GEMM of the model, its start checks' too; ARC_FFN_GELU)
+    const bool ffn = which == "gemm" || which == "x16" || which == "x8" || which == "xw" || which == "xw8";
+    const std::string defs = pmin_defs(ffn && ffn_gelu_fused() ? defs0 + " -DFFN_GELU" : defs0);
     const std::string key = which + defs + "|" + name;
     auto it = kcache_.find(key);
     if (it != kcache_.end()) return it->second;

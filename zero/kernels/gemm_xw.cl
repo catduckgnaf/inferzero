@@ -42,6 +42,13 @@
 // the epilogue computes the gate value as the gate GEMM stores it (accumulate 0) and then the fused SwiGLU's
 // expression (accumulate 2): the same results bit for bit as the two launches (checked at start, engine_xw.h).
 // N is the output's column count (the gate's and the up's N); no split-K (the fused SwiGLU has none); not with NC 6.
+// the fused FFN's activation of the gate g: silu, or with -DFFN_GELU the exact gelu, as ops.cl's silu and gelu_erf
+#ifdef FFN_GELU
+#define FFN_ACT(g) (0.5f * (g) * (1.0f + erf((g) * 0.70710678118654752f)))
+#else
+#define FFN_ACT(g) ((g) / (1.0f + exp(-(g))))
+#endif
+
 #ifdef XW_GU
 #if XW_NC != 2 && XW_NC != 4 && XW_NC != 8
 #error "XW_GU: XW_NC must be 2, 4 or 8"
@@ -328,7 +335,7 @@ __kernel void gemm_xw(__global const uint* restrict wq, __global const uint* res
         const float a = BCAST(av[m / 16], m % 16);
         const float gt = a * dg * (float)ig[r];
         float v = a * du * (float)iu[r];
-        v *= gt / (1.0f + exp(-gt));
+        v *= FFN_ACT(gt);
         out[r] = as_uint(v);
       }
       intel_sub_group_2d_block_write_32b_8r16x1c((__global void*)C, ldc * 4, M, ldc * 4, at, out);
@@ -339,7 +346,7 @@ __kernel void gemm_xw(__global const uint* restrict wq, __global const uint* res
         const float a = BCAST(av[m / 16], m % 16);
         const float gt = a * dg * (float)ig[r];
         float v = a * du * (float)iu[r];
-        v *= gt / (1.0f + exp(-gt));
+        v *= FFN_ACT(gt);
         intel_sub_group_block_write((__global uint*)(C + c_off + (size_t)(m0 + m) * ldc + g * SG), as_uint(v));
       }
 #endif
@@ -379,7 +386,7 @@ __kernel void gemm_xw(__global const uint* restrict wq, __global const uint* res
 #endif
           } else if (accumulate == 2) {
             const float gt = as_float(old[r]);
-            v *= gt / (1.0f + exp(-gt));
+            v *= FFN_ACT(gt);
           }
           out[r] = as_uint(v);
         }
@@ -397,7 +404,7 @@ __kernel void gemm_xw(__global const uint* restrict wq, __global const uint* res
           v += as_float(intel_sub_group_block_read(cp));
         } else if (accumulate == 2) {  // fused SwiGLU: C holds the gate projection, v the up projection
           const float gt = as_float(intel_sub_group_block_read(cp));
-          v *= gt / (1.0f + exp(-gt));
+          v *= FFN_ACT(gt);
         }
         intel_sub_group_block_write(cp, as_uint(v));
       }

@@ -841,6 +841,24 @@ against the f32 reference (`--kl-ref`, chunk 512):
 
 **Not yet:** the speed, which needs the cards; what Glimmer lacks on one GPU too.
 
+## Nanbeige4.3 (nanbeige, 2026-12-24)
+
+Split by the rules of Qwen's dense models: attention by kv-head, the FFN by columns, two sums a layer. Its layers run
+twice, so a token has 88 sums, 2 for each of the 44 runs. Every GPU keeps its kv-heads' cache for both runs and one
+copy of its share of the weights. `--split layer` cuts the 44 runs, not the 22 layers of the file: a stage holds the
+weights of the runs it makes.
+
+## Spark-X2.6 (spark2_5, 2026-12-24)
+
+Split by the rules of Qwen's dense models, two sums a layer (72 a token), over up to 4 GPUs: it has 4 kv-heads of 4
+q-heads each. What differs:
+- **q, k and v are one matrix** of the file (`attn_qkv`): a GPU takes its q-heads' rows out of the first part and its
+  kv-head's rows out of the other two (the unit `HeadQkv` in `zero/mgpu/tp_rules.h`).
+- **The gate has one row a head**, 16 in all: whole on every GPU, each reading its own heads' values.
+- **The window layers' rings** are kept on every GPU for its kv-heads, as Muse Glimmer's are.
+- **Its DSpark drafter** runs as DFlash2 does ("DFlash2 on the tensor split" above): the drafter on GPU 0, the output
+  head over every GPU's rows, the Markov step on GPU 0.
+
 ## Experts in RAM (GPUs with memory of their own)
 
 Experts are read from the SSD unbuffered (no Windows file cache), so a machine with a large RAM never used it for

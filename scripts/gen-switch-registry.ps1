@@ -89,7 +89,7 @@ $rules = @(
   @('^(GEMM_|IQ3S_TILE|RG_IMUL|W8_MINS|W8SB_|W8_RESIDENT|W8_PARTIAL_GB|W8_FAST|WIDE_ROWS)', 'the prompt GEMMs', 'yes'),
   @('^(TIGHT_SMALL|NO_GU_FLT|NO_QKV_FLT|NO_QZ_FLT|NO_QZAB16|GPREP_GRF|CT$)', 'the prompt GEMMs', 'yes'),
   @('^(GEMV|GV|HEAD_Q|MT_STACK)', 'the generation GEMVs and the head', 'yes'),
-  @('^(ATTN_|FA_|QWEN_DSPLIT|QWEN_DS_S|QWEN_PS|KV8_PRECISE|KV_V4R|ROPE_TAB)', 'attention', 'yes'),
+  @('^(ATTN_|FA_|QWEN_DSPLIT|QWEN_DS_S|QWEN_PS|KV8_PRECISE|KV_V4R|KV_BLK|ROPE_TAB)', 'attention', 'yes'),
   @('^(GDN_|CONV_GRF)', 'DeltaNet', 'yes'),
   @('^(MOE_|TP_RG_GU|G4_RG_GU|G4_RTILE|NVFP4_FOLD)', 'the experts', 'yes'),
   @('^XHOST', 'the expert cache and its file', 'no'),
@@ -102,7 +102,7 @@ $rules = @(
   @('^(WH_GEMV|WH_Q2|WH_ARSG|WH_RB|WH_FT)', 'the encoders (vision, audio, speech)', 'yes'),
   @('^(VIT_F32|VIT_Q2|VIT_XMX|VIT_ATTN_XMX|ASR_Q2)', 'the encoders (vision, audio, speech)', 'yes'),
   @('^(ASR_|WH_|VIT_|VIS_|MEDIA_)', 'the encoders (vision, audio, speech)', 'no'),
-  @('^F32_XMX', 'the prompt GEMMs', 'yes'),
+  @('^(F32_XMX|FFN_GELU)', 'the prompt GEMMs', 'yes'),
   @('^(FN_|HC_|HCF_|QSA)', 'a model''s own path: Flash Next', 'yes'),
   @('^(G4_)', 'a model''s own path: Gemma 4', 'yes'),
   @('^(DS_)', 'a model''s own path: DeepSeek-V4.1', 'yes'),
@@ -221,6 +221,8 @@ $overrides["MTP_AUTO"] = "stays: the server's drafting guard, on by default sinc
 $overrides["MTP_VOCAB_TIER"] = "opt-in (2-hit non-ASCII full-head fallback for ARC_MTP_VOCAB, per slot; bit for bit)"
 $overrides["DFL_ATTN"] = ("the default since 2026-12-21 (the DFlash2 drafter's attention split over the keys; " +
   "the drafts only, the answers unchanged; the laptop's Muse Glimmer 186 -> 13 ms a step); =0 the old dfl_attn")
+$overrides["DFL_Q4"] = "opt-in (a GGUF drafter's float matrices as Q4_0, not Q8_0: Spark-X's DSpark file; the drafts " +
+  "only, the answers unchanged): the box to measure, then the default where it wins"
 $overrides["DFL_GEMV"] = ("the default since 2026-12-21 (the DFlash2 drafter's 16-row products, where its weights " +
   "have no resident W8 form, as one pass of the 9-16-row many-row GEMV, each weight read once; the drafts only, " +
   "the answers unchanged); =2 two passes of 8 rows; =0 the prompt tile")
@@ -229,6 +231,8 @@ $overrides["MOE_RG_TM"] = "opt-in (=32 / =64; 16-lane XMX, bit for bit, 0 scratc
 $overrides["W8SB_UNROLL"] = "the default on the 16-lane kinds since 2026-12-08 (bit for bit; removes decode_w8_sb's private-memory spill there), =0 off; =1 elsewhere to try (the 32-byte-register kinds spill with it in requantized Q4_K)"
 $overrides["ROPE_TAB"] = ("the default on Alchemist and the B-series since 2026-12-12 (bit for bit; an A770's 27B " +
   "+2.6 %, a Pro B60's Qwen4 +1.1 %), =0 off; =1 elsewhere to try")
+$overrides["KV_BLK"] = "opt-in (bit for bit: a prompt chunk's K / V written a 16-key block at a time): the box to " +
+  "measure, then the default where it wins"
 $overrides["PROMPT_GRF"] = ("the default (256) on Alchemist and the 140T since 2026-12-11 (bit for bit, prompts " +
   "only; an A770's W8 decode 52.4 -> 15.9 ms in a 27B 4K prompt, a 140T's 160.9 -> 92.0), =128 off; =256 " +
   "elsewhere to try")
@@ -386,6 +390,8 @@ $overrides["MOE_ROUTE_EPI"] = "the experts' routing in the router's own launch (
 $overrides["F32_XMX"] = "KL-checked, not bit for bit: a prompt chunk's f32 products (Qwen4's precise router, its " +
   "PLE block) on XMX in BF16 halves: the default on the B-series since 2026-12-24; =1 on, =0 off; =2 / =3 " +
   "emulated, tests"
+$overrides["FFN_GELU"] = "opt-in (KL-checked: Spark-X's gelu in the up product of prompt chunks, one launch fewer a " +
+  "layer): the box to measure, then the default where it wins"
 $overrides["F32_XMX_TM"] = "ARC_F32_XMX's tokens a sub-group, 8 / 16 / 32 / 64: unset 16 at 16 lanes, " +
   "8 at 8; for tuning"
 # (Phase 1's gate: the model files' products through the shared layer, bit for bit either way; deleted at Phase 4)

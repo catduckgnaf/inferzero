@@ -192,7 +192,7 @@
     uint32_t ex_type[3] = {};  // (standard expert tensors: their GGUF types; ex_q = the GPU raw form)
     std::vector<cl_mem> ex_sub[3];  // views of ex_q per group of moe_group_ experts (prompt GEMM path, made on use)
     gemm::AttnLayer att;  // (its window, ring and RoPE, Hparams::attn_layers: layer_attn passes them on)
-    GpuWeight wg;       // (the attention's output gate as a matrix of its own, Hparams::attn_gate_sep)
+    GpuWeight wg;       // (the attention's output gate as a matrix of its own, gemm::AttnGate::Own / Head)
     // (the attention's and the FFN's output norms before the residual add, Hparams::post_norms: block_out)
     cl_mem attn_out_norm = nullptr, ffn_out_norm = nullptr;
     // Gemma 4
@@ -502,14 +502,13 @@
     return v;
   }
   // (a saved state loads only into the same layout: ring caches (swa_rings), the 4-bit V copy, the two-pass mode's float K / V rows)
+  // (2: the removed --v4; 8: int8 copies of the drafter's layers only; 16: Gemma's matmuls in one pass, E2B / E4B;
+  //  128: ARC_KV_V4R's rotated 4-bit V, which a state saved without it, or loaded without it, must not be mixed with;
+  //  256: a float attention's f16 rows in place of the int8 ones)
   int state_flags() const {
     return (hp.swa_rings ? 1 : 0) | (frows_ ? 4 | 8 : 0) | (q2_ && !q2mm_ ? 16 : 0) | (g4_att8_ ? 32 : 0) |
            (hp.gemma && kf16_ ? 64 : 0) | (kv_v4r() ? 128 : 0) | (kv_f16_rows() ? 256 : 0);
   }
-  // (2: the removed
-  //  --v4; 8: int8 copies of the drafter's layers only; 16: Gemma's matmuls in one pass, E2B / E4B; 128: ARC_KV_V4R's
-  //  rotated 4-bit V, which a state saved without it, or loaded without it, must not be mixed with; 256: a float
-  //  attention's f16 rows in place of the int8 ones)
   // header and device ranges of save_state()
   void save_layout(int keep_from, std::vector<int32_t>& hdr, std::vector<Seg>& segs, bool host_snapshot = true) {
     const auto kl = kv_layers();
@@ -640,6 +639,7 @@
   cl_kernel k_post_norm_ = nullptr;  // (ops.cl post_norm_add: Hparams::post_norms' output norms, block_out)
   // the Qwen hybrids' RoPE table (ARC_ROPE_TAB) and the rows it holds: rotary positions from qrt_pos_, qrt_T_ of them
   cl_kernel k_attn_prep_t_ = nullptr, k_rope_tab_q_ = nullptr;
+  cl_kernel k_attn_prep_b_ = nullptr;  // (ARC_KV_BLK: the prompt chunks' attn_prep, K / V a 16-key block at a time)
   cl_mem qrope_tab_ = nullptr;
   int qrt_pos_ = -1, qrt_T_ = 0;
   // Gemma 4 RoPE tables (sliding, global) and the rows they hold (pos, T)

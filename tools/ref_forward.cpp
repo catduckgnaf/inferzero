@@ -1,6 +1,6 @@
 // CPU reference forward for Qwen3.5 (f32 activations, dequantized weights), mirroring llama.cpp's graph; also
-// Qwen3 dense, Gemma 4, Flash Next (qwen4exp), DeepSeek-V4.1 below, Inkling 2 (tools/ref_inkling2.h) and Muse
-// Glimmer (tools/ref_glimmer.h).
+// Qwen3 dense, Gemma 4, Flash Next (qwen4exp), DeepSeek-V4.1 below, Inkling 2 (tools/ref_inkling2.h), Muse Glimmer
+// (tools/ref_glimmer.h), Nanbeige4.3 (tools/ref_nanbeige.h) and Spark-X2.6 (tools/ref_spark.h).
 // Used to measure how close inferzero and llama.cpp are to the unquantized-activation result.
 // usage: ref_forward model.gguf 1,2,3|@ids_file [out_logprobs_file|-] [compare_logprobs_file]
 #include "../src/gguf.h"
@@ -299,6 +299,7 @@ static void weight_row(const std::string& name, uint32_t type, const uint8_t* ro
 }
 
 // Y[T][N] = X[T][K] * W^T ; W from GGUF (any supported type).
+static uint32_t DSP_Q = 0;
 static void matmul(const std::string& name, const std::vector<float>& X0, int T, std::vector<float>& Y) {
   const GgufTensor& t = F->get(name);
   const int K = (int)t.dims[0], N = (int)t.dims[1];
@@ -306,6 +307,8 @@ static void matmul(const std::string& name, const std::vector<float>& X0, int T,
   const std::vector<float> X = fake_quant(name, X0, K);
   const size_t rb = t.nbytes / N;
   const bool wq8 = name_sel("REF_WQ8", name);  // (REF_WQ8: the weight rows rounded as Q8_0, per 32 values)
+  // (DSP_Q, set by ref_dspark.h over the drafter's products: float rows as the engine loads them, Q8_0 or Q4_0)
+  const uint32_t dq = DSP_Q && (t.type == GGML_BF16 || t.type == GGML_F16 || t.type == GGML_F32) ? DSP_Q : 0;
   const int nn = npu_cols(name, N);
   const bool npu16 = nn && getenv("REF_NPU_F16") && atoi(getenv("REF_NPU_F16")) != 0;
   std::vector<int8_t> xq(nn && !npu16 ? (size_t)T * K : 0);
@@ -323,6 +326,7 @@ static void matmul(const std::string& name, const std::vector<float>& X0, int T,
 #pragma omp for schedule(dynamic, 16)
     for (int n = 0; n < N; ++n) {
       weight_row(name, t.type, t.data + (size_t)n * rb, rb, K, w.data());
+      if (dq) dequant_row(dq, requant_rows(dq, t.type, t.data + (size_t)n * rb, rb, 1, K).data(), K, w.data());
       if (n >= N - nn && npu16) {  // (the NPU's columns in f16)
         if (wq8) round_int8(w.data(), (size_t)K, 32, 1);
         f16_round(w.data(), K);
@@ -1584,6 +1588,9 @@ static void softcap(std::vector<float>& l) {
 static int emb_first = 0, emb_rows = 0;  // (the rows REF_EMB set)
 #include "ref_inkling2.h"  // (Inkling 2: inkling2_layers)
 #include "ref_glimmer.h"   // (Muse Glimmer: glimmer_layers)
+#include "ref_nanbeige.h"  // (Nanbeige4.3: nanbeige_layers)
+#include "ref_dspark.h"    // (its DSpark drafter, REF_DSPARK: dspark_report)
+#include "ref_spark.h"     // (Spark-X2.6: spark_layers)
 #include "ref_nemochonk.h"  // (NemoChonk: nemochonk_layers)
 #include "ref_nemotron.h"   // (Nemotron-H MoE: nemotron_layers)
 
@@ -1612,8 +1619,8 @@ int main(int argc, char** argv) {
   if (argc > 1 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))) {
     printf("%s"
            "The f32 CPU reference forward pass (dequantized weights, f32 activations) for runz's KL checks; Qwen3 /\n"
-           "Qwen3.5 / Qwen3.6 (dense and MoE), Gemma 4, Flash Next, DeepSeek-V4.1, Inkling 2, Muse Glimmer and\n"
-           "NemoChonk GGUFs and inferzero packages.\n"
+           "Qwen3.5 / Qwen3.6 (dense and MoE), Gemma 4, Flash Next, DeepSeek-V4.1, Inkling 2, Muse Glimmer,\n"
+           "NemoChonk, Nemotron-H MoE, Nanbeige4.3 and Spark-X2.6 GGUFs and inferzero packages.\n"
            "Prints the next token's top 10.\n"
            "  IDS            the prompt's token ids, \"1,2,3\", or @FILE holding them\n"
            "  OUT.logprobs   writes the next token's log-probs (f32 x vocab); - for none\n"
@@ -1688,7 +1695,14 @@ int main(int argc, char** argv) {
   if (const char* d = getenv("REF_MTP"); d && chonk) nemochonk_drafts(d, toks, x, V);
   const bool nemo = A == "nemotron_h_moe";
   if (nemo) nemotron_layers(toks, x);  // (x: the output norm's result)
-  const bool own = ink || glim || chonk || nemo;  // (its layers and output norm ran above)
+  const bool nanb = A == "nanbeige";
+  if (nanb) nanbeige_layers(toks, x);
+  const bool spark = A == "spark2_5";
+  std::unique_ptr<DsparkRef> dspark;
+  if (const char* df = getenv("REF_DSPARK"); df && spark) dspark = std::make_unique<DsparkRef>(df);
+  DSP = dspark.get();
+  if (spark) spark_layers(toks, x);
+  const bool own = ink || glim || chonk || nemo || nanb || spark;  // (its layers and output norm ran above)
   for (int il = 0; il < nl && A != "gemma4" && A != "qwen4exp" && A != "deepseek41" && !own; ++il) {
     const std::string p = "blk." + std::to_string(il) + ".";
     auto an = vecf(p + "attn_norm.weight");
@@ -1910,6 +1924,14 @@ int main(int argc, char** argv) {
   const std::vector<float> on =
       f.find("output_norm.weight") && !own ? vecf("output_norm.weight") : std::vector<float>();
   auto out_norm = [&](float* v) { if (!on.empty()) rmsnorm(v, E, on.data(), eps); };
+  if (dspark) {
+    const GgufTensor& te = f.get("token_embd.weight");
+    const size_t er = te.nbytes / te.dims[1];
+    auto embed = [&](int t, float* o) { dequant_row(te.type, te.data + (size_t)t * er, E, o); };
+    auto rows = [&](std::vector<float>& xs, int n, int v, std::vector<float>& l) { head(xs, n, v, l); };
+    dspark_report(*dspark, toks, x, V, embed, out_norm, rows);
+    return 0;
+  }
   if (getenv("REF_PPL")) {
     // perplexity-style scoring of this chunk: negative log-likelihood of tokens T/2+1 .. T-1
     std::vector<float> xs(x.begin() + (size_t)(T / 2) * E, x.end() - E), lg;

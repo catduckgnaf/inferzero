@@ -86,11 +86,22 @@ class Tokenizer {
     if (auto ty = f.get_ints("tokenizer.ggml.token_type")) types = *ty;
     eos = (int)f.get_int("tokenizer.ggml.eos_token_id", -1);
     bos = (int)f.get_int("tokenizer.ggml.bos_token_id", -1);
-    // Gemma 4: SentencePiece-style BPE (spaces as U+2581, merges over UTF-8 characters, <0xXX> byte fallback)
-    spm_ = f.get_str("tokenizer.ggml.model") == "gemma4";
+    // Gemma 4: SentencePiece-style BPE (merges over UTF-8 characters); Llama / Nanbeige: score-based SentencePiece SPM
+    const std::string model = f.get_str("tokenizer.ggml.model");
+    spm_llama_ = model == "llama";
+    spm_ = model == "gemma4" || spm_llama_;
+    if (spm_llama_) {
+      add_space_prefix_ = f.get_int("tokenizer.ggml.add_space_prefix", 1) != 0;
+      prepend_first_ = f.get_str("tokenizer.ggml.metaspace.prepend_scheme") == "first";
+      if (auto sc = f.get_floats("tokenizer.ggml.scores")) {
+        scores_.resize(sc->size());
+        for (size_t i = 0; i < sc->size(); ++i) scores_[i] = (float)(*sc)[i];
+      }
+    }
     // DeepSeek-V4.1 (joyai-llm, llama.cpp's name for DeepSeek-V3's split): pretokenize_ds3
     const std::string pre = f.get_str("tokenizer.ggml.pre");
-    ds3_ = pre == "joyai-llm" || pre == "deepseek-v3";
+    spark_ = pre == "spark2_5";  // (Spark-X: DeepSeek-V3's split with three differences, pretokenize_ds3)
+    ds3_ = pre == "joyai-llm" || pre == "deepseek-v3" || spark_;
     // Inkling 2 (llama.cpp: pre "inkling2" = GPT-4o's split, ignore_merges, no BOS): pretokenize_gpt4o, and a word
     // that is a token as a whole is that token, before any merge
     gpt4o_ = gpt4o_pre(pre);
@@ -139,6 +150,17 @@ class Tokenizer {
     for (auto& [a, b] : words) out.push_back(text.substr(offs[a], offs[b] - offs[a]));
     return out;
   }
+  // Spark-X's split, likewise
+  static std::vector<std::string> split_spark(const std::string& text) {
+    std::vector<uint32_t> cps;
+    std::vector<size_t> offs;
+    uni::utf8_decode(text, cps, offs);
+    std::vector<std::pair<size_t, size_t>> words;
+    pretokenize_ds3(cps, words, true);
+    std::vector<std::string> out;
+    for (auto& [a, b] : words) out.push_back(text.substr(offs[a], offs[b] - offs[a]));
+    return out;
+  }
   // the most bytes of text one token stands for, at most: the longest token string (byte-level BPE writes a byte as
   // 1-2 UTF-8 bytes, SentencePiece a space as U+2581 and a lone byte as <0xXX>: never shorter than the text)
   size_t max_token_bytes() const { return max_tok_bytes_; }
@@ -147,9 +169,16 @@ class Tokenizer {
   size_t max_tok_bytes_ = 0;
   void init(const std::vector<std::string>& merges) {
     for (const std::string& t : tokens) max_tok_bytes_ = std::max(max_tok_bytes_, t.size());
+    for (int& b : byte_tok_) b = -1;
     for (size_t i = 0; i < tokens.size(); ++i) {
       if (i < types.size() && (types[i] == 3 || types[i] == 4)) special[tokens[i]] = (int)i;
+      else if (spm_llama_ && i < types.size() && types[i] == 5) continue;  // (unused / reserved slots)
       else token_id_[tokens[i]] = (int)i;
+      if (spm_ && i < types.size() && types[i] == 6 && tokens[i].size() == 6 && tokens[i].compare(0, 3, "<0x") == 0 &&
+          tokens[i][5] == '>') {
+        const long v = strtol(tokens[i].substr(3, 2).c_str(), nullptr, 16);
+        if (v >= 0 && v < 256) byte_tok_[v] = (int)i;
+      }
     }
     // (the specials text can name: those starting as special_head says, by text, and their lengths, longest first; a
     //  lookup per length at each such place instead of a scan of the whole list (Gemma 4: thousands of <unusedN>),
@@ -185,13 +214,19 @@ class Tokenizer {
   std::vector<int> encode(const std::string& text, bool parse_special = true) const {
     std::vector<int> out;
     size_t start = 0;
+    bool prepend_space = spm_llama_ && add_space_prefix_;
     if (parse_special) {
       for (size_t i = 0; i < text.size();) {
         size_t len = 0;
         const int id = special_head(text, i) ? special_at(text, i, len) : -1;
         if (id >= 0) {
-          encode_plain(text.substr(start, i - start), out);
+          if (i > start) {
+            if (spm_llama_) encode_spm_llama(text.substr(start, i - start), prepend_space, out);
+            else encode_plain(text.substr(start, i - start), out);
+            prepend_space = false;
+          }
           out.push_back(id);
+          if (spm_llama_) prepend_space = add_space_prefix_ && !prepend_first_;
           i += len;
           start = i;
         } else {
@@ -199,7 +234,10 @@ class Tokenizer {
         }
       }
     }
-    encode_plain(text.substr(start), out);
+    if (start < text.size()) {
+      if (spm_llama_) encode_spm_llama(text.substr(start), prepend_space, out);
+      else encode_plain(text.substr(start), out);
+    }
     return out;
   }
   // The length of the special token written at text[i] (as encode() reads it), 0 when none starts there
@@ -255,11 +293,16 @@ class Tokenizer {
   std::string decode(const std::vector<int>& ids) const {
     std::string s;
     for (int id : ids) s += piece(id);
+    if (spm_llama_ && add_space_prefix_ && !ids.empty() && !is_special(ids[0]) && !s.empty() && s[0] == ' ')
+      s.erase(0, 1);
     return s;
   }
 
  private:
-  bool spm_ = false, gpt2_ = false, ds3_ = false, gpt4o_ = false, ignore_merges_ = false;
+  bool spm_ = false, spm_llama_ = false, add_space_prefix_ = false, prepend_first_ = false;
+  bool gpt2_ = false, ds3_ = false, spark_ = false, gpt4o_ = false, ignore_merges_ = false;
+  std::vector<float> scores_;
+  int byte_tok_[256] = {};
   bool digits1_ = false;  // (tekken_ too: numbers digit by digit)
   bool tekken_ = false;
 
@@ -389,7 +432,10 @@ class Tokenizer {
   // cuts codepoints to 16 bits there (wchar_t), so a few above U+FFFF (CJK Ext B U+24E00-29FA5, ...) next to a space
   // or a letter split differently in its Windows builds: " \U00024E00" is [223,175,100,119,225] there, [86387,...] here
   // and in the reference tokenizer.
-  static void pretokenize_ds3(const std::vector<uint32_t>& c, std::vector<std::pair<size_t, size_t>>& words) {
+  // spark: Spark-X's (pre "spark2_5", its tokenizer.json): regex 3 has ` ?[\p{P}\p{S}]+|[\r\n]|\s+(?!\S)|\s+` in place
+  // of the alternatives with [\r\n] (a line end is a piece of its own), and every digit is a piece of its own.
+  static void pretokenize_ds3(const std::vector<uint32_t>& c, std::vector<std::pair<size_t, size_t>>& words,
+                              bool spark = false) {
     const size_t n = c.size();
     std::vector<uint8_t> k(n);  // per codepoint: its collapsed class
     enum : uint8_t { kOther, kWs, kN, kL, kM, kP, kS };
@@ -434,16 +480,17 @@ class Tokenizer {
           size_t j = c[i] == ' ' && i + 1 < e && ps(i + 1) ? i + 1 : ps(i) ? i : e;
           if (j < e) {
             while (j < e && ps(j)) ++j;
-            while (j < e && nl(j)) ++j;
+            while (!spark && j < e && nl(j)) ++j;
             m = j;
           }
         }
+        if (!m && spark && nl(i)) m = i + 1;  // [\r\n]
         if (!m && k[i] == kWs) {
           size_t j = i;
           while (j < e && k[j] == kWs) ++j;
           size_t last_nl = e;
           for (size_t q = i; q < j; ++q)
-            if (nl(q)) last_nl = q;
+            if (!spark && nl(q)) last_nl = q;
           if (last_nl < e) m = last_nl + 1;  // \s*[\r\n]+
           else if (j == e) m = j;            // \s+(?!\S) at the piece's end
           else if (j - i >= 2) m = j - 1;    // \s+(?!\S)
@@ -472,7 +519,7 @@ class Tokenizer {
     while (i < n) {
       size_t j = i;
       if (k[i] == kN) {
-        while (j < n && j - i < 3 && k[j] == kN) ++j;
+        while (j < n && j - i < (spark ? 1u : 3u) && k[j] == kN) ++j;
         words.push_back({i, j});
       } else {
         while (j < n && k[j] != kN) ++j;
@@ -705,6 +752,79 @@ class Tokenizer {
     }
   }
 
+  // Score-based SentencePiece SPM (tokenizer.ggml.model == "llama", e.g. Nanbeige4.3), matching llama.cpp's
+  // llm_tokenizer_spm_session: spaces -> U+2581, optional leading U+2581 per add_space_prefix / prepend_scheme,
+  // highest-score bigram merges (leftmost tie-break), resegment on missing merges, <0xXX> byte fallback.
+  void encode_spm_llama(const std::string& raw, bool prepend_space, std::vector<int>& out) const {
+    if (raw.empty()) return;
+    std::string t;
+    t.reserve(raw.size() + 16);
+    for (char c : raw) {
+      if (c == ' ') t += kSpace;
+      else t.push_back(c);
+    }
+    if (prepend_space && (!prepend_first_ || t.compare(0, 3, kSpace) != 0)) t.insert(0, kSpace);
+    struct Sym {
+      int prev = -1, next = -1;
+      size_t off = 0, n = 0;
+    };
+    std::vector<Sym> syms;
+    for (size_t off = 0; off < t.size();) {
+      const unsigned char c = (unsigned char)t[off];
+      size_t len = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 1;
+      len = std::min(len, t.size() - off);
+      const int idx = (int)syms.size();
+      syms.push_back({idx - 1, off + len < t.size() ? idx + 1 : -1, off, len});
+      off += len;
+    }
+    struct Bigram {
+      int left = 0, right = 0;
+      float score = 0.0f;
+      size_t size = 0;
+      bool operator<(const Bigram& o) const {
+        return score < o.score || (score == o.score && left > o.left);
+      }
+    };
+    std::priority_queue<Bigram> pq;
+    auto try_add = [&](int l, int r) {
+      if (l < 0 || r < 0) return;
+      const size_t sz = syms[l].n + syms[r].n;
+      const std::string text(t.data() + syms[l].off, sz);
+      auto it = token_id_.find(text);
+      if (it == token_id_.end()) return;
+      const int id = it->second;
+      const float sc = id < (int)scores_.size() ? scores_[id] : 0.0f;
+      pq.push({l, r, sc, sz});
+    };
+    for (int i = 1; i < (int)syms.size(); ++i) try_add(i - 1, i);
+    while (!pq.empty()) {
+      const Bigram b = pq.top();
+      pq.pop();
+      Sym& ls = syms[b.left];
+      Sym& rs = syms[b.right];
+      if (ls.n == 0 || rs.n == 0 || ls.n + rs.n != b.size) continue;
+      ls.n += rs.n;
+      rs.n = 0;
+      ls.next = rs.next;
+      if (rs.next >= 0) syms[rs.next].prev = b.left;
+      try_add(ls.prev, b.left);
+      try_add(b.left, ls.next);
+    }
+    for (int i = 0; i >= 0; i = syms[i].next) {
+      const Sym& cur = syms[i];
+      const std::string text(t.data() + cur.off, cur.n);
+      auto it = token_id_.find(text);
+      if (it != token_id_.end()) {
+        out.push_back(it->second);
+        continue;
+      }
+      for (size_t j = 0; j < cur.n; ++j) {
+        const int bid = byte_tok_[(unsigned char)t[cur.off + j]];
+        if (bid >= 0) out.push_back(bid);
+      }
+    }
+  }
+
   void encode_plain(const std::string& text, std::vector<int>& out) const {
     if (text.empty()) return;
     if (spm_) return encode_spm(text, out);
@@ -713,7 +833,7 @@ class Tokenizer {
     uni::utf8_decode(text, cps, offs);
     std::vector<std::pair<size_t, size_t>> words;
     if (gpt2_) pretokenize_gpt2(cps, words);
-    else if (ds3_) pretokenize_ds3(cps, words);
+    else if (ds3_) pretokenize_ds3(cps, words, spark_);
     else if (gpt4o_ || tekken_) pretokenize_gpt4o(cps, words, tekken_, digits1_);
     else pretokenize(cps, words);
     for (auto& [a, b] : words) bpe_word(text.substr(offs[a], offs[b] - offs[a]), out);

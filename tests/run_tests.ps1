@@ -262,6 +262,12 @@ if (Test-Path .\bin\test_logits_scan.exe) { Unit "logits rows in AVX2" .\bin\tes
 if (Test-Path .\bin\test_mtp_generation.exe) {
   Unit "runz's MTP generation loop" .\bin\test_mtp_generation.exe @() "test_mtp_generation: all passed"
 }
+if (Test-Path .\bin\test_nanbeige.exe) {
+  Unit "Nanbeige4.3 SPM tokenizer and chat template" .\bin\test_nanbeige.exe @() "test_nanbeige: all passed"
+}
+if (Test-Path .\bin\test_spark.exe) {
+  Unit "Spark-X's split, chat template and tool calls" .\bin\test_spark.exe @() "test_spark: all passed"
+}
 if (Test-Path .\bin\test_mtp_vocab_tier.exe) {
   Unit "MTP vocab tier fallback" .\bin\test_mtp_vocab_tier.exe @() "test_mtp_vocab_tier: all passed"
 }

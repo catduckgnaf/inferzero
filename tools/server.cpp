@@ -25,6 +25,7 @@
 #include "../src/chat_nemochonk.h"
 #include "../src/chat_inkling.h"  // (Inkling 2)
 #include "../src/chat_deepseek.h"  // (DeepSeek-V4.1)
+#include "../src/chat_nanbeige.h"  // (Nanbeige4.3)
 #include "../src/chat_jinja.h"
 #include "../src/image.h"
 #include "../src/audio.h"
@@ -315,11 +316,13 @@ class Server {
     //  false drops it)
     q4_ = e.hp.qwen4;
     glim_ = e.hp.arch == "muse-glimmer";
+    nanbeige_ = e.hp.arch == "nanbeige";
+    spark_ = e.hp.arch == "spark2_5";
     chonk_ = e.hp.arch == "nemochonk";
     nemo_ = e.hp.arch == "nemotron_h_moe";
-    q38_ = !q4_ && !glim_ && !chonk_ &&
+    q38_ = !q4_ && !glim_ && !nanbeige_ && !spark_ && !chonk_ &&
            g.get_str("tokenizer.chat_template").find("reasoning_effort") != std::string::npos;
-    can_preserve_ = q4_ || nemo_ ||
+    can_preserve_ = q4_ || nanbeige_ || nemo_ ||
                     (!q38_ && g.get_str("tokenizer.chat_template").find("preserve_thinking") != std::string::npos);
     defaults_.temperature = (float)g.get_float("general.sampling.temp", 1.0);
     defaults_.top_p = (float)g.get_float("general.sampling.top_p", 0.95);
@@ -365,6 +368,13 @@ class Server {
       im_start_ = tok_.token(deepseek::kAssistant);
       user_tok_ = tok_.token(deepseek::kUser);
       const int tid = tok_.token(deepseek::kEos);
+      if (tid >= 0) stop_ids_.push_back(tid);
+    } else if (spark_) {
+      // Spark-X: its own template (src/chat_spark.h); every turn is <BOS><|Role|> ... <EOS>
+      im_start_ = tok_.token(spark::kBos);
+      user_tok_ = tok_.token(spark::kUser);
+      sys_tok_ = tok_.token(spark::kSystem);
+      const int tid = tok_.token(spark::kEos);
       if (tid >= 0) stop_ids_.push_back(tid);
     } else {
       im_start_ = tok_.token("<|im_start|>");
@@ -425,7 +435,9 @@ class Server {
     if (ocr_) body = ocr_request(body);
     const bool nemo_bos = nemo_ && eng_.gguf().get_int("tokenizer.ggml.add_bos_token", 0) != 0;
     const std::string bos = (glim_ || chonk_ || nemo_bos) && tok_.bos >= 0 ? tok_.piece(tok_.bos) : std::string();
-    return chatinput::render(body, tok_, {.gemma = jinja_.get(), .inkling = ink_, .ds41 = ds41_, .glimmer = glim_,
+    return chatinput::render(body, tok_, {.gemma = jinja_.get(), .inkling = ink_, .ds41 = ds41_, .nanbeige = nanbeige_,
+                                          .spark = spark_,
+                                          .glimmer = glim_,
                                           .chonk = chonk_, .nemotron = nemo_, .bos = bos,
                                           .qwen38 = q38_, .qwen4 = q4_,
                                           .can_preserve = can_preserve_, .default_preserve = default_preserve_});
@@ -529,7 +541,10 @@ class Server {
       r.set("speech_reserve_bytes", (double)speech_reserve_);
       r.set("gpus", gpus_);
       r.set("mtp", eng_.has_mtp);  // (any drafter, as before; drafter says which)
-      r.set("drafter", !eng_.has_mtp ? "none" : eng_.dfl_ ? "dflash2" : eng_.dsp_on() ? "dspark" : "mtp");
+      r.set("drafter", !eng_.has_mtp                        ? "none"
+                       : eng_.dfl_dspark() || eng_.dsp_on() ? "dspark"
+                       : eng_.dfl_                          ? "dflash2"
+                                                            : "mtp");
       r.set("mtp_drafts", eng_.opt.mtp_drafts);
       {  // (the web UI's controls follow the model: its thinking switch, Qwen3.8's effort levels, the GGUF's sampling)
         const std::string& tpl = eng_.gguf().get_str("tokenizer.chat_template");
@@ -544,6 +559,8 @@ class Server {
           for (const char* e : {"low", "high", "xhigh"}) eff.push(e);
         if (glim_)
           for (const char* e : {"low", "medium", "high", "xhigh"}) eff.push(e);
+        if (spark_)
+          for (const char* e : {"low", "high"}) eff.push(e);
         if (chonk_)
           for (const char* e : nemochonk::kEfforts) eff.push(e);
         r.set("reasoning_effort", eff);
@@ -608,8 +625,11 @@ class Server {
   Tokenizer& tok_;
   std::string model_id_, webui_;
   bool q38_ = false, gemma_ = false, ink_ = false;  // (ink_: Inkling 2, src/chat_inkling.h)
-  bool ds41_ = false;  // (DeepSeek-V4.1, src/chat_deepseek.h)
+  bool ds41_ = false, nanbeige_ = false;  // (DeepSeek-V4.1, Nanbeige4.3)
   bool glim_ = false;  // (Muse Glimmer, src/chat_glimmer.h)
+  bool spark_ = false;  // (Spark-X, src/chat_spark.h)
+  // the tags of the model's tool calls, for the shared parsers and the constraint (src/call_tags.h)
+  const CallTags& call_tags() const { return spark_ ? kArgKeyTags : kQwenTags; }
   bool chonk_ = false;  // (NemoChonk, src/chat_nemochonk.h)
   // The reasoning's presence penalty when a request sends none, by model family (one table, 2026-12-22); the answer
   // and its tool calls keep the request's value (0 by default). -1: the request's value in the reasoning too.
@@ -620,22 +640,35 @@ class Server {
   // - Muse Glimmer 0 (the user, 2026-12-22): its drafts are the model's own top tokens, which the penalty turns down.
   //   DFlash2 on the laptop, greedy, 256 tokens: 151 of 226 drafts accepted (67 %) with 1.5, 169 of 208 (81 %)
   //   without, 6.6 -> 8.35 tok/s (#122).
-  // - Gemma 4, DeepSeek-V4.1, NemoChonk and Nemotron-H: none (nothing measured there that asks for it).
+  // - Gemma 4, DeepSeek-V4.1, NemoChonk, Nemotron-H, Nanbeige4.3 and Spark-X: none (nothing measured there that asks
+  //   for it).
   struct ThinkPenalty { const char* family; float pp; };
   static constexpr ThinkPenalty kThinkPenalty[] = {
       {"gemma", -1.0f}, {"deepseek-v4.1", -1.0f}, {"muse-glimmer", 0.0f}, {"nemochonk", -1.0f},
-      {"nemotron-h", -1.0f},
+      {"nemotron-h", -1.0f}, {"nanbeige", -1.0f}, {"spark-x", -1.0f},
       {"other", 1.5f}};
   const char* family() const {
-    return gemma_ ? "gemma" : ds41_ ? "deepseek-v4.1" : glim_ ? "muse-glimmer" : chonk_ ? "nemochonk"
-           : nemo_ ? "nemotron-h" : "other";
+    return gemma_      ? "gemma"
+           : ds41_     ? "deepseek-v4.1"
+           : nanbeige_ ? "nanbeige"
+           : spark_    ? "spark-x"
+           : glim_     ? "muse-glimmer"
+           : chonk_    ? "nemochonk"
+           : nemo_     ? "nemotron-h"
+                       : "other";
   }
   float think_penalty_default() const {
     for (const ThinkPenalty& t : kThinkPenalty)
       if (std::string(t.family) == family()) return t.pp;
     return 1.5f;
   }
-  int user_tok_ = -1;  // (Inkling 2, DeepSeek-V4.1: the token that opens a user message)
+  int user_tok_ = -1;  // (Inkling 2, DeepSeek-V4.1, Spark-X: the token that opens a user message)
+  int sys_tok_ = -1;   // (Spark-X: the token that opens a system message)
+  // whether the turn opened at P[i] (im_start_) is a system one, or the user's: ChatML's role word, or a role's token
+  bool turn_is(const std::vector<int>& P, size_t i, bool user) const {
+    if (i + 1 >= P.size()) return false;
+    return spark_ ? P[i + 1] == (user ? user_tok_ : sys_tok_) : tok_.piece(P[i + 1]) == (user ? "user" : "system");
+  }
   bool rings_ = false;  // (ring caches, no recurrent state: a prefix is reused by rewind(), not snapshots)
 
  public:
@@ -792,9 +825,9 @@ class Server {
     //  tools, and the request's system / developer messages follow as system turns of their own. Ending at the first
     //  turn's end cut ~13 tokens and left a 46K-token system message out of the cache, #147, 2026-12-09. The other
     //  templates' next turn is the user's, so their cut is the same)
-    if (i0 + 1 < P.size() && P[i0] == im_start_ && tok_.piece(P[i0 + 1]) == "system")
+    if (i0 + 1 < P.size() && P[i0] == im_start_ && turn_is(P, i0, false))
       for (size_t i = i0 + 1; i < P.size(); ++i)
-        if (P[i] == im_start_ && !(i + 1 < P.size() && tok_.piece(P[i + 1]) == "system")) return i;
+        if (P[i] == im_start_ && !turn_is(P, i, false)) return i;
     return 0;
   }
   // Muse Glimmer: a chat that goes on takes the date of the held or saved conversation it goes on from, the one that
@@ -1773,6 +1806,7 @@ static int server_main(int argc, char** argv) {
             "                        laptop; Qwen4's, incoai / RadixArk Qwen4-35B-A3B-DFlash2: with --draft dflash,\n"
             "                        the -df entry). With --ctx auto, a --dflash drafter that leaves no room for any\n"
             "                        context is dropped (a warning; the model runs without it)\n"
+            "                        Spark-X2.6: its DSpark drafter's .gguf (found next to the model with --mtp)\n"
             "  --no-dflash           no DFlash2 drafter (--mtp: the model's MTP block only)\n"
             "  --dspark FILE         Inkling 2: speculative decoding with its DSpark drafter (unsloth's\n"
             "                        dspark-Inkling-2-Mini-Q8_0.gguf; 3 drafts per step), for greedy requests\n"

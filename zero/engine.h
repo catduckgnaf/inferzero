@@ -78,6 +78,10 @@ struct GpuWeight {
   mutable int g1srows = 0, g1split = 1;  // (g1k[0]'s rows per sub-group and ARC_GEMV_SPLITK's sub-groups per row group)
   mutable bool g1vk = false, guvk = false;
   cl_mem outch = nullptr;  // (ARC_OUTCH=1: the column of the residual's outlier channel, zero/engine_outch.h)
+  // (a layer that runs again, Nanbeige4.3's: the weight of its first run, whose buffers these are. A record of what was
+  //  done to the buffers, H8's rotation in place, is kept under own(): under each run's it was done twice)
+  const GpuWeight* first = nullptr;
+  const GpuWeight* own() const { return first ? first : this; }
   // the same matrix without the GEMV kernels kept above: a copy used in another role (the output head for a drafter,
   // without the model's softcap) must choose its own
   GpuWeight unplanned() const {
@@ -94,6 +98,12 @@ struct Hparams {
                        // output gate, 128-dim heads with RoPE over all dims, SwiGLU FFN
   bool ds41 = false;  // DeepSeek-V4.1-Flash (deepseek41): zero/engine_ds41.h
   bool inkling = false;  // Inkling 2 (inkling2 / inkling2_loop): zero/engine_inkling.h
+  // (layers that run more than once, Nanbeige4.3's: the file has loop_layers of them and layer il runs the weights of
+  //  layer il % loop_layers with K / V caches of its own (0: every layer its own weights); loop_norm: the residual
+  //  stream RMS-normed with the output norm's weights between two runs of them, zero/engine_nanbeige.h)
+  int loop_layers = 0;
+  bool loop_norm = false;
+  int file_layer(int il) const { return loop_layers > 0 ? il % loop_layers : il; }
   bool swa_rings = false;  // sliding-window layers in ring caches (Gemma 4): no recurrent state, a cached
                           // prefix is reused by rewind() while the rings still hold it, per-layer KV geometry (kv_layers)
   int n_layer = 0, n_embd = 0, n_ff = 0, n_head = 0, n_head_kv = 0, head_dim = 0, n_rot = 0, n_vocab = 0;
@@ -101,17 +111,20 @@ struct Hparams {
   float eps = 1e-6f, rope_base = 1e7f;
   int rope_sect[4] = {0, 0, 0, 0};  // M-RoPE sections (Qwen3.5 / 3.6 / 3.8 with vision: 11, 11, 10, 0)
   // (the shared attention's model description, read by the attention plan, zero/gemm/attn_plan.h: RoPE on consecutive
-  //  pairs, LLAMA_ROPE_TYPE_NORM, not NEOX's halves; the output gate a matrix of its own, Layer::wg, not interleaved
-  //  with q; each layer's window, ring and RoPE, attn_layers, Layer::att (empty: every layer full, with RoPE). Muse
-  //  Glimmer has all three)
-  bool rope_norm = false, attn_gate_sep = false;
+  //  pairs, LLAMA_ROPE_TYPE_NORM, not NEOX's halves; q and k RMS-normed per head or as projected, qk_norm; the output
+  //  gate's form; each layer's window, ring and RoPE, attn_layers, Layer::att (empty: every layer full, with RoPE))
+  // (rope_halves: NEOX's halves over any 32 x 2^k dims, each layer's own count and base, AttnLayer::n_rot / rope_base;
+  //  without it the prep is built for the 64 dims of Qwen3.5's)
+  bool rope_norm = false, rope_halves = false, qk_norm = true;
+  gemm::AttnGate attn_gate = gemm::AttnGate::Joined;
   std::vector<gemm::AttnLayer> attn_layers;
   // (the shared layers' norms past Qwen's, Muse Glimmer's: the embeddings RMS-normed without weights before the first
   //  layer, embd_norm (embed); the attention's and the FFN's outputs RMS-normed at post_eps with weights of their own,
   //  Layer::attn_out_norm / ffn_out_norm, before the residual add, post_norms (block_out); the logits times
   //  logit_scale before the softcap, folded into output_norm's weights (load_head))
   bool embd_norm = false, post_norms = false;
-  bool geglu = false;  // (the FFN's gate through gelu instead of silu: Gemma 4)
+  // (the FFN's gate through gelu instead of silu: Gemma 4's tanh form, or gelu_erf, the exact one: Spark-X)
+  bool geglu = false, gelu_erf = false;
   float post_eps = 0.0f, logit_scale = 1.0f;
   // Gemma 4 (head_dim above = the largest head size, for buffer sizing)
   int n_swa = 0, hd_swa = 0, hd_full = 0;
@@ -163,8 +176,6 @@ struct Hparams {
   int gdn_steps = 1;
   float gdn_decay_min = 0.0f, gdn_l2_eps = -1.0f;
   bool gdn_gate_first = false;
-  // (the attention without RMS norms on q and k, and without an output gate: attn_prep -DPREP_PLAIN)
-  bool attn_plain = false;
   // (which layers are recurrent, where no interval says it. Empty: by full_attn_interval. Each layer's FFN: ffn_kind)
   std::vector<uint8_t> rec_layers;
   // (the QSA indexer with LayerNorms and a weight a head, one key a position: NemoChonk, ops_flashnext.cl -DQSA_LN)
@@ -220,8 +231,8 @@ struct EngineOptions {
   //  another model) a line saying so, and the head or drafter next to the model as without it. Audit 2026-11-17)
   bool mtp_model_soft = false;
   std::string dspark;         // Inkling 2's DSpark drafter (dspark-*.gguf, zero/engine_dspark.h): set, it drafts (greedy)
-  std::string dflash;         // DFlash2 block drafter (a z-lab DFlash2 folder or its model.safetensors): with mtp, it
-                              // drafts instead of the MTP block (Qwen3.8 27B)
+  std::string dflash;         // DFlash2 block drafter (a z-lab DFlash2 folder or its model.safetensors, or a GGUF;
+                              // Spark-X2.6's DSpark GGUF too): with mtp, it drafts instead of the MTP block
   bool mtp_block = true;      // with dflash: false = the MTP block is not loaded, DFlash2 drafts every step (--draft
                               // dflash); true = both, picked per step by how many DFlash2 drafts were taken
   std::string kernel_dir = "zero/kernels";  // (inferzero: its own copy, with the -DXCACHE kernels)
@@ -904,7 +915,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       opt.mtp_block = true;
     }
     if (!opt.dspark.empty() && !hp.inkling)  // (the DSpark drafter is Inkling 2's: loaded only there)
-      LOG_WRN("--dspark: this model is not Inkling 2; the drafter is not loaded\n");
+      LOG_WRN("--dspark: this model is not Inkling 2; the drafter is not loaded (Spark-X2.6's: --dflash FILE)\n");
     if (opt.mtp_drafts <= 0) opt.mtp_drafts = !opt.dspark.empty() && hp.inkling ? dsp_drafts_default() : !opt.dflash.empty() ? 7 : xe2_mtp_drafts(mtp_block_drafts());
     auto t0 = std::chrono::steady_clock::now();
     plan_weights();
@@ -2398,7 +2409,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   int aq_max_k() const {
     return std::max({hp.n_embd, 2 * hp.n_embd, std::max(hp.n_ff, mtp_g_ff_), hp.ssm_d_inner,
                      std::max(hp.n_head, mtp_g_nh_) * hp.head_dim, hp.hce(), hp.n_ff_exp_pad, hp.n_ff_shexp,
-                     dfl_ ? std::max(dfl_F_, dfl_nh_ * 128) : 0});
+                     dfl_ ? std::max(dfl_F_, dfl_nh_ * dfl_hd_) : 0});
   }
   // (ARC_ZE_UNORDERED=1 launch groups, #135: a dense product of T rows is one GEMV launch, plan_dense's Gemv or GemvMt
   //  route: one token, or 2-8 rows with the one-pass activations. With two passes at 2-8 rows matmul runs a second
@@ -2732,6 +2743,9 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     if (hp.moe_layer(L.il) && !hp.gemma) layer_moe(L, T, Mp);
     else layer_ffn(L, T, Mp);  // (Gemma 4's 26B: the experts beside the dense FFN, ffn_out)
     if (dbg_rows) dbg_row(T - 1);
+    // (before the drafter's rows are taken: the original model's hidden states at the end of a run are the normed ones
+    //  too, modeling_nanbeige.py. Its DFlash2 drafter reads none of that layer: outputs 1, 10, 22, 32 and 40 of 0-43)
+    if (loop_ends(L.il)) loop_norm(T);
     if (dfl_) dfl_capture(L.il, T, Mp);
   }
   // (debug: the residual stream's row r after each half of every layer, to compare two decode paths)
@@ -3013,6 +3027,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
 #include "engine_nemotron.h"  // (Nemotron-H: the description, Mamba-2, a mixer a layer)
 #include "engine_ds41.h"  // (DeepSeek-V4.1-Flash)
 #include "engine_inkling.h"  // (Inkling 2, docs/inkling2.md)
+#include "engine_nanbeige.h"  // (Nanbeige4.3: layers that run more than once)
+#include "engine_spark.h"     // (Spark-X2.6)
 #include "engine_dspark.h"  // (its DSpark drafter, I2 step 6)
 
 #include "engine_qwen.h"  // (Qwen layers)

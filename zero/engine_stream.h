@@ -1637,6 +1637,33 @@
     if (L.ex_type[0] != L.ex_type[1]) throw std::runtime_error("MoE: gate and up experts of different types");
   }
 
+  // The K / V caches of a layer of the shared attention (layer_attn), empty
+  void alloc_kv(Layer& L) {
+    // (a layer's rows: the context's, or its ring's, att_cap: Muse Glimmer's sliding layers)
+    const size_t cap = (size_t)att_cap(L.att, ctx), kvb = (size_t)hp.n_head_kv * cap * hp.head_dim * 2;
+    // int8 attention: K/V int8 in 16-key blocks + scales (Qwen: SB = 1, Qwen4 KV8: 4; sb_opt);
+    // f32 attention: f16 K/V rows
+    const size_t kvi = opt.attn_int8 ? kvb : 64;
+    const size_t scb = opt.attn_int8 ? (size_t)hp.n_head_kv * cap * kv8_sb(hp.head_dim) * 4 : 64;
+    const size_t ringb = (size_t)hp.n_head_kv * (size_t)kv8_ring() * hp.head_dim * 2;
+    const size_t kcb = opt.attn_int8 ? (ringb ? ringb : 64) : kvb;
+    L.kc = buf(kcb);
+    L.vc = buf(kcb);
+    // (ARC_KV_V4R: V in 4 bits, half of K's bytes; zeros are its empty nibbles, read with a zero scale)
+    const size_t vqb = kv_v4r() ? kvi / 4 : kvi / 2;
+    L.kq = buf(kvi / 2);
+    L.vq = buf(vqb);
+    L.ksc = buf(scb);
+    L.vsc = buf(scb);
+    for (cl_mem m : {L.kc, L.vc}) fill(m, kcb);
+    fill(L.kq, kvi / 2);
+    fill(L.vq, vqb);
+    for (cl_mem m : {L.ksc, L.vsc}) fill(m, scb);
+    if (kv_v4w()) {  // (ARC_KV_V4R_WIN: the recent keys' int8 V; zeros are empty tags)
+      L.vwin = buf(v4w_bytes());
+      fill(L.vwin, v4w_bytes());
+    }
+  }
   void load_attn(Layer& L, const std::string& p) {
     {
       // (Qwen3 dense: q, k, v as one stack, its output rows [q | k | v] as layer_float_attn lays them out; L.wk / L.wv
@@ -1645,11 +1672,17 @@
       //  bit-identical)
       // (also float ones of the gated attention (a BF16 GGUF: Xiaomi-OCR-0): rows [q + gate | k | v] as layer_attn reads
       //  them, one GEMV for the three)
-      const bool stack = (hp.qwen3 || (float_type(f_.get(p + "attn_q.weight").type) && !getenv("ARC_NO_QKV_FLT"))) &&
-                         !hp.n_embd_file && f_.get(p + "attn_q.weight").type == f_.get(p + "attn_k.weight").type &&
-                         f_.get(p + "attn_q.weight").type == f_.get(p + "attn_v.weight").type;
+      // (one matrix in the file, attn_qkv: Spark-X; the same rows)
+      const bool fused = f_.find(p + "attn_qkv.weight") != nullptr;
+      const bool stack = fused ||
+                         ((hp.qwen3 || (float_type(f_.get(p + "attn_q.weight").type) && !getenv("ARC_NO_QKV_FLT"))) &&
+                          !hp.n_embd_file && f_.get(p + "attn_q.weight").type == f_.get(p + "attn_k.weight").type &&
+                          f_.get(p + "attn_q.weight").type == f_.get(p + "attn_v.weight").type);
       {
-        if (stack) {
+        if (fused) {
+          L.wq = load_w(p + "attn_qkv.weight");
+          expect(L.wq, (hp.n_head + 2 * hp.n_head_kv) * hp.head_dim, hp.n_embd, p + "attn_qkv.weight");
+        } else if (stack) {
           L.wq = load_w_stack({p + "attn_q.weight", p + "attn_k.weight", p + "attn_v.weight"});
         } else {
           L.wq = load_w(p + "attn_q.weight");
@@ -1658,16 +1691,20 @@
         }
         L.wo = load_w(p + "attn_output.weight");
         expect(L.wo, hp.n_embd, -1, p + "attn_output.weight");
-        if (hp.attn_gate_sep) {  // (the output gate a matrix of its own, after q | k | v in layer_attn's rows)
+        // (the output gate a matrix of its own, after q | k | v in layer_attn's rows)
+        if (hp.attn_gate == gemm::AttnGate::Own) {
           L.wg = load_w(p + "attn_gate.weight");
           expect(L.wg, hp.n_head * hp.head_dim, hp.n_embd, p + "attn_gate.weight");
+        } else if (hp.attn_gate == gemm::AttnGate::Head) {  // (one row a head; a split's shard holds every head's)
+          L.wg = load_w(p + "attn_gate.weight");
+          expect(L.wg, tp_on() ? tpg_.nh : hp.n_head, hp.n_embd, p + "attn_gate.weight");
         }
         expect(L.wq, -1, hp.n_embd, p + "attn_q.weight");
         if (!stack) {
           expect(L.wk, -1, hp.n_embd, p + "attn_k.weight");
           expect(L.wv, -1, hp.n_embd, p + "attn_v.weight");
         }
-        if (!hp.attn_plain) {
+        if (hp.qk_norm) {
           L.q_norm = load_f32(p + "attn_q_norm.weight");
           L.k_norm = load_f32(p + "attn_k_norm.weight");
         }
@@ -1687,30 +1724,7 @@
           fill(L.vc, kvb * 2);
           return;
         }
-        // (a layer's rows: the context's, or its ring's, att_cap: Muse Glimmer's sliding layers)
-        const size_t cap = (size_t)att_cap(L.att, ctx), kvb = (size_t)hp.n_head_kv * cap * hp.head_dim * 2;
-        // int8 attention: K/V int8 in 16-key blocks + scales (Qwen: SB = 1, Qwen4 KV8: 4; sb_opt);
-        // f32 attention: f16 K/V rows
-        const size_t kvi = opt.attn_int8 ? kvb : 64;
-        const size_t scb = opt.attn_int8 ? (size_t)hp.n_head_kv * cap * kv8_sb(hp.head_dim) * 4 : 64;
-        const size_t ringb = (size_t)hp.n_head_kv * (size_t)kv8_ring() * hp.head_dim * 2;
-        const size_t kcb = opt.attn_int8 ? (ringb ? ringb : 64) : kvb;
-        L.kc = buf(kcb);
-        L.vc = buf(kcb);
-        // (ARC_KV_V4R: V in 4 bits, half of K's bytes; zeros are its empty nibbles, read with a zero scale)
-        const size_t vqb = kv_v4r() ? kvi / 4 : kvi / 2;
-        L.kq = buf(kvi / 2);
-        L.vq = buf(vqb);
-        L.ksc = buf(scb);
-        L.vsc = buf(scb);
-        for (cl_mem m : {L.kc, L.vc}) fill(m, kcb);
-        fill(L.kq, kvi / 2);
-        fill(L.vq, vqb);
-        for (cl_mem m : {L.ksc, L.vsc}) fill(m, scb);
-        if (kv_v4w()) {  // (ARC_KV_V4R_WIN: the recent keys' int8 V; zeros are empty tags)
-          L.vwin = buf(v4w_bytes());
-          fill(L.vwin, v4w_bytes());
-        }
+        alloc_kv(L);
       }
     }
     if ((hp.hc || hp.qsa_own || hp.qsa_ln) && L.il < (int)hp.qsa_ratio.size() && hp.qsa_ratio[L.il] > 0) {

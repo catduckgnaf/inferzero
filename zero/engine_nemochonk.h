@@ -3,8 +3,8 @@
 //  - three residual streams, read and written through small matrices (hc_lin: zero/engine_streams.h);
 //  - recurrent layers: the DeltaNet with three updates a token (gdn_steps), values of 64 dims a head, its gate before
 //    its norm (gdn_gate_first);
-//  - attention layers: 16 q heads of 256 dims on one kv head, no positions, no q / k norms, no gate (attn_plain); past
-//    indexer.top_k keys the trained sparse attention, one key a position (qsa_ln);
+//  - attention layers: 16 q heads of 256 dims on one kv head, no positions, no q / k norms, no gate (AttnGate::None);
+//    past indexer.top_k keys the trained sparse attention, one key a position (qsa_ln);
 //  - the FFN by layer (ffn_kind): none, dense or experts, all with the squared ReLU (ffn_relu2); the experts without a
 //    gate matrix, in a latent space (n_embd_exp), the shared expert beside them.
 // llama.cpp's graph (src/models/nemochonk.cpp) is the reference; tools/ref_nemochonk.h follows it in f32 for the KL.
@@ -63,7 +63,8 @@
     // the attention
     hp.n_head = I("attention.head_count");
     hp.head_dim = I("attention.key_length");
-    hp.attn_plain = true;
+    hp.qk_norm = false;
+    hp.attn_gate = gemm::AttnGate::None;
     hp.n_rot = 0;
     // the indexer
     hp.qsa_ln = true;

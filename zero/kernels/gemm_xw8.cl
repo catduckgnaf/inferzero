@@ -35,6 +35,13 @@
 //     0..7; lo1: columns 8..15; hi: words 8..15): the 4 block reads land in the DPAS B operands as they are, no
 //     register shuffles.
 
+// the fused FFN's activation of the gate g: silu, or with -DFFN_GELU the exact gelu, as ops.cl's silu and gelu_erf
+#ifdef FFN_GELU
+#define FFN_ACT(g) (0.5f * (g) * (1.0f + erf((g) * 0.70710678118654752f)))
+#else
+#define FFN_ACT(g) ((g) / (1.0f + exp(-(g))))
+#endif
+
 #ifdef XW_LOCK
 #pragma OPENCL EXTENSION cl_intel_split_work_group_barrier : enable
 #ifdef XW_EMU
@@ -877,7 +884,7 @@ __kernel void gemm_xw8(__global const uint* restrict wq, __global const uint* re
         const int iu[8] = {xu.s0, xu.s1, xu.s2, xu.s3, xu.s4, xu.s5, xu.s6, xu.s7};
         const float gt = as * dg[h] * (float)ig[r];
         float v = as * du[h] * (float)iu[r];
-        v *= gt / (1.0f + exp(-gt));
+        v *= FFN_ACT(gt);
         ow[h] = as_uint(v);
       }
       GU_WR(cp, o);
@@ -923,7 +930,7 @@ __kernel void gemm_xw8(__global const uint* restrict wq, __global const uint* re
 #define EPI_SWI_OP                     \
   {                                    \
     const float gt = as_float(ow[h]);  \
-    v *= gt / (1.0f + exp(-gt));       \
+    v *= FFN_ACT(gt);                  \
   }
   // (store and add share one loop with the add under its per-value condition, as in the plain epilogue: a loop for
   //  the add alone let -cl-mad-enable fuse the product into it, and split-K sums differed by an ulp (the 125H's
@@ -963,7 +970,7 @@ __kernel void gemm_xw8(__global const uint* restrict wq, __global const uint* re
           v += as_float(intel_sub_group_block_read(cp));
         } else if (accumulate == 2) {  // fused SwiGLU: C holds the gate projection, v the up projection
           const float gt = as_float(intel_sub_group_block_read(cp));
-          v *= gt / (1.0f + exp(-gt));
+          v *= FFN_ACT(gt);
         }
         intel_sub_group_block_write(cp, as_uint(v));
       }

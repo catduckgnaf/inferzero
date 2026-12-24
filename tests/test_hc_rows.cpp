@@ -220,6 +220,8 @@ static void sizes() {
       const Mat m = make(GGML_F16, n, k);
       const std::vector<float> v((size_t)n * k, 0.5f);
       CHECK(requant_rows_q8_0(GGML_F16, m.b.data(), (size_t)k * 2, n, k).size() == matrix_bytes(GGML_Q8_0, n, k));
+      CHECK(requant_rows(GGML_Q4_0, GGML_F16, m.b.data(), (size_t)k * 2, n, k).size() ==
+            matrix_bytes(GGML_Q4_0, n, k));
       CHECK(quantize_rows_q8_0(v.data(), n, k).size() == matrix_bytes(GGML_Q8_0, n, k));
       CHECK(quantize_rows_q4_0(v.data(), n, k).size() == matrix_bytes(GGML_Q4_0, n, k));
       CHECK(quantize_rows_q5_0(v.data(), n, k).size() == matrix_bytes(GGML_Q5_0, n, k));

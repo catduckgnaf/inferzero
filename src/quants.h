@@ -752,19 +752,26 @@ inline void dequant_row(uint32_t type, const uint8_t* row, int K, float* out) {
 // Rows of any type dequant_row reads, as Q8_0, 1,024 rows at a time: the same bytes as decoding the whole matrix and
 // quantizing it (each Q8_0 row stands alone), at a peak of ~1,024 x K floats instead of N x K (a vocab-sized output head
 // of 248,320 x 5,120 was 5.1 GB at once; the Researcher's review, 2026-11-21). row_bytes: the source's bytes a row
-inline std::vector<uint8_t> requant_rows_q8_0(uint32_t type, const uint8_t* data, size_t row_bytes, int N, int K) {
+// (to: Q8_0, or Q4_0 for a drafter's float rows)
+inline std::vector<uint8_t> requant_rows(uint32_t to, uint32_t type, const uint8_t* data, size_t row_bytes, int N,
+                                         int K) {
   const int R = 1024;
+  const bool q4 = to == GGML_Q4_0;
   std::vector<uint8_t> out;
-  out.reserve((size_t)N * (K / 32) * 34);
+  out.reserve((size_t)N * (K / 32) * (q4 ? 18 : 34));
   std::vector<float> f((size_t)std::min(N, R) * K);
   for (int n0 = 0; n0 < N; n0 += R) {
     const int n = std::min(R, N - n0);
     for (int r = 0; r < n; ++r) dequant_row(type, data + (size_t)(n0 + r) * row_bytes, K, f.data() + (size_t)r * K);
-    const std::vector<uint8_t> q = quantize_rows_q8_0(f.data(), n, K);
+    const std::vector<uint8_t> q = q4 ? quantize_rows_q4_0(f.data(), n, K) : quantize_rows_q8_0(f.data(), n, K);
     out.insert(out.end(), q.begin(), q.end());
   }
   return out;
 }
+inline std::vector<uint8_t> requant_rows_q8_0(uint32_t type, const uint8_t* data, size_t row_bytes, int N, int K) {
+  return requant_rows(GGML_Q8_0, type, data, row_bytes, N, K);
+}
+
 // the per-32 int8 form decode32 (zero/kernels/decode.cl) gives the types it requantizes as it decodes, for every path:
 // Q5_1 / Q4_1 (s = max(|m|, |m + qmax d|) / 127, q = rint((d q + m) / s)) and NVFP4 (its per-16 scales folded per 32,
 // nvfp4_block32_w8). false for any other type: dequant_row is then the form

@@ -1,7 +1,7 @@
 // Muse Glimmer 1.5 (GGUF architecture muse-glimmer), part of the Engine class: the model described in Hparams, run by
 // the shared layers (layer_attn, layer_ffn) with no code of its own. A dense transformer:
 //  - the embeddings RMS-normed without weights before the first layer (Hparams::embd_norm);
-//  - attention: q, k, v and an output gate from the same normed rows, the gate a matrix of its own (attn_gate_sep, each
+//  - attention: q, k, v and an output gate from the same normed rows, the gate a matrix of its own (AttnGate::Own, each
 //    product with its own quant type); q and k RMS-normed per head; RoPE on consecutive pairs (rope_norm), only on the
 //    sliding-window layers: those keep their keys in a ring (attn_layers: window, ring and RoPE; G2 / G4), the full
 //    layers have no positions at all; 16 q heads a kv head, 128-dim heads;
@@ -30,7 +30,7 @@
     // (only the sliding layers turn, at llama.cpp's freq_base_swa: the file's freq_base when it has none)
     hp.rope_base = (float)f_.get_float(a + ".rope.freq_base_swa", f_.get_float(a + ".rope.freq_base", 500000.0));
     hp.rope_norm = true;
-    hp.attn_gate_sep = true;
+    hp.attn_gate = gemm::AttnGate::Own;
     hp.embd_norm = true;
     hp.post_norms = true;
     hp.post_eps = 1e-8f;  // (llama.cpp's post norms: a fixed eps, not the file's)

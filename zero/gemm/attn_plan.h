@@ -59,17 +59,25 @@ enum class AttnRoute : int {
 // The prep of a layer_attn model's q / K / V rows (the norms, RoPE, int8 copies, the cache), both attn_prep: Fixed, its
 // Qwen3.5 form (256-dim heads, NEOX on the first n_rot dims, V4R, M-RoPE, ARC_ROPE_TAB, every route), or Sized, built
 // for the model's heads (-DPREP_HD: any head size a multiple of 64; -DROPE_NORM: consecutive pairs; n_rot 0 in a
-// layer without RoPE; -DPREP_RING: K / V in a ring; -DGATE_SEP: the output gate a matrix of its own), whose routes
-// are attn_q8 and the decode kernels
+// layer without RoPE; -DROPE_HALVES: NEOX RoPE over each layer's own count of dims; -DPREP_RING: K / V in a ring;
+// -DGATE_SEP: the output gate a matrix of its own, -DGATE_HEAD: one value a head), whose routes are attn_q8 and the
+// decode kernels. Either without a gate (-DGATE_NONE) or with q and k as projected (-DNO_QKNORM)
 enum class AttnPrep : int { Fixed, Sized };
+// The output gate, a sigmoid factor of the attention's output: Joined, its values beside q's in the file's q matrix
+// (Qwen3.5: q | gate per head); Own, a matrix of its own (Muse Glimmer); None (Nanbeige4.3, NemoChonk, Nemotron-H);
+// Head, a matrix of its own with one row a head (Spark-X)
+enum class AttnGate : int { Joined, Own, None, Head };
 // A layer's attention as the model's header describes it (Hparams::attn_layers, Layer::att): a sliding window of
 // `window` keys (a query at p sees p - window + 1 .. p; 0: every key before it), its K / V in a ring (key p at slot
-// p % cap, the cap the window and a prompt chunk: Engine::att_cap) rather than a row a position, RoPE or not. Muse
-// Glimmer: 39 sliding layers with RoPE in rings, 13 full ones without RoPE
+// p % cap, the cap the window and a prompt chunk: Engine::att_cap) rather than a row a position, RoPE or not, its base
+// and count of dims (0: the model's). Muse Glimmer: 39 sliding layers with RoPE in rings, 13 full ones without RoPE;
+// Spark-X: 27 sliding layers in rings and 9 full ones, each kind with its own base and count of dims
 struct AttnLayer {
   int window = 0;
   bool ring = false;
   bool rope = true;
+  float rope_base = 0.0f;
+  int n_rot = 0;
 };
 inline const char* attn_prep_name(AttnPrep p) { return p == AttnPrep::Sized ? "sized" : "fixed"; }
 inline const char* attn_route_name(AttnRoute r) {
@@ -146,7 +154,7 @@ struct AttnIn {
   int hpg = 1;              // q heads a kv head
   int hd = 256;             // the head's dims (attn_ps: 256 only)
   int slm = 0;              // the GPU's local memory a work-group, bytes (zrt::slm_bytes); 0: not known, not checked
-  int fx_hd = 256;          // attn_fx's head dims (hp.qwen3 ? head_dim : 256, as attnfx_defs)
+  int fx_hd = 256;          // attn_fx's head dims (Engine::attn_hd, as attnfx_defs)
   bool inkling = false;     // Inkling 2 (the plan's ink_gq; the Qwen routes are not read)
   bool qwen4 = false;       // Qwen4 (attn_fxq's KL was checked on it alone: the kind's qfx)
   bool gemma = false;       // Gemma 4 (attn_ps off; the plan's hs is not read for Gemma, attn_hs keeps its rule)
@@ -155,7 +163,8 @@ struct AttnIn {
   bool nope = false;        // some layers without RoPE (Muse Glimmer's full-attention layers)
   bool window = false;      // some layers with a sliding window (AttnLayer::window: attn_q8 and the decode take it)
   bool ring = false;        // ... their K / V in a ring (AttnLayer::ring: attn_prep -DPREP_RING)
-  bool gate_sep = false;    // the output gate a matrix of its own, not interleaved with q (Muse Glimmer)
+  AttnGate gate = AttnGate::Joined;  // the output gate's form (none: no matter to the routes)
+  bool rope_halves = false;  // NEOX RoPE over each layer's own count of dims (Spark-X)
 #ifdef _WIN32
   bool os_linux = false;    // Linux (a kind's fa_gq_linux; the driver differs by OS)
 #else
@@ -430,16 +439,20 @@ inline AttnPlan plan_attention(const AttnIn& in, const AttnEnv& env, std::string
 
   // ---- the prep: attn_prep sized to heads other than Qwen3.5's (any size, NORM RoPE, layers without RoPE, sliding
   //      windows and rings, the gate a matrix of its own), whose routes are attn_q8 on DP4a and the decode kernels,
-  //      built for the head size, both with the window; attn_ps (256 dims) and the XMX forms (not checked at other
-  //      sizes; attn_fx without a window) left out. Gemma 4, Inkling 2 and Qwen3 dense have their own: not read
+  //      built for the head size, both with the window; attn_ps (256 dims) left out. The XMX forms, at the head size
+  //      and with the window, only where asked for (route fx / q8x, ARC_ATTN_FX=1, ARC_ATTN_XMX=1): no kind's default
+  //      until the KL and speed of these models are measured. Gemma 4, Inkling 2 and Qwen3 dense have their own: not
+  //      read
   if (!in.gemma && !in.inkling && !in.qwen3 &&
-      (in.hd != 256 || in.rope_norm || in.nope || in.window || in.ring || in.gate_sep)) {
+      (in.hd != 256 || in.rope_norm || in.rope_halves || in.nope || in.window || in.ring ||
+       in.gate == AttnGate::Own || in.gate == AttnGate::Head)) {
     p.prep = AttnPrep::Sized;
-    if (p.route_set && p.route != AttnRoute::Q8)
-      note(std::string("route ") + attn_route_name(p.route) +
-           " left out: the sized prep's routes are attn_q8 and the decode");
-    p.route = AttnRoute::Q8;
-    p.fx = 0, p.fx_kind = false, p.q8x = 0, p.q8x_kind = false, p.qfx = false, p.ps_pns = 0;
+    if (p.route_set && p.route == AttnRoute::Ps) {
+      note("route attn_ps left out: the sized prep's routes are attn_q8, attn_q8x, attn_fx and the decode");
+      p.route = AttnRoute::Q8;
+    }
+    p.fx = std::max(p.fx, 0), p.q8x = std::max(p.q8x, 0);
+    p.fx_kind = p.q8x_kind = p.qfx = false, p.ps_pns = 0;
   }
 
   // ---- attn_fa's q heads a sub-group: the kind's cap (2 on Xe-LPG without DPAS: spills at 4; on Linux its
@@ -552,7 +565,7 @@ inline AttnPlan plan_attention(const AttnIn& in, const AttnEnv& env, std::string
 // The prompt chunk's route of a plain causal int8 attention (not QSA, not float): attn_ps past its start, else the
 // flash attention where it was built, else attn_q8 (its XMX form where that was built)
 inline AttnRoute attn_prompt_route(const AttnPlan& p, int T, int pos, bool fx_built, bool q8x_built) {
-  if (p.prep == AttnPrep::Sized) return AttnRoute::Q8;  // (the sized prep: attn_q8 at the head size)
+
   if (p.ps_pns && pos + T > p.ps_from) return AttnRoute::Ps;
   if (fx_built) return AttnRoute::Fx;
   return q8x_built ? AttnRoute::Q8x : AttnRoute::Q8;

@@ -43,7 +43,7 @@
     const bool no_calls = body["tool_choice"].str() == "none";
     const int no_call_tok = input.no_call_tok, no_call_tok2 = input.no_call_tok2;
     // tool_choice "required" / a named function: the answer starts with a tool call (to that function)
-    std::string force_tool;
+    std::string force_tool, force_only;  // (force_only: the tool every call of the answer goes to)
     bool force_tool_on = false;
     {
       const Json& tc = body["tool_choice"];
@@ -60,9 +60,13 @@
       if (!ink_ && !glim_ && offered.is_array() && offered.size() && (tc.str() == "required" || !fname.empty() ||
                                               !tc["function"]["name"].str(tc["name"].str()).empty())) {
         force_tool_on = true;
+        // (Spark-X's name ends where the next tag starts, so the forced text cannot end it: the constraint knows this
+        //  tool only, else "get" went on as "get_all")
+        if (spark_) force_only = fname;
         force_tool = gemma_ ? "<|tool_call>call:" + (fname.empty() ? std::string() : fname + "{")
                      : ds41_ ? std::string(deepseek::kNlCalls) + "\n" + deepseek::kInvoke +
                                    (fname.empty() ? std::string() : fname + "\">\n")
+                     : spark_ ? "<tool_call>" + fname
                      : chonk_ ? nemochonk::kCalls + (fname.empty() ? std::string() : fname + nemochonk::kArgs)
                             : "<tool_call>\n<function=" + (fname.empty() ? std::string() : fname + ">\n");
       }
@@ -93,7 +97,8 @@
         if (gemma_) tcc = std::make_unique<tcon::GemmaCall>(offered);
         else if (chonk_) tcc = std::make_unique<tcon::NemoCall>(offered);
         // Inkling 2, DeepSeek and Muse Glimmer have no tool constraint yet.
-        else if (!ink_ && !ds41_ && !glim_) tcc = std::make_unique<tcon::QwenCall>(offered);
+        else if (!ink_ && !ds41_ && !glim_) tcc = std::make_unique<tcon::QwenCall>(offered, call_tags());
+        if (tcc && !force_only.empty()) tcc->only(force_only);
         if (tcc && tcc->empty()) tcc.reset();
       }
       // (a tool's parameters keep what cannot be enforced, format "uri" and the like, since harnesses send them: not
@@ -261,7 +266,7 @@
     }
     if (!jinja_ && !ink_ && !ds41_ && !chonk_ && im_start_ >= 0)
       for (size_t i = gen_cut; i-- > 0;) {
-        if (P[i] != im_start_ || i + 1 >= P.size() || tok_.piece(P[i + 1]) != "user") continue;
+        if (P[i] != im_start_ || !turn_is(P, i, true)) continue;
         std::string head;
         for (size_t k = i + 2; k < std::min(P.size(), i + 8); ++k) head += tok_.piece(P[k]);
         if (head.rfind("\n<tool_response>", 0) == 0) continue;
@@ -559,7 +564,7 @@
     else if (glim_) parser_p = std::make_unique<glimmer::OutputParser>(co.enable_thinking ? "" : "user", tools);
     else if (chonk_) parser_p = std::make_unique<nemochonk::OutputParser>();
     else if (ds41_) parser_p = std::make_unique<deepseek::OutputParser>(co.enable_thinking);
-    else parser_p = std::make_unique<chat::OutputParser>(co.enable_thinking, tools);
+    else parser_p = std::make_unique<chat::OutputParser>(co.enable_thinking, tools, call_tags());
     chat::OutputParserBase& parser = *parser_p;
     std::vector<int> gen;
     std::string text, dr, dc;
@@ -666,12 +671,13 @@
       d0.set("content", "");
       rs.sse_event(chunk(id, created, d0, Json()).dump());
     }
-    // (Qwen4, DeepSeek-V4.1: "</think>" alone, as their formats write a closed reasoning: no newlines around it)
+    // (Qwen4, DeepSeek-V4.1, Spark-X: "</think>" alone, as their formats write a closed reasoning, no newlines)
     // (Muse Glimmer: the reasoning message ended, one to the user opened)
     const std::vector<int> close_think = tok_.encode(gemma_ ? "<channel|>" : ink_ ? "<|end_message|><|message_model|><|content_text|>"
                                                      : glim_ ? "<|eom|><|start|>assistant to=user<|message|>"
                                                      : chonk_ ? nemochonk::kThinkEnd
-                                                     : q4_ || ds41_ || nemo_ ? "</think>" : "\n</think>\n\n", true);
+                                                     : q4_ || ds41_ || nemo_ || spark_ ? "</think>"
+                                                     : "\n</think>\n\n", true);
     bool in_think = co.enable_thinking;
     int think_n = 0;
     std::vector<int> forced;  // tokens to emit instead of sampling (budget-forced end of reasoning)
@@ -932,7 +938,7 @@
       if (in_think && !gemma_ && !ink_ && !ds41_ && !glim_ && forced.empty() &&
           std::find(stop_ids_.begin(), stop_ids_.end(), t) != stop_ids_.end() &&
           text.find(think_close_) == std::string::npos && !(chonk_ && text.empty()) &&
-          (force_tool_on || chat::calls_at_end(text, tools, true) == std::string::npos)) {
+          (force_tool_on || chat::calls_at_end(text, tools, true, call_tags()) == std::string::npos)) {
         LOG_INF("[%s] the model ended inside its reasoning: closed, the answer goes on\n", id.c_str());
         forced = close_think;
         t = forced.front();

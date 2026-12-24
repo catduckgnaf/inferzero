@@ -1,6 +1,6 @@
 // Nemotron-H with experts (Nemotron 3 Nano, Nemotron-Labs Cascade 3; GGUF architecture nemotron_h_moe), part of the
 // Engine class: one residual stream, x += mixer(RMS norm(x)), each layer one mixer (Hparams::one_mixer): Mamba-2,
-// attention without positions, norms or gate (attn_plain, layer_attn), or the experts beside a shared expert, both with
+// attention without positions, norms or gate (layer_float_attn), or the experts beside a shared expert, both with
 // a plain squared ReLU and no gate matrix.
 //
 // The width: 2,688 is no multiple of 256, which the shared products read a row in. The residual is kept 2,816 wide, the
@@ -62,7 +62,8 @@
     hp.conv_k = I("ssm.conv_kernel");
     // the attention
     hp.head_dim = I("attention.key_length");
-    hp.attn_plain = true;
+    hp.qk_norm = false;
+    hp.attn_gate = gemm::AttnGate::None;
     kf16_ = true;  // (the float attention's K rows: float_attn_model)
     hp.n_rot = 0;
     hp.rope_norm = true;  // (the sized prep, for heads of other than 256 values; no rotation at n_rot 0)

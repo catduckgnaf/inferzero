@@ -102,14 +102,16 @@ zero/       the engine: engine.h (the forward passes, dispatch) with its parts, 
             engine_ds41.h (DeepSeek-V4.1), engine_nemochonk.h (NemoChonk: its hyperparameters),
             engine_nemotron.h (Nemotron-H: its hyperparameters, Mamba-2, one mixer a layer), engine_streams.h
             (NemoChonk's residual streams and latent experts), engine_glimmer.h (Muse Glimmer: its hyperparameters only; the shared
-            layers run it), engine_h8.h (the H8 prompt GEMMs), clrt.h (OpenCL-style calls on Level
+            layers run it), engine_nanbeige.h (Nanbeige4.3, likewise: layers that run twice),
+            engine_spark.h (Spark-X2.6, likewise), engine_h8.h (the H8 prompt GEMMs), clrt.h (OpenCL-style calls on Level
             Zero) + ze_min.h, xcache.h + expert_store.h + io_beat.h (MoE experts on the SSD, in RAM, GPU cache; xtrace_replay.h replays a route trace through the cache),
             gguf_pack.h (MoE model packages), serverz.cpp / runz.cpp / transcribez.cpp, vision_gemma4v.h /
             vision_qwen3vl.h / audio_gemma4a.h / audio_qwen3a.h (encoders; encoder.h: their layers), asr_qwen3.h + whisper_engine.h (speech
             to text), kernels/ (gemm.cl DP4a / int8 XMX GEMM, gemm_x8.cl its 8-lane XMX form, gemm_xw.cl /
             gemm_xw8.cl the wide-tile H8 GEMM on 16 / 8 lanes, h8.cl + rot.cl H8's rotation, gemm_x16.cl f16 XMX
             GEMM (ARC_X16), decode.cl JIT decode + GEMV (decode_moe.cl: MoE experts), ops*.cl norms / DeltaNet /
-            attention / quantization / encoders / Flash Next / DFlash2 / DeepSeek in parts (a kernel builds from its
+            attention / quantization / encoders / Flash Next / DFlash2 (and Spark-X2.6's DSpark drafter, the same
+            path: engine_drafters.h) / DeepSeek in parts (a kernel builds from its
             part and the ones before it: KernelParts in clrt.h), attn_x.cl / attn_fx.cl / attn_fxq.cl / gdn_x.cl
             attention and DeltaNet on XMX, moe.cl expert routing and GEMMs, tp.cl the multi-GPU sums,
             whisper.cl / asr.cl speech),
@@ -173,8 +175,8 @@ setup.cmd   setup.ps1: checks, builds, downloads models, connects Pi;  build.ps1
 - `tools/ref_forward` is an independent f32 CPU implementation of the model; `runz --kl-ref` reports the KL
   divergence of the engine's next-token distributions against it (averaged over the prompt positions), and
   `--kl-decode` does the same through the token-by-token generation path.
-- `tools/make_tiny_inkling2`, `make_tiny_glimmer`, `make_tiny_nemochonk`, `make_tiny_nemotron`, `make_tiny_gemma4` and
-  `make_tiny_flashnext` write small models with the real files' keys and tensor names and random weights (their encoders
+- `tools/make_tiny_inkling2`, `make_tiny_glimmer`, `make_tiny_nemochonk`, `make_tiny_nemotron`, `make_tiny_gemma4`,
+  `make_tiny_nanbeige`, `make_tiny_spark` and `make_tiny_flashnext` write small models with the real files' keys and tensor names and random weights (their encoders
   and writer shared, `tools/tiny_gguf.h`): `--mats-type T` puts every matrix in one GGUF type, so each type's path is
   checked against `tools/ref_forward` without the real model.
 - `tests/run_tests.ps1` runs all of the above plus chat-template rendering against the GGUF Jinja templates and an
