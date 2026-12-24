@@ -43,6 +43,7 @@ Flash Next (`flash`, 141 GB of disk) is downloaded only when named, and the DFla
 | `zero-pi flash` | Qwen3.8 Flash Next: large mixture of experts, slower (~6-7 tokens/s) |
 | `zero-pi qwen4` | Qwen4 35B-A3B (experimental): newer than the 35B, about as fast on a laptop, reads images |
 | `zero-pi inkling` | Inkling 2 Mini: a mixture of experts, ~13 tokens/s (the launchers' download is text only; with its `mmproj` next to it, it reads images) |
+| `zero-pi nemochonk` | NemoChonk Nano 95B-A7B (Mistral 5 Nano): a mixture of 512 experts, new (not yet run on every card); always reasons, drafts with its own drafter, reads images; under Mistral's own licence ([docs/models.md](docs/models.md)) |
 | `zero-pi glimmer` | Muse Glimmer 1.5 30B: a dense 28B, new (checked on the laptop, not yet on every card); drafts with its DFlash2 drafter, reads images |
 | `zero-pi g12` | Gemma 4 12B: reads images (attach an image in Pi or the web UI) |
 | `zero-pi e4b` | Gemma 4 E4B: small and fast (~32 tokens/s with its drafter); hears audio: the voice model for Talk in the web UI |
@@ -163,7 +164,7 @@ in the inferzero folder, which setup offers to put on your PATH.
 
 ```powershell
 zero-server list                # the models on this PC: id, shortcut, size, auto context, MTP, images
-zero-server pull 4b             # download a model of the catalog (pull alone lists them: 4b 9b 35b 27b qwen4 inkling glimmer flash g12 g31 e4b asr whisper)
+zero-server pull 4b             # download a model of the catalog (pull alone lists them: 4b 9b 35b 27b qwen4 inkling glimmer nemochonk flash g12 g31 e4b asr whisper)
 zero-server status              # whether the server is running, which model is loaded, size of the conversation cache
 zero-server status -Json        # the same as JSON, for scripts (also list, presets, doctor, version)
 zero-server logs -Follow        # the server's log, new lines as they come (Ctrl+C ends it)
@@ -326,8 +327,8 @@ tokens/s (the expert cache holds about a fifth of the experts at 131K); prompts:
 9-32K, ~123 at 125K, in its fast mode (below). The automatic context is 131,072 in the fast mode and 106,496 in the
 precise one; up to 262,144 with `--ctx`. Since 2026-11-22 it runs in its precise mode by default: KL against the CPU
 reference 0.0033 on 480 tokens of markdown and 0.0073 on 3,584 of prose, under the 0.015 limit, with prompts at about
-60 % of the fast mode's speed (the laptop, 3,584 tokens: 74.8 against 127.7 tokens/s). In precise mode the
-system-prompt cache and saved conversations are off (how precise mode was repaired:
+60 % of the fast mode's speed (the laptop, 3,584 tokens: 74.8 against 127.7 tokens/s). Saved conversations and
+system prompts work in both modes, each mode's in a folder of its own (how precise mode was repaired:
 [docs/flash-precise-repair-2026-11-13.md](docs/flash-precise-repair-2026-11-13.md)). Its fast mode is for text work such as summaries, where it does
 not change what is said (0.0109 on the prose), but it is less exact on code and tables (0.0415 on the markdown):
 `zero-server start -Model flash -Fast` (`zero-pi flash --fast`, the model `flash-fast`, the launcher's "Precise mode"
@@ -348,7 +349,7 @@ int8 KV cache since 2026-12-22 (PR #233's faster precise mode; serverz `--faster
 480 tokens of this guide (the laptop; an A750 0.01107 / 0.00738); on an 8 GB A750 at 64K its generation went from
 25-27 to 34-35 tok/s. It keeps saved conversations and system prompts. `zero-server start -Model qwen4 -PreciseF16`
 (serverz `--precise-f16`, `./zero-launcher.sh --precise-f16` on Linux, `ARC_FN_PRECISE=1`) is the f16 cache of
-before: KL 0.00560 / 0.00293, more memory, no saved conversations. `-Fast` (`--fast`) is the fast mode, as Flash
+before: KL 0.00560 / 0.00293, more memory. `-Fast` (`--fast`) is the fast mode, as Flash
 Next's: on an Arc 130T a 6,762-token prompt at 386 tok/s against 260-285 in precise mode, KL 0.02377 against 0.01400
 (PR #256).
 `--precise-f16` and `--faster-precise` do nothing in fast mode or on other models.

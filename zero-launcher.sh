@@ -54,6 +54,9 @@ CATALOG=(
 "Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf "\
 "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf"\
 "||||||dense dflash vision"
+"nemochonk|NemoChonk Nano 95B-A7B (new; Mistral's licence; drafter, reads images)|"\
+"unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF|33.7|58|32|1|NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf "\
+"mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf mmproj-F16.gguf||||||moe qsa flashnext mtp vision"
 "flash|Qwen3.8 Flash Next (512 experts on the SSD; reads images)|ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF|84.5|141|32|0|IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf mmproj-Qwen3.8-Flash-Next-f16.gguf|||bartowski/Qwen3.8-Flash-Next-GGUF|mmproj-Qwen3.8-Flash-Next-f16.gguf|IQ3_S|moe qsa flashnext vision df=Qwen3.8-Flash-Next"
 "g12|Gemma 4 12B (reads images; drafter)|google/gemma-4-12B-it-qat-q4_0-gguf|7.4||32|1|gemma-4-12b-it-qat-q4_0.gguf mmproj-gemma-4-12b-it-qat-q4_0.gguf mtp-gemma-4-12B-it.gguf|unsloth/gemma-4-12B-it-qat-GGUF|mtp-gemma-4-12B-it.gguf||||dense mtp vision"
 "g31|Gemma 4 31B (Google's largest dense Gemma; slow; drafter)|google/gemma-4-31B-it-qat-q4_0-gguf|19.1||32|1|gemma-4-31B_q4_0-it.gguf gemma-4-31B-it-mmproj.gguf mtp-gemma-4-31B-it.gguf|unsloth/gemma-4-31B-it-qat-GGUF|mtp-gemma-4-31B-it.gguf||||dense mtp vision"
@@ -502,7 +505,10 @@ sw_or() {  # words joined "a, b or c"
   done
   printf '%s' "$out"
 }
-sw_mword() { case "$1" in dense) printf 'dense models';; moe) printf 'MoE models';; moe_std) printf 'standard MoE models';; qsa) printf 'QSA models';; flashnext) printf 'Flash Next';;
+sw_mword() { case "$1" in dense) printf 'dense models';; moe) printf 'MoE models';;
+  moe_std) printf 'standard MoE models';;
+  qsa) printf 'QSA models';;
+  flashnext) printf 'Qwen4, Flash Next, NemoChonk';;
   mtp) printf 'models with MTP';; h8) printf 'dense Qwen3.5 / 3.8 models';; esac; }
 sw_pword() { case "$1" in b-series) printf 'Arc B-series';; alchemist) printf 'Arc A-series';; igpu-140t) printf 'Arc 140T';;
   igpu-xe2) printf 'Lunar Lake / Panther Lake';; igpu-xe-lpg) printf 'Meteor Lake / Arrow Lake-S';; igpu-xe-lp) printf 'Iris Xe / UHD';; esac; }
@@ -542,7 +548,9 @@ sw_names_v() {  # KIND WORD...: the words' names joined "a, b or c" in SW_NAMES,
   for w in "$@"; do
     i=$((i + 1))
     if [ "$kind" = m ]; then
-      case "$w" in dense) nm='dense models';; moe) nm='MoE models';; moe_std) nm='standard MoE models';; qsa) nm='QSA models';; flashnext) nm='Flash Next';;
+      case "$w" in dense) nm='dense models';; moe) nm='MoE models';; moe_std) nm='standard MoE models';;
+        qsa) nm='QSA models';;
+        flashnext) nm='Qwen4, Flash Next, NemoChonk';;
         mtp) nm='models with MTP';; h8) nm='dense Qwen3.5 / 3.8 models';; *) nm=$w;; esac
     else
       case "$w" in b-series) nm='Arc B-series';; alchemist) nm='Arc A-series';; igpu-140t) nm='Arc 140T';;

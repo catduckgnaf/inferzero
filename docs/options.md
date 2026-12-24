@@ -61,8 +61,8 @@ On Windows: `zero-server start -Opt <id>` turns one on (kept for later starts), 
 
 ## Precise mode (`ARC_FN_PRECISE=2`)
 
-- **What it does:** The precise mode of Qwen4 35B-A3B and Qwen3.8 Flash Next, their default (Flash Next's since 2026-11-22): two int8 passes, the routers, hyper-connection and PLE rows in BF16 and the Q4_K / Q5_K prompt rows with their mins; Qwen4 keeps its keys and values in int8 (since 2026-12-22, ARC_FN_PRECISE=2, the faster precise mode below), Flash Next in f16. Off (--fast, the variant -fast) is the fast mode: prompts about 1.7x as fast and a little faster generation, less exact on markdown and code. It combines with either attention mode. Qwen4's precise mode with f16 keys and values, the default before 2026-12-22: --precise-f16 (ARC_FN_PRECISE=1).
-- **Default:** on (Qwen4 and Flash Next; serverz --fast: off).
+- **What it does:** The precise mode of Qwen4 35B-A3B, Qwen3.8 Flash Next and NemoChonk, their default (Flash Next's since 2026-11-22): two int8 passes, the routers, hyper-connection and PLE rows in BF16 and the Q4_K / Q5_K prompt rows with their mins; Qwen4 keeps its keys and values in int8 (since 2026-12-22, ARC_FN_PRECISE=2, the faster precise mode below), Flash Next and NemoChonk in f16. Off (--fast, the variant -fast) is the fast mode: prompts about 1.7x as fast and a little faster generation, less exact on markdown and code. It combines with either attention mode. Qwen4's precise mode with f16 keys and values, the default before 2026-12-22: --precise-f16 (ARC_FN_PRECISE=1).
+- **Default:** on (Qwen4, Flash Next, NemoChonk; serverz --fast: off).
 - **Best for:** moe.
 - **Cost:** off: prompts ~1.7x as fast, less exact.
 - **Output:** slightly different, checked against f32 (KL).
@@ -79,7 +79,7 @@ On Windows: `zero-server start -Opt <id>` turns one on (kept for later starts), 
 - **Cost:** none (about 0.6 GiB less memory at 64K tokens than f16: the KV cache 1.25 -> 0.64 GiB).
 - **Output:** slightly different, checked against f32 (KL).
 - **Measured:** KL against f32, Qwen4 UD-IQ4_XS, 480 tokens of USAGE.md: prompt 0.01107 (the same top token 98.0 %), token by token 0.00738 (98.3 %). An 8 GB A750, Qwen4 IQ3 at 64K: generation after a 698-token prompt 25.2-27.3 -> 33.8-35.0 tok/s, after 2,350 tokens 32.0-32.7 -> 35.7-36.1 (Antiquete, PR #233).
-- **Note:** the plain precise mode keeps no saved conversations or system prompts (float attention); this mode keeps them, in a layout of their own (-kv8) that the other modes never load. The f16 copy of the last tokens is not saved: a restored conversation reads its keys in int8 until new tokens fill it.
+- **Note:** this mode keeps its saved conversations and system prompts in a folder of its own (-kv8) that the other modes never load, as the plain precise mode does (-f16). The f16 copy of the last tokens is not saved: a restored conversation reads its keys in int8 until new tokens fill it.
 - **Works with:** needs Precise mode.
 - **More:** [docs/xe2-tuning.md](xe2-tuning.md), stable.
 
@@ -174,7 +174,7 @@ On Windows: `zero-server start -Opt <id>` turns one on (kept for later starts), 
 
 ## Attention: sparse (on) or full (off) (`ARC_QSA=1`)
 
-- **What it does:** For the two models with a trained attention indexer. Sparse: past 2,048 tokens of context each token reads only the 2,048 keys its indexer picks, faster on long prompts. Full: every key, the most exact. Shorter work is the same either way. The QSA 27B uses full attention unless this is on; Flash Next uses sparse, its trained form, unless this is off.
+- **What it does:** For the models with a trained attention indexer. Sparse: past 2,048 tokens of context each token reads only the 2,048 keys its indexer picks, faster on long prompts. Full: every key, the most exact. Shorter work is the same either way. The QSA 27B uses full attention unless this is on; Flash Next, Qwen4 and NemoChonk use sparse, their trained form, unless this is off.
 - **Default:** per model: the QSA 27B full attention, Flash Next sparse (its trained form).
 - **Best for:** dense, moe.
 - **Cost:** sparse is faster on long prompts, full is more exact.

@@ -32,6 +32,14 @@ $ArcModels = @(
       "not yet on every card. 32 GB laptops."
     files = @("Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf", "dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf",
       "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf") },
+  # (its drafter and image projector from the same repository, beside the model; the first start writes a 23 GB expert
+  #  file. Its licence is Mistral's own, docs/models.md: said where the model is offered)
+  [pscustomobject]@{ key = "nemochonk"; name = "NemoChonk Nano 95B-A7B (new; Mistral's licence; drafter, reads images)"
+    repo = "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"; gb = 33.7; disk = 58; ram = 32
+    plain = "Mistral's mixture of 512 experts; it always reasons. New here. Its own licence: free to use, but " +
+      "companies above US$1 billion revenue and model hosting services need Mistral's. ~58 GB of disk."
+    files = @("NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf", "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
+      "mmproj-F16.gguf") },
   # (two GGUF parts in the repository's IQ3_S folder; the first start writes its 56 GB expert file, so `disk` counts
   #  both; serverz --pack then makes a package and the parts can go to a backup disk. Its image projector: bartowski's
   #  f16, put next to the parts, where the server looks for it)

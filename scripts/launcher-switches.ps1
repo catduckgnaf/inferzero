@@ -23,7 +23,9 @@ function Read-OptionCatalog([string]$path) {
 }
 
 # the words in the lines people read
-$script:SwModelWords = [ordered]@{ dense = "dense models"; moe = "MoE models"; moe_std = "standard MoE models"; qsa = "QSA models"; flashnext = "Flash Next"
+$script:SwModelWords = [ordered]@{ dense = "dense models"; moe = "MoE models"; moe_std = "standard MoE models"
+  qsa = "QSA models"
+  flashnext = "Qwen4, Flash Next, NemoChonk"
   mtp = "models with MTP"; h8 = "dense Qwen3.5 / 3.8 models" }
 $script:SwPcWords = [ordered]@{ "b-series" = "Arc B-series"; "alchemist" = "Arc A-series"; "igpu-140t" = "Arc 140T"
   "igpu-xe2" = "Lunar Lake / Panther Lake"; "igpu-xe-lpg" = "Meteor Lake / Arrow Lake-S"; "igpu-xe-lp" = "Iris Xe / UHD" }

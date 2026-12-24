@@ -360,7 +360,7 @@
   0.015, and it keeps saved conversations and system prompts
   ([options.md](options.md#faster-precise-mode---faster-precise)).
   `--precise-f16` (`zero-server start -PreciseF16`, `ARC_FN_PRECISE=1`) is the f16 cache of before: a little closer to
-  full precision, more memory, no saved conversations. Flash Next's MTP head comes as a file of its own
+  full precision, more memory, larger saved conversations. Flash Next's MTP head comes as a file of its own
   (`--mtp-model`, above). Its speed and KL: the tables above and "Supported models"; running it:
   [USAGE.md, section 3](../USAGE.md#3-managing-the-server); where its time goes and what was tried: QUEUE F21.13 /
   F21.15.

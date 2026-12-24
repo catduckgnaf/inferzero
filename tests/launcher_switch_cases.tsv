@@ -29,7 +29,7 @@ moe;qsa;flashnext	b-series	1	0	fn_precise=on,xcpu=off	xcpu_q2	turn CPU experts o
 moe;qsa;flashnext	b-series	1	0	fn_precise=off	xcpu_q2	turn Precise mode on first
 dense;mtp;h8	b-series	1	1	-	xcpu	for MoE models only
 moe;mtp	b-series	1	1	-	xcpu	-
-dense;mtp;h8	b-series	1	1	-	fn_precise	for Flash Next only
+dense;mtp;h8	b-series	1	1	-	fn_precise	for Qwen4, Flash Next, NemoChonk only
 moe;qsa;flashnext	b-series	1	0	-	fn_precise	-
 moe;mtp	alchemist	1	1	-	gemv_gu	for dense models only
 dense;mtp;h8	igpu-xe-lpg	1	1	-	gemv_gu	-

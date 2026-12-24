@@ -421,7 +421,7 @@
     static const bool passes = getenv("ARC_MEDIA_PASSES") != nullptr;
     const bool inline_media = !passes && !spans.empty() && eng_.media_inline_ok() && qvision_ &&
                               std::all_of(spans.begin(), spans.end(), [&](const ImgSpan& s2) {
-                                return s2.causal && (s2.gw > 0 || ink_ || glim_) &&
+                                return s2.causal && (s2.gw > 0 || ink_ || glim_ || chonk_) &&
                                        (int)(s2.embd->size() / s2.n) == eng_.hp.n_embd;
                               });
     if (inline_media) {
@@ -445,7 +445,7 @@
     }
     auto feed = [&](size_t upto) {
       if (inline_media && done < upto) {
-        eng_.set_media(P.data(), P.size(), &media_rows, ink_ || glim_ ? nullptr : &media_pos);
+        eng_.set_media(P.data(), P.size(), &media_rows, ink_ || glim_ || chonk_ ? nullptr : &media_pos);
         struct Clear { Engine& e; ~Clear() { e.clear_media(); } } clear{eng_};
         const bool ok = feed_tokens(upto);
         eng_.rope_shift = shift_at(done);

@@ -6,8 +6,19 @@
   shared layers gained what it needs: three linear residual streams, a DeltaNet with three updates a token, latent
   experts without a gate, and the sparse attention without rotation. The real UD-IQ2_XXS file on a B580, 480 tokens
   of prose / code against the f32 reference: KL 0.0003 / 0.0004 in the precise modes, 0.0031 / 0.0042 in fast mode.
-  `--gpus N` splits its experts (everything else whole on every GPU), `--split layer` its layers. Not ready to use:
-  images and the drafter are still to come, and its models are not in the catalog yet.
+  `--gpus N` splits its experts (everything else whole on every GPU), `--split layer` its layers.
+- **NemoChonk: its drafter, images, saved chats, and a place in the launchers.** Built and checked on the CPU only so
+  far; its GPU runs are still to come.
+  - Its drafter (`mtp-NemoChonk-*.gguf` next to the model, or `--mtp-model FILE`) drafts up to 3 tokens a step, also
+    in splits. `ref_forward` prints the drafts an f32 computation gives (`REF_MTP=FILE`).
+  - Images through its own projector (`mmproj-*.gguf`, Pixtral's encoder): up to 2,048 tokens an image, on the shared
+    encoder layers. `tools/pixtral_vit_ref` is its f32 reference.
+  - The launchers download UD-IQ2_XXS with both (key `nemochonk`, 33.7 GB, ~58 GB of disk). Its licence is Mistral's
+    own: [docs/models.md](docs/models.md).
+- **Chats are saved to disk with float attention too** (`--session-cache-gb`, system prompts included): NemoChonk's
+  precise mode and `--attn-f32`. Before, only models with int8 attention saved them.
+- **Qwen4 and Flash Next: chats saved with `--mtp` are dropped once.** They missed the drafter layer's sparse
+  attention keys, so its drafts after a restored chat could be worse; the answers were not affected.
 - **The server and the web UI speak NemoChonk's chat format**: its text split (llama.cpp's `tekken-num3`), its
   template, reasoning, tool calls held to their schemas, and thinking levels low / high / max. It has no way to turn
   its reasoning off, so the web UI offers no "Off" for it and a request without thinking gets `low`.

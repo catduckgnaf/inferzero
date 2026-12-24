@@ -33,6 +33,7 @@
 #include "../zero/vision_gemma4v.h"
 #include "../zero/audio_gemma4a.h"
 #include "../zero/vision_glimmer.h"
+#include "../zero/vision_pixtral.h"
 #include "../zero/vision_inkling2.h"
 #include "../zero/vision_qwen3vl.h"
 #include "../zero/encoder_bytes.h"
@@ -66,6 +67,7 @@
 static const char* qwen4_note();  // (server_catalog.h: Qwen4-35B-A3B's note in the model lists)
 static const char* ds41_note();   // (DeepSeek-V4.1's)
 static const char* glimmer_note();  // (Muse Glimmer's)
+static const char* nemochonk_note();  // (NemoChonk's)
 #include <atomic>
 #include <condition_variable>
 #include <chrono>
@@ -484,6 +486,7 @@ class Server {
       if (eng_.hp.qwen4) m.set("note", qwen4_note());  // (as --list-models says it)
       if (ds41_) m.set("note", ds41_note());
       if (glim_) m.set("note", glimmer_note());
+      if (chonk_) m.set("note", nemochonk_note());
       Json d = Json::array();
       d.push(m);
       Json r = Json::object();
@@ -645,12 +648,14 @@ class Server {
   // Qwen3-VL (Qwen3.5 / 3.6 / 3.8 mmproj): the template already writes <|vision_start|> ... <|vision_end|> around
   // each <|image_pad|>, which becomes the image's embedding rows (causal, M-RoPE positions). Inkling 2: its own
   // placeholder, its rows causal at plain positions. Muse Glimmer: its template's <|patch|> becomes
-  // <|image_start|>, the rows (causal, plain positions), <|image_end|>, as llama.cpp's mtmd writes them
+  // <|image_start|>, the rows (causal, plain positions), <|image_end|>, as llama.cpp's mtmd writes them. NemoChonk:
+  // its [IMG] becomes the rows (their [IMG_BREAK]s with them), then [IMG_END]
   void set_qvision(std::unique_ptr<ImageGridEncoder> v) {
     qvision_ = std::move(v);
-    img_tok_ = tok_.token(ink_ ? inkling::kImageToken : glim_ ? glimmer::kImageToken : "<|image_pad|>");
+    img_tok_ = tok_.token(ink_ ? inkling::kImageToken : glim_ ? glimmer::kImageToken
+                          : chonk_ ? nemochonk::kImageToken : "<|image_pad|>");
     img_beg_ = glim_ ? tok_.token("<|image_start|>") : -1;
-    img_end_ = glim_ ? tok_.token("<|image_end|>") : -1;
+    img_end_ = glim_ ? tok_.token("<|image_end|>") : chonk_ ? tok_.token("[IMG_END]") : -1;
   }
   void set_audio(std::unique_ptr<GemmaAudioEncoder> a) {
     audio_ = std::move(a);
@@ -663,7 +668,7 @@ class Server {
   std::unique_ptr<JinjaChat> jinja_;
   // vision (Gemma 4 mmproj): image token ids and an embedding cache keyed by the image bytes
   std::unique_ptr<GemmaImageEncoder> vision_;  // Gemma 4: 12B (gemma4uv, CPU) or E2B / E4B (gemma4v, GPU)
-  std::unique_ptr<ImageGridEncoder> qvision_;  // (Qwen's, Inkling 2's)
+  std::unique_ptr<ImageGridEncoder> qvision_;  // (Qwen's, Inkling 2's, Muse Glimmer's, NemoChonk's)
   int img_tok_ = -1, img_beg_ = -1, img_end_ = -1;
   // audio (Gemma 4 mmproj with the unified audio projector): token ids; embeddings share the cache below
   std::unique_ptr<GemmaAudioEncoder> audio_;  // Gemma 4: 12B (gemma4ua, CPU) or E2B / E4B (gemma4a conformer, GPU)
@@ -2152,6 +2157,7 @@ static int server_main(int argc, char** argv) {
       if (cur->eng->hp.qwen4) j.set("note", qwen4_note());
       if (cur->eng->hp.ds41) j.set("note", ds41_note());
       if (cur->eng->hp.arch == "muse-glimmer") j.set("note", glimmer_note());
+      if (cur->eng->hp.arch == "nemochonk") j.set("note", nemochonk_note());
       sizes[cur->alias] = cur->srv->model_bytes_;
       d2.push(j);
       for (const Json& e : d.items()) d2.push(e);

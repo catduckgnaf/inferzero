@@ -20,7 +20,9 @@ struct ModelInfo {
   bool supported = false, vision = false, mtp = false;
   bool moe = false;  // routed experts (inferzero streams them from the SSD)
   bool audio = false;  // the image projector also holds a Gemma 4 audio encoder (loaded with it: vision variants only)
-  bool flashnext = false, qsa = false;  // (Qwen3.8 Flash Next; a trained QSA attention indexer: the catalog's applies words)
+  // (the catalog's applies words: a precise and a fast mode (Qwen4, Flash Next, NemoChonk); a trained QSA attention
+  //  indexer)
+  bool flashnext = false, qsa = false;
   std::string projector;  // the file behind the vision variant, for comparison with --mmproj
   std::string vopt, vval;  // (an option variant, with_variant: the catalog option and its value; empty: none)
   // inferzero, a file with a DFlash2 drafter: 0 both drafters, picked per step (the file's id); 1 the MTP block
@@ -315,6 +317,11 @@ static const char* glimmer_note() {
          "cards)";
 }
 
+// NemoChonk's, in the same places
+static const char* nemochonk_note() {
+  return "NemoChonk Nano: new (not yet run on owners' cards); under Mistral's own licence, docs/models.md";
+}
+
 // DeepSeek-V4.1's, in the same places
 static const char* ds41_note() {
   return "DeepSeek-V4.1: experimental (its chat format has only run on a tiny test model so far)";
@@ -453,7 +460,8 @@ static std::vector<ModelInfo> scan_models() {
       {"Inkling-2-Mini-UD-IQ4_XS.gguf", {"inkling-2-mini-ud-iq4_xs", "inkling"}},
       {"Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", {"qwen4-35b-a3b", "qwen4"}},
       // (Unsloth's Muse Glimmer 1.5, the file the launchers download: its DFlash2 drafter and projector beside it)
-      {"Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf", {"muse-glimmer-1.5-30b", "glimmer"}}};
+      {"Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf", {"muse-glimmer-1.5-30b", "glimmer"}},
+      {"NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf", {"nemochonk-nano-95b", "nemochonk"}}};
   std::vector<ModelInfo> out;
   for (size_t i = 0; i < cands.size(); ++i) {
     const Cand& c = cands[i];
@@ -475,7 +483,7 @@ static std::vector<ModelInfo> scan_models() {
       nextn = g.get_int(m.arch + ".nextn_predict_layers", 0);
       qwen4 = qwen4_file(g);
       m.moe = g.get_int(m.arch + ".expert_count", 0) > 0;
-      m.flashnext = m.arch == "qwen4exp";
+      m.flashnext = m.arch == "qwen4exp" || m.arch == "nemochonk";
       m.qsa = g.get_int(m.arch + ".attention.indexer.head_count", 0) > 0;  // (a trained attention indexer: the QSA 27B, Flash Next)
     } catch (const std::exception& e) {
       // (a file from before the rename, keyed arcinferzero.*: listed as unsupported, and the log says why)
@@ -515,6 +523,7 @@ static std::vector<ModelInfo> scan_models() {
           mmproj = m.arch == "gemma4" ? pt == "gemma4uv" || (pt == "gemma4v" && g4v_ok)
                    : m.arch == "inkling2" || m.arch == "inkling2_loop" ? VisionInkling2::usable(g)
                    : m.arch == "muse-glimmer"                          ? VisionGlimmer::usable(g)
+                   : m.arch == "nemochonk"                             ? VisionPixtral::usable(g)
                                                                          : qwen && VisionQwen3VL::usable(g);
           if (mmproj) m.projector = mp.string();
           // (audio: the encoders load_model loads, AudioGemma4A for gemma4a, AudioGemma4 for gemma4ua)
@@ -542,12 +551,16 @@ static std::vector<ModelInfo> scan_models() {
     //  weight type on a tiny model), owners' cards not yet: QUEUE.md's Glimmer row, step 6)
     m.supported = m.supported || m.arch == "muse-glimmer";
     if (m.arch == "muse-glimmer") m.note = glimmer_note();
+    // (NemoChonk: its drafter and its projector in files of their own next to it)
+    m.supported = m.supported || m.arch == "nemochonk";
+    if (m.arch == "nemochonk") m.note = nemochonk_note();
     (void)gsq;
     m.vision = mmproj;  // (Gemma 4 12B: gemma4uv; E2B / E4B: gemma4v)
     m.audio = audio;
     // (Qwen3.8 Flash Next: its MTP head in an mtp-*.gguf next to it, QUEUE F34; the engine checks the file)
     // (DeepSeek-V4.1: its drafter is not supported yet)
-    m.mtp = ((m.arch == "gemma4" || m.arch == "qwen4exp") && drafter) || (nextn > 0 && m.arch != "deepseek41");
+    const bool drafts_ext = m.arch == "gemma4" || m.arch == "qwen4exp" || m.arch == "nemochonk";
+    m.mtp = (drafts_ext && drafter) || (nextn > 0 && m.arch != "deepseek41");
     // (Muse Glimmer: no MTP block; it drafts with its DFlash2 GGUF next to it, so its drafting variants are that one's)
     if (m.arch == "muse-glimmer") m.mtp = !find_dflash(c.path.string()).empty();
     const auto k = known.find(m.file);
@@ -846,13 +859,15 @@ static std::string ctx_cache_file() {
 }
 // (Flash Next's precise mode, whose f16 K/V rows take about twice the bytes of int8 ones: its default since 2026-11-22
 //  (ARC_FN_PRECISE=0 / --fast: the fast mode); in the context key, so a size
-//  worked out in one mode is not reused in the other. Audit 2026-11-14. Only Flash Next files: the mode is theirs, and
-//  the other models' keys stay as they were now that it is on by default)
+//  worked out in one mode is not reused in the other. Audit 2026-11-14. Only Flash Next,
+//  Qwen4 and NemoChonk files: the mode is theirs, and the other models' keys stay as they were now that it is on by
+//  default)
 static bool precise_model(const std::string& model, int opt_precise = -1) {  // (opt_precise: EngineOptions::fn_precise)
   static const bool env = !getenv("ARC_FN_PRECISE") || atoi(getenv("ARC_FN_PRECISE")) != 0;
   try {
     const GgufFile g(model);
-    if (g.get_str("general.architecture", "") != "qwen4exp") return false;
+    const std::string a = g.get_str("general.architecture", "");
+    if (a != "qwen4exp" && a != "nemochonk") return false;
   } catch (const std::exception&) {
     return false;
   }
@@ -1710,7 +1725,7 @@ static int list_models(size_t speech = 0, int gpus = 1, const std::filesystem::p
       if (m.vision) {
         std::error_code ec;
         for (const auto& p : model_mmprojs(std::filesystem::path(m.path))) {
-          try { pt = GgufFile(p.string()).get_str("clip.vision.projector_type", ""); } catch (const std::exception&) {}
+          try { pt = VisionPixtral::projector(GgufFile(p.string())); } catch (const std::exception&) {}
           break;
         }
       }
@@ -1724,7 +1739,8 @@ static int list_models(size_t speech = 0, int gpus = 1, const std::filesystem::p
       const bool igpu = device_integrated();
       const bool fn_4k = gpus > 1 || gm >= (igpu ? (15ull << 30) : (20ull << 30)), res_long = !igpu && gm >= (11ull << 30);
       int chunk = a.chunk > 0 ? a.chunk : m.arch == "deepseek41" ? 1024
-                  : m.arch == "inkling2" || m.arch == "inkling2_loop" ? 512 : gemma && moe ? 2048 : m.arch == "qwen4exp" ? (fn_4k ? 4096 : 2048) : moe ? 4096
+                  : m.arch == "inkling2" || m.arch == "inkling2_loop" ? 512 : gemma && moe ? 2048
+                  : m.flashnext ? (fn_4k ? 4096 : 2048) : moe ? 4096
                   : a.host_gb > 0 ? 1024 : a.resident && !res_long ? 512 : 4096;
       if (gemma && m.vision) chunk = std::max(chunk, 2048);  // (an image is one chunk)
       d.set("chunk", chunk);
@@ -1738,7 +1754,7 @@ static int list_models(size_t speech = 0, int gpus = 1, const std::filesystem::p
         drafts = g_dev_sg8 || (zrt::hw_threads() > 0 && zrt::hw_threads() <= 1280) ? 4 : 3;
       d.set("mtp_drafts", drafts);
       const bool glim_v = pt == "muse-glimmer-1.5" || pt == "muse-glimmer";
-      d.set("image_min", !m.vision || pt == "inkling2v" || glim_v ? 0 : gemma ? 1120 : 256);
+      d.set("image_min", !m.vision || pt == "inkling2v" || pt == "pixtral" || glim_v ? 0 : gemma ? 1120 : 256);
       d.set("image_max", !m.vision ? 0 : pt == "gemma4v" ? 1120 : glim_v ? 1024 : 2048);
       d.set("think_budget", 8192);
       d.set("prefix_cache_gb", 8);
