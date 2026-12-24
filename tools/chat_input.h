@@ -193,12 +193,18 @@ namespace chatinput {
         if (kw["cutoff_date"].is_string()) go.cutoff_date = kw["cutoff_date"].as_string();
         return glimmer::render(msgs, rendered_tools, body["response_format"], go);
       }
-      if (model.nanbeige) return nanbeige::render(msgs, rendered_tools, co);
+      auto warn_dropped = [&](bool one_only) {
+        if (const int k = chat::dropped_system(msgs, one_only))
+          LOG_WRN("inferzero: %d system message(s) after the start of the chat left out: this model's template takes "
+                  "them only as its first messages\n", k);
+      };
+      if (model.nanbeige) {
+        warn_dropped(true);
+        return nanbeige::render(msgs, rendered_tools, co);
+      }
       if (model.gemma) return model.gemma->render(gemma_msgs, rendered_tools, true, co.enable_thinking);
       if (model.qwen4) return chat::render_qwen4(msgs, rendered_tools, co);
-      if (const int k = chat::dropped_system(msgs, model.qwen38))
-        LOG_WRN("inferzero: %d system message(s) after the start of the chat left out: this model's template takes "
-                "them only as its first messages\n", k);
+      warn_dropped(model.qwen38);
       return chat::render(msgs, rendered_tools, co, model.qwen38);
     };
     if (raw_prompt) {
