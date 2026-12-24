@@ -431,6 +431,13 @@ While the server is running:
       asks to merge old notes. `forget` removes at most 3 notes at a time; remove more in Settings.
     - Settings > Memory > Use memory turns it off. Chats from before memory existed keep their prompt without it.
     - Memory and projects work in the web UI on this computer only, not from another device (`--host 0.0.0.0`).
+  - **Several devices**: every device that opens the web UI shows the same chats, and an answer as it is written.
+    - Send a message on the laptop, open the chat on the phone, and go on there. A message typed while the other
+      device's answer runs waits for its end; Stop works from both.
+    - An answer goes on when its page closes. If it needed a tool at that moment, it waits: **Continue the answer**.
+      With no page open anywhere for 30 minutes it stops, and what was written is kept.
+    - Other devices reach the server when it was started with `--host 0.0.0.0` (everyone on that network can then read
+      the chats), or through remote access.
   - **Projects** (the project menu over the chat list): a project is a folder of yours.
     - New project… opens a folder picker on this computer. A Google Drive folder works too, through Google Drive for
       desktop (`G:\My Drive\…`), though Google Docs' own files there are only links.
@@ -461,6 +468,10 @@ While the server is running:
   ("what did we decide in the chat about the budget?": it searches them and reads the exchange it needs) and
   into the recordings and meetings of the Transcripts menu. `@` in the message box lists them next to
   the saved files: picking one attaches it like a document (a long one as its outline, read in parts).
+  With **Web search** on too, the model reads other chats only with your yes, as a web page could trick it into sending
+  their text out. Turn on **Your other chats, with web search on** in Settings: each message then asks before the answer
+  begins. Allow holds until that answer is done, with all its tool calls. No reply within a minute counts as no, and
+  the answer goes on without them. A chat you attach with `@` needs no question.
 - **OCR models** (Xiaomi-OCR-0 and others whose name says "OCR"; convert one to GGUF with model + mmproj, and put
   both files directly in `%USERPROFILE%\.inferzero\models`, not in a subfolder of it, so the launcher and the
   model menu list it; `.inferzero\zero\models` holds only MoE packages made with `--pack`): add an image and send. The server asks the model with its own task prompt, so just name the task, in Indonesian or

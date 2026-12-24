@@ -801,6 +801,26 @@ class Server {
         if (P[i] == im_start_ && !turn_is(P, i, false)) return i;
     return 0;
   }
+  // Muse Glimmer: a chat that goes on takes the date of the held or saved conversation it goes on from, the one that
+  // shares the most with it (glimmer::shared_but_date); a new chat keeps today's, and so does a request that names its
+  // own date. Under the lock, before the slot is chosen
+  void keep_date(std::vector<int>& P, const Json& body, size_t sys_known) const {
+    if (!glim_ || body["__raw_prompt"].is_string() || body["chat_template_kwargs"]["current_date"].is_string()) return;
+    bool goes_on = false;
+    for (const Json& m : body["messages"].items()) goes_on = goes_on || m["role"].str() == "assistant";
+    if (!goes_on) return;
+    size_t best = system_end(P, sys_known) + 8, head = 0;
+    const std::vector<int>* from = nullptr;
+    auto look = [&](const std::vector<int>& c) {
+      size_t h = 0;
+      const size_t n = glimmer::shared_but_date(P, c, [&](int t) { return tok_.piece(t); }, h);
+      if (n > best) best = n, head = h, from = &c;
+    };
+    for (int k = 0; k < (int)slots_.size(); ++k) look(k == cur_slot_ ? cached_ : slots_[k].cached);
+    if (slots_.empty()) look(cached_);
+    for (const SavedConv& s : saved_) look(s.tokens);
+    if (from) std::copy(from->begin(), from->begin() + head, P.begin());
+  }
   // A free slot for the request (waits while every slot is in use): the one whose conversation it continues (shares
   // more than the system prompt), else an empty one, else the one used longest ago (its conversation goes to the
   // session cache when the request does not continue it).
@@ -1072,6 +1092,14 @@ class Server {
   }
 
   static constexpr int kSnaps = 3;  // recurrent-state snapshot slots (see prepare_prefix)
+  // (prepare_prefix, a point the engine could not go back to: dropped, then the best of those left; a call drops one)
+  size_t prepare_without(int best, int bp, const std::vector<int>& P) {
+    LOG_WRN("inferzero: the kept state at token %d could not be used: an earlier one is taken\n", bp);
+    if (best < kSnaps) eng_.drop_snapshot(best);
+    else if (best == kSnaps) eng_.drop_host_snapshot();
+    else eng_.ckpt_drop_after(bp - 1);
+    return prepare_prefix(P);
+  }
   // Brings the engine to the state after `P[0..start)` reusing cached work; returns start.
   size_t prepare_prefix(const std::vector<int>& P) {
     if (P.empty()) return 0;  // (chat() refuses empty prompts; P.size() - 1 below would wrap)
@@ -1112,6 +1140,7 @@ class Server {
         cached_.resize(bp);
         return bp;
       }
+      if (best >= 0) return prepare_without(best, bp, P);
       eng_.reset();
       for (int s = 0; s < kSnaps; ++s) eng_.drop_snapshot(s);
       cached_.clear();
@@ -1133,7 +1162,7 @@ class Server {
     eng_.ckpt_drop_after((int)L);
     const int nc = eng_.ckpt_count();
     if (nc > 0 && eng_.ckpt_pos(nc - 1) > bp) { best = kSnaps + 1; bp = eng_.ckpt_pos(nc - 1); }
-    // (a restore the engine refuses: the conversation from the start, not the new tokens on the old position)
+    // (a restore the engine refuses: from the next point before it, not the new tokens on the old position)
     if (best >= 0 && (best > kSnaps    ? eng_.ckpt_restore(nc - 1)
                       : best == kSnaps ? eng_.restore_host()
                                        : eng_.restore(best))) {
@@ -1142,6 +1171,7 @@ class Server {
       cached_.resize(bp);
       return bp;
     }
+    if (best >= 0) return prepare_without(best, bp, P);
     eng_.reset();
     for (int s = 0; s < kSnaps; ++s) eng_.drop_snapshot(s);
     cached_.clear();
@@ -1184,12 +1214,40 @@ class Server {
     while (n < a.size() && n < b.size() && a[n] == b[n]) ++n;
     return n;
   }
+  // The log's line on why a long prompt is processed again although it was held (Andr010-lang, #239, 2026-12-24: a 200K
+  // conversation read again, now and then after every tool call, and nothing in the log said why). held: the slot's
+  // tokens when the request came; start: the tokens reused. Positions only, no text.
+  std::vector<int> displaced_;  // (the last long conversation another request took the place of: its tokens)
+  void say_reread(const std::string& id, const std::vector<int>& P, const std::vector<int>& held, size_t start,
+                  size_t sys) {
+    constexpr size_t kLong = 4096;  // (fewer tokens read again: not worth a line)
+    const size_t same = common_prefix(P, held), lost = common_prefix(P, displaced_);
+    // (the same turns behind another system prompt: a date in it, a changed tool list)
+    auto same_turns = [&] {
+      const size_t h = system_end(held), n = 32;
+      return same < sys && h > 0 && P.size() >= sys + n && held.size() >= h + n &&
+             std::equal(P.begin() + sys, P.begin() + sys + n, held.begin() + h);
+    };
+    if (same > sys + 8 && same >= start + kLong) {
+      LOG_WRN("[%s] %zu tokens are read again: the prompt is the same as the held conversation (%zu tokens) up to "
+              "token %zu, but the last point to go on from before it is token %zu\n",
+              id.c_str(), same - start, held.size(), same, start);
+    } else if (lost > sys + 8 && lost >= start + kLong) {
+      LOG_WRN("[%s] %zu tokens are read again: another request took this conversation's place in between%s\n",
+              id.c_str(), lost - start,
+              slots_.size() < 2 ? " (one is held at a time; --slots 2 holds two, for more GPU memory)" : "");
+    } else if (P.size() >= start + kLong && same_turns()) {
+      LOG_WRN("[%s] %zu tokens are read again: the system prompt or the tool list changed at token %zu\n", id.c_str(),
+              P.size() - start, same);
+    }
+    if (lost > sys + 8) displaced_.clear();
+    if (held.size() >= kLong && same <= sys + 8) displaced_ = held;
+  }
   // how much of P a state could keep: the largest resume point within the common prefix
   int usable(const std::vector<int>& P, const std::vector<int>& tokens, const std::vector<int>& resume, int floor) const {
     const int L = (int)std::min(common_prefix(P, tokens), P.size() - 1);
-    // (the shared attention's rings, Muse Glimmer: below the floor, the host snapshot, resume[0], carries its window)
-    if (rings_)
-      return L >= floor ? L : eng_.att_rings() && !resume.empty() && resume[0] >= 0 && resume[0] <= L ? resume[0] : 0;
+    // (the shared attention's rings, Muse Glimmer: below the floor, the snapshots, each with its window's copy)
+    if (rings_ && (L >= floor || !eng_.att_rings())) return L >= floor ? L : 0;
     int u = 0;
     for (int r : resume)
       if (r <= L) u = std::max(u, r);
@@ -1198,7 +1256,7 @@ class Server {
   std::vector<int> current_resume() const {
     // (the shared attention's rings: a host snapshot is saved only with its window's copy, Engine::hsnap_saved)
     std::vector<int> r = {eng_.hsnap_saved(true) ? eng_.host_snapshot_pos() : -1};
-    for (int s = 0; s < kSnaps; ++s) r.push_back(eng_.snapshot_pos(s));
+    for (int s = 0; s < kSnaps; ++s) r.push_back(eng_.snapshot_usable(s) ? eng_.snapshot_pos(s) : -1);
     if ((int)cached_.size() == eng_.pos) r.push_back(eng_.pos);
     return r;
   }
@@ -1221,6 +1279,7 @@ class Server {
 #include "server_whisper.h"  // (the speech service: Whisper, Qwen3-ASR, the transcript library)
 #include "server_speech.h"  // (starting it, Gemma 4 E4B for transcripts, /v1/audio/*)
 
+#include "server_live_chats.h"  // (the web UI's chats on several devices)
 #include "server_file_tools.h"  // (the model's file tools, /v1/tools/*, and the files API)
 #include "server_mcp.h"         // (MCP servers' tools for the model, /v1/mcp)
 
@@ -1598,10 +1657,10 @@ static int server_main(int argc, char** argv) {
     if (!model.empty() && model != "none") check("-m", model, false, ".gguf");
     if (model == "none" && !swap) throw std::runtime_error("-m none: a chat model loads later on request, which --no-swap turns off");
     if (!so.mmproj.empty() && so.mmproj != "-") check("--mmproj", so.mmproj, false, ".gguf");
-    // (a DFlash2 drafter: Qwen's safetensors folder, or a GGUF file, Muse Glimmer's, zero/engine_drafters.h)
+    // (a DFlash2 drafter: a safetensors folder or a GGUF file, zero/engine_drafters.h)
     if (!so.eo.dflash.empty()) {
-      if (fs::path(so.eo.dflash).extension() == ".gguf") check("--dflash", so.eo.dflash, false, ".gguf");
-      else check("--dflash", so.eo.dflash, true, "model.safetensors");
+      const bool gguf = lower_ascii(fs::path(so.eo.dflash).extension().string()) == ".gguf";
+      check("--dflash", so.eo.dflash, !gguf, gguf ? ".gguf" : "model.safetensors");
     }
     if (!so.eo.dspark.empty()) check("--dspark", so.eo.dspark, false, ".gguf");
     if (!so.webui.empty()) check("--webui", so.webui, true, "index.html");
@@ -2381,7 +2440,7 @@ static int server_main(int argc, char** argv) {
     for (char& c : path)
       if ((unsigned char)c < 0x20 || c == 0x7f) c = '?';
     const bool poll = rq.method == "GET" || rq.method == "HEAD" || rq.method == "OPTIONS" || rq.path == "/tokenize" ||
-                      rq.path == "/detokenize";
+                      rq.path == "/detokenize" || rq.path == "/v1/chats/live/beat";
     if (poll) {  // (a poll that keeps failing, e.g. /health without a model: logged once per path and status, again
                  //  after it succeeded)
       static std::mutex mu;
@@ -2408,6 +2467,12 @@ static int server_main(int argc, char** argv) {
               rs.error().c_str());
   };
   http.handler = [&](const HttpRequest& rq, HttpResponse& rs) {
+    // (an answer in a chat of the web UI: every device that shows the chat follows it, and it goes on without them)
+    if (rq.method == "POST" && rq.path == "/v1/chat/completions" && !rq.foreign && rq.headers.count("x-chat-id")) {
+      HttpRequest q = rq;
+      q.headers.erase("x-chat-id");
+      return livechat::hub().start(rq.header("x-chat-id"), rq.header("x-page-id"), q, rs, http.handler);
+    }
     // (Prometheus: numbers only, vLLM's names with inferzero:, tools/server_metrics.h)
     if (rq.path == "/metrics" && rq.method == "GET")
       return rs.send(200, "text/plain; version=0.0.4; charset=utf-8", zmet::render());

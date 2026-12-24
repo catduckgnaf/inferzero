@@ -548,6 +548,13 @@ class Store {
     if (it != folders_.end() && read((it->second / "chat.json").string(), out)) return true;
     return read((chats_ / (id + ".json")).string(), out);  // (a chat of the first web UI version)
   }
+  // the same, the folders read again when it is not there: another server may have made or renamed its folder
+  bool chat_find(const std::string& id, std::string& out) {
+    std::lock_guard<std::recursive_mutex> g(mu_);
+    if (chat_get(id, out)) return true;
+    rescan();
+    return chat_get(id, out);
+  }
   // the chat's JSON into its folder; the files its messages refer to are linked into the folder too
   void chat_put(const std::string& id, const std::string& body) {
     std::lock_guard<std::recursive_mutex> g(mu_);

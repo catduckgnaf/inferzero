@@ -1079,6 +1079,10 @@ function Update-Summary {
     elseif ($mm.w8_resident -and [double]$mm.w8_resident -gt 0 -and $script:fitState -eq "fits") { $L.Add(("Uses {0:N1} GiB of {1} to make prompts faster (change in Advanced)" -f ([double]$mm.w8_resident / 1GB), $(if ($mm.integrated) { "RAM" } else { "GPU memory" }))) }
     if ($mm.host_weights -and [double]$mm.host_weights -gt 0) { $L.Add(("{0:N1} GiB of the weights stay in RAM (slower answers)" -f ([double]$mm.host_weights / 1GB))) }
   }
+  if (Test-NeedsSsd $m) {
+    $L.Add("Slow on this PC: the model is larger than its memory, so a part is read from the SSD for every answer. " +
+           "A smaller model is much faster (Get models)")
+  }
   if ($g) {
     $p = @()
     $p += $(if ($g.draft -eq "off") { "no drafting" } else { (Get-DraftLabel $g.draft $g.entries[0]) + " drafting" })
@@ -1497,15 +1501,33 @@ function Start-List {
   $script:listProc = Start-Process -FilePath $script:exe -ArgumentList "--list-models" -WindowStyle Hidden -PassThru `
     -RedirectStandardOutput $script:listOut -RedirectStandardError (Join-Path $env:TEMP "zero-launcher-models.err")
 }
+# the PC's RAM in bytes, read once (0: unknown)
+$script:ramBytes = -1.0
+function Get-RamBytes {
+  if ($script:ramBytes -lt 0) {
+    $script:ramBytes = 0.0
+    $pc = Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue
+    if ($pc) { $script:ramBytes = [double]$pc.TotalPhysicalMemory }
+  }
+  return $script:ramBytes
+}
+# a MoE model larger than the GPU memory and the RAM together (4 GiB left for the system; an iGPU's memory is the
+# RAM): a part of its experts is read from the SSD at every token (#298: Qwen4 on 8 + 16 GB, 3 tokens/s)
+function Test-NeedsSsd($m) {
+  $mm = $m.memory; $ram = Get-RamBytes
+  if (-not $m.moe -or -not $mm -or -not $mm.device -or $ram -le 0) { return $false }
+  $gpu = $(if ($mm.integrated) { 0.0 } else { [double]$mm.device - $mm.keep_free })
+  return [double]$m.bytes -gt $gpu + $ram - 4GB
+}
 # whether a model fits this GPU: its weights, drafter, buffers and encoders against the GPU memory ("RAM": a MoE
-# model whose experts stream from RAM and the SSD)
+# model whose experts stream from RAM; "SSD": from the SSD too, slow)
 function Get-FitWord($m) {
   if (-not $m.supported) { return "no ($($m.arch))" }
   $mm = $m.memory
   if (-not $mm -or -not $mm.device) { return "-" }
   $free = [double]$mm.device - $mm.keep_free
   $fixed = [double]$mm.weights + $mm.mtp + $mm.buffers + $mm.snapshots + $mm.encoders
-  if ($m.moe -and [double]$m.bytes -gt $free) { return "RAM" }
+  if ($m.moe -and [double]$m.bytes -gt $free) { return $(if (Test-NeedsSsd $m) { "SSD (slow)" } else { "RAM" }) }
   if ($fixed -le $free) { return "fits" }
   return "too big"
 }

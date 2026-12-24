@@ -572,6 +572,13 @@ struct GpuDefaults {
 
   // a 2-4 row two-pass verification's gemv_mt fused (-DQ2F, ARC_GEMV_MT_Q2F; set in defaults_for)
   bool gemv_mt_q2f = false;
+
+  // single-token and verification HC mixers' fast forms (ARC_HC_DEC=0..3: bit 1 stream-per-WG hc_down1 (-DHC_KS4),
+  // bit 2 fast hc_up1 (-DHC_UP_OPT); bit for bit; 0 everywhere until measured on each kind)
+  int hc_dec = 0;
+
+  // the one-token gemv of Q4_K / Q5_K with 64 values a lane (-DGEMV_PAIR64, ARC_GEMV_PAIR64); no kind yet
+  bool gemv_pair64 = false;
 };
 // (2026-12-22, Alchemist: lact-lab's A770 (Windows, #125), ARC_ZE_UNORDERED=1 against the default, A B B A, the same
 //  logits, ARC_ZE_GROUP_CHECK clean: Qwen4 IQ2_XXS fast tg +5.3 %, the 27B +5.9 %, the 9B +1.6 %. The other kinds as
@@ -685,6 +692,10 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
     //  bit; the fast mode lost 0.6-0.7 % and keeps its forms. A B60 has the thread count, not measured. A B70 (2,048)
     //  keeps its own: half as many sub-groups fill less of it)
     if (threads == 1280) d.moe_hc_rl_gu_2p = 2, d.moe_hc_gr_dn_2p = 8;
+    // (1,024 threads, since 2026-12-24, #262: the precise mode's gate / up 8 rows a sub-group, the down 2 groups of
+    //  its rows in both modes. A Pro B50, Qwen4, 256 tokens, precise: UD-IQ2_XXS 53.9 -> 55.5 tok/s, UD-IQ4_XS 46.8 ->
+    //  47.5; fast +0.5 / +0.8 %, bit for bit. The fast mode's gate / up keeps its form: 8 rows lost 11 % there)
+    if (threads == 1024) d.moe_hc_gr_gu_2p = 8, d.moe_hc_rl_dn = 2;
   }
   // (Alchemist, 2026-12-12, the 27B GSQ IQ3_S tg128, A B B A, #125: 22.80 -> 23.06 tok/s (lact-lab, Windows), 22.52 ->
   //  22.80 (skipzx-lab, Linux), kernels batched as by default. Dense models only: hansong80's

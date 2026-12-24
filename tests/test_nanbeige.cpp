@@ -21,6 +21,45 @@ static int g_fail = 0;
     }                                                                              \
   } while (0)
 
+// the two system prompts the template writes itself (without and with tools), as code points taken from the GGUF's
+// template (Nanbeige4.3-3B-Q6_K.gguf): apart from the renderer's own bytes
+static const char16_t* const kWantSys =
+    u"\u4F60\u662F\u5357\u5317\u9601\uFF0C\u4E00\u6B3E\u7531BOSS\u76F4\u8058\u81EA\u4E3B\u7814\u53D1\u5E76\u8BAD"
+    u"\u7EC3\u7684\u4E13\u4E1A\u5927\u8BED\u8A00\u6A21\u578B\u3002";
+static const char16_t* const kWantToolSys =
+    u"\u4F60\u662F\u4E00\u4F4D\u5DE5\u5177\u51FD\u6570\u8C03\u7528\u4E13\u5BB6\uFF0C\u4F60\u4F1A\u5F97\u5230\u4E00"
+    u"\u4E2A\u95EE\u9898\u548C\u4E00\u7EC4\u53EF\u80FD\u7684\u5DE5\u5177\u51FD\u6570\u3002\u6839\u636E\u95EE\u9898"
+    u"\uFF0C\u4F60\u9700\u8981\u8FDB\u884C\u4E00\u4E2A\u6216\u591A\u4E2A\u51FD\u6570/\u5DE5\u5177\u8C03\u7528"
+    u"\u4EE5\u5B9E\u73B0\u76EE\u7684\uFF0C\u8BF7\u5C3D\u91CF\u5C1D\u8BD5\u63A2\u7D22\u901A\u8FC7\u5DE5\u5177\u89E3"
+    u"\u51B3\u95EE\u9898\u3002\n\u5982\u679C\u6CA1\u6709\u4E00\u4E2A\u51FD\u6570\u53EF\u4EE5\u4F7F\u7528\uFF0C"
+    u"\u8BF7\u76F4\u63A5\u4F7F\u7528\u81EA\u7136\u8BED\u8A00\u56DE\u590D\u7528\u6237\u3002\n\u5982\u679C\u7ED9"
+    u"\u5B9A\u7684\u95EE\u9898\u7F3A\u5C11\u51FD\u6570\u6240\u9700\u7684\u53C2\u6570\uFF0C\u8BF7\u4F7F\u7528\u81EA"
+    u"\u7136\u8BED\u8A00\u8FDB\u884C\u63D0\u95EE\uFF0C\u5411\u7528\u6237\u8BE2\u95EE\u5FC5\u8981\u4FE1\u606F\u3002"
+    u"\n\u5982\u679C\u8C03\u7528\u7ED3\u679C\u5DF2\u7ECF\u8DB3\u591F\u56DE\u7B54\u7528\u6237\u95EE\u9898\uFF0C"
+    u"\u8BF7\u5BF9\u5386\u53F2\u7ED3\u679C\u8FDB\u884C\u603B\u7ED3\uFF0C\u4F7F\u7528\u81EA\u7136\u8BED\u8A00\u56DE"
+    u"\u590D\u7528\u6237\u3002";
+static std::string utf8(const char16_t* s) {
+  std::string o;
+  for (; *s; ++s) {
+    const unsigned c = *s;
+    if (c < 0x80) o += (char)c;
+    else if (c < 0x800) o += (char)(0xC0 | c >> 6), o += (char)(0x80 | (c & 63));
+    else o += (char)(0xE0 | c >> 12), o += (char)(0x80 | (c >> 6 & 63)), o += (char)(0x80 | (c & 63));
+  }
+  return o;
+}
+
+static void test_default_prompts() {
+  const Json msgs = Json::parse(R"([{"role":"user","content":"hi"}])");
+  const Json tools = Json::parse(R"([{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}])");
+  const std::string head = "<|im_start|>system\n";
+  const std::string p = nanbeige::render(msgs, Json(), ChatOptions{});
+  const std::string pt = nanbeige::render(msgs, tools, ChatOptions{});
+  // (equal to text made from code points: valid UTF-8 as well)
+  CHECK(p.rfind(head + utf8(kWantSys) + "<|im_end|>\n<|im_start|>user\n", 0) == 0, "the default system prompt");
+  CHECK(pt.rfind(head + utf8(kWantToolSys) + "# Tools\n\n", 0) == 0, "the default system prompt with tools");
+}
+
 static void test_chat_template() {
   // 1. Default system prompt, thinking OFF (voice pipeline)
   {
@@ -239,6 +278,7 @@ static void test_spm_llama_tokenizer() {
 }
 
 int main() {
+  test_default_prompts();
   test_chat_template();
   test_spm_llama_tokenizer();
   if (g_fail) {

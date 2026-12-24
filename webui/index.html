@@ -121,6 +121,10 @@ svg { width: 22px; height: 22px; fill: currentColor; display: block; }
 #drvwarn .iconbtn { flex: none; width: 28px; height: 28px; color: inherit; }
 .jobsbar { display: flex; align-items: center; gap: 10px; margin: 0 12px 6px; padding: 6px 10px; border-radius: 8px; background: var(--active); color: var(--accent); font-size: 13px; }
 .jobsbar span { flex: 1; }
+.goon {
+  align-self: flex-start; margin: 4px 0 12px; padding: 6px 14px; border-radius: 8px;
+  border: 1px solid var(--line); color: var(--accent);
+}
 .jobsbar button { color: var(--danger); font-size: 13px; padding: 2px 8px; border-radius: 6px; border: 1px solid var(--line); }
 .conv .snip { color: var(--muted); font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .conv .del { position: absolute; right: 10px; bottom: 8px; width: 26px; height: 26px; border-radius: 50%; display: none; place-items: center; color: var(--muted); background: var(--side); }
@@ -592,6 +596,10 @@ details[open].think > div { animation: fade-up .2s var(--ease-out); }
             download files; each download asks you first
             (web_search / web_fetch / web_download on this server)</small></div>
             <label class="switch"><input type="checkbox" id="web"><span></span></label></div>
+          <div class="opt"><div class="lab">Your other chats, with web search on<small>A web page could trick the
+            model into sending their text out. On: each message asks first whether the model may read them until
+            its answer is done. Off: it reads none of them while web search is on</small></div>
+            <label class="switch"><input type="checkbox" id="chatsweb"><span></span></label></div>
         </div>
         <div class="sec">
           <h3>Voice (Talk)</h3>
@@ -779,6 +787,7 @@ if (prefs.think === undefined) prefs.think = prefs.thinking === false ? "off" : 
 function loadPrefs() {
   $("web").checked = !!prefs.web;
   $("ftools").checked = prefs.ftools !== false;  // (on unless turned off)
+  $("chatsweb").checked = !!prefs.chatsweb;
   $("memon").checked = prefs.memon !== false;
   // (term2: the model's access to the chat's terminal: "ask" (the first command of each session waits for Run, the
   //  default), "each" (every command), "off"; the earlier "ask" asked every time and "auto" once, so both are "ask")
@@ -795,6 +804,7 @@ function loadPrefs() {
   applyTheme();
 }
 function savePrefs() {
+  prefs = { ...prefs, chatsweb: $("chatsweb").checked };
   prefs = { ...prefs, web: $("web").checked, ftools: $("ftools").checked, memon: $("memon").checked, term2: $("term").value, ttsrate: $("ttsrate").value, tempon: $("tempon").checked,
     temp: $("temp").value, sys: $("sys").value, tts: $("tts").value, theme: $("theme").value, speech: $("speech").value };
   if ($("thinkmode").value) prefs.think = $("thinkmode").value;
@@ -806,6 +816,7 @@ function applyTheme() {
 }
 loadPrefs();
 ["web", "ftools", "memon", "term", "ttsrate", "temp", "sys", "tts", "thinkmode", "speech"].forEach((id) => $(id).addEventListener("change", savePrefs));
+$("chatsweb").addEventListener("change", savePrefs);
 // ---- memory (QUEUE F32.2, tools/server_memory.h): MEMORY.md in the inferzero folder, what the user asked the model
 // to remember. A chat takes the notes as they are when it starts and keeps that copy (saved with it): notes that
 // change later reach new chats only, so a chat's system text never changes and the server's prompt cache holds.
@@ -2260,12 +2271,20 @@ async function runMemTool(name, args, card, signal, chat) {
   return JSON.stringify(j);
 }
 // one call: its card shows what runs and the outcome; returns the text the model gets as the tool's result
+// a tool whose switch was turned off while the answer that has it was still running: what it is called, else ""
+function toolOff(name, id) {
+  const has = (tools) => tools.some((t) => t.function.name === name);
+  return !$("web").checked && has(WEB_TOOLS) ? "web search" : !$("ftools").checked && has(FILE_TOOLS) ? "the file tools"
+    : has(MEM_TOOLS) && !memIn(id) ? "memory" : "";
+}
 async function runTool(call, card, signal, job) {
   const name = call.function.name;
   let args;
   try { args = JSON.parse(call.function.arguments || "{}"); } catch (e) { args = null; }
   card.head.textContent = args ? toolLabel(name, args) : name + " " + call.function.arguments;
   if (!args) { card.status.textContent = "invalid arguments"; return "error: the arguments are not valid JSON"; }
+  const off = toolOff(name, job?.id || convId);
+  if (off) { card.status.textContent = "· turned off"; return "error: the user turned " + off + " off"; }
   if (["list_files", "read_file", "search_file", "create_file", "search_chats", "digest_file"].includes(name)) return runFileTool(name, args, card, signal, job);
   if (name === "run_command") return runTermTool(args, card, signal, job);
   if (name === "web_download") return runDownload(args, card, signal, job);
@@ -2536,7 +2555,20 @@ function termDone(id, x, r) {
   saveTerm(id);
 }
 // (with the chat: its running answer's history, or the chat on screen)
-function saveTerm(id) { const job = jobs.get(id); if (job) saveConv(false, job); else if (id === convId) saveConv(true); }
+// (while another device answers in the chat, it is saved after that: openConv)
+const termOwed = new Set();
+function saveTerm(id) {
+  const job = jobs.get(id);
+  if (job) saveConv(false, job);
+  else if (elsewhere.has(id)) termOwed.add(id);
+  else if (id === convId) saveConv(true);
+}
+// the saved log with this page's own entries that it lacks
+function termMerge(saved, own) {
+  const key = (x) => x.at + "|" + (x.cmd || x.out || ""), have = new Set(saved.map(key));
+  const all = [...saved, ...own.filter((x) => x.running || !have.has(key(x)))];
+  return all.sort((a, b) => (a.at || 0) - (b.at || 0)).slice(-TERM_LOG);
+}
 function renderTerm() {
   const t = convId ? terms.get(convId) : null, on = !!t?.open;
   $("termbtn").classList.toggle("on", on);
@@ -2671,7 +2703,52 @@ function toolLabel(name, args) {
   if (name === "forget") return name + " “" + (args.match || "") + "”";
   return name + " " + (args.query ?? args.url ?? "") + (args.offset ? " @" + args.offset : "");
 }
+// ---- other chats while web search is on: a web page can tell the model to read them and to put their text into an
+// address. So their text comes in only with the user's yes, asked before the answer begins (send) and good until it
+// ends; a user who has left is not waited for. The tools stay in the prompt either way (the prompt cache holds)
+const CHATS_ASK_MS = 60000;
+// the other chat a call reads ("*": all), "" for none; one the user attached here (@) is theirs to give
+function otherChat(name, args, job) {
+  if (name === "search_chats") return "*";
+  const id = String(args.file_id ?? "");
+  if (!id.startsWith("chat:") || id === "chat:" + (job?.id || convId)) return "";
+  const gave = (m) => m?.role === "user" && Array.isArray(m.content) && m.content.some((p) => p.file?.file_id === id);
+  return gave(job?.user) || (job?.history || history).some(gave) ? "" : id;
+}
+// asked in the answer's bubble; no answer in a minute, or in Talk: no; an OCR model reads pages only: not asked
+async function askChats(job, el) {
+  if (!$("web").checked || !$("ftools").checked || !$("chatsweb").checked || job.voice || caps.ocr) return;
+  const card = toolCard(el), ac = new AbortController(), stop = () => ac.abort();
+  let late = false;
+  card.head.textContent = "Your other chats";
+  const timer = setTimeout(() => { late = true; stop(); }, CHATS_ASK_MS);
+  job.controller.signal.addEventListener("abort", stop);
+  if (job.controller.signal.aborted) stop();
+  card.status.textContent = "· may the model read them for this answer, with web search on? No answer in a minute: no";
+  job.asking = true;
+  renderConvs();
+  try {
+    job.chatsOk = await askRun(card.el, ac.signal, "Allow", "Don't allow");
+  } catch (e) {
+    if (!late) throw e;  // (Stop)
+  } finally {
+    clearTimeout(timer);
+    job.controller.signal.removeEventListener("abort", stop);
+    job.asking = false;
+    renderConvs();
+  }
+  card.status.textContent = job.chatsOk ? "· allowed until this answer is done"
+    : late ? "· no answer: not read" : "· not allowed";
+}
 async function runFileTool(name, args, card, signal, job) {
+  if ($("web").checked && !job?.chatsOk && otherChat(name, args, job)) {
+    card.head.textContent = toolLabel(name, args);
+    card.status.textContent = "· not read: " + ($("chatsweb").checked ? "not allowed for this answer"
+      : "web search is on (Settings > Your other chats)");
+    return "error: the user has not allowed reading other chats in this answer. Go on without them and say so; " +
+      "do not try again." + ($("chatsweb").checked ? "" :
+        " The user can turn on 'Your other chats, with web search on' in Settings, or turn web search off");
+  }
   const body = { ...args }, chat = job?.id || convId;  // (the job's chat: another one may be on screen)
   // (the chat's own project only, never one the model names: the server reads only that project's files)
   delete body.project_id;
@@ -2726,15 +2803,26 @@ async function streamTurn(el, st, onOverflow, job) {
   let idle = 0;
   const kick = () => {
     clearTimeout(idle);
-    idle = setTimeout(() => { job.idle = true; job.controller.abort(); }, IDLE_MS);
+    const at = Date.now();
+    idle = setTimeout(() => {
+      if (Date.now() - at > IDLE_MS + 60000) return kick();  // (this device slept: the answer went on without it)
+      job.idle = true;
+      job.controller.abort();
+    }, IDLE_MS);
   };
-  const thinkBox = el.querySelector(".think"), thinkText = thinkBox.querySelector("div"), content = el.querySelector(".content");
-  const bar = el.querySelector(".progress > div"), stats = el.querySelector(".stats");
+  const stats = el.querySelector(".stats");
   stats.textContent = job.model !== loadedId ? "loading the model…" : "processing prompt…";
   const think = thinkingNow(job.voice);
+  // (one answer keeps the system text and the tools it began with, all its rounds: both stand in front of the chat, so
+  //  web search switched on while it wrote made the server read the whole chat again, 16,250 tokens and 170 s, #298.
+  //  A switch turned on counts from the next message; one turned off, at once: toolOff)
+  job.setup ??= { sys: sysMessages(job.id, job.voice), tools: toolsOn(job.id) ? [...($("web").checked ? WEB_TOOLS : []),
+    ...($("ftools").checked ? FILE_TOOLS : []), ...(termOffered(job.id) ? termTools() : []),
+    ...(memIn(job.id) ? MEM_TOOLS : []), ...mcpCached(job.id).tools] : null };
   let res;
   for (let attempt = 0; ; attempt++) {
-    const body = { model: job.model, messages: wire([...sysMessages(job.id, job.voice), ...trimTools(job.history, job.deepTrim)]), stream: true, stream_options: { include_usage: true },
+    const body = { model: job.model, messages: wire([...job.setup.sys, ...trimTools(job.history, job.deepTrim)]),
+      stream: true, stream_options: { include_usage: true },
       chat_template_kwargs: { enable_thinking: think.on } };
     if (think.effort && !(job.model !== loadedId && think.effort !== "none")) body.reasoning_effort = think.effort;
     if ($("tempon").checked) body.temperature = parseFloat($("temp").value);
@@ -2745,11 +2833,10 @@ async function streamTurn(el, st, onOverflow, job) {
       // (a project's chat: its files can be read where they are, and the .md goes into the project's "ocr" folder)
       if (caps.ocr && projectOf(job.id)) body.project_id = projectOf(job.id);
     }
-    if (toolsOn(job.id)) body.tools = [...($("web").checked ? WEB_TOOLS : []), ...($("ftools").checked ? FILE_TOOLS : []), ...(termOffered(job.id) ? termTools() : []),
-      ...(memIn(job.id) ? MEM_TOOLS : []), ...mcpCached(job.id).tools];
+    if (job.setup.tools) body.tools = job.setup.tools;
     // (the last turn after the tool rounds: the same tools, so the prompt cache holds, but no call can be written; the
     //  tools left out made the server process the whole chat again, and a call written anyway left an empty answer)
-    if (toolsOn(job.id) && job.noTools) body.tool_choice = "none";
+    if (job.setup.tools && job.noTools) body.tool_choice = "none";
     kick();
     // (the answer's model loads first: its steps from /health, which answers while it does; the watchdog waits with it)
     const poll = job.model !== loadedId ? setInterval(async () => {
@@ -2762,7 +2849,10 @@ async function streamTurn(el, st, onOverflow, job) {
     }, 1500) : 0;
     let polling = true;
     try {
-      res = await fetch("/v1/chat/completions", { method: "POST", headers: { "Content-Type": "application/json" },
+      await saving;  // (the question on disk before its answer: the server may have to add the answer to it)
+      if (job.lost) throw lostChat();
+      res = await fetch("/v1/chat/completions", { method: "POST",
+        headers: { "Content-Type": "application/json", "X-Chat-Id": job.id, "X-Page-Id": PAGE },
         body: JSON.stringify(body), signal: job.controller.signal });
     } finally {
       polling = false;
@@ -2772,6 +2862,7 @@ async function streamTurn(el, st, onOverflow, job) {
     if (res.ok) break;
     const t = await res.text();
     clearTimeout(idle);  // (a compaction takes its own time; a thrown error leaves no watchdog to stop a later answer)
+    if (res.status === 410 || (res.status === 409 && /"chat_busy"/.test(t))) throw lostChat();
     if (attempt === 0 && overflow(t) && onOverflow && await onOverflow(stats)) { stats.textContent = "processing prompt…"; continue; }
     if (overflow(t)) throw new Error("the conversation does not fit this model's context even after compacting" +
       (caps.slots > 1 ? " (each of the " + caps.slots + " conversations at once has a part of it: fewer in Settings give more)" : "") +
@@ -2782,8 +2873,18 @@ async function streamTurn(el, st, onOverflow, job) {
     try { msg = JSON.parse(t).error?.message || t; } catch (e) {}
     throw Object.assign(new Error(msg), { fit: /does not fit in the GPU memory/.test(msg) });
   }
-  const reader = res.body.getReader(), dec = new TextDecoder();
   kick();
+  try { await readTurn(el, st, job, res, kick); } finally { clearTimeout(idle); }
+}
+// an answer's stream into its bubble: the page's own, or one that another device asked for (watchTurn). The server
+// keeps the stream: a connection that broke (a phone that was locked) goes on where it stopped
+async function readTurn(el, st, job, res, kick = () => {}) {
+  const thinkBox = el.querySelector(".think"), thinkText = thinkBox.querySelector("div"), content = el.querySelector(".content");
+  const bar = el.querySelector(".progress > div"), stats = el.querySelector(".stats");
+  const dec = new TextDecoder(), turn = { n: 0, ended: false, stopped: false };
+  // (Stop: the server ends the answer; a closed connection alone does not)
+  const onStop = () => { if (!job.watching && !job.lost && turn.n && !turn.ended) stopTurn(job.id, turn.n); };
+  job.controller.signal.addEventListener("abort", onStop);
   let buf = "", first = true, frame = 0, painted = 0, gap = 120, shown = null;
   // the screen follows at most every 120 ms (a long answer re-rendered per token made streaming slow down, and while
   // the model runs on the same iGPU the browser gets little GPU time to draw: parts of the page stayed blank), and
@@ -2816,9 +2917,7 @@ async function streamTurn(el, st, onOverflow, job) {
     if (!frame) frame = setTimeout(paint, Math.max(0, gap - (performance.now() - painted)));
   };
   try {
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
+  for await (const value of turnBytes(res, job, turn, stats)) {
     kick();
     buf += dec.decode(value, { stream: true });
     let idx;
@@ -2830,6 +2929,9 @@ async function streamTurn(el, st, onOverflow, job) {
         if (m) { bar.style.width = (100 * m[1] / m[2]).toFixed(1) + "%"; stats.textContent = "processing prompt " + m[1] + " / " + m[2] + " tokens…"; }
         continue;
       }
+      if (ev.startsWith(": turn ")) { turn.n = Number(ev.slice(7)) || 0; continue; }
+      if (ev === ": stopped") { turn.stopped = true; continue; }
+      if (ev === ": end") { turn.ended = true; continue; }
       if (!ev.startsWith("data:")) continue;
       const data = ev.slice(5).trim();
       if (data === "[DONE]") continue;
@@ -2856,10 +2958,37 @@ async function streamTurn(el, st, onOverflow, job) {
       later();
     }
   }
+  if (turn.stopped) {  // (by this page's Stop, or another device's: a call half written must not run)
+    if (!job.watching) job.controller.abort();
+    throw new DOMException("stopped", "AbortError");
+  }
   } finally {  // (the last pieces at once, also when stopped)
-    clearTimeout(idle);
+    job.controller.signal.removeEventListener("abort", onStop);
     if (frame) clearTimeout(frame);
     if (!first) paint(true);
+  }
+}
+async function* turnBytes(res, job, turn, stats) {
+  const signal = job.controller.signal;
+  let at = 0, reader = res.body.getReader();
+  for (let tries = 0; ;) {
+    let got = null, broken = null;
+    try { got = await reader.read(); } catch (e) { broken = e; }
+    if (got && !got.done) { tries = 0; at += got.value.length; yield got.value; continue; }
+    if (signal.aborted) throw new DOMException("stopped", "AbortError");
+    if (!turn.n) { if (broken) throw broken; return; }
+    if (turn.ended) return;
+    for (reader = null; !reader;) {
+      if (++tries > 40) throw new Error("the connection to the server was lost");
+      if (tries > 1) stats.textContent = "connecting again…";
+      await new Promise((ok) => setTimeout(ok, Math.min(3000, 200 * tries)));
+      if (signal.aborted) throw new DOMException("stopped", "AbortError");
+      let r;
+      const url = "/v1/chats/" + job.id + "/turn?n=" + turn.n + "&at=" + at;
+      try { r = await fetch(url, { signal }); } catch (e) { continue; }
+      if (r.ok) reader = r.body.getReader();
+      else if (r.status === 404) throw lostChat();  // (it ended without this page: the saved chat has it)
+    }
   }
 }
 function turnStats(el, st, job) {
@@ -2883,12 +3012,169 @@ const slotWaiters = new Set();
 const onScreen = (job) => job.id === convId;
 const slotsTaken = () => [...jobs.values()].filter((j) => j.slot).length;
 // (as many answers as slots: no new chat and no message elsewhere until one ends, nothing waits in a queue)
-const slotsFull = () => jobs.size >= Math.max(1, caps.slots || 1);
+const slotsFull = () => jobs.size + elsewhere.size >= Math.max(1, caps.slots || 1);
 const busyNote = () => {
   const n = Math.max(1, caps.slots || 1);
   return (n === 1 ? "A chat is answering" : "All " + n + " conversations at once are answering") +
     ": wait until one finishes, or stop it (the bar over the chat list); more at once: Settings";
 };
+
+// ---- the same chats on several devices (tools/server_live_chats.h): the page that sent a message owns its chat until
+// the answer ends; every other page shows the answer as it is written, can stop it, and queues what is typed there.
+// The owner may go away: the server ends the turn under way and saves it, and any device goes on from there.
+const PAGE = "p" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+const elsewhere = new Map();  // chat id -> { page, status, model, turn }: the chats other pages are answering
+const chatRev = new Map();    // chat id -> the number of its save this page has (a save must be newer than the file)
+let watching = null;          // the answer on screen that another page runs: { id, turn, rd, stats }
+let feed = null, told = "";
+const lostChat = () => Object.assign(new Error("this chat went on on another device"), { lost: true });
+const post = (url, body) => fetch(url, { method: "POST", headers: { "Content-Type": "application/json" },
+  body: JSON.stringify(body || {}) });
+const stopTurn = (id, n) => post("/v1/chats/" + id + "/stop" + (n ? "?n=" + n : "")).catch(() => {});
+// what waited to be sent in a chat, back into the message box
+function unsent(id) {
+  const q = queued.get(id) || [];
+  queued.delete(id);
+  if (!q.length) return;
+  input.value = [...q.map((x) => x.text), input.value].filter((x) => x.trim()).join("\n\n");
+  pending = [...q.flatMap((x) => x.media), ...pending];
+  renderAtts();
+  renderQueue();
+  grow();
+}
+function goneChat(id) {  // deleted on another device
+  convs = convs.filter((x) => x.id !== id);
+  elsewhere.delete(id);
+  chatRev.delete(id);
+  if (id === convId) {
+    const draft = pending;
+    newChat(true);
+    pending = draft;
+    unsent(id);
+    renderAtts();
+    const kept = input.value.trim() || pending.length;
+    note("this chat was deleted on another device" +
+      (kept ? ": your message is in the box, for a new chat" : ""), 10000);
+  } else queued.delete(id);
+  renderConvs();
+}
+function dropJob(job) { job.lost = true; job.controller.abort(); }
+// before a message: "" to go on; "busy": another device has the chat; "newer": one changed it since this page read it;
+// "deleted"
+let newerTwice = null;  // (the chat whose last message got "newer")
+async function claimChat(job) {
+  await saving;
+  try {
+    const r = await post("/v1/chats/" + job.id + "/claim?page=" + PAGE + "&rev=" + (chatRev.get(job.id) || 0));
+    if (r.status === 410) return "deleted";
+    if (r.status === 409) return /"chat_newer"/.test(await r.text()) ? "newer" : "busy";
+  } catch (e) {}  // (no connection: the request itself says so)
+  told = "";
+  beat();
+  return "";
+}
+function releaseChat(id) {
+  saving = saving.then(() => jobs.has(id) ? 0 : post("/v1/chats/" + id + "/release?page=" + PAGE)).catch(() => {});
+}
+const jobStatus = (j) => j.asking ? "asking" : j.waiting ? "waiting" : j.phase === "tools" ? "tools" : "model";
+const statusOf = () => Object.fromEntries([...jobs.values()].map((j) => [j.id, jobStatus(j)]));
+function beat() {
+  const status = statusOf();
+  told = JSON.stringify(status);
+  post("/v1/chats/live/beat?page=" + PAGE, { status }).catch(() => {});
+}
+function tellStatus() { if (jobs.size && JSON.stringify(statusOf()) !== told) beat(); }
+const farText = (c) => c.status === "asking" ? "needs an OK on the device that runs it" :
+  c.status === "waiting" ? "waiting for a free slot…" :
+  c.status === "tools" ? "using tools on another device…" : "answering on another device…";
+// (a hidden page without an answer of its own listens to nothing: a browser opens at most six connections to a server)
+function liveFeed() {
+  if (document.hidden && !jobs.size) { feed?.close(); feed = null; return; }
+  if (feed && feed.readyState !== EventSource.CLOSED) return;
+  feed = new EventSource("/v1/chats/live?page=" + PAGE);
+  feed.onmessage = (e) => { let m = null; try { m = JSON.parse(e.data); } catch (err) {} if (m) liveEvent(m); };
+}
+const mine = () => jobs.has(convId);
+let refreshTimer = 0;
+function refreshChat() {  // the chat on screen, read again
+  clearTimeout(refreshTimer);
+  refreshTimer = setTimeout(() => { if (convId && !mine() && !compacting) openConv(convId, true); }, 100);
+}
+function liveEvent(m) {
+  const id = m.id, shown = id && id === convId && !mine();
+  if (m.type === "beat") return beat();
+  if (m.type === "hello") {
+    elsewhere.clear();
+    for (const c of m.live || []) if (c.page !== PAGE) elsewhere.set(c.id, c);
+    beat();
+    loadConvs().then((ok) => {
+      if (!ok || !convId || mine()) return;
+      const c = convs.find((x) => x.id === convId), far = elsewhere.get(convId);
+      if (!c && !far && chatRev.get(convId) > 0) return goneChat(convId);
+      const newer = c && (c.rev || 0) > (chatRev.get(convId) || 0);
+      if (newer || (far?.turn || 0) !== (watching?.turn || 0) || !!far !== !!watching) refreshChat();
+      else setTimeout(drainQueue, 0);
+    });
+  } else if (m.type === "live") {
+    if (m.page === PAGE) elsewhere.delete(id);
+    else {
+      elsewhere.set(id, m);
+      if (shown && (!watching || (m.turn && m.turn !== watching.turn))) refreshChat();
+      else if (shown && m.status !== "model") watching.stats.textContent = farText(m);
+    }
+    renderConvs();
+  } else if (m.type === "idle") {
+    const far = elsewhere.get(id);
+    if (!elsewhere.delete(id)) return;
+    renderConvs();
+    if (shown) refreshChat();
+    else setTimeout(drainQueue, 0);
+    if (far.model && far.model !== loadedId && !jobs.size) refreshModel();
+  } else if (m.type === "saved") {
+    if (m.page === PAGE) return;
+    convs = [{ id, title: m.title, at: m.at, model: m.model, snippet: m.snippet, project: m.project },
+      ...convs.filter((x) => x.id !== id)];
+    renderConvs();
+    if (shown && m.rev > (chatRev.get(id) || 0)) refreshChat();
+  } else if (m.type === "deleted") {
+    if (m.page === PAGE) return;
+    const job = jobs.get(id);
+    if (job) { job.deleted = true; dropJob(job); }
+    goneChat(id);
+  } else if (m.type === "stop" && m.page === PAGE) jobs.get(id)?.controller.abort();
+}
+// the answer another page runs, under the chat's saved messages
+async function watchTurn(id, far) {
+  const el = addAssistant(), stats = el.querySelector(".stats");
+  const rd = new AbortController(), ctl = new AbortController();
+  watching = { id, turn: far.turn || 0, rd, stats };
+  ctl.signal.addEventListener("abort", () => { stats.textContent = "stopping…"; stopTurn(id); });
+  controller = ctl;
+  stats.textContent = farText(far);
+  updateButtons();
+  scroll();
+  if (!far.turn) return;
+  const st = { reasoning: "", answer: "", toolCalls: [], timings: null };
+  const job = { id, model: far.model, controller: rd, watching: true, used: 0 };
+  try {
+    const res = await fetch("/v1/chats/" + id + "/turn?n=" + far.turn, { signal: rd.signal });
+    if (!res.ok) return;  // (it just ended: the next event brings the saved chat)
+    await readTurn(el, st, job, res);
+    for (const c of st.toolCalls.filter(Boolean)) {
+      const card = toolCard(el);
+      let a = {};
+      try { a = JSON.parse(c.function.arguments || "{}") || {}; } catch (e) {}
+      card.head.textContent = toolLabel(c.function.name, a);
+      card.status.textContent = "· on the other device";
+    }
+    if (st.toolCalls.length) stats.textContent = farText(elsewhere.get(id) || { status: "tools" });
+    else turnStats(el, st, job);
+  } catch (e) {
+    if (!rd.signal.aborted && e.name !== "AbortError" && !e.lost) el.querySelector(".content").appendChild(errBox(e));
+  }
+}
+function unwatch() { watching?.rd.abort(); watching = null; }
+
 async function takeSlot(job, statsEl) {
   while (slotsTaken() >= Math.max(1, caps.slots || 1)) {
     if (!job.waiting) { job.waiting = true; renderConvs(); }
@@ -3197,7 +3483,7 @@ function takeSteers(job) {
 // the next queued message of the chat on screen, once nothing runs there (the box's own draft kept)
 function drainQueue() {
   const q = queued.get(convId);
-  if (!q?.length || controller || jobs.has(convId) || rec.on || slotsFull()) return;
+  if (!q?.length || controller || jobs.has(convId) || elsewhere.has(convId) || rec.on || slotsFull()) return;
   const it = q.shift(), draft = input.value, draftMedia = pending;
   input.value = it.text;
   pending = it.media;
@@ -3279,6 +3565,26 @@ async function send() {
   const switching = modelId !== loadedId;
   let st = { reasoning: "", answer: "", toolCalls: [], timings: null }, inHistory = false;
   try {
+    const why = await claimChat(job);
+    if (why) {  // (another device was faster: the message waits for its answer)
+      queued.set(job.id, [{ text, media, steer: false }, ...(queued.get(job.id) || [])]);
+      job.lost = true;
+      if (why === "deleted") { job.deleted = true; goneChat(job.id); }
+      else if (why === "newer" && newerTwice === job.id && onScreen(job)) {  // (read again, and still not the newest)
+        unsent(job.id);
+        note("not sent: this chat keeps changing on another device. Your message is in the box", 10000);
+      }
+      newerTwice = why === "newer" && newerTwice !== job.id ? job.id : null;
+      throw lostChat();
+    }
+    newerTwice = null;
+    liveFeed();
+    // (on disk before anything it may wait for, the question, a slot, MCP servers, a compaction: a closed page keeps
+    //  the message, and another device shows it; it enters the history after them)
+    job.history.push(userMsg);
+    saveConv(false, job);
+    job.history.pop();
+    await askChats(job, el);
     await takeSlot(job, el.querySelector(".stats"));
     // (the MCP servers switched on for this chat's scope: their tools read once, servers started on the way)
     if (!mcpCache.has(projectOf(job.id))) { el.querySelector(".stats").textContent = "starting MCP servers…"; await mcpTools(job.id); }
@@ -3289,7 +3595,7 @@ async function send() {
     // (not for an OCR model: it reads only the last turn, tools/server_ocr.h, and a summary of its pages would lose them)
     if (ctxOf && need > 0.9 * ctxOf && !(caps.ocr && !switching)) await compact(2, signal, el.querySelector(".stats"), job);
     job.history.push(userMsg);
-    saveConv(false, job);  // (on disk at once: its files belong to a saved chat, a closed page keeps the question)
+    saveConv(false, job);  // (again: the chat may have been compacted)
     // the server says it does not fit: compact everything before this message and try again (once a round); and the
     // answer's own earlier tool rounds shortened too (trimTools deep), which a compaction keeps: a few long reads in
     // a small context ended the answer with "does not fit even after compacting", its tool work lost
@@ -3351,6 +3657,7 @@ async function send() {
           job.history.push({ role: "tool", tool_call_id: c.id, name: c.function.name,
             content: "started: #" + id + " runs in the background; its results will arrive in a later message [Results of #" + id + "]" });
         }
+        saveConv(false, job);  // (this round on disk before the next answer, which the server may have to add to it)
         el = bubble();
         st = { reasoning: "", answer: "", toolCalls: [], timings: null };
         inHistory = false;
@@ -3367,6 +3674,7 @@ async function send() {
         continue;
       }
       job.phase = "tools";  // (a Steer now waits for them: see steer)
+      tellStatus();
       let results;
       try {
         results = await Promise.all(calls.map((c) => {
@@ -3393,9 +3701,21 @@ async function send() {
       scroll();
     }
   } catch (e) {
-    if (e.name !== "AbortError") el.querySelector(".content").appendChild(errBox(e));
+    if (e.lost) job.lost = true;
+    else if (e.name !== "AbortError") el.querySelector(".content").appendChild(errBox(e));
     else if (job.idle) el.querySelector(".content").innerHTML += '<div style="color:var(--danger)">stopped: no output from the server for 10 minutes</div>';
     if (switching) refreshModel();
+  }
+  if (job.lost) {  // (the chat goes on elsewhere, or ended without this page: shown as it is saved)
+    if (job.slot) freeSlot(job);
+    jobs.delete(job.id);
+    releaseChat(job.id);
+    if (onScreen(job)) {
+      if (controller === job.controller) controller = null;
+      if (!job.deleted) refreshChat();
+    }
+    renderConvs();
+    return;
   }
   turnStats(el, st, job);
   if (!inHistory) {  // calls that did not run (the tools turned off meanwhile): shown as they are
@@ -3418,6 +3738,7 @@ async function send() {
   if (job.slot) freeSlot(job);
   jobs.delete(job.id);
   saveConv(false, job);
+  releaseChat(job.id);
   if (onScreen(job)) {
     if (controller === job.controller) controller = null;
     used = job.used;
@@ -3443,8 +3764,11 @@ async function loadConvs() {
   try {
     const j = await (await fetch("/v1/chats")).json();
     convs = (Array.isArray(j.data) ? j.data : []).filter((c) => c && c.id).sort((a, b) => (b.at || 0) - (a.at || 0));
-  } catch (e) { convs = []; }
+    renderConvs();
+    return true;
+  } catch (e) {}  // (the list stays as it was)
   renderConvs();
+  return false;
 }
 function titleOf(h) {
   const u = h.find((m) => m.role === "user" && !textOf(m.content).startsWith(SUMMARY_HEAD) && !textOf(m.content).startsWith("[Results of #"));
@@ -3481,7 +3805,7 @@ function closedCalls(h) {
   return out;
 }
 function saveConv(force, job) {
-  if (job?.deleted) return saving;  // (its chat was deleted while it ran: not written again)
+  if (job?.deleted || job?.lost) return saving;  // (its chat was deleted while it ran: not written again)
   const h = job ? job.history : history;
   if (!h.length && !(force && (job || convId))) return saving;
   const id = job ? job.id : ensureConv();
@@ -3497,14 +3821,28 @@ function saveConv(force, job) {
   convs = [{ id: c.id, title: c.title, at: c.at, model: c.model, snippet: c.snippet, project: c.project }, ...convs.filter((x) => x.id !== c.id)];
   renderConvs();
   // (one save after another: the newest state wins)
-  saving = saving.then(() => fetch("/v1/chats/" + c.id, { method: "PUT", headers: { "Content-Type": "application/json" }, body }))
-    .then((r) => { if (!r.ok) note("saving the chat failed: HTTP " + r.status); }).catch((e) => note("saving the chat failed: " + (e.message || e)));
+  saving = saving.then(async () => {
+    const rev = (chatRev.get(id) || 0) + 1;  // (counted when it goes: a save that failed leaves no gap)
+    const r = await fetch("/v1/chats/" + id + "?page=" + PAGE, { method: "PUT",
+      headers: { "Content-Type": "application/json" }, body: body.slice(0, -1) + ',"rev":' + rev + "}" });
+    if (r.ok) chatRev.set(id, (await r.json().catch(() => ({}))).rev || rev);
+    else if (r.status === 409 || r.status === 410) {  // (changed or deleted on another device: that one stays)
+      const j = jobs.get(id);
+      if (terms.get(id)?.log.length) termOwed.add(id);
+      if (j) { j.deleted = r.status === 410; dropJob(j); }
+      if (r.status === 410) goneChat(id);
+      else if (!j && id === convId) refreshChat();
+    } else note("saving the chat failed: HTTP " + r.status);
+  }).catch((e) => note("saving the chat failed: " + (e.message || e)));
   return saving;
 }
 function renderConvs() {
   const box = $("convlist"), q = $("search").value.trim().toLowerCase();
-  const nrun = [...jobs.values()].filter((j) => j.slot).length, nwait = jobs.size - nrun;
-  $("jobsbar").hidden = !jobs.size;
+  const far = [...elsewhere.values()], all = jobs.size + far.length;
+  const nrun = [...jobs.values()].filter((j) => j.slot).length + far.filter((c) => c.status !== "waiting").length;
+  const nwait = all - nrun;
+  tellStatus();
+  $("jobsbar").hidden = !all;
   $("newchat").disabled = slotsFull();
   $("newchat").title = slotsFull() ? busyNote() : "New chat";
   $("jobstxt").textContent = nrun + " chat" + (nrun === 1 ? "" : "s") + " answering" + (nwait ? ", " + nwait + " waiting" : "");
@@ -3531,9 +3869,10 @@ function renderConvs() {
     const day = new Date(c.at || 0);
     d.querySelector(".time").textContent = day.toDateString() === new Date().toDateString() ? hhmm(c.at) : day.toLocaleDateString([], { day: "numeric", month: "short" });
     const job = jobs.get(c.id);
-    d.querySelector(".snip").textContent = !job ? c.snippet || "" :
+    const other = elsewhere.get(c.id);
+    d.querySelector(".snip").textContent = !job ? (other ? farText(other) : c.snippet || "") :
       job.asking ? "needs your OK" : job.waiting ? "waiting for a free slot…" : "answering…";
-    if (job) d.classList.add("busy");
+    if (job || other) d.classList.add("busy");
     d.addEventListener("click", (e) => { if (!e.target.closest(".del")) openConv(c.id); });
     d.querySelector(".del").addEventListener("click", () => deleteConv(c));
     box.appendChild(d);
@@ -3549,22 +3888,27 @@ async function deleteConv(c) {
   if (job) { job.deleted = true; job.controller.abort(); }
   await saving;
   try {
-    const r = await fetch("/v1/chats/" + c.id, { method: "DELETE" });
+    const r = await fetch("/v1/chats/" + c.id + "?page=" + PAGE, { method: "DELETE" });
     if (!r.ok && r.status !== 404) { note("deleting the chat failed: HTTP " + r.status); return; }
   } catch (e) { note("deleting the chat failed: " + (e.message || e)); return; }
   convs = convs.filter((x) => x.id !== c.id);
+  elsewhere.delete(c.id);
   terms.delete(c.id);
   if (c.id === convId) newChat();
   renderConvs();
   if ($("filespanel").classList.contains("open")) loadFiles();
 }
 $("search").addEventListener("input", renderConvs);
-$("stopall").addEventListener("click", () => { for (const j of jobs.values()) j.controller.abort(); });
+$("stopall").addEventListener("click", () => {
+  for (const j of jobs.values()) j.controller.abort();
+  for (const id of elsewhere.keys()) stopTurn(id);
+});
 let openSeq = 0;  // (the latest chat opened or started: an older openConv's fetch that ends later is dropped)
 let compacting = null;  // (the controller of a Compact by hand: another chat opened stops it)
 function resetChat() {
   epoch++;
   openSeq++;
+  unwatch();
   controller = null;  // (an answer still running goes on as its chat's job: opening the chat again shows it)
   if (voice.on || voice.starting) voice.stop();
   if (rec.on || rec.starting) rec.stop(false);
@@ -3572,7 +3916,7 @@ function resetChat() {
   history = []; used = 0; pending = []; renderAtts();
   bg.ctl.abort(); bg.ctl = new AbortController(); bg.ready = [];
 }
-function newChat() {
+function newChat(stay) {  // (stay: the chat list, when it covers the chat on a phone, stays in front)
   resetChat();
   convId = null;
   renderQueue();
@@ -3580,6 +3924,7 @@ function newChat() {
   showEmpty("New conversation");
   showUse();
   renderConvs();
+  if (stay === true) return;
   app.classList.add("chatting");
   input.focus();
 }
@@ -3598,14 +3943,23 @@ function partsMedia(m) {
   if (m.voice) out.push({ kind: "audio", url: m.voice.url, name: m.voice.name, shown: true });
   return out;
 }
-// an earlier conversation on screen again, from its saved messages
-async function openConv(id) {
+// an earlier conversation on screen again, from its saved messages; again: the one on screen, which another device
+// changed (what is typed and where it is scrolled to stay)
+async function openConv(id, again) {
   const job = jobs.get(id), seq = ++openSeq;
   let c = {};
   if (!job)
     try {
       await saving;  // (a save still on its way, e.g. of an answer that just ended: read after it)
       const r = await fetch("/v1/chats/" + id);
+      if (again && r.status === 404) {  // (not saved yet: its first message is on its way)
+        if (seq !== openSeq || elsewhere.has(id)) return;
+        if (chatRev.get(id) > 0) return goneChat(id);
+        unwatch();
+        controller = null;
+        updateButtons();
+        return;
+      }
       if (!r.ok) throw new Error("HTTP " + r.status);
       c = await r.json();
     } catch (e) { if (seq === openSeq) note("opening the chat failed: " + (e.message || e)); return; }
@@ -3617,9 +3971,17 @@ async function openConv(id) {
   if (chatProj.get(id) && !projInfo.has(chatProj.get(id))) await loadProjInfo(chatProj.get(id));
   // (the same while its project loaded; before resetChat, which counts openSeq on, and before anything on screen
   //  changes: a chat opened meanwhile drew itself, and this one drew its messages under that one's id)
-  if (seq !== openSeq) return;
-  resetChat();
+  if (seq !== openSeq || (again && jobs.has(id) && !job)) return;
+  const top = mainEl.scrollTop, newer = !job && (c.rev || 0) !== (chatRev.get(id) || 0);
+  if (again) { unwatch(); controller = null; }
+  else resetChat();
   convId = id;
+  if (!job) chatRev.set(id, c.rev || 0);
+  const tm = terms.get(id);  // (its terminal's newer log and folder, unless a command runs in it here)
+  if (tm && termOwed.has(id)) tm.log = termMerge(Array.isArray(c.terminal?.log) ? c.terminal.log : [], tm.log);
+  else if (newer && tm && c.terminal && !tm.log.some((x) => x.running))
+    Object.assign(tm, { cwd: c.terminal.cwd || "", venv: c.terminal.venv || "",
+      log: Array.isArray(c.terminal.log) ? c.terminal.log : [] });
   if (!job && !chatMem.has(id) && (typeof c.memory === "string" || (Array.isArray(c.history) && c.history.length)))
     chatMem.set(id, typeof c.memory === "string" ? c.memory : null);
   if (!terms.has(id) && c.terminal) terms.set(id, { open: !!c.terminal.open, cwd: c.terminal.cwd || "", venv: c.terminal.venv || "", shell: c.terminal.shell,
@@ -3683,6 +4045,8 @@ async function openConv(id) {
         else if (j && j.object === "project_file")  // (web_download's, in a project)
           card.querySelector(".st").textContent = "· saved: " + j.filename;
         else if (j && j.exit_code !== undefined) termResult(card, j);    // (run_command's: its exit code and output)
+        else if (String(m.content).startsWith("error: not finished"))
+          card.querySelector(".st").textContent = "· not finished";
         else if (/^error: the user did not allow/.test(m.content))
           card.querySelector(".st").textContent = m.name === "web_download" ? "· not downloaded" : "· not run";
       }
@@ -3693,15 +4057,47 @@ async function openConv(id) {
     controller = job.controller;
     used = job.used;
   } else used = history.length ? estTokens(history) : 0;  // (an estimate until the next answer: compaction before it if needed)
-  if (!history.length && !job) showEmpty("New conversation");
+  const far = job ? null : elsewhere.get(id);
+  if (!history.length && !job && !far) showEmpty("New conversation");
+  // (its answer was cut off between a call and its result, with no device there to go on)
+  const end = history[history.length - 1];
+  const cut = end?.role === "tool" &&
+    String(end.content).startsWith("error: not finished (the answer was interrupted)");
+  if (!job && !far && cut) {
+    const b = document.createElement("button");
+    b.className = "goon";
+    b.textContent = "Continue the answer";
+    b.addEventListener("click", () => {
+      if (controller || slotsFull()) return note(busyNote());
+      const draft = input.value, media = pending;
+      b.remove();
+      input.value = "Continue";
+      pending = [];
+      send();  // (reads the box at once)
+      input.value = draft;
+      pending = media;
+      renderAtts();
+      grow();
+    });
+    thread.appendChild(b);
+  }
   if (job) modelId = job.model;  // (an answer running: the model it answers with)
   else modelId = pickedId || loadedId || modelId;  // (not the chat's own model: that switched the server back to it)
   showModel();
   renderConvs();
-  app.classList.add("chatting");
-  scroll(true);
+  if (again) {
+    if (!follow) mainEl.scrollTop = top;
+    scroll();
+  } else {
+    app.classList.add("chatting");
+    scroll(true);
+  }
   renderQueue();
-  if (!job) setTimeout(drainQueue, 0);  // (its answer ended while another chat was on screen: the queue goes on)
+  if (far) watchTurn(id, far);
+  else if (!job) {
+    if (termOwed.delete(id)) saveConv(true);
+    setTimeout(drainQueue, 0);
+  }  // (its answer ended while another chat was on screen: the queue goes on)
 }
 $("newchat").addEventListener("click", () => { if (slotsFull()) note(busyNote()); else newChat(); });
 $("backbtn").addEventListener("click", () => app.classList.remove("chatting"));
@@ -3819,7 +4215,7 @@ async function clearData(files) {
   for (const j of jobs.values()) { j.deleted = true; j.controller.abort(); }
   await saving;  // (a save already on its way lands first, then goes)
   try {
-    const r = await (await fetch("/v1/chats" + (files ? "?files=1" : ""), { method: "DELETE" })).json();
+    const r = await (await fetch("/v1/chats?page=" + PAGE + (files ? "&files=1" : ""), { method: "DELETE" })).json();
     const n = (k, w) => k + " " + w + (k === 1 ? "" : "s");
     terms.clear();
     note("deleted " + n(r.chats_deleted, "chat") + (files ? " and " + n(r.files_deleted, "file") + " (" + kb(r.freed_bytes || 0) + ")" : ""));
@@ -5879,6 +6275,10 @@ $("trpdf").addEventListener("click", () => trMinutes("pdf"));
 refreshModel();
 // (the page shown again: the server may have been restarted with another model meanwhile)
 document.addEventListener("visibilitychange", () => { if (!document.hidden && !jobs.size) refreshModel(); });
+// (the chats other devices change or answer; asked for again when that connection ended)
+document.addEventListener("visibilitychange", liveFeed);
+setInterval(liveFeed, 5000);
+liveFeed();
 </script>
 </body>
 </html>
