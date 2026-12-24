@@ -45,6 +45,11 @@ class ToolCon {
   // that a check costs the part being written and not the whole call; no verdict changes.
   virtual void set_prefix(const std::string& /*call*/) {}
   bool empty() const { return tools_.empty(); }
+  // Calls to tool `name` alone (before the first check). For a forced call whose format has no sign of its own after
+  // the name: "get" could go on as "get_all"
+  void only(const std::string& name) {
+    std::erase_if(tools_, [&](const auto& t) { return t.first != name; });
+  }
 
   // The text after the last open marker when that call is still open, else npos.
   size_t open_call(const std::string& text) const {

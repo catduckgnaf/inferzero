@@ -43,7 +43,7 @@
     const bool no_calls = body["tool_choice"].str() == "none";
     const int no_call_tok = input.no_call_tok, no_call_tok2 = input.no_call_tok2;
     // tool_choice "required" / a named function: the answer starts with a tool call (to that function)
-    std::string force_tool;
+    std::string force_tool, force_only;  // (force_only: the tool every call of the answer goes to)
     bool force_tool_on = false;
     {
       const Json& tc = body["tool_choice"];
@@ -60,6 +60,9 @@
       if (!ink_ && !glim_ && offered.is_array() && offered.size() && (tc.str() == "required" || !fname.empty() ||
                                               !tc["function"]["name"].str(tc["name"].str()).empty())) {
         force_tool_on = true;
+        // (Spark-X's name ends where the next tag starts, so the forced text cannot end it: the constraint knows this
+        //  tool only, else "get" went on as "get_all")
+        if (spark_) force_only = fname;
         force_tool = gemma_ ? "<|tool_call>call:" + (fname.empty() ? std::string() : fname + "{")
                      : ds41_ ? std::string(deepseek::kNlCalls) + "\n" + deepseek::kInvoke +
                                    (fname.empty() ? std::string() : fname + "\">\n")
@@ -93,6 +96,7 @@
         if (gemma_) tcc = std::make_unique<tcon::GemmaCall>(offered);
         // Inkling 2, DeepSeek and Muse Glimmer have no tool constraint yet.
         else if (!ink_ && !ds41_ && !glim_) tcc = std::make_unique<tcon::QwenCall>(offered, call_tags());
+        if (tcc && !force_only.empty()) tcc->only(force_only);
         if (tcc && tcc->empty()) tcc.reset();
       }
       // (a tool's parameters keep what cannot be enforced, format "uri" and the like, since harnesses send them: not
