@@ -383,7 +383,7 @@
   // and buffer is as before
   bool kv_v4r() const {
     static const bool on = getenv("ARC_KV_V4R") && atoi(getenv("ARC_KV_V4R")) != 0;
-    return on && opt.attn_int8 && !hp.gemma && !hp.swa_rings && !hp.qwen3 && !hp.ds41 && !hp.inkling &&
+    return on && opt.attn_int8 && !hp.gemma && !hp.swa_rings && !float_attn_model() && !hp.ds41 && !hp.inkling &&
            hp.head_dim == 256 && kv8_sb(hp.head_dim) == 1;
   }
   std::string v4r_opt() const { return kv_v4r() ? " -DV4R" + v4w_opt() : ""; }

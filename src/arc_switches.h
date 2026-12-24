@@ -353,6 +353,8 @@ inline constexpr std::string_view kArcSwitches[] = {
     "ARC_MTP_VOCAB",
     "ARC_MTP_VOCAB_TIER",
     "ARC_MT_STACK",
+    "ARC_NB_FLOAT",
+    "ARC_NB_Q2",
     "ARC_NO_BATCH",
     "ARC_NO_GU_FLT",
     "ARC_NO_KCACHE",

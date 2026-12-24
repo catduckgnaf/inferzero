@@ -307,6 +307,48 @@ if ($SkipGpu) { Skip "Inkling 2's prompt attention kernels (zero)" "-SkipGpu" }
 elseif (Test-Path .\bin\test_ink_attn.exe) {
   Unit "Inkling 2's prompt attention kernels (zero)" .\bin\test_ink_attn.exe @() "ALL OK"
 }
+# Nanbeige4.3 on a small model of random weights (tools/make_tiny_nanbeige.cpp), in each of its forms: the int8
+# attention or the float one (ARC_NB_FLOAT=1), one int8 pass a product or two (ARC_NB_Q2=1); one GPU, then two shards
+# on it. Each form: the prompt's and the decode's KL vs the f32 reference, slots, snapshots
+if ($SkipGpu) { Skip "Nanbeige4.3 on a small model, every form" "-SkipGpu" }
+elseif (-not (Test-Path .\bin\make_tiny_nanbeige.exe) -or -not (Test-Path .\bin\ref_forward.exe)) {
+  Skip "Nanbeige4.3 on a small model, every form" "bin\make_tiny_nanbeige.exe or bin\ref_forward.exe not built"
+} else {
+  $tiny = Join-Path $env:TEMP ("inferzero_nanbeige_{0}.gguf" -f $PID)
+  $tref = "$tiny.ref"
+  $tids = (@(1..96 | ForEach-Object { 3 + ($_ * 37) % 480 }) -join ",")
+  try {
+    Run-Exe .\bin\make_tiny_nanbeige.exe @($tiny) | Out-Null
+    Make-Ref $tiny $tids $tref
+    foreach ($f in @(@("int8, one pass", "0", "0"), @("float attention", "1", "0"), @("two passes", "0", "1"),
+                     @("float attention, two passes", "1", "1"))) {
+      $env:ARC_NB_FLOAT = $f[1]; $env:ARC_NB_Q2 = $f[2]
+      foreach ($g in @(1, 2)) {
+        $sp = @(); $at = ""
+        if ($g -eq 2) { $sp = @("--gpus", "2"); $env:ARC_TP_SIM = "1"; $at = ", two shards" }
+        $o = Run-Exe .\bin\runz.exe (@($tiny, "--tokens", $tids, "--n", "4", "--kl-ref", $tref) + $sp)
+        $kl = Get-KL $o
+        Check "tiny Nanbeige4.3, $($f[0])${at}: KL, prompt" ($null -ne $kl -and $kl -lt 0.015) "KL = $kl"
+        if ($g -eq 1) {
+          $o = Run-Exe .\bin\runz.exe @($tiny, "--tokens", $tids, "--n", "4", "--kl-ref", $tref, "--kl-decode")
+          $kl = Get-KL $o
+          Check "tiny Nanbeige4.3, $($f[0]): KL, token by token" ($null -ne $kl -and $kl -lt 0.015) "KL = $kl"
+        }
+        $o = Run-Exe .\bin\runz.exe (@($tiny, "--tokens", $tids, "--n", "9", "--slots-check") + $sp)
+        Check "tiny Nanbeige4.3, $($f[0])${at}: slots, a slot's memory counted" `
+          ($o -match "slots check: passed" -and $o -match "slot bytes: \d+ real, \d+ counted: OK") `
+          ([regex]::Match($o, "slot bytes: [^,]*, [^:]*: \w+").Value)
+        $o = Run-Exe .\bin\runz.exe (@($tiny, "--tokens", $tids, "--snap-test") + $sp)
+        Check "tiny Nanbeige4.3, $($f[0])${at}: snapshots bit for bit" `
+          ($script:exitCode -eq 0 -and $o -match "bit-identical" -and $o -notmatch "DIFFER|FAILED")
+        Remove-Item Env:ARC_TP_SIM -ErrorAction SilentlyContinue
+      }
+    }
+  } finally {
+    Remove-Item Env:ARC_NB_FLOAT, Env:ARC_NB_Q2, Env:ARC_TP_SIM -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $tiny, $tref -Force -ErrorAction SilentlyContinue
+  }
+}
 # the spill budget (docs/spills.md): runz --spill-scan of each model in tests\spill_budget.txt found in the HF cache, on
 # this GPU; a new spilling form or one that spills more is listed, not failed (-AllowNone: a card
 # with no rows yet passes, its forms printed to add them)

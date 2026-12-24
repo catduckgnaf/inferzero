@@ -150,15 +150,22 @@ int main(int argc, char** argv) {
     }
   }
   // attn_prep_g at head 128: q / k RMS norms with weights, NEOX RoPE (base 10000) or none
-  // (theta_base 0), q scaled by 1/sqrt(128), V as projected (has_v = 2, no norm); the f32 q and the float K / V rows
-  for (int rope : {1, 0}) {
+  // (theta_base 0), q scaled by 1/sqrt(128), V as projected (has_v = 2, no norm); the f32 q and the float K / V rows.
+  // Then Nanbeige4.3's form: no norms, RoPE on consecutive pairs (base 1.2e8), its angles computed, then from the table
+  const struct { const char* name; bool rope, norm, table; } preps[] = {
+      {"RoPE", true, false, false}, {"no RoPE", false, false, false},
+      {"no norms, RoPE on pairs", true, true, false}, {"... from the table", true, true, true}};
+  for (const auto& form : preps) {
+    const bool rope = form.rope, pairs = form.norm;
+    const double theta = pairs ? 1.2e8 : 10000.0;
     const int HD = 128, Mr = 4, pos0 = 37, cap = 64, ldq = (nh + 2 * nkv) * HD;
-    const float eps = 1e-6f, base = rope ? 10000.0f : 0.0f, qs = 1.0f / std::sqrt(128.0f);
+    const float eps = 1e-6f, base = rope ? (float)theta : 0.0f, qs = 1.0f / std::sqrt(128.0f);
     std::vector<float> qkv((size_t)Mr * ldq), qn(HD), kn(HD);
     for (auto& x : qkv) x = nd(rng);
     for (auto& x : qn) x = 1.0f + 0.3f * nd(rng);
     for (auto& x : kn) x = 1.0f + 0.3f * nd(rng);
-    cl_program pr = cl.build(src, "-cl-std=CL3.0 -cl-mad-enable -DHD=128 -DSB=2");
+    cl_program pr = cl.build(src, std::string("-cl-std=CL3.0 -cl-mad-enable -DHD=128 -DSB=2") +
+                                      (pairs ? " -DNO_QKNORM -DROPE_NORM" : "") + (form.table ? " -DRT_TABLE" : ""));
     cl_mem bqkv = cl.buffer(CL_MEM_READ_ONLY, qkv.size() * 4, qkv.data());
     cl_mem bqn = cl.buffer(CL_MEM_READ_ONLY, qn.size() * 4, qn.data()), bkn = cl.buffer(CL_MEM_READ_ONLY, kn.size() * 4, kn.data());
     cl_mem bqf = cl.buffer(CL_MEM_READ_WRITE, (size_t)Mr * nh * HD * 4);
@@ -167,9 +174,17 @@ int main(int argc, char** argv) {
     cl_kernel k = cl.kernel(pr, "attn_prep_g");
     int ld = ldq, nn = nh, nk = nkv, hv = 2, MM = Mr, pp = pos0, uff = 0, cp = cap, f16 = 3;
     float ep = eps, bs = base, q_s = qs;
-    cl_mem no_table = nullptr;
+    cl_mem table = nullptr;
+    if (form.table) {
+      table = cl.buffer(CL_MEM_READ_WRITE, (size_t)Mr * (HD / 2) * 8);
+      cl_kernel kt = cl.kernel(pr, "rope_table");
+      int hd = HD, noff = 0;
+      set_args(kt, 0, table, hd, pp, bs, bqn, noff);
+      size_t g[2] = {(size_t)HD / 2, (size_t)Mr};
+      CL_CHECK(clEnqueueNDRangeKernel(cl.queue, kt, 2, nullptr, g, nullptr, 0, nullptr, nullptr));
+    }
     set_args(k, 0, bqkv, ld, nn, nk, hv, bqn, bkn, MM, pp, ep, bs, bqn, uff, q_s, dummy, dummy, dummy, dummy, dummy, dummy,
-             cp, no_table);
+             cp, table);
     set_args(k, 22, f16, bqf, bkc, bvc);
     size_t gws[2] = {(size_t)(nh + nkv) * 16, (size_t)Mr}, lws[2] = {16, 1};
     CL_CHECK(clEnqueueNDRangeKernel(cl.queue, k, 2, nullptr, gws, lws, 0, nullptr, nullptr));
@@ -184,13 +199,14 @@ int main(int argc, char** argv) {
       for (int d = 0; d < HD; ++d) ss += (double)x[d] * x[d];
       const double r = 1.0 / std::sqrt(ss / HD + eps);
       std::vector<double> y(HD);
-      for (int d = 0; d < HD; ++d) y[d] = x[d] * r * w[d];
+      for (int d = 0; d < HD; ++d) y[d] = pairs ? x[d] : x[d] * r * w[d];
       out = y;
       if (rope)
         for (int i = 0; i < HD / 2; ++i) {
-          const double th = pos * std::pow(10000.0, -2.0 * i / HD), c = std::cos(th), s = std::sin(th);
-          out[i] = y[i] * c - y[i + HD / 2] * s;
-          out[i + HD / 2] = y[i + HD / 2] * c + y[i] * s;
+          const double th = pos * std::pow(theta, -2.0 * i / HD), c = std::cos(th), s = std::sin(th);
+          const int a = pairs ? 2 * i : i, b = pairs ? 2 * i + 1 : i + HD / 2;
+          out[a] = y[a] * c - y[b] * s;
+          out[b] = y[b] * c + y[a] * s;
         }
       for (double& v : out) v *= scale;
     };
@@ -219,7 +235,7 @@ int main(int argc, char** argv) {
     }
     const double eq = rel_err(gq, rq), ek = rel_err(gk, rk), ev = rel_err(gv, rv);
     const bool ok = eq < 1e-5 && ek < 1e-5 && ev == 0.0;
-    printf("HD 128 attn_prep_g %-8s q rel err %.2e, k %.2e, v %.2e %s\n", rope ? "RoPE" : "no RoPE", eq, ek, ev, ok ? "OK" : "FAIL");
+    printf("HD 128 attn_prep_g %-8s q rel err %.2e, k %.2e, v %.2e %s\n", form.name, eq, ek, ev, ok ? "OK" : "FAIL");
     fails += !ok;
   }
   // attn_prep sized to the heads (the attention plan's AttnPrep::Sized, 2026-12-19, Muse Glimmer): -DPREP_HD (128 and

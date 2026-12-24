@@ -108,6 +108,7 @@ $rules = @(
   @('^(DS_)', 'a model''s own path: DeepSeek-V4.1', 'yes'),
   @('^(INK_)', 'a model''s own path: Inkling 2', 'yes'),
   @('^(Q3_)', 'a model''s own path: Qwen3', 'yes'),
+  @('^(NB_)', 'a model''s own path: Nanbeige4.3', 'yes'),
   @('^(GPU_MEM_GB|HOST_KEEP_GB|HOST_WEIGHTS_GB|DRIVER_RESERVE_GB|FIT_PARTS|SLOT_BYTES|PROMPT_WARM|WDDM_BUDGET|IGPU_RAM_CHECK)', 'memory and the memory plan', 'no'),
   @('^SYSMAN_VRAM$', 'memory and the memory plan', 'no'),
   @('^PLE_WARM$', 'memory and the memory plan', 'no'),  # (the PLE table into the page cache)
@@ -155,6 +156,7 @@ $overrides = @{
   G4_KF16 = $reg; Q3_KF32 = $reg  # (memory: server_catalog.h's estimate key reads them)
   G4_ATT8 = $reg; G4_Q2MM = $reg  # (an accuracy mode; engine_sessions.h's estimate reads them)
   G4_ONE = $hid; Q3_Q2 = $hid  # (one pass on a two-pass model, for a KL bisect: zero/gemm/accuracy.h)
+  NB_FLOAT = $hid; NB_Q2 = $hid  # (Nanbeige4.3's more precise forms, until one is its default: zero/engine_nanbeige.h)
   FN_AB32 = $reg; FN_HCBF16 = $reg; HC_Q8EXACT = $reg; FN_RT32 = $reg; HC_F32 = $reg; HEAD_Q = $reg; HEAD_Q4 = $reg; ASR_Q2 = $reg
   VIT_Q2 = $reg; W8_MINS = $reg; INK_RESIDENT = $reg; NPU_DOWN = $reg; NPU_MIN = $reg; NPU_QKV = $reg; NPU_SHARE = $reg
   XCPU_THREADS = $reg; XDEEP_MIN = $reg; XSPLIT = $reg; XALL = $reg; ARG_CACHE = $reg; TP_OVERLAP = $reg

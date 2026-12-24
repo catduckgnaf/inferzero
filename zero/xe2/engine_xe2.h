@@ -125,7 +125,8 @@
   // Xe-LPG only (zrt::xe_lpg: Meteor Lake, Arrow Lake-S), not Xe-LP (Iris Xe, UHD: #76, #77), unmeasured there and its
   // compiler spills H8's rotation (ocloc 26.40 tgllp: h8r_act at HB=1024 350 scratch messages, none on mtl; the
   // Researcher's audit, 2026-11-26). ARC_H8=0: off; ARC_H8=1 still forces H8 anywhere
-  bool h8_model_ok() const { return gemm::h8_model_ok(accuracy_model()); }  // (no Gemma 4, no Qwen3 dense)
+  // (no Gemma 4, no Qwen3 dense, no Nanbeige4.3 on two passes)
+  bool h8_model_ok() const { return gemm::h8_run_ok(accuracy_model(), accuracy_env()); }
   bool h8_dp4a_ = false;
   bool h8_dp4a_wanted() const {
     if (getenv("ARC_H8")) return false;  // (=0 off; =1 H8 as before, which is the same path)

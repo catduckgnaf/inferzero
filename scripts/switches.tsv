@@ -349,6 +349,8 @@ ARC_MTP_AUTO	drafting	no	docs	stays: the server's drafting guard, on by default 
 ARC_MTP_TRACE	drafting	no	docs	registry row
 ARC_MTP_VOCAB	drafting	no	user,kind,test	stays: a user option
 ARC_MTP_VOCAB_TIER	drafting	no	kind	opt-in (2-hit non-ASCII full-head fallback for ARC_MTP_VOCAB, per slot; bit for bit)
+ARC_NB_FLOAT	a model's own path: Nanbeige4.3	yes	docs	stays hidden: test / log / profile
+ARC_NB_Q2	a model's own path: Nanbeige4.3	yes	none	stays hidden: test / log / profile
 ARC_NO_BATCH	command submission	no	userdoc	stays: a user option
 ARC_NO_GU_FLT	the prompt GEMMs	yes	docs	retire
 ARC_NO_KCACHE	the kernels' build and cache	no	docs	registry row

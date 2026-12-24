@@ -1650,6 +1650,22 @@
 
   // The K / V caches of a layer of the shared attention (layer_attn), empty
   void alloc_kv(Layer& L) {
+    if (float_attn_model()) {  // (float attention: f16 K / V rows [kv head][ctx][hd], no int8 copy; see q2_init)
+      const size_t kvb = (size_t)hp.n_head_kv * ctx * hp.head_dim;
+      L.nkv = hp.n_head_kv;
+      L.hd = hp.head_dim;
+      L.cap = ctx;
+      L.i8 = false;
+      L.kq = buf(64);
+      L.vq = buf(64);
+      L.ksc = buf(64);
+      L.vsc = buf(64);
+      L.kc = buf(kvb * kc_bytes());
+      L.vc = buf(kvb * 2);
+      fill(L.kc, kvb * kc_bytes());
+      fill(L.vc, kvb * 2);
+      return;
+    }
     // (a layer's rows: the context's, or its ring's, att_cap: Muse Glimmer's sliding layers)
     const size_t cap = (size_t)att_cap(L.att, ctx), kvb = (size_t)hp.n_head_kv * cap * hp.head_dim * 2;
     // int8 attention: K/V int8 in 16-key blocks + scales (Qwen: SB = 1, Qwen4 KV8: 4; sb_opt);
@@ -1710,23 +1726,8 @@
           L.q_norm = load_f32(p + "attn_q_norm.weight");
           L.k_norm = load_f32(p + "attn_k_norm.weight");
         }
-        if (float_attn_model()) {  // (float attention: f16 K / V rows [kv head][ctx][hd], no int8 copy; see q2_init)
-          const size_t kvb = (size_t)hp.n_head_kv * ctx * hp.head_dim;
-          L.nkv = hp.n_head_kv;
-          L.hd = hp.head_dim;
-          L.cap = ctx;
-          L.i8 = false;
-          L.kq = buf(64);
-          L.vq = buf(64);
-          L.ksc = buf(64);
-          L.vsc = buf(64);
-          L.kc = buf(kvb * kc_bytes());
-          L.vc = buf(kvb * 2);
-          fill(L.kc, kvb * kc_bytes());
-          fill(L.vc, kvb * 2);
-          return;
-        }
         alloc_kv(L);
+        if (float_attn_model()) return;
       }
     }
     if ((hp.hc || hp.qsa_own || hp.qsa_ln) && L.il < (int)hp.qsa_ratio.size() && hp.qsa_ratio[L.il] > 0) {

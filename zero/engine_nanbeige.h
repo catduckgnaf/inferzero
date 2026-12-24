@@ -7,6 +7,9 @@
 //    unless skip_loop_final_norm);
 //  - attention: q, k and v alone, no norms of q and k (Hparams::qk_norm), no output gate (gemm::AttnGate::None); RoPE
 //    on consecutive pairs over the whole 128-dim head (rope_norm); a SwiGLU FFN.
+// Two more precise forms, off until they are measured (2026-12-25), each alone or both: ARC_NB_FLOAT=1 (or
+// --attn-f32) the float attention on f16 K / V (layer_float_attn), ARC_NB_Q2=1 two int8 passes a product
+// (zero/gemm/accuracy.h).
 // llama.cpp's graph (src/models/nanbeige.cpp) and the model's modeling_nanbeige.py are the references;
 // tools/ref_nanbeige.h follows them in f32 for the KL. From PR #250 (chaples55).
 
@@ -43,6 +46,14 @@
     hp.rope_norm = true;
     hp.qk_norm = false;
     hp.attn_gate = gemm::AttnGate::None;
+    // (a form of its own, as Qwen3 dense's: the int8 attention's switches do not apply)
+    hp.float_attn = env01("ARC_NB_FLOAT") > 0 || !opt.attn_int8;
+    kf16_ = hp.float_attn;
+    opt.attn_int8 = true;
+    if (!opt.dry && hp.float_attn && first_for_device("nanbeige-float"))
+      LOG_INF("inferzero: Nanbeige4.3 with the float attention (f16 K / V: ARC_NB_FLOAT=1 or --attn-f32)\n");
+    if (!opt.dry && env01("ARC_NB_Q2") > 0 && first_for_device("nanbeige-q2"))
+      LOG_INF("inferzero: Nanbeige4.3 with two int8 passes a product (ARC_NB_Q2=1)\n");
     // (the sized prep and the int8 attention are checked at 128- and 256-dim heads, tests/test_fa.cpp)
     if ((hp.head_dim != 128 && hp.head_dim != 256) || hp.n_rot != hp.head_dim ||
         I("attention.value_length", hp.head_dim) != hp.head_dim || hp.n_embd % 256 || hp.n_ff % 256 ||

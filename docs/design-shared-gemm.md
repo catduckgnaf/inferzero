@@ -300,7 +300,9 @@ It is an ops part in front of `ops_attn.cl` (`KernelParts::kOps`) and is put in 
   describes a layer (`FloatAttnLayer`: heads, the cache's rows, window, RoPE, how V is made, q's scale, whether it
   writes K / V) and calls `float_attention` between its products. `gemm::plan_float_attn`
   (`zero/gemm/float_attn.h`, a plain header) picks the form, build options and grid; `tests/test_float_attn.cpp`
-  checks it against the two attentions it replaced.
+  checks it against the two attentions it replaced. Nemotron-H (no positions, no q / k norms: `-DPREP_PLAIN`) runs it
+  too, and Nanbeige4.3 with `ARC_NB_FLOAT=1` (no q / k norms, RoPE on consecutive pairs: `-DNO_QKNORM -DROPE_NORM`, as
+  in `attn_prep`).
 - **Gemma 4's layers (after Qwen3 dense's).** They run `layer_float_attn` and `layer_ffn` with every other model's:
   `Hparams::post_norms` (the output norms, as Muse Glimmer), `geglu`, and a layer's output scale. `engine_gemma.h` keeps
   what no other model has: the attention's description, the 26B's experts beside the dense FFN, the per-layer
