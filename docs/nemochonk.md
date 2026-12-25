@@ -30,10 +30,10 @@ GGUF architecture `nemochonk`; the graph is llama.cpp's `src/models/nemochonk.cp
 
 | Switch | What it does |
 |---|---|
-| `ARC_XCPU=1` | the experts the card misses computed by the CPU |
-| `ARC_GDN_AHEAD=1` | the DeltaNet's small products made ahead on XMX, for prompt passes of 256 tokens and more |
+| `ARC_XCPU=1` | the experts the card misses computed by the CPU. A Pro B60 with a Xeon E5-2697A v4: 32.5 -> 31.3 tok/s, stays off |
+| `ARC_GDN_AHEAD=1` | the DeltaNet's small products made ahead on XMX, for prompt passes of 256 tokens and more. A Pro B60: no gain (337 -> 336 tok/s), stays off |
 | `ARC_VIT_ATTN_XMX=1` | the image encoder's attention on XMX |
-| `ARC_MTP_VOCAB=65536` | drafts from the most common tokens only |
+| `ARC_MTP_VOCAB=65536` | drafts from the most common tokens only. A Pro B60: drafting 850 -> 456 ms, the whole not settled (27.6 -> 27.3 / 28.8 tok/s) |
 
 ## Checked and not
 

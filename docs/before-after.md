@@ -81,6 +81,19 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-26, three of NemoChonk's opt-in switches measured on a card: no default changes** (feat/nemochonk-features,
+  no code change). One Pro B60, Xeon E5-2697A v4, UD-IQ2_XXS, two int8 passes (that build's default), build 399004bd,
+  the order off, on, on, off with the same `.lru` file (catduckgnaf, #283). tok/s, both runs of each:
+
+  | Switch | What was timed | Off | On | |
+  |---|---|---|---|---|
+  | `ARC_GDN_AHEAD=1` | prompt | 337.0, 336.8 | 336.2-336.5 | no gain: stays off |
+  | `ARC_XCPU=1` | generation, 3,661 misses | 32.65, 32.39 | 31.46, 31.09 | about 4 % slower: stays off |
+  | `ARC_MTP_VOCAB=65536` | generation with `--mtp` | 27.59, 27.65 | 27.27, 28.81 | not settled |
+
+  With `ARC_MTP_VOCAB` the tokens are the same and the time spent drafting falls from 850 to 456 ms. Drafting itself
+  loses on this card: a verification pass takes 76 ms against 29 for one token and gives 2.33 tokens, with about 26
+  expert misses a pass.
 - **2026-12-25, a layer split's stage reads its GPU's free memory before it allocates** (`init_sysman_cap` in
   `zero/engine_slots.h`). Read at the first use, after the weights and the context were on the GPU, it left them out, and
   the expert cache's size took them off a second time. Linux, xe, a B580 and an A770, `--gpus 2 --split layer`, Qwen4
