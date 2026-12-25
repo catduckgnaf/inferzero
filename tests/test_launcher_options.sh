@@ -25,6 +25,7 @@ $L --opt split_layer --options > /dev/null 2>&1; ok $? "split_layer on without a
 $L --default-opt split_layer --options > /dev/null; ok $? "split_layer back to the default"
 $L --opt nosuch --options > /dev/null 2>&1; [ $? -eq 2 ]; ok $? "an unknown id refused"
 $L --opt 'budget=1"2' --options > /dev/null 2>&1; [ $? -eq 2 ]; ok $? "a quote refused"
+$L --no-opt fn_precise --options 2>&1 | grep -q -- "--mode fast, balanced or precise"; ok $? "fn_precise: the new name"
 grep -q '"budget":  "12"' "$T/options.json"; ok $? "a refused change leaves the file"
 
 $L --default-opt budget --options > /dev/null; ok $? "--default-opt"
@@ -47,12 +48,16 @@ PORT=8090; HOST=""; GPUS=0; EXTRA=(); SERVERZ=/bin/serverz
 server_cmd /m.gguf 1
 printf '%s\n' "${OPT_ENV[@]}" | grep -qx "ARC_BATCH=0"; ok $? "batch off -> ARC_BATCH=0"
 printf '%s\n' "${OPT_ENV[@]}" | grep -qx "ARC_GEMV_GU=1"; ok $? "gemv_gu on -> ARC_GEMV_GU=1"
-OPTC=([copy_draft]=on [budget]=12 [fn_precise]=off)
+OPTC=([copy_draft]=on [budget]=12 [xcpu]=off)
 server_cmd /m.gguf 0
 c="${CMD[*]}"
 case "$c" in *"--copy-draft"*) r=0;; *) r=1;; esac; ok $r "copy_draft flag on the command line"
 case "$c" in *"--budget 12"*) r=0;; *) r=1;; esac; ok $r "budget 12 on the command line"
-printf '%s\n' "${OPT_ENV[@]}" | grep -qx "ARC_FN_PRECISE=0"; ok $? "precise mode off -> ARC_FN_PRECISE=0 (Flash Next's fast mode)"
+printf '%s\n' "${OPT_ENV[@]}" | grep -qx "ARC_XCPU=0"; ok $? "xcpu off -> ARC_XCPU=0"
+OPTC=([fn_precise]=off [faster_precise]=on)  # (kept by a launcher of before 2026-12-25: --mode now)
+server_cmd /m.gguf 0
+[ ${#OPT_ENV[@]} -eq 0 ] && [[ "${CMD[*]}" != *precise* ]]
+ok $? "a saved fn_precise / faster_precise does nothing (${CMD[*]})"
 OPTC=([split_layer]=on)
 server_cmd /m.gguf 0
 case "${CMD[*]}" in *"--split layer"*) r=0;; *) r=1;; esac; ok $r "split_layer on -> --split layer (a word in on: its value, not a placeholder)"

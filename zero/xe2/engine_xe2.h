@@ -817,27 +817,66 @@
     }();
     return v;
   }
-  int gdn_rows() const { return gdn_rows_env() ? gdn_rows_env() : gemm_defaults().gdn_rows == 4 ? 4 : 8; }
+  // ARC_GDN_FAST (opt-in bitmask, default 0 on every kind): fast SLM-staged forms of gdn_ahead.cl's three kernels,
+  // bit for bit identical to =0 (bit 1: gdn_state cooperative SLM staging + kh-adjacent head scheduling + GS_R=4;
+  // bit 2: gdn_kq coalesced RD8 SLM staging; bit 4: gdn_abt paired multi-SG work-group sharing K K^T and Q K^T;
+  // =7: all three).
+  static int gdn_fast_env() {
+    static const char* e = getenv("ARC_GDN_FAST");
+    static const int v = [] {
+      if (!e) return -1;
+      const int f = atoi(e);
+      if (f >= 0 && f <= 7) return f;
+      zlog::eprintf("inferzero: ARC_GDN_FAST=%d: 0..7 (the kind's)\n", f);
+      return -1;
+    }();
+    return v;
+  }
+  int gdn_fast() const {
+    const int e = gdn_fast_env();
+    return e >= 0 ? e : gemm_defaults().gdn_fast;
+  }
+  uint32_t gdn_slm_cap() const { return zrt::slm_bytes(zrt::D().dev); }
+  bool gdn_state_slm() const {
+    if (!(gdn_fast() & 1)) return false;
+    const uint32_t slm = gdn_slm_cap();
+    return !slm || slm >= 60u * 1024u;
+  }
+  int gdn_rows() const {
+    if (gdn_rows_env()) return gdn_rows_env();
+    if (gdn_state_slm()) return 4;
+    return gemm_defaults().gdn_rows == 4 ? 4 : 8;
+  }
   // x, ab (the raw projections), S, o as gdn_recur -DFUSE_GATES; work: the operands' room, the piece cut to fit it
   void gdna_run(cl_mem x, int C, cl_mem ab, int nk, int nv, cl_mem S, int T, cl_mem o, cl_mem dtb, cl_mem ssa,
                 cl_mem work, int piece) {
     const size_t block = nk * kGdnaKq + nv * kGdnaAb;
     const int seg = (int)std::min<size_t>(piece / 32, work->size / block) * 32;
     if (seg <= 0) throw std::logic_error("gdna_run: no room for a block");
-    cl_kernel kq = kernel("gdna", gdna_defs(), "gdn_kq"), kt = kernel("gdna", gdna_defs(), "gdn_abt"),
-              ks = kernel("gdna", gdna_defs() + (gdn_rows() == 4 ? " -DGS_R=4" : ""), "gdn_state");
+    const int gf = gdn_fast();
+    const uint32_t slm = gdn_slm_cap();
+    const bool kq_slm = (gf & 2) && (!slm || slm >= 36u * 1024u);
+    const int rep = (nk > 0 && nv % nk == 0) ? nv / nk : 1;
+    const bool abt_pair = (gf & 4) && rep >= 2 && rep <= 4 && (!slm || slm >= (uint32_t)(2 + 2 * rep) * 4096u);
+    const bool st_slm = gdn_state_slm();
+    const int rows = gdn_rows();
+    cl_kernel kq = kernel("gdna", gdna_defs() + (kq_slm ? " -DGKQ_SLM" : ""), "gdn_kq"),
+              kt = kernel("gdna", gdna_defs() + (abt_pair ? " -DGABT_REP=" + std::to_string(rep) : ""), "gdn_abt"),
+              ks = kernel("gdna", gdna_defs() + (rows == 4 ? " -DGS_R=4" : "") + (st_slm ? " -DGS_SLM" : ""),
+                          "gdn_state");
     for (int c0 = 0; c0 < T; c0 += seg) {
       const int t = std::min(seg, T - c0), nb = (t + 31) / 32;
       const cl_mem abt = from(work, (size_t)nk * (seg / 32) * kGdnaKq);
       const uint64_t kb = (uint64_t)nk * nb * kGdnaKq, tb = (uint64_t)nv * nb * kGdnaAb;
-      const size_t one = 16, wg = 256, gq = (size_t)nk * nb * 16, gt = (size_t)nv * nb * 16,
-                   gs = (size_t)nv * 256 * (8 / gdn_rows());
+      const size_t lq = kq_slm ? 256 : 16, gq = (size_t)nk * nb * lq;
+      const size_t lt = abt_pair ? (size_t)(16 * rep) : 16, gt = (size_t)(abt_pair ? nk : nv) * nb * lt;
+      const size_t wg = 256, gs = (size_t)nv * 256 * (8 / rows);
       set_args(kq, 0, x, C, nk, c0, t, nb, work);
       launch_bytes(kb + (uint64_t)t * 2 * nk * 512);
-      run("gdn_kq", kq, 1, &gq, &one);
+      run("gdn_kq", kq, 1, &gq, &lq);
       set_args(kt, 0, x, C, nk, nv, c0, t, nb, work, ab, dtb, ssa, abt);
       launch_bytes(kb + tb + (uint64_t)t * (2 * nk * 512 + 2 * nv * 4));
-      run("gdn_abt", kt, 1, &gt, &one);
+      run("gdn_abt", kt, 1, &gt, &lt);
       set_args(ks, 0, x, C, nk, nv, c0, t, nb, work, abt, S, o);
       launch_bytes(kb + tb + 2ull * S->size + (uint64_t)t * 2 * nv * 512);
       run("gdn_state", ks, 1, &gs, &wg);
@@ -854,15 +893,17 @@
     static std::mutex mu;
     static std::map<std::string, bool> known;
     std::lock_guard<std::mutex> g(mu);
-    const std::string key = cl_.device_id + (gdn_xemu() ? "|emulated" : "") + (gdn_rows() == 4 ? "|r4" : "");
+    const std::string key = cl_.device_id + (gdn_xemu() ? "|emulated" : "") + (gdn_rows() == 4 ? "|r4" : "") +
+                            (gdn_fast() ? "|f" + std::to_string(gdn_fast()) : "");
     auto it = known.find(key);
     if (it == known.end()) {
       it = known.emplace(key, gdnx_check(true)).first;
       if (it->second)
-        zlog::eprintf("inferzero: DeltaNet with its products made ahead (ARC_GDN_AHEAD), pieces of %d tokens%s: "
+        zlog::eprintf("inferzero: DeltaNet with its products made ahead (ARC_GDN_AHEAD), pieces of %d tokens%s%s: "
                       "checked against gdn_chunk\n", gdn_ahead(),
                       gdn_xemu() ? (gdn_rows() == 4 ? ", DPAS emulated, 4 state rows a sub-group" : ", DPAS emulated")
-                                 : gdn_rows() == 4 ? ", 4 state rows a sub-group" : "");
+                                 : gdn_rows() == 4 ? ", 4 state rows a sub-group" : "",
+                      gdn_fast() ? (", ARC_GDN_FAST=" + std::to_string(gdn_fast())).c_str() : "");
     }
     gdna_ = it->second;
   }

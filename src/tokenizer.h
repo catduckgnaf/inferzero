@@ -329,6 +329,7 @@ class Tokenizer {
       return e;
     };
     size_t gap = 0, i = 0;
+    size_t num_end = 0;  // (tekken: the end of the run of digits that i is in, kept from one group to the next)
     while (i < n) {
       size_t m = 0;
       for (auto alt : {+0, +1}) {  // A, then B; each with the optional leading character first
@@ -343,9 +344,9 @@ class Tokenizer {
         m = i;
         size_t most = digits1 ? 1 : 3;
         if (tekken && !digits1) {  // \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))
-          size_t e = i;
-          while (e < n && k[e] == kN) ++e;
-          most = (e - i) % 3 ? (e - i) % 3 : 3;
+          if (num_end <= i)
+            for (num_end = i; num_end < n && k[num_end] == kN;) ++num_end;
+          most = (num_end - i) % 3 ? (num_end - i) % 3 : 3;
         }
         while (m < n && m - i < most && k[m] == kN) ++m;
       }

@@ -20,6 +20,8 @@
 //   slab  a prompt's expert products: decode_w8 alone, the engine's expert tile alone, both, and the tile that decodes
 //         its own weights (bench/pp_kit_slab.h): the decode's share, the most a read-once form saves. Qwen4's expert
 //         shapes and a dense 5,120 x 25,600 matrix at 16 rows. Any GPU (its engine's tile form); not in all
+//   narrow the expert tile with 4- and 2-bit weights in the DPAS's own order, and with one scale a column and a token
+//         (bench/pp_kit_narrow.h), against the engine's on the same values. 16-lane XMX; not in all
 // usage: pp_kit [gdn|moe|ink|iattn|attn|vit|all]   pp_kit hc [--rows 1,2,4,8]   pp_kit slab
 //   from the repository's (or the package's) root: it reads zero/kernels and bench
 // env: PK_T (tokens of the DeltaNet's chunk, 8192), PK_ITERS (timed passes, 12), PK_EMU=1 (no XMX: DPAS emulated, the
@@ -219,12 +221,13 @@ static bool gdn_part(ClRt& cl, bool emu) {
 #include "pp_kit_vit.h"
 #include "pp_kit_hc.h"
 #include "pp_kit_slab.h"
+#include "pp_kit_narrow.h"
 
 int main(int argc, char** argv) {
   const std::string what = argc > 1 ? argv[1] : "all";
   if (what != "gdn" && what != "moe" && what != "ink" && what != "iattn" && what != "attn" && what != "vit" &&
-      what != "all" && what != "hc" && what != "slab") {
-    printf("usage: pp_kit [gdn|moe|ink|iattn|attn|vit|all], pp_kit hc [--rows 1,2,4,8], pp_kit slab\n"
+      what != "all" && what != "hc" && what != "slab" && what != "narrow") {
+    printf("usage: pp_kit [gdn|moe|ink|iattn|attn|vit|all], pp_kit hc [--rows 1,2,4,8], pp_kit slab, pp_kit narrow\n"
            "It takes the first Intel GPU; ZE_AFFINITY_MASK=N takes another (a number with no GPU ends in a crash of "
            "the driver)\n");
     return 2;
@@ -262,6 +265,12 @@ int main(int argc, char** argv) {
   if (!xmx16 && !emu && (!xmx || !sg8_part)) {
     printf("this GPU has no %sXMX: nothing to measure here (PK_EMU=1: the checks alone)\n", xmx ? "16-lane " : "");
     return 0;
+  }
+  if (what == "narrow") {
+    if (!xmx16) { printf("narrow: needs 16-lane XMX\n"); return 0; }
+    const bool ok = narrow_part(cl);
+    printf("\npp_kit: %s\n", ok ? "done, every check ok" : "done, SOMETHING FAILED, see above");
+    return ok ? 0 : 1;
   }
   if (emu) printf("DPAS emulated (PK_EMU=1): the checks count, the times don't\n");
   bool ok = true;

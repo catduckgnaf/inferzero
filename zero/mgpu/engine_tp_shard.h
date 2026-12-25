@@ -164,6 +164,11 @@
     }
     return {b * unit, e * unit};
   }
+  // rank r's columns of the shared expert, in tiles of 256. Fewer tiles than GPUs: ARC_TP_WEIGHTS cannot give every GPU
+  // one (tp_range throws), so the even cut, whose last GPUs hold none
+  static TpRange tp_sh_range(int64_t ffs, int N, int r) {
+    return ffs / 256 < N ? tp_even_range(ffs, 256, N, r) : tp_range(ffs, 256, N, r);
+  }
   std::deque<std::vector<uint8_t>> tp_keep_;               // (the cut tensors' bytes, freed after the load: tp_loaded)
   std::unordered_map<std::string, GgufTensor> tp_cut_;     // (name -> this shard's part)
   using TpRuns = std::vector<std::pair<int64_t, int64_t>>;  // [begin, end) ranges, in order
@@ -377,7 +382,7 @@
     static const bool want_sh_split = getenv("ARC_TP_SH_SPLIT") && atoi(getenv("ARC_TP_SH_SPLIT")) != 0;
     if (want_sh_split && moe && !hp.gemma && !hp.inkling && !lat && tpg_.ffs >= 512 && tpg_.ffs % 256 == 0) {
       tp_sh_split_ = true;
-      tpf_sh_ = tp_range(tpg_.ffs, 256, N, r);
+      tpf_sh_ = tp_sh_range(tpg_.ffs, N, r);
       hp.n_ff_shexp = (int)(tpf_sh_.second - tpf_sh_.first);
     }
     if (want_sh_split) {
@@ -623,15 +628,16 @@
     if (dot == std::string::npos || il < 0 || il >= hp.n_layer) return 1.0;
     const std::string s = name.substr(dot + 1);
     const int N = opt.tp_size;
-    auto part = [&](int64_t total, int64_t unit) {
+    auto part = [&](int64_t total, int64_t unit, bool shared = false) {
       if (total <= 0) return 1.0;
+      auto cut = [&](int r) { return shared ? tp_sh_range(total, N, r) : tp_range(total, unit, N, r); };
       if (rank >= 0) {  // (one rank's own share: runz's per-block report)
-        const TpRange range = tp_range(total, unit, N, rank);
+        const TpRange range = cut(rank);
         return (double)(range.second - range.first) / (double)total;
       }
       int64_t largest = 0;
       for (int r = 0; r < N; ++r) {
-        const TpRange range = tp_range(total, unit, N, r);
+        const TpRange range = cut(r);
         largest = std::max(largest, range.second - range.first);
       }
       return (double)largest / (double)total;
@@ -653,7 +659,7 @@
           if (tp_att_qsplit_)
             return r->unit == U::KvHeads ? 1.0 / (double)tpg_.nkv : tp_qsplit_most() / (double)tpg_.nh;
           return part(tpg_.nkv, 1);
-        case U::ShFfn: return part(tpg_.ffs, 256);
+        case U::ShFfn: return part(tpg_.ffs, 256, true);
         case U::Ffn: return part(tpg_.ff, 256);
       }
     // (Qwen4's fused attn_qkv_gate / ssm_beta_alpha, as the file lists them: both halves split by k-head, the views

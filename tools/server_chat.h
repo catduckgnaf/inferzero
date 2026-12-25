@@ -316,7 +316,8 @@
     // (its answer would stand still for a whole segment), and for a prompt that lost a segment to a cancel, until it is
     // finished: a client that times out inside a segment and retries gets as far each time as chunk by chunk
     const bool lost_segment = lost_.has(P);
-    prompt_plan::Grid grid;  // (the prompt checkpoints' places, set after the system prompt below; none until then)
+    prompt_plan::Grid grid;  // (the prompt checkpoints' places, set for each stage after the system prompt, below)
+    size_t ckpt_from = 0;    // (the first one's distance counts from here: the system prompt's end)
     auto call_tokens = [&]() -> size_t {
       if (lost_segment) return eng_.max_chunk;
       for (int k = 0; k < (int)slots_.size(); ++k)
@@ -339,7 +340,7 @@
       if (add.empty()) return false;
       for (int i = 0; i < eng_.ckpt_count(); ++i) have.push_back(eng_.ckpt_pos(i));
       keep =
-          prompt_plan::kept(have, add, grid.base, eng_.ckpt_one_bytes(),
+          prompt_plan::kept(have, add, ckpt_from, eng_.ckpt_one_bytes(),
                             eng_.ckpt_cap() / std::max<size_t>(1, slots_.size()));
       std::vector<int> in;
       std::copy_if(pc.inside.begin(), pc.inside.end(), std::back_inserter(in), ckpt_kept);
@@ -352,22 +353,33 @@
         if (!ckpt_kept(eng_.ckpt_pos(i))) eng_.ckpt_drop(i);
       if (grid.at(at) && ckpt_kept((int)at)) eng_.ckpt_take();
     };
+    const bool jit = !eng_.w8_resident && !eng_.w8_jit_chunked;  // (just-in-time weights, layer by layer)
+    auto jit_slot_piece = [&] { return std::max<size_t>(eng_.max_chunk, 8192); };
     // runs P[done, upto); false when cancelled (cached_ then matches the engine again)
     auto feed_tokens = [&](size_t upto) {
       size_t segment_to = 0;  // (the end of the segment that runs; 0: a chunk)
       try {
-        if (!eng_.w8_resident && !eng_.w8_jit_chunked && upto > done) {
+        if (jit) {
           // just-in-time weights: one call, so the engine runs the prompt layer by layer (each matrix decoded once);
-          // progress is reported per layer (--slots: calls of up to 8192 tokens, other slots' steps in between).
+          // progress is reported per layer (--slots: calls of up to 8192 tokens, other slots' steps in between). With
+          // checkpoints a call ends where the engine's own segments end (grid.step), so nothing is decoded more often.
           // Not w8_jit_chunked (ARC_W8_RESIDENT=0): its dense copies decode just in time too, but its prompt runs
           // in the chunks below, as with resident weights
-          const size_t piece = slots_.size() > 1 ? std::max<size_t>(eng_.max_chunk, 8192) : upto - done;
           while (done < upto) {
+            if (client_gone()) return false;
             prompt_turn();
-            const size_t base = done, to = std::min(upto, done + piece);
+            const size_t base = done;
+            prompt_plan::Piece pc;
+            pc.to = slots_.size() > 1 ? std::min(upto, done + jit_slot_piece())
+                                      : prompt_plan::jit_to(done, upto, grid.step);
+            const size_t to = pc.to;
+            const bool ckpt = plan_ckpts(pc);
             eng_.progress = [&](int d, int) { report_in(base + d); };
+            eng_.prompt_more = (int)(P.size() - to);
+            eng_.dfl_later = to < upto && upto - to >= eng_.dfl_window_len();  // (the drafter reads this stage's end)
             logits = eng_.forward(P.data() + done, (int)(to - done));
             eng_.progress = nullptr;
+            if (ckpt) take_ckpts(to);
             cached_.insert(cached_.end(), P.begin() + done, P.begin() + to);
             done = to;
             report(done);
@@ -498,34 +510,42 @@
     // prompt checkpoints (#147): a DeltaNet hybrid resumes only where its recurrent states were kept, so a request
     // that shares a long start with an earlier one past the system prompt (a classifier's conversation that changes
     // at its end; an agent's growing user message) took the whole tail again. Host snapshots at the chunk boundaries
-    // after the system prompt, up to the next stage's cut, let it resume at the last one before it diverges
+    // after the system prompt, in every stage up to its cut, let it resume at the last one before it diverges
     // (prepare_prefix). Under ARC_PROMPT_CKPT_GB of host RAM (default 1, split among the slots; 0: none): when the
     // next would pass it, the one whose neighbours are closest goes, so they thin out evenly over a long prompt
-    // (prompt_plan::kept). The boundaries are the chunks' own (sys_cut + k * step, step a multiple of max_chunk): the
-    // prompt is processed in the same pieces as without them; feed_tokens takes them, those inside a segment too. Not
-    // with media (the token path only) or layer-major just in time (each piece would read every matrix again);
-    // w8_jit_chunked (ARC_W8_RESIDENT=0) takes them: its pieces are the chunks below, the same forwards as without
-    // the checkpoints, so the snapshots cost nothing extra there
+    // (prompt_plan::kept). The boundaries are the chunks' own (the stage's start + k * step, step a multiple of
+    // max_chunk; the first stage of a resumed prompt counts from the system prompt's end): the prompt is processed in
+    // the same pieces as without them; feed_tokens takes them, those inside a segment too. Not with media (the token
+    // path only). Layer-major just in time: between the engine's own segments of up to 16,384 tokens (jit_step), as a
+    // shorter piece would decode every matrix again. Until 2026-12-25 it took none, and no stage but the first did: an
+    // agent's tool results after one user message had none either (#239)
     // (ring models: the shared attention's, Muse Glimmer, whose checkpoints carry the window; Gemma 4's none)
     if (ok && !client_gone() && (!rings_ || eng_.att_rings()) && spans.empty() &&
-        (eng_.w8_resident || eng_.w8_jit_chunked) && eng_.ckpt_cap() > 0) {
+        eng_.ckpt_cap() > 0) {
       const size_t mc = (size_t)std::max(1, eng_.max_chunk);
-      grid.lim = P.size();
-      if (turn_cut > done && turn_cut < gen_cut) grid.lim = turn_cut;
-      else if (gen_cut > done && gen_cut < P.size()) grid.lim = gen_cut;
-      grid.step = (std::max<size_t>(mc, 2048) + mc - 1) / mc * mc;
-      grid.base = std::min(sys_cut, done);
+      grid.step = !jit                 ? (std::max<size_t>(mc, 2048) + mc - 1) / mc * mc
+                  : slots_.size() > 1 ? jit_slot_piece()
+                                      : prompt_plan::jit_step((size_t)std::max(1, eng_.prompt_seg_len()));
+      ckpt_from = std::min(sys_cut, done);
+      grid.base = jit ? done : ckpt_from;
     }
+    // a stage of the prompt with its checkpoints, the next one's counted from this one's end
+    auto stage = [&](size_t upto) {
+      grid.lim = upto;
+      const bool fed = feed(upto);
+      grid.base = done;
+      return fed;
+    };
     if (ok && !client_gone() && turn_cut > done && turn_cut < gen_cut) {
-      ok = feed(turn_cut);
+      ok = stage(turn_cut);
       if (ok) eng_.snapshot(2);
     }
     if (ok && !client_gone() && gen_cut > done && gen_cut < P.size()) {
-      ok = feed(gen_cut);
+      ok = stage(gen_cut);
       if (ok) eng_.snapshot(0);
       if (ok && turn_cut == gen_cut) eng_.snapshot(2);
     }
-    if (ok && !client_gone()) ok = feed(P.size());
+    if (ok && !client_gone()) ok = stage(P.size());
     if (ok && done == P.size()) {
       eng_.snapshot(1);
       lost_.finished(P);

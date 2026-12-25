@@ -72,6 +72,7 @@ static const char* glimmer_note();  // (Muse Glimmer's)
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <random>
 #include <sstream>
@@ -1323,6 +1324,10 @@ static int server_main(int argc, char** argv) {
       int gpus = 1;  // (--gpus N: each context as a split over N GPUs sizes it, a running split server's /props)
       for (int j = 1; j + 1 < argc; ++j)
         if (std::string(argv[j]) == "--gpus") gpus = std::clamp(atoi(argv[j + 1]), 1, 64);
+      for (int j = 1; j + 1 < argc; ++j)  // (--mode M: as a server started with it loads each model)
+        if (std::string(argv[j]) == "--mode")
+          if (const int v = Engine::mode_by_name(argv[j + 1]); v >= 0)
+            plat::set_env("ARC_FN_PRECISE", std::to_string(v).c_str());
       return list_models(speech, gpus, std::filesystem::path(argv[0]).parent_path());
     }
   zlog::start();  // (the log's prefixes and whole lines: src/log.h; --log-* below)
@@ -1330,9 +1335,8 @@ static int server_main(int argc, char** argv) {
   std::string log_dir_opt;  // (--log-dir: src/server_log.h)
   int port = 8090;  // (the port zero-server, both launchers and Docker use; 8080 before 2026-11-19, launcher review)
   bool help_all = false;  // (--help all: every option; --help alone: the short page)
-  bool swap = true, help = false, web_tools = true, terminal = true, precise = false, fast = false;
-  bool faster_precise = false;  // (--faster-precise: precise mode with the int8 KV cache, Qwen4's default)
-  bool precise_f16 = false;     // (--precise-f16: precise mode with the f16 KV cache, ARC_FN_PRECISE=1)
+  bool swap = true, help = false, web_tools = true, terminal = true;
+  int mode = -1;  // (--mode fast, balanced or precise: ARC_FN_PRECISE=0, 2, 1)
   bool trust_proxy = false;  // (--trust-local-proxy, #109: tools/server_remote.h trusted_proxy)
   // (--no-webui / INFERZERO_NO_WEBUI=1: API only, src/http.h api_only; for use behind a reverse proxy)
   bool no_webui = getenv("INFERZERO_NO_WEBUI") && atoi(getenv("INFERZERO_NO_WEBUI")) != 0;
@@ -1366,8 +1370,8 @@ static int server_main(int argc, char** argv) {
       {"--port", "a port, 1..65535"}, {"--ctx", "a number of tokens, or auto"}, {"--chunk", "a number of tokens, 0 = auto"},
       {"--expert-cache-gb", "GiB, e.g. 6"}, {"--expert-cache-pct", "a percentage, e.g. 40"}, {"--expert-ram-gb", "GiB, e.g. 200"}, {"--driver-reserve-gb", "GiB, 0 to 8, e.g. 0.5"},{"--no-stream", ""},
       {"--pack", "a MoE .gguf file (its -00001-of- part when split)"}, {"--alias", "a model id"},
-      {"--webui", "a folder with index.html"}, {"--budget", "GiB"}, {"--fit", "auto, speed, context or weights"},{"--attn-f32", ""}, {"--act256", ""}, {"--precise", ""}, {"--fast", ""}, {"--npu", "on, off or force"},
-      {"--faster-precise", ""}, {"--precise-f16", ""},
+      {"--webui", "a folder with index.html"}, {"--budget", "GiB"}, {"--fit", "auto, speed, context or weights"},
+      {"--attn-f32", ""}, {"--act256", ""}, {"--mode", "fast, balanced or precise"}, {"--npu", "on, off or force"},
       {"--mtp", ""}, {"--mtp-model", "an MTP head .gguf"},
       {"--dflash", "a DFlash2 drafter folder (with model.safetensors) or .gguf file"},
       {"--dspark", "a DSpark drafter .gguf"}, {"--no-dflash", ""},
@@ -1492,10 +1496,12 @@ static int server_main(int argc, char** argv) {
     }
     else if (a == "--attn-f32") so.eo.attn_int8 = false;
     else if (a == "--act256") so.eo.act32_all = false;
-    else if (a == "--precise") precise = true;
-    else if (a == "--fast") fast = true;  // (Flash Next's fast mode, ARC_FN_PRECISE=0)
-    else if (a == "--faster-precise") faster_precise = true;  // (ARC_FN_PRECISE=2)
-    else if (a == "--precise-f16") precise_f16 = true;  // (ARC_FN_PRECISE=1)
+    else if (a == "--mode") {
+      const std::string v = next();
+      mode = Engine::mode_by_name(v);
+      if (mode < 0) throw std::runtime_error("--mode: expected fast, balanced or precise (got \"" + v + "\")");
+    }
+    else if (const char* m = Engine::old_mode_flag(a)) throw std::runtime_error(a + " is now " + m);
     else if (a == "--npu") {  // (kept by every model switch: so.eo)
       std::string v = next();
       for (char& c : v) c = (char)tolower((unsigned char)c);
@@ -1604,20 +1610,11 @@ static int server_main(int argc, char** argv) {
   ClRt::use_sysman() = sysman_vram::enabled();
 #endif
   if (!help) {
-    // (--fast: Qwen4 / Flash Next's fast mode, as ARC_FN_PRECISE=0, read by the engine when it first loads such a
-    //  model; for the whole process, so a model switch keeps it. Precise mode is the default since 2026-11-22:
-    //  --precise, ARC_FN_PRECISE=on (Qwen4's int8 KV cache, Flash Next's f16 one), and --faster-precise,
-    //  ARC_FN_PRECISE=2 (the int8 one on both), ask for it by name and win over --fast; --precise-f16,
-    //  ARC_FN_PRECISE=1 (the f16 one on both), wins over all)
-    if (precise_f16) {
-      plat::set_env("ARC_FN_PRECISE", "1");
-    } else if (precise || faster_precise) {
-      plat::set_env("ARC_FN_PRECISE", faster_precise ? "2" : "on");
-    } else if (fast) {
-      plat::set_env("ARC_FN_PRECISE", "0");
-      zlog::eprintf("fast mode: on (Qwen4 / Qwen3.8 Flash Next: one int8 pass, about 1.7x the prompt speed, KL up to "
-                    "~0.05 on markdown and code)\n");
-    }
+    // (--mode: ARC_FN_PRECISE, read by the engine when it first loads a model with modes; for the whole process, so a
+    //  model switch keeps it. A variant's alias, qwen4-fast, asks for one model's by name, over it)
+    if (mode >= 0) plat::set_env("ARC_FN_PRECISE", std::to_string(mode).c_str());
+    if (const int m = Engine::fn_mode_env(); m >= 0 && m != Engine::kFnPreciseOwn)
+      zlog::eprintf("mode: %s (--mode; for the models that have more than one)\n", Engine::mode_name(m));
     if (port < 1 || port > 65535) throw std::runtime_error("--port: expected 1..65535 (got " + std::to_string(port) + ")");
     if (host.empty()) throw std::runtime_error("--host: an address or name is required");
     if (!so.ctx_auto && so.eo.ctx < 1) throw std::runtime_error("--ctx: expected 1 or more tokens (or auto)");
@@ -1686,8 +1683,8 @@ static int server_main(int argc, char** argv) {
             "  --mtp                 faster answers with the model's own drafts, the same text\n"
             "  --gpus N              one model over N GPUs (--split layer: by layers; docs/multi-gpu.md)\n"
             "  --slots N             N conversations at once (1..8)\n"
-            "  --fast                Qwen4 / Qwen3.8 Flash Next's fast mode (prompts ~1.7x as fast, less exact)\n"
-            "  --precise-f16         Qwen4 precise mode with the f16 KV cache (the default keeps an int8 one)\n"
+            "  --mode NAME           fast, balanced or precise: speed against accuracy (Qwen4, Flash Next, NemoChonk;\n"
+            "                        --help all says what each does)\n"
             "  --think-budget N      at most N reasoning tokens a reply\n"
             "  --alias NAME          the model's id in the API (default: the file name)\n"
             "  --list-models         the models it can load, as JSON, each with its automatic context\n"
@@ -1839,21 +1836,20 @@ static int server_main(int argc, char** argv) {
             "  --attn-f32            f32 attention (tests)\n"
             "  --act256              one activation scale per 256 values in the prompt GEMMs (not 32; faster on XMX\n"
             "                        GPUs perhaps, less accurate: check the KL first)\n"
-            "  --fast                Qwen4 / Qwen3.8 Flash Next's fast mode (ARC_FN_PRECISE=0): one int8 pass, Q8_0\n"
-            "                        rows for the PLE block, requantized Q4_K prompt rows: about 1.7x the prompt\n"
-            "                        speed, KL on markdown 0.0033 -> 0.0415, prose 0.0073 -> 0.0109 (Flash Next's);\n"
-            "                        other models are unchanged. The default is the precise mode (--precise: BF16\n"
-            "                        hyper-connection, router and PLE rows, two int8 passes everywhere; Qwen4's\n"
-            "                        keys and values int8, Flash Next's f16). With ARC_XCPU (the CPU computing\n"
-            "                        missed experts: the default on discrete 16-lane cards) the CPU's experts run\n"
-            "                        one pass by default; ARC_XCPU_Q2=1: both (exact)\n"
-            "  --faster-precise      Qwen4 / Flash Next's precise mode, the int8 KV cache (ARC_FN_PRECISE=2; Qwen4's\n"
-            "                        default since 2026-12-22; Flash Next's KL with it is not measured yet): four\n"
-            "                        64-dim scale blocks a row, a f16 ring of the last 128 tokens' K/V for decode\n"
-            "                        (single slot); Qwen4 at 64K about 0.6 GiB less than f16, more room for the\n"
-            "                        expert cache. Saved states carry -kv8\n"
-            "  --precise-f16         the precise mode with the f16 KV cache, Flash Next's default and Qwen4's before\n"
-            "                        2026-12-22 (ARC_FN_PRECISE=1); wins over --precise, --faster-precise and --fast\n"
+            "  --mode fast|balanced|precise   speed against accuracy, for the models with more than one mode: Qwen4\n"
+            "                        and Flash Next (all three) and NemoChonk (fast and precise; balanced is its\n"
+            "                        precise); the others have one. Kept over a model switch. The web UI's model menu\n"
+            "                        changes it for one model; an API client writes -fast, -balanced or -precise\n"
+            "                        after the model's id.\n"
+            "                        fast: one int8 pass, about 1.7x the prompt speed, less exact on code and tables\n"
+            "                        (Flash Next's KL on markdown 0.0033 -> 0.0415, prose 0.0073 -> 0.0109).\n"
+            "                        balanced: two int8 passes, keys and values in int8 with the last 128 tokens' in\n"
+            "                        f16 (one slot): nearly as exact as precise, faster and with less memory (Qwen4\n"
+            "                        at 64K about 0.6 GiB). Qwen4's default; Flash Next's KL with it is not measured.\n"
+            "                        precise: two int8 passes, keys and values in f16: the closest to full precision.\n"
+            "                        Flash Next's default; on Qwen4 and Flash Next it saves no conversations.\n"
+            "                        With ARC_XCPU (the CPU computing missed experts: the default on discrete 16-lane\n"
+            "                        cards) the CPU's experts run one pass by default; ARC_XCPU_Q2=1: both (exact)\n"
             "  GPU: picked at start: Xe2 / Xe3 GPUs (no 8-lane sub-groups) get 16-lane kernels, and XMX for the prompt\n"
             "  GEMMs when their results match the DP4a kernels' on a test (ARC_NO_XMX=1: DP4a; ARC_NO_SG8=1: 16 lanes).\n"
             "  Discrete cards also: prompt attention as flash attention on XMX (ARC_ATTN_FX=0: off; iGPUs with 16-lane\n"
@@ -2027,6 +2023,29 @@ static int server_main(int argc, char** argv) {
   ServeOpts cur_so = so;  // (the loaded model's options: a change of --slots loads it again with them)
   std::vector<ModelInfo> catalog = swap ? scan_models() : std::vector<ModelInfo>();
   std::string catalog_fp = swap ? models_fingerprint() : std::string();  // (the files the catalog was scanned from)
+  // (-m FILE served under a name the catalog does not have: the file's stem, or a file outside the model folders. An
+  //  entry of its own, so its modes can be picked too. Before 2026-12-25 "<name>-fast" was an unknown name there and
+  //  answered by the loaded mode)
+  std::optional<ModelInfo> started;
+  bool started_outside = false;  // (its file is in none of the catalog's folders)
+  if (swap && cur) {
+    bool named = false;
+    for (const ModelInfo& m : catalog) named = named || alias_is(m, cur->alias);
+    for (const ModelInfo& m : catalog)
+      if (!named && !started && m.supported && same_file(m.path, cur->path)) started = m;
+    if (!named && !started)
+      for (const ModelInfo& m : scan_models(cur->path))
+        if (!started && m.supported) started = m, started_outside = true;
+    if (started) {
+      started->alias = started->name = started->base = cur->alias;
+      started->shortcut.clear(), started->old_alias.clear(), started->tags.clear();
+      started->vision = cur->srv->has_vision(), started->audio = cur->srv->has_audio();
+      started->mtp = so.eo.mtp;
+      started->projector = cur->projector;
+      started->draft = !so.dflash_auto ? 1 : !so.eo.mtp_block ? 2 : 0;
+      started->as_started = true;
+    }
+  }
   // (QUEUE row 15 step 2, 2026-11-22: a catalog entry's option variants, loaded by their alias, the entry's with the
   //  variant's suffix (qwen3.8-27b-mtp-fastdraft, from --list-models' variants): find_model makes the entry
   //  (with_variant, kept here, never moved) and a load applies its option (apply_variant). The option catalog is read
@@ -2037,14 +2056,38 @@ static int server_main(int argc, char** argv) {
   auto catalog_entry = [&](const std::string& want, ModelInfo& variant) -> const ModelInfo* {
     for (const ModelInfo& m : catalog)
       if (m.supported && (alias_is(m, want) || m.name == want || m.file == want)) return &m;
-    for (const ModelInfo& m : catalog)
+    auto variant_entry = [&](const ModelInfo& m, const std::string& id) -> const ModelInfo* {
       for (const ModelVariant& v : variants_of(m, opt_cat)) {
-        if (m.alias + v.suffix != want && (m.shortcut.empty() || m.shortcut + v.suffix != want)) continue;
+        if (m.alias + v.suffix != id && (m.shortcut.empty() || m.shortcut + v.suffix != id)) continue;
+        // (the mode the entry loads in anyway: the entry itself, or it would be loaded a second time)
+        if (v.option == "fn_precise" && std::to_string(model_mode(m)) == v.value) return &m;
         EngineOptions probe;
         if (!apply_variant(probe, v.option, v.value)) continue;
         variant = with_variant(m, v);
         return &variant;
       }
+      return nullptr;
+    };
+    if (started && started->alias == want) return &*started;
+    for (const ModelInfo& m : catalog)
+      if (const ModelInfo* e = variant_entry(m, want)) return e;
+    if (started)
+      if (const ModelInfo* e = variant_entry(*started, want)) return e;
+    // (a mode after the name of a model that has no such mode, "qwen3.5-4b-fast": that model in the form it has, not
+    //  the loaded one; and after an org/repo or a file name. NemoChonk's balanced is its precise, as in serverz --mode)
+    for (const char* mode : {"fast", "balanced", "precise"}) {
+      const std::string suffix = std::string("-") + mode;
+      if (want.size() <= suffix.size() || want.compare(want.size() - suffix.size(), suffix.size(), suffix)) continue;
+      const std::string name = want.substr(0, want.size() - suffix.size());
+      const ModelInfo* b = started && started->alias == name ? &*started : nullptr;
+      for (const ModelInfo& m : catalog)
+        if (!b && m.supported && (alias_is(m, name) || m.name == name || m.file == name || m.shortcut == name)) b = &m;
+      if (!b) continue;
+      if (const ModelInfo* e = variant_entry(*b, b->alias + suffix)) return e;
+      if (suffix == "-balanced")
+        if (const ModelInfo* e = variant_entry(*b, b->alias + "-precise")) return e;
+      return b;
+    }
     return nullptr;
   };
   // the entry of a loaded or listed alias: the catalog's, or a variant's made before
@@ -2053,15 +2096,20 @@ static int server_main(int argc, char** argv) {
       if (alias_is(m, alias)) return &m;
     for (const ModelInfo& m : variant_infos)
       if (alias_is(m, alias)) return &m;
+    if (started && started->alias == alias) return &*started;
     return nullptr;
   };
-  // (the model lists: the loaded variant first, as the catalog's loaded entry is listed, then the catalog)
-  auto listed_models = [&]() {
+  // (the model lists: the loaded variant, or the one being loaded (target), first, as the catalog's loaded entry is
+  //  listed, then the catalog. The start's own entry too when a request can still load it only by that name)
+  auto listed_models = [&](const std::string& target) {
+    const std::string now = cur ? cur->alias : target;
     std::vector<ModelInfo> v;
-    if (cur)
-      for (const ModelInfo& m : variant_infos)
-        if (m.alias == cur->alias) v.push_back(m);
+    for (const ModelInfo& m : variant_infos)
+      if (m.alias == now) v.push_back(m);
+    const bool first = started && (now == started->alias || (!v.empty() && v[0].vbase == started->alias));
+    if (first) v.push_back(*started);
     v.insert(v.end(), catalog.begin(), catalog.end());
+    if (started_outside && !first) v.push_back(*started);
     return v;
   };
   std::shared_mutex swap_mu;  // requests share it; switching models takes it exclusively
@@ -2084,6 +2132,19 @@ static int server_main(int argc, char** argv) {
   auto model_name = [](const std::string& want0) {
     // (the data folder's models were "arcinferzero/<name>" before the rename to inferzero, 2026-11-10)
     return want0.rfind("arcinferzero/", 0) == 0 ? want0.substr(3) : want0;
+  };
+  // the options a switch loads `m` with. The files given at the start (--mmproj, --mtp-model, --dflash) belong to its
+  // model: they stay for that entry and its modes, which the catalog may list without images or a drafter; its other
+  // variants (-std, -vision, ...) take what their names say, and other models find their own
+  auto opts_for = [&](const ModelInfo& m) {
+    ServeOpts s = so;
+    const bool same = same_file(m.path, model);
+    const bool own = m.as_started || (same && (m.vbase.empty() ? m.alias : m.vbase) == alias);
+    s.select_variant(m, own);
+    if (same && !own && m.vision && so.mmproj != "-") s.mmproj = so.mmproj;
+    if (!same) s.ctx_auto = true;  // (the start's context too is its model's, also when loaded again after an unload)
+    if (!own && (!m.mtp || !same)) s.eo.dflash.clear();  // (only with MTP)
+    return s;
   };
   auto former_entry = [&](const std::string& want) -> const ModelInfo* {
     // (a name a model had while loaded, which the catalog lists under another: -m <file> names it by the file's stem,
@@ -2148,7 +2209,7 @@ static int server_main(int argc, char** argv) {
     if (!swap || !cur) return false;
     for (const ModelInfo& m : catalog)
       if (m.alias == cur->alias || same_file(m.path, cur->path)) return true;
-    return false;
+    return started && same_file(started->path, cur->path);
   };
   auto memory_state = [&] {  // (GET /v1/server/memory; swap_mu held, shared or alone)
     Json r = Json::object(), c = Json::object();
@@ -2196,7 +2257,7 @@ static int server_main(int argc, char** argv) {
     bool listed = !cur;
     // (unloaded in Settings: that model's file first, not last-model.txt's)
     if (!cur && !unloaded_path.empty()) last = std::filesystem::path(unloaded_path).lexically_normal().string();
-    const std::vector<ModelInfo> lm = listed_models();  // (a loaded option variant first: QUEUE row 15)
+    const std::vector<ModelInfo> lm = listed_models(target);  // (a loaded option variant first: QUEUE row 15)
     for (const ModelInfo& m : lm) {
       if (!m.supported) continue;
       const bool loaded = !listed && m.alias == cur->alias;
@@ -2211,6 +2272,22 @@ static int server_main(int argc, char** argv) {
       j.set("name", m.name);
       j.set("loaded", loaded);
       if (!target.empty() && front) j.set("loading", true);
+      // (the modes to pick, each with the id that loads it: the entry's own for the one it loads in anyway. A mode
+      //  picked before is an entry of its own, first in the list: "variant_of" says whose)
+      if (const std::vector<int> ms = model_modes(m); !ms.empty()) {
+        const int now = model_mode(m, m.vopt == "fn_precise" ? atoi(m.vval.c_str()) : -1);
+        j.set("mode", std::string(Engine::mode_name(now)));
+        Json a = Json::array();
+        for (const int k : ms) {
+          Json x = Json::object();
+          const std::string name = Engine::mode_name(k), base = m.vbase.empty() ? m.alias : m.vbase;
+          x.set("mode", name);
+          x.set("id", k == model_mode(m) ? base : base + "-" + name);
+          a.push(x);
+        }
+        j.set("modes", a);
+        if (m.vopt == "fn_precise") j.set("variant_of", m.vbase);
+      }
       if (loaded) j.set("context_length", cur->eng->ctx);
       set_window(j, loaded ? cur->eng->ctx : 0, m.ctx_train, loaded ? cur->eng->hp.n_vocab : 0,
                  loaded ? cur->eng->hp.n_embd : 0);
@@ -2286,6 +2363,9 @@ static int server_main(int argc, char** argv) {
     clk::time_point t0{};
     int health_st = 200;
     std::string health, models, props, memory;  // (the replies: as before the switch, or while `loading`)
+    // whose turn to switch it is. A request that loaded a model keeps it (SwapHold::keep) until it has swap_mu shared:
+    // else a waiting one could load another model or mode in between, and that would answer this request
+    std::mutex turn;
   } sw;
   // the replies as they are now (sw.mu held, and swap_mu, shared or alone)
   std::function<void()> sw_snap = [&] {
@@ -2314,7 +2394,9 @@ static int server_main(int argc, char** argv) {
   struct SwapHold {
     SwapStatus& s;
     const std::function<void()>& snap;
+    std::unique_lock<std::mutex> turn;
     std::unique_lock<std::shared_mutex> lk;
+    std::unique_lock<std::mutex>* keep = nullptr;  // (where the turn goes at the end; null: to the next one)
     SwapHold(SwapStatus& s_, std::shared_mutex& m, const std::function<void()>& snap_)
         : s(s_), snap(snap_), lk(m, std::defer_lock) {
       {
@@ -2325,6 +2407,7 @@ static int server_main(int argc, char** argv) {
         }
         ++s.turns;
       }
+      turn = std::unique_lock<std::mutex>(s.turn);
       lk.lock();
       std::lock_guard<std::mutex> g(s.mu);
       snap();  // (a running request may have ended in a GPU's failure since)
@@ -2348,6 +2431,7 @@ static int server_main(int argc, char** argv) {
         snap();  // (the state after this one: for GETs while another waits, or one that comes before the count below)
       }
       lk.unlock();  // (before the count: at 0 nobody has the lock alone)
+      if (keep) *keep = std::move(turn);
       std::lock_guard<std::mutex> g(s.mu);
       --s.turns;
     }
@@ -3150,10 +3234,9 @@ static int server_main(int argc, char** argv) {
         Json in;
         Json::try_parse(rq.body, in);
         const std::string want = apic::strip_tag(in["model"].str(in["name"].str()));
-        const ModelInfo* m = nullptr;
-        for (const ModelInfo& c : catalog)
-          if (c.supported && (alias_is(c, want) || c.name == want)) m = &c;
-        if (!m) m = entry_of(want);  // (an option variant made before: QUEUE row 15)
+        ModelInfo variant;  // (qwen4-fast: known by its name before a request loaded it)
+        const ModelInfo* m = catalog_entry(want, variant);
+        if (!m) m = entry_of(want);
         if (!m && want != cur->alias) return rs.send(404, "application/json", "{\"error\":\"model not found\"}");
         const bool loaded = want == cur->alias;
         Json r = Json::object();
@@ -3177,7 +3260,7 @@ static int server_main(int argc, char** argv) {
         return rs.send(200, "application/json", r.dump());
       }
       Json ms = Json::array();
-      const std::vector<ModelInfo> lm = listed_models();  // (a loaded option variant too: QUEUE row 15)
+      const std::vector<ModelInfo> lm = listed_models("");  // (a loaded option variant too: QUEUE row 15)
       for (const ModelInfo& m : lm)
         if (m.supported && (rq.path == "/api/tags" || m.alias == cur->alias)) ms.push(entry(&m, m.alias, m.vision, m.mtp));
       if ((rq.path == "/api/ps" || rq.path == "/api/tags") && !ms.size())  // (--no-swap: no catalog, the loaded model)
@@ -3296,16 +3379,24 @@ static int server_main(int argc, char** argv) {
       if (!state_lock(lk, rq, rs)) return;
       return rs.send(200, "application/json", models_json("").dump());
     }
+    // (held from the look at the loaded model to the end of the answer: no switch in between)
+    std::shared_lock<std::shared_mutex> lk(swap_mu, std::defer_lock);
+    std::unique_lock<std::mutex> turn;  // (after a load: until `lk` has the model it loaded)
     if (swap && rq.method == "POST" && rq.path == "/v1/chat/completions") {
       Json body;
       const std::string want = Json::try_parse(rq.body, body) ? body["model"].str() : "";
-      bool other = false;
-      {
-        std::shared_lock<std::shared_mutex> lk(swap_mu);
-        other = !want.empty() && (!cur || want != cur->alias) && !known_unknown(want);
-      }
-      if (other) {
+      auto loaded = [&] {  // (the loaded model by its id or another of its names; swap_mu held)
+        if (!cur) return false;
+        if (want == cur->alias) return true;
+        ModelInfo variant;
+        const ModelInfo* e = catalog_entry(model_name(want), variant);
+        return e && e->alias == cur->alias;
+      };
+      lk.lock();
+      if (!want.empty() && !known_unknown(want) && !loaded()) {
+        lk.unlock();
         SwapHold hold(sw, swap_mu, sw_snap);
+        hold.keep = &turn;
         const ModelInfo* m = !cur || want != cur->alias ? find_model(want) : nullptr;
         if (!m && (!cur || want != cur->alias)) {
           std::lock_guard<std::mutex> g(unknown_mu);
@@ -3320,13 +3411,7 @@ static int server_main(int argc, char** argv) {
           if (cur) former_alias[cur->alias] = cur->path;  // (switching back by the name it had: find_model)
           cur.reset(), zmet::unloaded();  // frees the GPU memory first
           set_loading(hold, m->alias);
-          ServeOpts s2 = so;
-          // The startup context belongs to this model too when it is loaded again after an explicit unload.
-          // Other models still choose their own context, as before.
-          if (!same_file(m->path, model)) s2.ctx_auto = true;
-          s2.select_variant(*m);
-          // (a --dflash drafter is for the first model, and only with MTP; other models find their own)
-          if (!m->mtp || !same_file(m->path, model)) s2.eo.dflash.clear();
+          ServeOpts s2 = opts_for(*m);
           try {
             s2.warm_prompt = false;  // (the waiting request warms it)
             cur = load_model(m->path, m->alias, s2);
@@ -3339,9 +3424,12 @@ static int server_main(int argc, char** argv) {
             zlog::eprintf("could not load %s: %s; %s\n", m->path.c_str(), e.what(),
                     prev_path.empty() ? "no model was loaded before it" : ("loading " + prev_alias + " again").c_str());
             ServeOpts s3 = so;
-            if (!same_file(prev_path, model)) s3.ctx_auto = true;
-            if (const ModelInfo* pm = entry_of(prev_alias)) s3.select_variant(*pm);
-            if (!s3.eo.mtp || !same_file(prev_path, model)) s3.eo.dflash.clear();
+            if (const ModelInfo* pm = entry_of(prev_alias)) {
+              s3 = opts_for(*pm);
+            } else if (!same_file(prev_path, model)) {
+              s3.ctx_auto = true;
+              s3.eo.dflash.clear();
+            }
             if (!prev_path.empty()) set_loading(hold, prev_alias);
             std::string also;
             try {  // (that failing too leaves no model: requests get 503 until one names a model that loads)
@@ -3363,8 +3451,8 @@ static int server_main(int argc, char** argv) {
     // (--gpus: a split model that a GPU failure broke, a GPU that hung or failed: /health says so (503), requests get
     //  the error. Not loaded again here: a GPU that hung keeps its memory and usually its fault until the driver
     //  resets it, so the way back is a restart of the server)
-    std::shared_lock<std::shared_mutex> lk(swap_mu, std::defer_lock);
-    if (!state_lock(lk, rq, rs)) return;
+    if (!lk.owns_lock() && !state_lock(lk, rq, rs)) return;
+    if (turn.owns_lock()) turn.unlock();
     if (split_broken() && rq.path == "/health") return rs.send(503, "application/json", kHung);
     // (and a chat request gets the same 503 before its stream starts, in OpenAI's error shape; the other API formats
     //  come here as chat requests and their adapters translate it. Before 2026-12-20 a streamed request got 200 and

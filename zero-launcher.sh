@@ -20,8 +20,8 @@
 # number, in any order, the first the main one; --main-gpu goes first and leaves the list; --gpus N is the count),
 # --think-budget N (8192; -1 no limit), --session-cache-gb N (8; 0 off),
 # --chunk N (default: the server's), --no-auto (not scripts/best-setups.tsv's best measured settings for this PC),
-# --precise-f16 (Qwen4 / Flash Next's precise mode with the f16 KV cache, Flash Next's default; --faster-precise: the
-# int8 one, Qwen4's default since 2026-12-22), --no-opt fn_precise (Qwen4 / Flash Next's fast mode, as serverz --fast),
+# --mode fast|balanced|precise (Qwen4 and Flash Next: speed against accuracy; asked once for each model and kept, or
+# the model's default where there is no terminal to ask in),
 # --no-browser, --no-webui (API only, no web UI: /v1/*, /health, /props; for use from other machines behind a reverse
 # proxy (TLS, a key), see USAGE.md; the browser is not opened), --yes (no questions), --log-dir D (the server's log folder, default ~/.inferzero/logs; also ARC_LOG_DIR), --logs (the log's
 # last lines), --model-dirs / --add-model-dir D / --remove-model-dir D (folders searched for .gguf models),
@@ -393,6 +393,8 @@ opt_save() {  # OPTC to options.json (atomic: a stopped write never leaves half 
 }
 opt_set() {  # ID CHOICE: on, off, a value, or "" (the default); refuses what the catalog does not allow
   local id=$1 c=$2 on
+  [ "$id" != fn_precise ] && [ "$id" != faster_precise ] ||
+    { err "zero-launcher: the option $id is now --mode fast, balanced or precise"; return 2; }
   opt_known "$id" || { err "zero-launcher: no option \"$id\" (the options: $(opt_ids | tr '\n' ' '); --options)"; return 2; }
   on=$(opt_col "$id" on)
   if [ -z "$c" ]; then unset "OPTC[$id]"; return 0; fi
@@ -732,7 +734,7 @@ find_dspark() {  # MODEL: the drafter's path, or nothing (return 1)
 # ---- the full-screen menu (docs/launcher-design.md, Linux): the models on the left, the selected one's switches on
 # the right, the tip of the focused switch under them. Plain text, no colour: [x] [ ] [-] and > carry the state. In a
 # terminal of 80 columns or more; otherwise, and when not a terminal, the numbered menu
-declare -A TUI_DRAFT=() TUI_IMG=()
+declare -A TUI_DRAFT=() TUI_IMG=() TUI_MODE=()
 # (the menu's per-model facts, found once when it opens instead of at every key: a redraw ran model_path's find and
 #  ~100 subshells, ~1 s a key on d-dorok's NixOS over SSH, #81. TUI_HAVE downloaded 1 / 0, TUI_NAME the short name,
 #  TUI_WORDS the words, TUI_DCH the drafting choices)
@@ -761,6 +763,47 @@ tui_cache() {
 if [ -f "$ROOT/scripts/launcher-gpus.sh" ]; then . "$ROOT/scripts/launcher-gpus.sh"
 else GL_N=0; gl_list() { return 1; }; gl_ready() { return 0; }; gl_tick_plan() { return 1; }; fi
 tui_cut_v() { local s=$1 n=$2; if [ ${#s} -le "$n" ]; then printf -v TUI_CUT '%-*s' "$n" "$s"; else TUI_CUT="${s:0:$((n - 1))}~"; fi; }  # (tui_cut into TUI_CUT)
+# the modes of a model that has more than one (serverz --mode, docs/design-three-modes.md); none is chosen for the user
+m_modes() { sw_has "${TUI_WORDS[$1]-$(m_words "$1")}" flashnext && printf 'fast balanced precise'; }  # KEY
+mode_text() {  # MODE: what it is
+  case "$1" in
+    fast) printf 'the fastest; less exact, most of all on code and tables';;
+    balanced) printf 'faster than Precise and nearly as exact, with less memory';;
+    precise) printf 'the closest to full precision, and the slowest';;
+  esac
+}
+mode_old() {  # FLAG: what to write for a switch of before 2026-12-25 (nothing: not one of them)
+  case "$1" in
+    --fast) printf -- '--mode fast';;
+    --faster-precise) printf -- '--mode balanced';;
+    --precise-f16) printf -- '--mode precise';;
+    --precise) printf -- "--mode balanced (Qwen4's default) or --mode precise (Flash Next's)";;
+  esac
+}
+mode_ready() {  # KEY: 0 where Enter can start; else GL_WHY
+  [ -z "$(m_modes "$1")" ] || [ -n "${MODE:-${TUI_MODE[$1]:-}}" ] || extra_has --mode ||
+    { GL_WHY="Choose a mode first: Space on Mode"; return 1; }
+}
+# the mode of a start outside the menu: --mode, the one kept for the model, the answer, or the model's default
+mode_pick() {  # KEY
+  local s ms
+  ms=$(m_modes "$1")
+  [ -n "$ms" ] && [ -z "${MODE:-}" ] && ! extra_has --mode || return 0
+  MODE=${TUI_MODE[$1]:-}
+  if [ -n "$MODE" ]; then say "mode: $MODE, as chosen before (--mode changes it)"; return 0; fi
+  if [ "$YES" = 1 ] || ! [ -t 0 ] || ! [ -t 1 ]; then
+    say "mode: the model's default (--mode fast, balanced or precise)"; return 0
+  fi
+  say ""; say "Mode, speed against accuracy:"
+  for s in $ms; do printf '  %-9s %s\n' "$s" "$(mode_text "$s")"; done
+  while :; do
+    read -r -p "Which one? " s || return 130
+    s=${s,,}
+    case "$s" in f|fast) MODE=fast;; b|balanced) MODE=balanced;; p|precise) MODE=precise;;
+      *) say "fast, balanced or precise"; continue;; esac
+    TUI_MODE[$1]=$MODE; tui_mem_save; return 0
+  done
+}
 tui_draft_choices() {  # KEY: off mtp both dflash dspark, the ones this model has (cached for the menu: TUI_DCH)
   local k=$1
   [ -n "${TUI_DCH[$k]+x}" ] && { printf '%s' "${TUI_DCH[$k]}"; return; }
@@ -799,6 +842,7 @@ tui_items() {  # KEY: the right pane's items: the summary and Advanced; open, ev
   #  context, the prompt chunk and, with two or more, the GPUs (g_N, the split; the user, 2026-12-25), and shows what
   #  Start will do (s_*: the GPU, the memory, what was picked); every other option is under Advanced, closed by default)
   TUI_ITEMS=(ctx chunk)
+  [ -z "$(m_modes "$k")" ] || TUI_ITEMS=(mode ctx chunk)  # (first: Enter waits for it; the user, 2026-12-25)
   if [ "$GL_N" -ge 2 ]; then
     for ((id = 0; id < GL_N; id++)); do TUI_ITEMS+=("g_$id"); done
     [ ${#GL_SEL[@]} -lt 2 ] || TUI_ITEMS+=(split)
@@ -825,6 +869,12 @@ tui_item_line() { tui_item_line_v "$@"; printf '%s' "$TUI_LINE"; }  # KEY ITEM: 
 tui_item_line_v() {  # KEY ITEM: tui_item_line's line in TUI_LINE, without a subshell (the draw's rows, #81)
   local k=$1 it=$2 why c d w out="" l
   case "$it" in
+    mode)
+      for w in $(m_modes "$k"); do
+        l=${w^}; [ "${MODE:-${TUI_MODE[$k]:-}}" = "$w" ] && l="($l)"
+        out+=" $l"
+      done
+      TUI_LINE="Mode $out"; [ -n "${MODE:-${TUI_MODE[$k]:-}}" ] || TUI_LINE+="   choose one";;
     draft)
       c=${TUI_DCH[$k]-$(tui_draft_choices "$k")}; d=${TUI_DRAFT[$k]:-${TUI_DDEF[$k]-$(tui_draft_default "$k")}}
       if [ "$c" = off ]; then TUI_LINE='[-] Drafting  none for this model'
@@ -877,6 +927,10 @@ tui_item_line_v() {  # KEY ITEM: tui_item_line's line in TUI_LINE, without a sub
 }
 tui_tip() {  # KEY ITEM: the focused item's tip, for the lines under the lists
   case "$2" in
+    mode)
+      printf 'Mode: speed against accuracy; Space steps it, kept for this model. '
+      printf 'Fast: %s. Balanced: %s. ' "$(mode_text fast)" "$(mode_text balanced)"
+      printf 'Precise: %s.' "$(mode_text precise)";;
     draft) printf 'Drafting: fast guesses of the next tokens, each checked by the model, so the text stays the same and comes faster. MTP: the model'"'"'s own draft block; DFlash2: a separate drafter found in the cache; MTP+DF: both; DSpark: Inkling 2'"'"'s own drafter, for answers at temperature 0.';;
     img) printf 'Images: the image encoder is loaded (it takes GPU memory from the context). Off: --no-mmproj, a longer context.';;
     attn) printf '%s %s' "${CT_tip[qsa]}" "$(sw_tipline qsa)";;
@@ -898,7 +952,9 @@ tui_tip() {  # KEY ITEM: the focused item's tip, for the lines under the lists
       [ -z "$GL_WHY_L" ] || printf ' Layer split: %s.' "$GL_WHY_L";;
     chunk)
       printf 'Prompt chunk: how many tokens of a prompt are read at a time. Automatic: the server chooses. '
-      printf 'A larger one reads long prompts faster and takes more GPU memory; '
+      printf 'A larger one reads long prompts faster and takes more GPU memory; a smaller one leaves more for '
+      printf 'the context and a MoE model\'\''s experts (Qwen4, 2048 for 4096: generation 2-3 %% faster, prompts '
+      printf '12-18 %% slower). '
       printf 'Space steps 512 to 16384 (--chunk N for any number).';;
     s_gpu)
       if [ "$GL_N" -ge 2 ]; then
@@ -954,7 +1010,7 @@ tui_changed_item() {  # KEY ITEM: 0 when the item differs from its default
     api) [ "${API_ONLY:-0}" = 1 ];;
     gpus) [ "${GPUS:-0}" -gt 1 ];;
     chunk) [ -n "${CHUNK:-}" ];;
-    na|adv|s_*|g_*|split) return 1;;
+    na|adv|s_*|g_*|split|mode) return 1;;
     *) [ -n "${OPTC[$it]+x}" ];;
   esac
 }
@@ -1079,6 +1135,10 @@ tui_draw() {
 tui_toggle() {  # the focused item: Space
   local k=${TUI_KEYS[$TUI_SEL]} it=${TUI_ITEMS[$TUI_FOC]} c d w nx="" first="" take=0
   case "$it" in
+    mode)
+      case "${MODE:-${TUI_MODE[$k]:-}}" in fast) TUI_MODE[$k]=balanced;; balanced) TUI_MODE[$k]=precise;;
+        *) TUI_MODE[$k]=fast;; esac
+      MODE="";;  # (--mode of the command line was the first choice; the menu's counts from here)
     draft)
       c=$(tui_draft_choices "$k"); d=${TUI_DRAFT[$k]:-$(tui_draft_default "$k")}
       for w in $c; do [ -z "$first" ] && first=$w; if [ $take = 1 ]; then nx=$w; take=2; fi; [ "$w" = "$d" ] && [ $take = 0 ] && take=1; done
@@ -1111,7 +1171,7 @@ tui_help() {
   say "   tab           switch between the models and the selected model's options"
   say "   1-9           choose a model by its number"
   say "   space         on Advanced: open or close every other option (closed: the summary of what Enter starts)"
-  say "                 turn the focused switch or GPU on or off, or step a choice (Context, Split, Drafting)"
+  say "                 turn the focused switch or GPU on or off, or step a choice (Mode, Context, Split, Drafting)"
   say "   m             on a GPU: make it the main card of a split"
   say "                 [x] on   [ ] off   [~] the engine picks   [-] does not apply (the reason next to it)"
   say "                 * next to an option: changed from its default; * next to a model: downloaded"
@@ -1121,7 +1181,7 @@ tui_help() {
   say "   c             check the system"
   say "   q             quit"
   say ""; say " The switches are kept in $STATE_DIR/options.json, the same choices as zero-server on Windows;"
-  say " each model's Drafting and Images in $STATE_DIR/launcher-models."
+  say " each model's Mode, Drafting and Images in $STATE_DIR/launcher-models."
   say " Press a key to go back."
   IFS= read -rsn1 _ || true
 }
@@ -1191,7 +1251,8 @@ tui() {  # returns 0 after the server ran or on q; the key to start is in TUI_ST
       c|C) printf '\033[H\033[J'; print_check; say ""; say " Press a key to go back."; IFS= read -rsn1 _ || true; printf '\033[H\033[J';;
       q|Q|'ESC') break;;
       '') GL_WHY=""  # (nothing ticked, or cards that cannot share the model: the last line says so)
-          gl_ready && { TUI_START=${TUI_KEYS[$TUI_SEL]}; break; };;
+          if ! mode_ready "${TUI_KEYS[$TUI_SEL]}"; then TUI_PANE=opts; TUI_FOC=0
+          elif gl_ready; then TUI_START=${TUI_KEYS[$TUI_SEL]}; break; fi;;
     esac
   done
   [ "$GL_N" -lt 2 ] || gl_stop
@@ -1203,6 +1264,7 @@ tui() {  # returns 0 after the server ran or on q; the key to start is in TUI_ST
   #  is still used; the Researcher's review)
   case " $(tui_draft_choices "$TUI_START") " in *" both "*) ;; *) [ "$SEL_DRAFT" = mtp ] && SEL_DRAFT=both;; esac
   if [ "$GL_N" -ge 2 ]; then gl_save "$TUI_START"; gl_apply; fi
+  MODE=${MODE:-${TUI_MODE[$TUI_START]:-}}; [ -n "$(m_modes "$TUI_START")" ] || MODE=""
   start_key "$TUI_START"
 }
 tui_ok() {  # a terminal the full-screen menu can draw in: input and output a terminal, not dumb, 40 x 20 or more
@@ -1212,23 +1274,24 @@ tui_ok() {  # a terminal the full-screen menu can draw in: input and output a te
   TUI_H=${r:-24}; TUI_W=${c:-80}  # (tui_draw keeps to them: side by side from 80 columns, stacked below; #81)
   [ "${c:-0}" -ge 40 ] && [ "${r:-0}" -ge 20 ]
 }
-# (#81: the Drafting and Images choices per model, kept between runs as the switches are in options.json:
-#  launcher-models, a line per model "KEY DRAFT IMG", only the ones changed from their defaults)
+# (#81: the Drafting, Images and Mode choices per model, kept between runs as the switches are in options.json:
+#  launcher-models, a line per model "KEY DRAFT IMG MODE", - for one not changed from its default or not chosen)
 tui_mem_load() {
-  local f="$STATE_DIR/launcher-models" key d im
+  local f="$STATE_DIR/launcher-models" key d im mo
   [ -f "$f" ] || return 0
-  while read -r key d im; do
+  while read -r key d im mo; do
     [ -n "$key" ] || continue
     case "$d" in off|mtp|both|dflash|dspark) TUI_DRAFT[$key]=$d;; esac
     case "$im" in 0|1) TUI_IMG[$key]=$im;; esac
+    case "$mo" in fast|balanced|precise) TUI_MODE[$key]=$mo;; esac
   done < "$f"
 }
 tui_mem_save() {
   local f="$STATE_DIR/launcher-models" tmp key
   mkdir -p "$STATE_DIR" 2>/dev/null || return 1
   tmp=$(mktemp "$STATE_DIR/.launcher-models-XXXXXX") || return 1
-  for key in $(printf '%s\n' "${!TUI_DRAFT[@]}" "${!TUI_IMG[@]}" | sort -u); do
-    printf '%s %s %s\n' "$key" "${TUI_DRAFT[$key]:--}" "${TUI_IMG[$key]:--}"
+  for key in $(printf '%s\n' "${!TUI_DRAFT[@]}" "${!TUI_IMG[@]}" "${!TUI_MODE[@]}" | sort -u); do
+    printf '%s %s %s %s\n' "$key" "${TUI_DRAFT[$key]:--}" "${TUI_IMG[$key]:--}" "${TUI_MODE[$key]:--}"
   done > "$tmp" && mv -f "$tmp" "$f" || { rm -f "$tmp"; return 1; }
 }
 # --opt ID with --model KEY: an option that cannot apply to that model is refused with the menu's reason line (the
@@ -1278,8 +1341,7 @@ server_cmd() {  # PATH MTP: fills CMD (the menu's Drafting and Images: SEL_DRAFT
   [ -n "${DSPARK_FILE:-}" ] && ! extra_has --dspark && CMD+=(--dspark "$DSPARK_FILE")
   [ "${SEL_IMG:-1}" = 0 ] && CMD+=(--no-mmproj)
   [ -n "$HOST" ] && CMD+=(--host "$HOST")
-  [ "${FASTER_PRECISE:-0}" = 1 ] && ! extra_has --faster-precise && CMD+=(--faster-precise)
-  [ "${PRECISE_F16:-0}" = 1 ] && ! extra_has --precise-f16 && CMD+=(--precise-f16)
+  [ -n "${MODE:-}" ] && ! extra_has --mode && CMD+=(--mode "$MODE")
   [ "${API_ONLY:-0}" = 1 ] && ! extra_has --no-webui && CMD+=(--no-webui)
   [ "${GPUS:-0}" -gt 1 ] && CMD+=(--gpus "$GPUS")
   opt_effect
@@ -1471,6 +1533,7 @@ start_key() {  # KEY: download if needed, then the server or the unit
     why=$(service_refused); [ -z "$why" ] || { say "$why"; return 1; }
     service_unit >/dev/null || return 1
   fi
+  mode_pick "$key" || return $?  # (asked before the download too)
   path=$(model_path "$key") || { download "$key" "$YES" || return 1; path=$(model_path "$key") || return 1; }
   best_auto "$key"  # (scripts/best-setups.tsv; --no-auto: none)
   [ "${SEL_DRAFT:-}" = off ] && DSPARK=off
@@ -1593,7 +1656,7 @@ main() {
   local mode="" arg_model="" arg_dl="" md_add="" md_rm=""
   PORT=8090; HOST=""; GPUS=0; NO_BROWSER=0; API_ONLY=0; YES=0; MTP=0; INSTALL_SERVICE=0; SERVICE_NAME=inferzero
   THINK=8192; SESS_GB=8; CHUNK=""; CTX=""; NO_AUTO=0  # (as zero-server's defaults on Windows: the launcher spec A2 / A3, 2026-11-22)
-  FASTER_PRECISE=0; PRECISE_F16=0
+  MODE=""
   REPLACE_SERVICE=0; EXTRA=(); DSPARK=auto; DSPARK_FILE=""; BUDGET=""; GPU_ORDER=""; MAIN_GPU=""; GPU_LIST=""
   local opt_args=() a no_saved=0
   opt_load
@@ -1609,8 +1672,10 @@ main() {
       --download) arg_dl=${2:-}; shift; mode=download;;
       --model) arg_model=${2:-}; shift;;
       --mtp) MTP=1;;
-      --faster-precise) FASTER_PRECISE=1;;
-      --precise-f16) PRECISE_F16=1;;
+      --mode) MODE=${2:-}; shift; MODE=${MODE,,}
+        case "$MODE" in fast|balanced|precise) ;;
+          *) err "zero-launcher: --mode: fast, balanced or precise"; return 2;; esac;;
+      --fast|--precise|--faster-precise|--precise-f16) err "zero-launcher: $1 is now $(mode_old "$1")"; return 2;;
       --dspark) DSPARK=${2:-}; shift;;
       --no-dspark) DSPARK=off;;
       --port) PORT=${2:-}; shift;;
@@ -1643,7 +1708,10 @@ main() {
   done
   local x
   for x in "${EXTRA[@]}"; do  # (the launcher polls the port it was given: those two go through its own options)
-    case "${x%%=*}" in --port|--host) err "zero-launcher: ${x%%=*} after --: give it to the launcher itself (before --)"; return 2;; esac
+    x=${x%%=*}; [ -z "$(mode_old "$x")" ] || { err "zero-launcher: $x after --: it is now $(mode_old "$x")"; return 2; }
+    case "$x" in
+      --port|--host) err "zero-launcher: $x after --: give it to the launcher itself (before --)"; return 2;;
+    esac
   done
   [[ "$PORT" =~ ^[0-9]+$ ]] && [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ] || { err "zero-launcher: --port: 1..65535"; return 2; }
   case "$GPUS" in *,*) GPU_LIST=$GPUS; GPUS=0;; esac  # (--gpus a,b: the cards, gpu_pick)
@@ -1707,6 +1775,7 @@ main() {
   fi
   printf '%s\n' "${CHECK_LINES[@]}" | grep '^  note  ' | sed 's/^  note  /note: /' || true
   if [ -n "$arg_model" ]; then
+    tui_mem_load  # (the mode kept for the model)
     if m_known "$arg_model"; then
       case "$DSPARK" in auto|off) ;; *) sw_has "$(m_words "$arg_model")" dspark || { err "zero-launcher: --dspark: the DSpark drafter is Inkling 2's; $arg_model is not Inkling 2"; return 2; };; esac
       start_key "$arg_model"; return $?
@@ -1718,7 +1787,7 @@ main() {
     return $?
   fi
   [ "$INSTALL_SERVICE" = 1 ] && { err "zero-launcher: --install-service needs --model"; return 2; }
-  if tui_ok && [ ${#CT_IDS[@]} -gt 0 ]; then tui; else menu; fi
+  if tui_ok && [ ${#CT_IDS[@]} -gt 0 ]; then tui; else tui_mem_load; menu; fi
 }
 
 # (sourced by tests/test_zero_launcher.sh for its functions; run as a program otherwise)

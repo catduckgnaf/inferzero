@@ -7,6 +7,7 @@
 #include "../src/chat_nemochonk.h"
 #include "../src/tokenizer.h"
 #include "../tools/tool_constraint.h"
+#include <chrono>
 #include <cstdio>
 #include <fstream>
 #include <memory>
@@ -172,12 +173,25 @@ static void splitting() {
   const struct { const char* s; std::vector<std::string> want; } rows[] = {
       {"1234567", {"1", "234", "567"}}, {"123456", {"123", "456"}}, {"12", {"12"}},
       {"don't", {"don", "'t"}}, {"camelCase", {"camel", "Case"}}, {"a  b", {"a", " ", " b"}},
-      {"\xC3\xA9\xC3\x89t", {"\xC3\xA9", "\xC3\x89t"}}, {"x/\n\ny", {"x", "/\n\n", "y"}}};
+      {"\xC3\xA9\xC3\x89t", {"\xC3\xA9", "\xC3\x89t"}}, {"x/\n\ny", {"x", "/\n\n", "y"}},
+      // (several numbers in one text: each run counted from its own end)
+      {"12a3456 78901", {"12", "a", "3", "456", " ", "78", "901"}}, {"1,2345.678", {"1", ",", "2", "345", ".", "678"}},
+      {"\xD9\xA1\xD9\xA2\xD9\xA3\xD9\xA4x5", {"\xD9\xA1", "\xD9\xA2\xD9\xA3\xD9\xA4", "x", "5"}}};
   for (const auto& row : rows) {
     std::string got, want;
     for (const auto& w : Tokenizer::split_gpt4o(row.s, true)) got += "|" + w;
     for (const auto& w : row.want) want += "|" + w;
     same(got, want, std::string("split of ") + row.s);
+  }
+  // (a run of any length, counted once: a run of n digits took n * n / 6 steps until 2026-12-25)
+  for (const size_t n : {299u, 300u, 301u, 1000000u}) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto w = Tokenizer::split_gpt4o(std::string(n, '7'), true);
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    bool threes = w.size() == (n + 2) / 3 && w[0].size() == (n % 3 ? n % 3 : 3);
+    for (size_t i = 1; i < w.size(); ++i) threes = threes && w[i].size() == 3;
+    check(threes, std::to_string(n) + " digits in threes from the end");
+    check(s < 5, std::to_string(n) + " digits took " + std::to_string(s) + " s");
   }
 }
 

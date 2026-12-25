@@ -81,19 +81,26 @@ int main() {
   for (int k = 0; k < (int)K::Count; ++k) f32x_rest = f32x_rest || ((K)k != K::Xe2HPG && d((K)k, 0).f32_xmx);
   def("a prompt chunk's f32 products on XMX on the B-series only (2026-12-24)",
       d(K::Xe2HPG, 1024).f32_xmx && d(K::Xe2HPG, 2048).f32_xmx && !f32x_rest);
-  bool one_rest = gemm::defaults_for(K::Xe2HPG, false, 1280, true).moe_one_fast;
+  bool one_rest = gemm::defaults_for(K::Xe2HPG, false, 1024, true).moe_one_fast ||
+                  gemm::defaults_for(K::Xe2HPG, false, 1280, true).moe_one_fast;
   for (int k = 0; k < (int)K::Count; ++k) one_rest = one_rest || ((K)k != K::Xe2HPG && d((K)k, 1280).moe_one_fast);
-  for (int th : {0, 1024, 1152, 2048}) one_rest = one_rest || d(K::Xe2HPG, th).moe_one_fast;
-  def("Qwen4's fast mode: the experts with one scale a column and a token on a B580 and a B60 only (2026-12-24)",
-      d(K::Xe2HPG, 1280).moe_one_fast && !one_rest);
-  bool prec_rest = gemm::defaults_for(K::Xe2HPG, false, 1280, true).precise_one ||
+  for (int th : {0, 1152, 2048}) one_rest = one_rest || d(K::Xe2HPG, th).moe_one_fast;
+  def("Qwen4's fast mode: the experts with one scale a column and a token on a B50, B580 and B60 only",
+      d(K::Xe2HPG, 1024).moe_one_fast && d(K::Xe2HPG, 1280).moe_one_fast && !one_rest);
+  bool prec_rest = gemm::defaults_for(K::Xe2HPG, false, 1024, true).precise_one ||
+                   gemm::defaults_for(K::Xe2HPG, false, 1280, true).precise_one ||
                    gemm::defaults_for(K::XeHPG, false, 4096, true).precise_one;
   for (int k = 0; k < (int)K::Count; ++k)
     prec_rest = prec_rest || ((K)k != K::Xe2HPG && (K)k != K::XeHPG && d((K)k, 1280).precise_one);
-  for (int th : {0, 1024, 1152, 2048}) prec_rest = prec_rest || d(K::Xe2HPG, th).precise_one;
+  for (int th : {0, 1152, 2048}) prec_rest = prec_rest || d(K::Xe2HPG, th).precise_one;
   for (int th : {0, 1024, 1280, 3584}) prec_rest = prec_rest || d(K::XeHPG, th).precise_one;
-  def("Qwen4's precise mode with one-scale experts and two weight planes: a B580, a B60 and an A770, on XMX",
-        d(K::Xe2HPG, 1280).precise_one && d(K::XeHPG, 4096).precise_one && !prec_rest);
+  def("Qwen4's precise mode with one-scale experts and two weight planes: B50, B580, B60 and A770, on XMX",
+      d(K::Xe2HPG, 1024).precise_one && d(K::Xe2HPG, 1280).precise_one && d(K::XeHPG, 4096).precise_one && !prec_rest);
+  bool one_dn = false;
+  for (int k = 0; k < (int)K::Count; ++k) one_dn = one_dn || ((K)k != K::XeHPG && d((K)k, 4096).hc_w8_one);
+  def("Qwen4's fast mode: the mixers' down projection in one pass on an A770 only (2026-12-25)",
+      d(K::XeHPG, 4096).hc_w8_one && !d(K::XeHPG, 3584).hc_w8_one && !one_dn &&
+          !gemm::defaults_for(K::XeHPG, false, 4096, true).hc_w8_one);
   bool others = false;
   for (int k = 0; k < (int)K::Count; ++k)
     if ((K)k != K::Xe2HPG)
@@ -267,6 +274,17 @@ int main() {
     def("hc_upmix_x8 on Alchemist with DPAS only (2026-12-23)",
         d(K::XeHPG, 4096).hc_upmix_x8 && !gemm::defaults_for(K::XeHPG, false, 4096, false).hc_upmix_x8 && !other_ux8);
   }
+  def("same_tp_die accepts identical PCI device IDs",
+      gemm::same_tp_die(0xE212, 0xE212) && gemm::same_tp_die(0x56A0, 0x56A0) && gemm::same_tp_die(0, 0));
+  def("same_tp_die accepts mixed BMG-G21 cards (B60/B50/B580/B570)",
+      gemm::same_tp_die(0xE211, 0xE212) && gemm::same_tp_die(0xE20B, 0xE212) &&
+          gemm::same_tp_die(0xE212, 0xE20C));
+  def("same_tp_die accepts mixed BMG-G31 cards (B65/B70)", gemm::same_tp_die(0xE222, 0xE223));
+  def("same_tp_die rejects cross-die Battlemage cards (G21 vs G31)",
+      !gemm::same_tp_die(0xE211, 0xE223) && !gemm::same_tp_die(0xE212, 0xE223));
+  def("same_tp_die rejects cross-architecture and zero/non-matching pairs",
+      !gemm::same_tp_die(0xE211, 0x56A0) && !gemm::same_tp_die(0xE212, 0x7D55) &&
+          !gemm::same_tp_die(0xE211, 0));
   printf(fails ? "%d FAILED\n" : "ALL OK\n", fails);
   return fails ? 1 : 0;
 }

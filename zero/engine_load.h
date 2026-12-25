@@ -877,12 +877,12 @@
   // masks is the next step.
   // (Flash Next's default since 2026-11-22, the user's choice once its PLE block and Q4_K prompt rows were made exact:
   //  KL on 480 tokens of markdown 0.0415 (the fast mode) -> 0.0033, prose 0.0109 -> 0.0073, at about 60 % of the fast
-  //  mode's prompt speed. ARC_FN_PRECISE=0 / serverz --fast: the fast mode)
+  //  mode's prompt speed. ARC_FN_PRECISE=0 / --mode fast)
   // The modes, ARC_FN_PRECISE (the user, 2026-12-22: "make faster precise as default"): 0 the fast mode; 1 precise
-  // with the f16 K/V cache (Qwen4's default until 2026-12-22; serverz --precise-f16); 2 precise with the int8 K/V
+  // with the f16 K/V cache (Qwen4's default until 2026-12-22; --mode precise); 2 precise with the int8 K/V
   // cache, four 64-dim scale blocks a row and a f16 window of the last 128 tokens (the faster precise mode of #233;
-  // serverz --faster-precise). The same on Qwen4 and Flash Next (since 2026-12-24; before, 2 ran as 1 on Flash Next).
-  // Unset, or "on" (serverz --precise): the model's own, 2 on Qwen4, 1 on Flash Next, whose KL with the int8 cache has
+  // --mode balanced). The same on Qwen4 and Flash Next (since 2026-12-24; before, 2 ran as 1 on Flash Next).
+  // Unset, or "on": the model's own, 2 on Qwen4, 1 on Flash Next, whose KL with the int8 cache has
   // not been measured (2 with ARC_FN_QWEN4=1). ARC_KV8_PRECISE, the switch of before, where ARC_FN_PRECISE is unset:
   // =1 as 2, =0 as 1 (a line at load)
   // (fn_mode_env: the switches' value, in engine_slots.h with the other public ones the server reads)
@@ -1189,6 +1189,12 @@
                   own ? ", in place of the model's own block" : "");
   }
 
+  // whether the file has an MTP (nextn) block that this engine runs. Not Nemotron-H's and NemoChonk's: their layers are
+  // not the gated attention and FFN that the MTP code loads, so such a file loads without its block
+  bool has_nextn() const {
+    return !hp.one_mixer && !hp.hc_lin && f_.find("blk." + std::to_string(hp.n_layer) + ".nextn.eh_proj.weight");
+  }
+
   void load_weights() {
     // The output head first: the GPU reads a large buffer allocated late in the load (after gigabytes of other
     // weights) at about half the speed (Gemma 4 12B's 826 MB head: 14 ms per token first, 21-28 ms last).
@@ -1198,8 +1204,8 @@
     //  visits in segments, engine_inkling.h) and Gemma 4 (its rings by stage, pp_enter), not DeepSeek yet)
     const int lb = std::max(0, opt.pp_begin), le = opt.pp_end < 0 ? hp.n_layer : std::min(opt.pp_end, hp.n_layer);
     if ((lb > 0 || le < hp.n_layer) && (hp.ds41 || (hp.moe && !hp.moe_std && !hp.inkling && !hp.gemma) || lb >= le))
-      throw std::runtime_error("--split layer: Qwen's dense, standard MoE, Flash Next / Qwen4, Inkling 2 and Gemma 4 "
-                               "models only for now (not DeepSeek) and a non-empty range of layers");
+      throw std::runtime_error("--split layer: every model but DeepSeek-V4.1 (and GSQ MoE files), and a range of "
+                               "layers that is not empty");
     // (Gemma 4 drafts with its own drafter (--mtp-model), never DFlash2: --dflash returned unread before 2026-11-27,
     //  since load_weights_gemma4 returns before load_dflash. Refused, as DeepSeek-V4.1 and Inkling 2 refuse it. The
     //  server's automatic search skips Gemma, so only a drafter given by hand reaches here)
@@ -1313,7 +1319,7 @@
     const std::string mp = "blk." + std::to_string(hp.n_layer) + ".";
     const size_t g_mtp = gpu_bytes;
     struct MtpBytes { Engine& e; size_t g0; ~MtpBytes() { e.mem_mtp_ += e.gpu_bytes - g0; } } mtp_bytes{*this, g_mtp};
-    bool mtp_here = opt.mtp && opt.mtp_block && pp_last() && f_.find(mp + "nextn.eh_proj.weight");
+    bool mtp_here = opt.mtp && opt.mtp_block && pp_last() && has_nextn();
     if (mtp_here && opt.tp_size > 1) mtp_here = mtp_split_place(mp);  // (a split: GPU 0 only, if it fits)
     if (mtp_here && opt.tp_size > 1 && !opt.dry && !hp.gemma) {  // (its attention for its whole head counts, #131)
       MtpDims mtp_dims(*this);
@@ -1389,15 +1395,21 @@
     // (--mtp with a DFlash2 drafter, an auto-found one too, on a file without the MTP block: the drafter drafts alone.
     //  The start-up line said "DFlash2 and the MTP block" and the stats showed 0 MTP steps; cjm801, #81, 2026-11-23)
     if (opt.mtp && !opt.dflash.empty() && opt.mtp_block && pp_last() && !mtp_block_ && !opt.dry)
-      LOG_INF("--mtp: this model file has no MTP block, so the DFlash2 drafter is used instead of MTP (--no-dflash: plain "
-              "decoding)\n");
+      LOG_INF("--mtp: %s, so the DFlash2 drafter is used instead of MTP (--no-dflash: plain decoding)\n",
+              f_.find(mp + "nextn.eh_proj.weight") ? "MTP is not supported for this model"
+                                                   : "this model file has no MTP block");
     // (--mtp on a file without the MTP block and no drafter: said, not plain decoding in silence. Unsloth's
     //  Qwen3.6-35B-A3B-UD-Q4_K_M.gguf has none: a B390 owner saw --mtp run at plain speed with no MTP line, issue #75)
     // (a split: the block is on GPU 0 only, so the other shards say nothing; the file decides: it says it when it has no block)
     if (opt.mtp && opt.mtp_block && pp_last() && !has_mtp && !opt.dry && !opt.copy_draft &&
-        !(opt.tp_size > 1 && f_.find(mp + "nextn.eh_proj.weight"))) {
+        !(opt.tp_size > 1 && has_nextn())) {
       static std::once_flag said;
-      std::call_once(said, [] {
+      std::call_once(said, [&] {
+        if (f_.find(mp + "nextn.eh_proj.weight")) {  // (has_nextn: a block this engine does not run)
+          LOG_WRN("--mtp: MTP is not supported for this model (%s), its MTP block is not loaded: plain decoding\n",
+                  hp.arch.c_str());
+          return;
+        }
         LOG_WRN("--mtp: this model file has no MTP block (no blk.N.nextn tensors) and no drafter: plain decoding. A "
                 "GGUF with the block drafts (for Qwen, an \"-MTP-GGUF\" repository's file), or --mtp-model a head\n");
       });

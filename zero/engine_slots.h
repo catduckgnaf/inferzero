@@ -24,6 +24,19 @@
   // (ARC_FN_PRECISE's mode, -1 unset; ARC_KV8_PRECISE where it is unset: fn_mode, engine_load.h. "on", serverz
   //  --precise's: kFnPreciseOwn, precise with the K/V cache the model takes by default)
   static constexpr int kFnPreciseOwn = 3;
+  // (the modes by the names the users see, the same in every program: serverz and runz --mode, zero-server -Mode, both
+  //  launchers, the web UI and Pi. docs/design-three-modes.md; -1: no such name)
+  static int mode_by_name(const std::string& s) {
+    return s == "fast" ? 0 : s == "precise" ? 1 : s == "balanced" ? 2 : -1;
+  }
+  static const char* mode_name(int m) { return m == 0 ? "fast" : m == 1 ? "precise" : "balanced"; }
+  // (what to write for a switch of before 2026-12-25; null: not one of them)
+  static const char* old_mode_flag(const std::string& a) {
+    return a == "--fast" ? "--mode fast"
+         : a == "--faster-precise" ? "--mode balanced"
+         : a == "--precise-f16" ? "--mode precise"
+         : a == "--precise" ? "--mode balanced (Qwen4's default) or --mode precise (Flash Next's)" : nullptr;
+  }
   static int fn_mode_env() {
     static const int m = [] {
       if (const char* e = getenv("ARC_FN_PRECISE")) {
@@ -678,7 +691,10 @@
   //  passes without kernels (launch_dry) need the routing real, so not with these)
   bool expert_cache() const { return xc_ != nullptr; }
   // (not the QSA 27B yet: its tails would need the roll-back per row of the batched pass)
-  bool batch_verify_ok() const { return batch_ok() && has_mtp && !gemma_mtp_ && !hp.hc && !hp.qsa_own && !pp_front_; }
+  // (nor a model of residual streams, Flash Next / Qwen4 and NemoChonk: hp.streams)
+  bool batch_verify_ok() const {
+    return batch_ok() && has_mtp && !gemma_mtp_ && !hp.streams() && !hp.qsa_own && !pp_front_;
+  }
   const std::vector<float>& forward_batch(const std::vector<int>& slots, const std::vector<int>& toks) {
     TP_MIRROR_ROWS(forward_batch(slots, toks), TpMirror::kBatch, (int)slots.size());
     const int B = (int)slots.size();

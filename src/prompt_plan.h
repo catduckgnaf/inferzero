@@ -12,11 +12,12 @@ namespace prompt_plan {
 
 // A chunk's tokens for Qwen4 / Flash Next with streamed experts, the engine's default and the catalog's: 4,096
 // on a split model and on GPUs of 20 GiB or more (an iGPU's share: 15), else 2,048, which leaves the expert cache more
-// room. Qwen4 on an A770 16 GB (0x56A0) or a B580 (0xE20B): 4,096 since 2026-12-24 (the user), as each chunk decodes
-// every expert again. mem: the GPU's bytes; id: its PCI device ID
+// room. Qwen4 on an A770 16 GB (0x56A0), a B580 (0xE20B) or a Pro B50 16 GB (0xE212): 4,096 (B50 since 2026-12-25:
+// +8.4 % default / +15 % fast 4K prompt, level generation, identical logits; #262), as each chunk decodes every expert
+// again. mem: the GPU's bytes; id: its PCI device ID
 inline int hc_chunk(bool qwen4, bool split, bool igpu, uint64_t mem, uint32_t id) {
   if (split || mem >= (igpu ? 15ull : 20ull) << 30) return 4096;
-  const bool card = id == 0x56A0 || id == 0xE20B;
+  const bool card = id == 0x56A0 || id == 0xE20B || id == 0xE212;
   return qwen4 && !igpu && card && mem >= 11ull << 30 ? 4096 : 2048;
 }
 
@@ -56,6 +57,19 @@ inline Piece next_piece(size_t done, size_t upto, size_t chunk, size_t seg, cons
   p.to = std::min(upto, done + chunk);
   if (nb != 0) p.to = std::min(p.to, nb);
   return p;
+}
+
+// Just-in-time weights (layer by layer, every matrix decoded once per segment of the engine, `seg` tokens): the
+// server's calls end where the engine's own segments of one whole call would, so its segments, decodes and chunks stay
+// the same and a checkpoint fits between two calls. The step from one checkpoint to the next: whole segments, 2,048
+// tokens or more
+inline size_t jit_step(size_t seg) { return (std::max<size_t>(seg, 2048) + seg - 1) / seg * seg; }
+// The end of the next such call from `done` (step 0: all of it). A rest of up to kJitRest tokens stays with the call
+// before it: alone it would run in the engine's passes of 8 rows (forward's `few`, up to 40 tokens), whose results
+// differ in the last bits
+constexpr size_t kJitRest = 64;
+inline size_t jit_to(size_t done, size_t upto, size_t step) {
+  return step == 0 || upto - done <= step + kJitRest ? upto : done + step;
 }
 
 // The checkpoints left when `add` (ascending, past the others) join `have` one after the other, each `one` bytes, under

@@ -177,15 +177,32 @@ H=$(bash "$root/zero-launcher.sh" --help 2>&1)
 [[ "$a" == *"--ctx 32768"* ]] && [[ "$a" != *"--ctx auto"* ]] && [[ "$b" == *"--ctx 4096"* ]] && [[ "$b" != *"32768"* ]] &&
   [ $rc -eq 2 ] && [[ "$OUT" == *"--ctx: a number of tokens"* ]] && [[ "$H" == *"--ctx N"* ]] && [[ "$H" == *"serverz --help all"* ]]
 ok $? "--ctx N of the launcher ($a | $b), a bad --ctx refused, --help names serverz --help all"
-# 16e. --faster-precise on the serverz command line, once (one after -- wins), and in --help
+# 16e. --mode on the serverz command line, once (one after -- wins), and in --help
 cat_load; OPTC=(); GPUS=1; SW_PC=""; PORT=8090; HOST=""; SEL_DRAFT=off; EXTRA=()
-FASTER_PRECISE=1; server_cmd /m.gguf 0; a="${CMD[*]}"
-EXTRA=(--faster-precise); server_cmd /m.gguf 0; b="${CMD[*]}"; EXTRA=(); FASTER_PRECISE=0
+MODE=fast; server_cmd /m.gguf 0; a="${CMD[*]}"
+EXTRA=(--mode precise); server_cmd /m.gguf 0; b="${CMD[*]}"; EXTRA=(); MODE=""
 H=$(bash "$root/zero-launcher.sh" --help 2>&1)
-[ "$(printf '%s\n' "$a" | grep -o -- '--faster-precise' | wc -l)" -eq 1 ] &&
-  [ "$(printf '%s\n' "$b" | grep -o -- '--faster-precise' | wc -l)" -eq 1 ] &&
-  [[ "$H" == *"--faster-precise"* ]]
-ok $? "--faster-precise on the server command, once ($a | $b), and in --help"
+[[ "$a" == *"--mode fast"* ]] && [[ "$b" == *"--mode precise"* ]] && [[ "$b" != *"--mode fast"* ]] &&
+  [[ "$H" == *"--mode fast|balanced|precise"* ]]
+ok $? "--mode on the server command, once ($a | $b), and in --help"
+# 16f. the menu's Mode: only for the models with more than one, none chosen at first, Enter waits for it, Space steps
+#      it, kept per model beside Drafting and Images (a file of before without it still read)
+T=$(mktemp -d); old=$STATE_DIR; STATE_DIR=$T; TUI_DRAFT=(); TUI_IMG=(); TUI_MODE=(); MODE=""; TUI_WORDS=(); GL_N=0
+printf '27b off 0\n' > "$T/launcher-models"; tui_mem_load
+[ "${TUI_DRAFT[27b]} ${TUI_IMG[27b]} ${TUI_MODE[27b]:-none}" = "off 0 none" ]; ok $? "a launcher-models file of before"
+TUI_ADV=0; tui_items 27b; a="${TUI_ITEMS[*]}"; tui_items qwen4; b="${TUI_ITEMS[*]}"
+[[ "$a" != *mode* ]] && [[ "$b" == "mode ctx"* ]]; ok $? "Mode for qwen4 only ($a | $b)"
+tui_item_line_v qwen4 mode; a=$TUI_LINE; GL_WHY=""; mode_ready 27b; r1=$?; mode_ready qwen4; r2=$?
+[[ "$a" == *"choose one"* ]] && [[ "$a" != *"("* ]] && [ $r1 = 0 ] && [ $r2 != 0 ] && [ -n "$GL_WHY" ]
+ok $? "nothing chosen for the user: Enter waits ($a | $GL_WHY)"
+TUI_KEYS=(qwen4); TUI_SEL=0; TUI_FOC=0; GL_WHY=""; tui_toggle; a=${TUI_MODE[qwen4]}; tui_toggle; tui_mem_save
+tui_item_line_v qwen4 mode; TUI_MODE=(); tui_mem_load; mode_ready qwen4
+[ $? = 0 ] && [ "$a ${TUI_MODE[qwen4]}" = "fast balanced" ] && [[ "$TUI_LINE" == *"(Balanced)"* ]]
+ok $? "Space steps the mode, and it is kept ($TUI_LINE)"
+YES=1; mode_pick qwen4 > "$T/o"; a=$MODE; TUI_MODE=(); MODE=""; mode_pick flash >> "$T/o" < /dev/null; b=$MODE; YES=0
+[ "$a" = balanced ] && [ -z "$b" ] && grep -q "the model's default" "$T/o"
+ok $? "a start without a terminal never waits"
+STATE_DIR=$old; TUI_DRAFT=(); TUI_IMG=(); TUI_MODE=(); MODE=""; GL_WHY=""
 # 17. --opt with --model: an option the model cannot take is refused with the reason, before options.json is written
 #     (xcpu, MoE models only, on the dense 27B; copy_draft, used here before, applies to every model since #127)
 T=$(mktemp -d); OUT=$(ARC_DATA_DIR="$T" bash "$root/zero-launcher.sh" --opt xcpu --model 27b 2>&1); rc=$?

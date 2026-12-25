@@ -15,6 +15,7 @@
                                    #  (docs/plan-for.md; --ram GB the RAM, --plan-ram GB what the cards may map,
                                    #  default half the RAM,
                                    #  --trace FILE an expert trace replayed through each size's cache)
+.\bin\serverz.exe --list-gpus      # this computer's GPUs: names, free memory, PCIe link (--json)
 ```
 
 - **`--fit auto|speed|context|weights`** (with `--ctx auto`): what comes first when the GPU's memory is short.
@@ -177,7 +178,8 @@
     audio encoder (Gemma 4 E4B). Saved transcripts: `/v1/transcripts`; live recording: `/v1/live`. Which model
     answers what: [docs/qwen3-asr.md](qwen3-asr.md#using-it); the endpoints in full:
     [docs/whisper-native.md](whisper-native.md#server-api).
-- Model switching: a request whose `model` is another model of `--list-models` (its id, `org/repo` name or file)
+- Model switching: a request whose `model` is another model of `--list-models` (its id, `org/repo` name or file; with
+  `-fast`, `-balanced` or `-precise` after it, in that mode, or in the form it has when it has no such mode)
   makes the server unload the current model and load that one (context auto, same options); `--no-swap` keeps the
   loaded model. While the new model loads (minutes the first time after an update, when its GPU kernels compile),
   requests that need a model wait, and the state answers at once: `GET /health` 503 with llama-server's `error`
@@ -330,8 +332,8 @@
   read (another kind of file, a missing `config.json`) logs one line and the model runs without it; `--ctx auto`
   drops a drafter that leaves no room for the smallest context, with one warning.
   With `--mtp` and no `--dflash`, the server looks for a drafter itself: first a `dflash-*.gguf` next to the model
-  whose `dflash.*` keys fit it (its width, the layers it reads; one named after the model first, then the Q8_0
-  file), then a DFlash2 repository in the Hugging Face cache. `--no-dflash` turns that off.
+  or in a `dflash` folder beside it whose `dflash.*` keys fit it (its width, the layers it reads; one named after the
+  model first, then the Q8_0 file), then a DFlash2 repository in the Hugging Face cache. `--no-dflash` turns that off.
   A model with a DFlash2 drafter is also listed with one drafter only: `<id>-nodf` drafts with the MTP block only,
   `<id>-df` with DFlash2 only (the MTP block is not loaded); `--draft auto|mtp|dflash` (server, `runz`) does the
   same, default `auto` = both. Which variant for which text: [USAGE.md, section 3](../USAGE.md#3-managing-the-server);
@@ -342,8 +344,8 @@
   ([USAGE.md](../USAGE.md)).
 - Images (`image_url` content parts, data URLs) and audio (`input_audio`, `/v1/audio/transcriptions`) when the
   model's `mmproj-*.gguf` is next to it (or given with `--mmproj`): images on Gemma 4 12B / E4B / 26B, Qwen3.5 4B /
-  9B, Qwen3.8 27B, Qwen3.6 35B, Qwen4, Flash Next and Inkling 2 Mini (one GPU), audio on Gemma 4 12B / E4B; the
-  encoders run on the GPU.
+  9B, Qwen3.8 27B, Qwen3.6 35B, Qwen4, Flash Next, Muse Glimmer and Inkling 2 Mini (one GPU), audio on Gemma 4 12B /
+  E4B; the encoders run on the GPU.
 - Constrained tool calls (Gemma 4 and Qwen): while the model writes a tool call, only tokens that keep the call
   valid for the tool's JSON schema are allowed (required arguments such as `path` cannot be left out, only known
   keys); the content stays the model's choice. `ARC_TOOL_CONSTRAINT=0` turns it off; `ARC_LOG_TOOLCALLS=file.jsonl`
@@ -352,15 +354,14 @@
   with the part taken from the cache as N, then as the GPU finishes layers, at most ~7 a second (a split model: after
   each piece of the prompt).
 - Qwen3.8 Flash Next (inferzero only): pass the first part (`...-IQ3_S-00001-of-00002.gguf`) with `-m`; part 2
-  must sit next to it (or use the packaged single file); context up to 262,144 with `--ctx`. The precise mode is
-  the default since 2026-11-22 (KL under 0.015); `--fast` (or `ARC_FN_PRECISE=0`) is the opt-in fast mode, prompts
-  ~1.7x as fast and less exact on markdown and code (KL up to ~0.05). Qwen4 takes the same modes; its precise
-  mode keeps an int8 KV cache since 2026-12-22 (`--faster-precise`, which Flash Next takes too, its KL not measured
-  yet; four 64-dim scale blocks a row, the last 128 tokens also in f16 for generation with one slot), about 0.6 GiB
-  less at 64K than f16, KL under 0.015, and it keeps saved conversations and system prompts
-  ([options.md](options.md#faster-precise-mode---faster-precise)).
-  `--precise-f16` (`zero-server start -PreciseF16`, `ARC_FN_PRECISE=1`) is the f16 cache, Flash Next's default: a
-  little closer to full precision, more memory, no saved conversations. Flash Next's MTP head comes as a file of its
+  must sit next to it (or use the packaged single file); context up to 262,144 with `--ctx`. It and Qwen4 have three
+  modes, `--mode fast`, `balanced` or `precise` ([USAGE.md](../USAGE.md) says what each is for). Fast: prompts ~1.7x as
+  fast, less exact on markdown and code (KL up to ~0.05). Balanced, Qwen4's default: KL under 0.015, an int8 KV cache
+  (four 64-dim scale blocks a row, the last 128 tokens also in f16 for generation with one slot), about 0.6 GiB less
+  at 64K than f16, saved conversations and system prompts kept; not measured yet on Flash Next. Precise, Flash Next's
+  default: the f16 cache, a little closer to full precision, more memory, no saved conversations. `/v1/models` lists a
+  model's modes with an id for each (`"modes"`) and the one it is in (`"mode"`); a request with such an id loads the
+  model in that mode. Flash Next's MTP head comes as a file of its
   own (`--mtp-model`, above). Its speed and KL: the tables above and "Supported models"; running it:
   [USAGE.md, section 3](../USAGE.md#3-managing-the-server); where its time goes and what was tried: QUEUE F21.13 /
   F21.15.
@@ -415,8 +416,8 @@ comes with every package and has over 16K. The first run fills the expert cache,
 To compare two versions, give both the same copy of the file: it changes with the kernels.
 
 `--mtp` turns on speculative decoding, `--ctx N` sets the context; with `ARC_PROF_LAYERS=8` the profile is split
-into groups of 8 layers. `--precise-f16` runs Qwen4's and Flash Next's precise mode with the f16 KV cache,
-`--faster-precise` with the int8 one, as in the server.
+into groups of 8 layers. `--mode fast`, `balanced` or `precise` chooses Qwen4's and Flash Next's
+mode, as in the server.
 `runz MODEL --text-file docs\architecture.md --kernel-kit` times each kernel's forms on the real model; it refuses on
 discrete cards for now (`ARC_KIT_DISCRETE=1` runs it there, for a check), after it hung B-series cards (#123).
 
@@ -434,9 +435,10 @@ What to run on a discrete Arc card (B580 / B570 / Pro B50 / B60 / B65 / B70, A77
 Center GPU Max): [docs/xe2-tuning.md](xe2-tuning.md).
 
 `--gpus N` (runz and serverz) splits the model over N GPUs (Qwen3.5 / 3.6 / 3.8 dense, the 35B-A3B, Flash Next,
-Qwen4, DeepSeek-V4.1 and Inkling 2), and each reads 1/N of the weights per token:
+Qwen4, DeepSeek-V4.1, Inkling 2 and Muse Glimmer), and each reads 1/N of the weights per token:
 - the heads and FFN columns are divided, and the MoE models' experts too;
-- `--slots` gives batched decoding over the split.
+- `--slots` gives batched decoding over the split;
+- `--split layer` gives each GPU whole layers instead: every model but DeepSeek-V4.1, Gemma 4 only this way.
 
 Not yet on a split model: the prompt and session caches on disk. MTP drafting works on both splits (by tensors since
 2026-12-10, by layers since 2026-12-16), DFlash2 too (2026-12-21, docs/multi-gpu.md), and images (2026-12-15). A

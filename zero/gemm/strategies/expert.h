@@ -859,7 +859,10 @@ std::string moe_per_tile_line() const {
 //  QTYPE 8 (moe_gemm_qtype). ocloc 26.40, gemm.cl -DMOE_TILES -DQTYPE=8 at 256 registers, with and without situ: 0
 //  scratch messages on mtl and bmg-g21; arl-h 4 and dg2-g10 50 without situ (other GPUs: Sunday). Inkling only, so
 //  the other models' decode + GEMM choices are as before)
+// (not Q4_1 / Q5_1 decoded with their mins, ARC_W8_MINS=1: each block's header is then f16 d and m, which these tiles
+//  would read as one f32 scale; the per-tile kernels take them)
 bool ink_gemm_part_ok(const Layer& L, int i) const {
+  if (per32_min_type(L.ex_type[i]) && w8_mins_on()) return false;
   return moe_gemm_part_ok(L, i) || (is_w8_type(L.ex_type[i]) && w8_variant(L.ex_type[i]) == 4);
 }
 static int moe_gemm_qtype(uint32_t t) { return w8_variant(t) == 4 ? (int)GGML_Q8_0 : 100 + w8_variant(t); }
@@ -1086,19 +1089,19 @@ void moe_one_act(cl_mem a, cl_mem as, int M, int K, int n, bool two, bool res, s
   launch_bytes((uint64_t)n * K * (two ? 4 : 2));
   run("moe_one_act", k, 2, gws, lws);
 }
-// experts [e0, e0 + G) of matrix i as int8 with one scale a row, into moe_wq_ / moe_wh_
-void decode_w8_one(Layer& L, int i, int e0, int G, int N, int K) {
+// experts [e0, e0 + G) of matrix i as int8 with one scale a row, into wq / wh, and their residual into wr
+void decode_w8_one(Layer& L, int i, int e0, int G, int N, int K, cl_mem wq, cl_mem wh, cl_mem wr) {
   const uint32_t t = L.ex_type[i];
   int NN = G * N, KK = K, nsb = K / 256;
   const bool res = moe_one_res(i);
-  cl_mem wr = res ? moe1_wr_ : moe_wq_;
   const int wf = w8_fast_mode(), gl = moe_one_8() ? 8 : 16;
   const size_t sb_b = raw_padded_sb_bytes(t);
   const bool one_sl_t = t == GGML_Q4_K || t == GGML_Q5_K || t == GGML_IQ4_XS || t == GGML_IQ2_XXS ||
                         t == GGML_IQ2_XS || t == GGML_IQ2_S || t == GGML_IQ3_XXS || t == GGML_IQ3_S;
   const bool use_sl =
       (wf & 1) != 0 && one_sl_t && nsb <= 16 && N % gl == 0 && (size_t)gl * nsb * sb_b <= 32768;
-  const bool skip_e = (wf & 2) != 0 && mtstart_ != nullptr && N % gl == 0;
+  // (never skip empty experts when filling the persistent W8 cache, where wq != moe_wq_)
+  const bool skip_e = (wf & 2) != 0 && mtstart_ != nullptr && wq == moe_wq_ && N % gl == 0;
   if (wf > 0) w8_fast_log(wf);
   const uint64_t dec_bytes =
       (uint64_t)NN * nsb * (sb_b + 256 + (res ? 128 : 0)) + (uint64_t)NN * 4;
@@ -1115,11 +1118,11 @@ void decode_w8_one(Layer& L, int i, int e0, int G, int N, int K) {
     cl_kernel k = kernel("decode", defs, "decode_w8_one_sl");
     if (xc_) {
       cl_mem tab = xc_->xtab[L.il];
-      if (skip_e) set_args(k, 0, tab, NN, KK, tabs_, moe_wq_, moe_wh_, wr, tab, e0, N, xoff(L, i), mtstart_);
-      else set_args(k, 0, tab, NN, KK, tabs_, moe_wq_, moe_wh_, wr, tab, e0, N, xoff(L, i));
+      if (skip_e) set_args(k, 0, tab, NN, KK, tabs_, wq, wh, wr, tab, e0, N, xoff(L, i), mtstart_);
+      else set_args(k, 0, tab, NN, KK, tabs_, wq, wh, wr, tab, e0, N, xoff(L, i));
     } else {
-      if (skip_e) set_args(k, 0, L.ex_sub[i][e0 / G], NN, KK, tabs_, moe_wq_, moe_wh_, wr, mtstart_, e0, N);
-      else set_args(k, 0, L.ex_sub[i][e0 / G], NN, KK, tabs_, moe_wq_, moe_wh_, wr);
+      if (skip_e) set_args(k, 0, L.ex_sub[i][e0 / G], NN, KK, tabs_, wq, wh, wr, mtstart_, e0, N);
+      else set_args(k, 0, L.ex_sub[i][e0 / G], NN, KK, tabs_, wq, wh, wr);
     }
     size_t gws[1] = {(size_t)NN * nsb}, lws[1] = {(size_t)sl_ng * gl * nsb};
     launch_bytes(dec_bytes);
@@ -1137,11 +1140,11 @@ void decode_w8_one(Layer& L, int i, int e0, int G, int N, int K) {
                                      (res ? cl_.xmx ? " -DWRES" : " -DWRES -DWRES_DP4A" : ""), "decode_w8_one");
   if (xc_) {
     cl_mem tab = xc_->xtab[L.il];
-    if (skip_e) set_args(k, 0, tab, NN, KK, tabs_, moe_wq_, moe_wh_, wr, tab, e0, N, xoff(L, i), mtstart_);
-    else set_args(k, 0, tab, NN, KK, tabs_, moe_wq_, moe_wh_, wr, tab, e0, N, xoff(L, i));
+    if (skip_e) set_args(k, 0, tab, NN, KK, tabs_, wq, wh, wr, tab, e0, N, xoff(L, i), mtstart_);
+    else set_args(k, 0, tab, NN, KK, tabs_, wq, wh, wr, tab, e0, N, xoff(L, i));
   } else {
-    if (skip_e) set_args(k, 0, L.ex_sub[i][e0 / G], NN, KK, tabs_, moe_wq_, moe_wh_, wr, mtstart_, e0, N);
-    else set_args(k, 0, L.ex_sub[i][e0 / G], NN, KK, tabs_, moe_wq_, moe_wh_, wr);
+    if (skip_e) set_args(k, 0, L.ex_sub[i][e0 / G], NN, KK, tabs_, wq, wh, wr, mtstart_, e0, N);
+    else set_args(k, 0, L.ex_sub[i][e0 / G], NN, KK, tabs_, wq, wh, wr);
   }
   size_t gws[2] = {(size_t)NN, (size_t)nsb}, lws[2] = {lx, (size_t)nsb};
   launch_bytes(dec_bytes);
@@ -1152,7 +1155,6 @@ void decode_w8_one(Layer& L, int i, int e0, int G, int N, int K) {
 void moe_one(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
   const int E = hp.exp_embd(), F = hp.n_ff_exp, NE = hp.n_expert, G = moe_group_;
   const bool gate = hp.expert_gate(), dn = part == 2, two = x.q2gemm, res = moe_one_res(part);
-  cl_mem wr = res ? moe1_wr_ : moe_wq_;
   const int n = dn ? cur_T_ * hp.n_expert_used : cur_T_;
   if (dn) moe_one_act(mhq_, mhsc_, slots_, F, n, two, res, q2m_hq_, q2m_sc_);
   else moe_one_act(aq_, asc_, Mp, E, n, two, res, q2_aq_, q2_sc_);
@@ -1172,8 +1174,11 @@ void moe_one(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
     cl_ulong or2 = moe1_r2_;
     for (int e0 = 0; e0 < NE; e0 += G) {
       int e1 = e0 + G;
-      decode_w8_one(L, i, e0, G, N, K);
-      set_args(k, 0, moe_wq_, moe_wh_, moe1_aq_, moe1_sc_, dn ? my_ : mh_, N, K, ldc, acc, mtiles_, mtstart_, e0, e1,
+      MoeW8Slot* cs = res ? nullptr : moe_w8_slot(L.il, i, e0 / G);  // (the residual's third plane is not kept)
+      cl_mem wq = cs ? cs->wq : moe_wq_, wh = cs ? cs->wh : moe_wh_, wr = res ? moe1_wr_ : wq;
+      if (!cs || !cs->valid || cs->gqt != kMoeW8One) decode_w8_one(L, i, e0, G, N, K, wq, wh, wr);
+      if (cs) cs->valid = true, cs->gqt = kMoeW8One;
+      set_args(k, 0, wq, wh, moe1_aq_, moe1_sc_, dn ? my_ : mh_, N, K, ldc, acc, mtiles_, mtstart_, e0, e1,
                stok_, um, swt_, us, or2, wr);
       const ProfX p = prof_x(x.tm, e0, e1);
       if (p.known) launch_bytes(prof_x_bytes(p, N, K, (uint64_t)K, acc), prof_x_ops(p, N, K) * (1 + two + res), true);
@@ -1204,6 +1209,144 @@ void moe_ex_sub(Layer& L, int i) {
 // (ExpertGemm: the work-group's column groups and tile rows and NVFP4's fold from the plan)
 // (ARC_MOE_SEG, zero/engine_moe_seg.h: only matrix only_i, only group only_e0 (-1: all), and of what bit 1 the groups'
 //  decode, bit 2 their tiles, bit 4 the two-pass mode's silu(gate) x up; 7, the default, all of it)
+// Persistent decoded W8 cache for MoE expert groups in free GPU memory (ARC_MOE_W8_CACHE_GB=auto|<GB>, opt-in).
+// Allocates group-sized (wq, wh) buffers from VRAM left after the model, context and expert cache (only when every
+// expert fits in VRAM: !xc_ || xc_->all_in()). Requantized matrices (Q4_K / Q5_K / Q2_K) are cached first, then the
+// rest. Each slot is decoded lazily on first use with the exact same decode_w8 kernel, so subsequent chunks / prompts
+// skip decode_w8 completely, bit for bit.
+struct MoeW8Slot {
+  cl_mem wq = nullptr, wh = nullptr;
+  int gqt = -1;  // (the form it holds: moe_gemm's GEMM type, or kMoeW8One)
+  bool valid = false;
+};
+static constexpr int kMoeW8One = -2;  // (ARC_MOE_ONE's, one scale a column)
+std::vector<MoeW8Slot> moe_w8_slots_;
+int moe_w8_ng_ = 0, moe_w8_n_ = 0, moe_w8_tot_ = 0;
+double moe_w8_bytes_ = 0;
+
+void moe_w8_cache_init() {
+  static const char* env_s = getenv("ARC_MOE_W8_CACHE_GB");
+  const bool want_auto = env_s ? std::string(env_s) == "auto" : gemm_defaults().moe_w8_cache;
+  const double cap_gb = env_s && !want_auto ? std::max(0.0, atof(env_s)) : 0.0;
+  if (!want_auto && cap_gb <= 0.0) return;
+  if (opt.dry || opt.no_weights || tp_on() || opt.pp_size > 1 || !hp.moe || !hp.moe_std || moe_group_ <= 0 ||
+      opt.w8_budget_gb <= 0)
+    return;
+  if (xc_ && !xc_->all_in()) {
+    if (env_s)
+      zlog::eprintf("inferzero: ARC_MOE_W8_CACHE_GB: not taken (expert cache does not hold every expert)\n");
+    return;
+  }
+  const double GiB = 1073741824.0;
+  const bool big_igpu = zrt::integrated() && cl_.xmx && !cl_.sg8 && xmx_ && (double)device_mem() >= 64.0 * GiB;
+  if (want_auto && zrt::integrated() && !big_igpu) {
+    if (env_s)
+      zlog::eprintf("inferzero: ARC_MOE_W8_CACHE_GB=auto is for discrete cards (pass a GB number to force on iGPU)\n");
+    return;
+  }
+  // Leave extra headroom below the WDDM / GPU budget when sizing automatically so large caches do not trigger paging.
+  const double margin = want_auto ? 1.5 * GiB : 0.5 * GiB;
+  const double mine = (double)plan_dev_->device_bytes.load() - dev_bytes0_;
+  double used = std::max((double)gpu_bytes, mine);
+  double budget = (double)device_mem();
+  uint64_t wb = 0, wu = 0;
+  if (wddm_room(wb, wu)) {
+    budget = std::min(budget, (double)wb);
+    used = std::max(used, (double)wu);
+  }
+  double room = budget - driver_slack() - used - margin -
+                (double)snapshot_bytes() * 1.5 * std::max(opt.slots, 1) - (double)opt.stream_reserve;
+  if (!want_auto) room = std::min(room, cap_gb * GiB);
+  const double room0 = room;
+  const int E = hp.exp_embd(), F = hp.n_ff_exp, Fp = hp.n_ff_exp_pad, NE = hp.n_expert, G = moe_group_;
+  const int ng = (NE + G - 1) / G;
+  moe_w8_ng_ = ng;
+  moe_w8_slots_.assign(layers_.size() * 3 * (size_t)ng, {});
+  const bool gate = hp.expert_gate();
+  const auto align4k = [](size_t v) { return (v + 4095) & ~(size_t)4095; };
+  struct Cand { int il, i, gi; size_t qb, hb; };
+  std::vector<Cand> cands[2];  // 0: requantized types first (slowest decode, complements ARC_MOE_SEG), 1: others
+  for (const Layer& L : layers_) {
+    if (!L.ex_type[2] || L.il < 0 || L.il >= (int)layers_.size()) continue;
+    const gemm::ExpertParams xp = plan_experts(L, max_chunk).ex;
+    for (int i = gate ? 0 : 1; i < 3; ++i) {
+      const bool use_g = i < 2 ? xp.gu == gemm::Route::ExpertGemm : xp.dn == gemm::Route::ExpertGemm;
+      if (!use_g || (moe_one_on() && moe_one_res(i))) continue;  // (moe_one keeps no copy with a residual)
+      const int N = i == 2 ? E : F, K = i == 2 ? (hp.inkling ? Fp : F) : E;
+      if (N % 16 != 0 || K % 256 != 0) continue;
+      const bool nv16g = xc_ && hp.inkling && L.ex_type[i] == GGML_NVFP4 && !xp.nv_fold;
+      const int prio = w8_requant(L.ex_type[i]) ? 0 : 1;
+      for (int e0 = 0, gi = 0; e0 < NE; e0 += G, ++gi) {
+        const int gn = std::min(G, NE - e0);
+        const size_t qb = w8_bytes_q(gn * N, K);
+        const size_t hb = nv16g ? w8_bytes_h(gn * N, K) / 10 * 16 : w8_bytes_h(gn * N, K);
+        cands[prio].push_back({L.il, i, gi, qb, hb});
+        ++moe_w8_tot_;
+      }
+    }
+  }
+  // Pick candidates that fit and pack them into ~1 GiB slabs (sub-buffers keep allocation count and WDDM overhead low).
+  std::vector<Cand> picked;
+  for (int p = 0; p < 2; ++p)
+    for (const Cand& c : cands[p]) {
+      const size_t need = align4k(c.qb) + align4k(c.hb);
+      if ((double)need > room) continue;
+      room -= (double)need;
+      picked.push_back(c);
+    }
+  static constexpr size_t kSlabMax = (size_t)1 << 30;  // 1 GiB slabs, matching XCache pools
+  const zrt::OomThrows oom;
+  for (size_t k = 0; k < picked.size();) {
+    size_t slab_bytes = 0, j = k;
+    while (j < picked.size()) {
+      const size_t need = align4k(picked[j].qb) + align4k(picked[j].hb);
+      if (j > k && slab_bytes + need > kSlabMax) break;
+      slab_bytes += need;
+      ++j;
+    }
+    cl_mem slab = nullptr;
+    try {
+      slab = buf(slab_bytes);
+    } catch (const std::exception&) {
+      break;  // keep slabs already allocated if the driver refuses more
+    }
+    size_t off = 0;
+    for (size_t m = k; m < j; ++m) {
+      const Cand& c = picked[m];
+      MoeW8Slot& s = moe_w8_slots_[((size_t)c.il * 3 + c.i) * ng + c.gi];
+      cl_int err = 0;
+      cl_buffer_region rq{off, c.qb};
+      s.wq = clCreateSubBuffer(slab, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &rq, &err);
+      CL_CHECK(err);
+      mems_.push_back(s.wq);
+      off += align4k(c.qb);
+      cl_buffer_region rh{off, c.hb};
+      s.wh = clCreateSubBuffer(slab, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &rh, &err);
+      CL_CHECK(err);
+      mems_.push_back(s.wh);
+      off += align4k(c.hb);
+      moe_w8_bytes_ += (double)(align4k(c.qb) + align4k(c.hb));
+      ++moe_w8_n_;
+    }
+    k = j;
+  }
+  if (moe_w8_n_ == 0 && env_s && moe_w8_tot_ == 0)
+    zlog::eprintf("inferzero: ARC_MOE_W8_CACHE_GB: nothing to keep (chunks of %d tokens decode no expert group into a "
+                  "buffer, or its decoded form has a residual)\n", max_chunk);
+  else if (moe_w8_n_ == 0 && env_s)
+    zlog::eprintf("inferzero: ARC_MOE_W8_CACHE_GB: no room for decoded MoE W8 groups (%.2f GiB left)\n", room0 / GiB);
+}
+
+MoeW8Slot* moe_w8_slot(int il, int i, int gi) {
+  if (moe_w8_n_ == 0 || il < 0 || il >= (int)layers_.size() || gi < 0 || gi >= moe_w8_ng_) return nullptr;
+  if (xc_ && !xc_->all_in()) {
+    for (MoeW8Slot& s : moe_w8_slots_) s.valid = false;
+    return nullptr;
+  }
+  MoeW8Slot& s = moe_w8_slots_[((size_t)il * 3 + i) * moe_w8_ng_ + gi];
+  return s.wq ? &s : nullptr;
+}
+
 void moe_gemm(Layer& L, int part, int Mp, const gemm::ExpertParams& x, int only_i = -1, int only_e0 = -1,
               int what = 7) {
   const int E = hp.exp_embd(), F = hp.n_ff_exp, NE = hp.n_expert, G = moe_group_, Fp = hp.n_ff_exp_pad;
@@ -1323,12 +1466,17 @@ void moe_gemm(Layer& L, int part, int Mp, const gemm::ExpertParams& x, int only_
     const size_t ny = (std::max<size_t>(64, (size_t)cur_T_ * hp.n_expert_used / 16 / (NE / G) + G) + mwy - 1) / mwy * mwy;
     for (int e0 = 0; e0 < NE; e0 += G) {
       if (only_e0 >= 0 && e0 != only_e0) continue;
-      if ((!w8i || chk) && (what & 1)) {  // (the decoding tile has no decode_w8 before it; its check's reference has)
-        cl_mem ts = only_e0 < 0 ? mtstart_ : nullptr;
+      // (ARC_MOE_W8_CACHE_GB: this group's decoded copy kept; its first fill decodes every expert of it)
+      MoeW8Slot* cs = !w8i && !chk ? moe_w8_slot(L.il, i, e0 / G) : nullptr;
+      const bool kept = cs && cs->valid && cs->gqt == gqt;
+      cl_mem dwq = cs ? cs->wq : moe_wq_, dwh = cs ? cs->wh : moe_wh_;
+      if ((!w8i || chk) && (what & 1) && !kept) {  // (the decoding tile has no decode_w8; its check's reference has)
+        cl_mem ts = only_e0 < 0 && !cs ? mtstart_ : nullptr;
         if (xc_)
-          decode_w8_x(L, i, e0, G, N, K, nv16g ? " -DW8_NV16" : dmin ? " -DW8_MINS" : "", ts);
+          decode_w8_x(L, i, e0, G, N, K, nv16g ? " -DW8_NV16" : dmin ? " -DW8_MINS" : "", ts, dwq, dwh);
         else
-          decode_w8(L.ex_sub[i][e0 / G], L.ex_type[i], G * N, K, moe_wq_, moe_wh_, false, dmin, ts, e0, N);
+          decode_w8(L.ex_sub[i][e0 / G], L.ex_type[i], G * N, K, dwq, dwh, false, dmin, ts, e0, N);
+        if (cs) cs->valid = true, cs->gqt = gqt;
       }
       if (!(what & 2)) continue;
       // (gate / up: h rows of Fp, as the per-tile kernels and moe_rg write them; Fp = F unless the experts are padded)
@@ -1357,7 +1505,7 @@ void moe_gemm(Layer& L, int part, int Mp, const gemm::ExpertParams& x, int only_
                      us);
             if (xc_) set_args(k, 19, xc_->xtab[L.il], xoff(L, i));
           } else {
-            set_args(k, 0, moe_wq_, moe_wh_, a, as, ab, cc, M, NN, KK, ldc, acc, mtiles_, mtstart_, e0, e1, stok_, um,
+            set_args(k, 0, dwq, dwh, a, as, ab, cc, M, NN, KK, ldc, acc, mtiles_, mtstart_, e0, e1, stok_, um,
                      swt_, us);
           }
           if (two) {  // (gemm.cl -DTILE_TWO's last two: the residual's rows and scales)

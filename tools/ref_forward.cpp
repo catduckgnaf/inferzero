@@ -378,6 +378,58 @@ static float bf16f(uint16_t h) {
   return f;
 }
 
+// (REF_EXPW, the experts' weights in the forms of bench/pp_kit_narrow.h, queue_catduckgnaf.md item 1b: snap = IQ2_XXS /
+//  IQ2_XS / IQ2_S codebook values 8, 25, 43 as 8.5 x (1, 3, 5), which fit 4 bits, every scale kept; oneN = N bits and
+//  one scale for the whole row, the scale of the least squared error, N from 2 to 8)
+// 0: unset; -1: snap; 2..8: oneN's bits; -2: any other value, which main() refuses before the model is read
+static int narrow_mode() {
+  static const int m = [] {
+    const char* f = getenv("REF_EXPW");
+    if (!f || !*f) return 0;
+    if (!strcmp(f, "snap")) return -1;
+    return !strncmp(f, "one", 3) && f[3] >= '2' && f[3] <= '8' && !f[4] ? f[3] - '0' : -2;
+  }();
+  return m;
+}
+// (plain loops, no "omp simd": MSVC's /openmp refuses it, and one order of the sums gives Windows and Linux one scale)
+static void narrow_row(uint32_t type, float* w, int K) {
+  const int bits = narrow_mode();
+  if (bits == 0 || bits == -2) return;
+  if (bits == -1) {
+    if (type != GGML_IQ2_XXS && type != GGML_IQ2_XS && type != GGML_IQ2_S) return;
+    for (int b = 0; b < K; b += 16) {  // (a scale's values: |w| = u x 8, 25 or 43; u from the ratios present)
+      float hi = 0, lo = INFINITY;
+      for (int i = b; i < b + 16; ++i) hi = std::max(hi, std::fabs(w[i])), lo = std::min(lo, std::fabs(w[i]));
+      if (hi == 0) continue;
+      const float r = hi / lo;  // (1; 43 / 25 = 1.72; 25 / 8 = 3.125; 43 / 8 = 5.375)
+      if (r < 1.3f) continue;   // (one value alone: which of the three is not known here, left exact)
+      const float u = r < 2.4f ? hi / 43 : r < 4.2f ? hi / 25 : hi / 43;
+      for (int i = b; i < b + 16; ++i) {
+        const float a = std::fabs(w[i]) / u;
+        w[i] = std::copysign(u * 8.5f * (a < 16 ? 1.0f : a < 34 ? 3.0f : 5.0f), w[i]);
+      }
+    }
+    return;
+  }
+  const float lim = (float)((1 << (bits - 1)) - 1);
+  auto code = [lim](float x) { return std::min(std::max((float)(int)(x + (x < 0 ? -0.5f : 0.5f)), -lim), lim); };
+  float hi = 0;
+  for (int i = 0; i < K; ++i) hi = std::max(hi, std::fabs(w[i]));
+  if (hi == 0) return;
+  float best = INFINITY, bs = hi / lim;
+  for (int c = 0; c < (bits <= 4 ? 40 : 1); ++c) {  // (few bits: a smaller scale that clips the largest values)
+    const float sc = hi / lim * (1.0f - 0.02f * (float)c), inv = 1.0f / sc;
+    float err = 0;
+    for (int i = 0; i < K; ++i) {
+      const float d = w[i] - sc * code(w[i] * inv);
+      err += d * d;
+    }
+    if (err < best) best = err, bs = sc;
+  }
+  const float inv = 1.0f / bs;
+  for (int i = 0; i < K; ++i) w[i] = bs * code(w[i] * inv);
+}
+
 // y[N] = W_e x for routed expert e of a tools/convert_gsq.cpp tensor pair (2-bit codes in the GPU layout of
 // zero/kernels/moe.cl, bf16 scale per 128 inputs), decoded independently of the GPU kernels.
 // Standard GGUF expert tensors ([n_expert][N][K] of any type with a dequantizer): row by row.
@@ -407,6 +459,7 @@ static void expert_mv(const std::string& name, int e, int N, int K, const float*
     std::vector<float> w(K);
     for (int n = 0; n < N; ++n) {
       dequant_row(q.type, q.data + ((size_t)e * N + n) * rb, K, w.data());
+      narrow_row(q.type, w.data(), K);
       double acc = 0;
       for (int k = 0; k < K; ++k) acc += (double)w[k] * x[k];
       y[n] = (float)acc;
@@ -1612,8 +1665,8 @@ int main(int argc, char** argv) {
   if (argc > 1 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))) {
     printf("%s"
            "The f32 CPU reference forward pass (dequantized weights, f32 activations) for runz's KL checks; Qwen3 /\n"
-           "Qwen3.5 / Qwen3.6 (dense and MoE), Gemma 4, Flash Next, DeepSeek-V4.1, Inkling 2, Muse Glimmer and\n"
-           "NemoChonk GGUFs and inferzero packages.\n"
+           "Qwen3.5 / Qwen3.6 (dense and MoE), Gemma 4, Flash Next, DeepSeek-V4.1, Inkling 2, Muse Glimmer,\n"
+           "NemoChonk and Nemotron-H GGUFs and inferzero packages.\n"
            "Prints the next token's top 10.\n"
            "  IDS            the prompt's token ids, \"1,2,3\", or @FILE holding them\n"
            "  OUT.logprobs   writes the next token's log-probs (f32 x vocab); - for none\n"
@@ -1626,6 +1679,10 @@ int main(int argc, char** argv) {
     return 0;
   }
   if (argc < 3) { zlog::eprintf("%s", usage); return 1; }
+  if (narrow_mode() == -2) {
+    zlog::eprintf("ref_forward: REF_EXPW=%s is not a form: snap, or one2 to one8\n", getenv("REF_EXPW"));
+    return 1;
+  }
   std::unique_ptr<GgufFile> fp;
   try { fp = std::make_unique<GgufFile>(argv[1]); }  // (a file that cannot be read: its reason, not an abort)
   catch (const std::exception& e) { zlog::eprintf("ref_forward: %s\n", e.what()); return 1; }

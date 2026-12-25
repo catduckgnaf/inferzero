@@ -109,6 +109,8 @@ gl_main 2; [ "$(gl_order)" = 2,1,3 ]; ok $? "main: $(gl_order)"
 gl_tick 2; gl_tick 2; [ "$(gl_order)" = 1,3,2 ]; ok $? "unticked and ticked again: last ($(gl_order))"
 # the split: tensor for alike cards, layer for the others, none where neither runs
 GL_SPLIT=tensor; gl_reasons ""; gl_split; [ "$GL_USE" = layer ] && [ -n "$GL_WHY_T" ]; ok $? "unlike cards: $GL_USE"
+[ "$(for i in 0xe20b 0xE212 0xe222 0xe223 0x56a0; do gl_die $i; printf '%s ' "$GL_DIE"; done)" = \
+  "bmg-g21 bmg-g21 bmg-g31 bmg-g31 0x56a0 " ]; ok $? "chips a tensor split takes together"
 gl_reasons "models other than DeepSeek"; gl_split; [ -z "$GL_USE" ]; ok $? "neither split: none"
 GL_SEL=(1 2); gl_reasons ""; gl_split; [ "$GL_USE" = tensor ]; ok $? "alike cards: tensor"
 GL_SPLIT=layer; gl_split; gl_choices; [ "$GL_USE" = layer ] && [ "$GL_ALL" = 1,2:layer ]; ok $? "layer chosen: $GL_ALL"

@@ -43,6 +43,7 @@ spec:
           env:
             - {name: MODEL, value: "4b"}       # a catalog key (4b, 9b, 27b, 35b, qwen4, inkling, flash, g12, g31, e4b) or a .gguf path
             - {name: GPUS, value: "1"}         # GPUs to split the model over: ask for as many below
+            - {name: MODE, value: ""}          # Qwen4, Flash Next: fast, balanced or precise (empty: the model's default)
             - {name: SERVER_ARGS, value: ""}   # more serverz options, e.g. "--ctx 32768"
             - {name: OPTIONS, value: ""}       # speed and accuracy options (docs/options.md), e.g. "copy_draft,xcpu=off"
             - {name: HF_HOME, value: /cache/huggingface}

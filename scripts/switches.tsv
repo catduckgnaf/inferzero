@@ -87,7 +87,7 @@ ARC_FIT_PARTS	memory and the memory plan	no	docs	stays hidden: test / log / prof
 ARC_FN_AB32	a model's own path: Flash Next	yes	docs	registry row
 ARC_FN_HCBF16	a model's own path: Flash Next	yes	docs	registry row
 ARC_FN_KV16	a model's own path: Flash Next	yes	docs	stays hidden: test / log / profile
-ARC_FN_PRECISE	a model's own path: Flash Next	yes	user,sweep,kind,userdoc,test	stays: a user option
+ARC_FN_PRECISE	a model's own path: Flash Next	yes	sweep,kind,test	catalog + tuner
 ARC_FN_Q2	a model's own path: Flash Next	yes	docs	retire
 ARC_FN_QWEN4	a model's own path: Flash Next	yes	kind	opt-in since 2026-12-24 (Flash Next with the settings held to Qwen4: the int8 KV cache in precise mode, hc_cnorm, gdn_ahead, h8_dense, qfx, the DFlash2 mix); the default once owners' KL passes
 ARC_FN_RT32	a model's own path: Flash Next	yes	docs	registry row
@@ -102,6 +102,7 @@ ARC_GDN_	DeltaNet	yes	sweep	catalog + tuner
 ARC_GDN_AHEAD	DeltaNet	yes	kind	on by default on the B-series for Qwen3.5 / 3.6 / 3.8 and Qwen4, whose KL was checked; not for Flash Next, not KL-checked (a Pro B60, #121, Qwen4 fast: pp4096 +4.3 %, pp16384 +1.6 %); 0 off; opt-in elsewhere (16-lane XMX); not bit for bit
 ARC_GDN_CHUNK	DeltaNet	yes	sweep,kind,test	catalog + tuner
 ARC_GDN_CONV_EPI	DeltaNet	yes	sweep,kind	opt-in everywhere: slower on Xe-LPG (2026-12-05); the B-series to measure (bit for bit)
+ARC_GDN_FAST	DeltaNet	yes	kind	catalog + tuner
 ARC_GDN_FUSE	DeltaNet	yes	test	stays hidden: test / log / profile
 ARC_GDN_FUSE2	DeltaNet	yes	kind,test	catalog + tuner
 ARC_GDN_L1PF	DeltaNet	yes	sweep,kind	catalog + tuner
@@ -232,6 +233,7 @@ ARC_HC_UPMIX_AHEAD	a model's own path: Flash Next	yes	docs	opt-in everywhere (bi
 ARC_HC_UPMIX_X8	a model's own path: Flash Next	yes	kind	the default on Alchemist since 2026-12-23 (#284, bit for bit, hc_upmix on 8-lane int8 DPAS, 128 registers: 8 tokens fast Q8S/Q4S, 16 precise/Q8_0; =0 off, =2 emulates on 8-lane GPUs without XMX), opt-in elsewhere
 ARC_HC_UPN	a model's own path: Flash Next	yes	kind	the default since 2026-12-07 with HC_RINV (bit for bit, single tokens; Xe-LPG, a B580 and a B390 faster); =0 off
 ARC_HC_W8	a model's own path: Flash Next	yes	kind	the default on the B-series, Xe3-LPG, Xe-LPG and the 140T since 2026-12-08, Lunar Lake since 2026-12-09, Alchemist since 2026-12-10 (DP4a, KL-checked; a 140V +5.6 % precise pp4096; an A770 +4.7 %, +18.7 % with MOE_Q2_GEMM, #125; a B580's mixers 4x faster, two 125Hs +9-10 % precise pp4096, a 140T +10.9 % with MOE_Q2_GEMM and vb), =0 off; opt-in elsewhere
+ARC_HC_W8_ONE	a model's own path: Flash Next	yes	kind	catalog + tuner
 ARC_HCF_NB	a model's own path: Flash Next	yes	kind	catalog + tuner
 ARC_HCF_ROWS	a model's own path: Flash Next	yes	docs	catalog + tuner
 ARC_HEAD_Q	the generation GEMVs and the head	yes	docs	registry row
@@ -334,6 +336,7 @@ ARC_MOE_TILE_AHEAD	the experts	yes	kind	the default on the B-series for the per-
 ARC_MOE_TILE_TWO	the experts	yes	kind	opt-in everywhere (KL-checked: a two-pass model's prompt experts, both passes in one launch; a Pro B50 +7.4 %, a B580 +4.6 % pp4096, #301): the other kinds to measure, then the default where it wins
 ARC_MOE_TM	the experts	yes	sweep,kind	catalog + tuner
 ARC_MOE_TM_SMALL	the experts	yes	kind	catalog + tuner
+ARC_MOE_W8_CACHE_GB	the experts	yes	kind	catalog + tuner
 ARC_MOE_W8_INLINE	the experts	yes	kind	opt-in everywhere (bit for bit, kit C): =1 slower on the laptop and on a B70 at every width (+5 / +7 / +29 %, #122); =2 the slab form, deleted 2026-12-21 (the 140V -13 %, #128): =2 takes =1
 ARC_MOE_W8I_WY	the experts	yes	kind	stays hidden: test / log / profile
 ARC_MOE_WY	the experts	yes	sweep,kind	catalog + tuner
@@ -406,6 +409,7 @@ ARC_SELFTEST_GPU_SPLIT	tests	no	none	stays hidden: test / log / profile
 ARC_SELFTEST_GPUS	tests	no	none	stays hidden: test / log / profile
 ARC_SELFTEST_IMAGES	tests	no	none	stays hidden: test / log / profile
 ARC_SELFTEST_KEEP	tests	no	none	stays hidden: test / log / profile
+ARC_SELFTEST_MODE	tests	no	none	stays hidden: test / log / profile
 ARC_SELFTEST_MODEL	tests	no	docs	stays hidden: test / log / profile
 ARC_SELFTEST_OPTS	tests	no	none	stays hidden: test / log / profile
 ARC_SELFTEST_PLAN	tests	no	none	stays hidden: test / log / profile

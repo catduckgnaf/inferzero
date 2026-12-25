@@ -196,6 +196,12 @@
     }();
     return e >= 0 ? e : gemm_defaults().hc_dec;
   }
+  // ARC_HC_W8_ONE=1 / 0, else the kind's gemm::GpuDefaults::hc_w8_one (fast mode only, KL-checked; #125, #307): a
+  // prompt chunk's int8 down projection (ARC_HC_W8) in one pass with activation scales per 32 values, not two per 256
+  bool hc_w8_one() const {
+    static const int e = getenv("ARC_HC_W8_ONE") ? (atoi(getenv("ARC_HC_W8_ONE")) != 0 ? 1 : 0) : -1;
+    return !fn_precise() && !q2mm_ && (e >= 0 ? e != 0 : hp.qwen4 && gemm_defaults().hc_w8_one);
+  }
   void hc_mix(cl_mem normw, const GpuWeight& down, const GpuWeight& up, int T, int Mp, int act32, int r0, int want = -1,
               int cmb_ld = -1) {
     const int E = hp.n_embd, HC = hp.hc_n, W = hp.hce(), LD = down.N, LR = hp.hc_lr, KP = hc_lr_pad();
@@ -204,6 +210,7 @@
     // (the up projection and the mean in one launch, ARC_HC_UPMIX: zero/gemm/strategies/mixer.h. res: from the streams,
     //  ARC_HC_CNORM, until that form's first-use check says no)
     HcUpmixPlan ux;
+    const bool one_dn = w8 && hc_w8_one();
     if (w8 && T > 8) {
       ux = plan_hc_upmix(up, KP, Mp);
       ux.res = ux.tm && hc_cnorm_ok(T) && r0 == 0 && hc_upmix_state_[hc_upmix_key(up, ux, true)] >= 0;
@@ -331,7 +338,8 @@
                       (int)hc_bf16(), (int)down.type, (unsigned)up.type, HC * E, KP);
       }
     }
-    const int a32m = w8 ? 0 : act32;  // (the mixers' activation scales: per 256 with ARC_HC_W8)
+    const int npass = q2mm_ ? 1 : 2;  // (a two-pass model: each call takes both)
+    const int a32m = w8 ? one_dn : act32;  // (the down projection's activation scales: per 256 in two passes)
     int* ux_state = nullptr;
     cl_kernel kx = nullptr;
     if (w8) {
@@ -348,7 +356,7 @@
     }
     std::optional<zrt::LaunchReal> real_;  // (the first use's check, for real under runz --spill-dry: zero/clrt.h)
     if (kx && !*ux_state) real_.emplace();
-    const bool xres = kx && ux.res, nres = xres && !q2mm_;  // (nres: the residual's rows made by the norm too)
+    const bool xres = kx && ux.res, nres = xres && !q2mm_ && !one_dn;  // (nres: the norm makes the residual's rows too)
     // (hc_gate_'s parts: the residual's rows, scales and sums, then the 1 / rms)
     const size_t gq = (size_t)max_chunk * W, gs = gq + (size_t)max_chunk * (W / 256) * 4,
                  gr = gs + (size_t)max_chunk * (W / 16) * 2;
@@ -414,11 +422,12 @@
       static bool w8_logged = false;
       if (!w8_logged) {
         w8_logged = true;
-        zlog::eprintf("HC mixers of prompt chunks: int8, two passes, per-256 scales (ARC_HC_W8=1)\n");
+        zlog::eprintf("HC mixers of prompt chunks: int8, two passes, per-256 scales%s (ARC_HC_W8=1)\n",
+                      one_dn ? "; the down projection in one, per-32 (ARC_HC_W8_ONE)" : "");
       }
-      const int K1 = HC * E, npass = q2mm_ ? 1 : 2;  // (a two-pass model: each call takes both)
+      const int K1 = HC * E;
       auto down_two = [&] {  // (the tile GEMM's launches, one a pass)
-        for (int pass = 0; pass < npass; ++pass) {
+        for (int pass = 0; pass < (one_dn ? 1 : npass); ++pass) {
           struct Rows {  // (the norm made the residual's rows: this pass reads them)
             Engine& e;
             cl_mem a, s, b;
@@ -433,13 +442,13 @@
             size_t gws[2] = {(size_t)16 * K1 / 256, (size_t)Mp}, lws[2] = {16, 1};
             run("hc_norm", k, 2, gws, lws);
           }
-          linear("hc_down", down, Mp, hc_lo_, LD, 0, pass, false);
+          linear("hc_down", down, Mp, hc_lo_, LD, 0, pass, one_dn);
         }
       };
       // (ARC_HC_DOWN2: both passes in one launch, where the norm made the residual's rows or q2mm_ laid out both;
       //  under q2mm_ && !q2_off_, npass is 1 because linear() runs both passes internally)
       const bool q2 = q2mm_ && !q2_off_;
-      const int dform = (nres && npass == 2) || q2 ? hc_down2_form(down, Mp) : 0;
+      const int dform = nres || q2 ? hc_down2_form(down, Mp) : 0;
       int* dstate = dform ? &hc_down2_state_[dform] : nullptr;
       cl_kernel kd = dform && *dstate >= 0 ? hc_down2_kernel(dform) : nullptr;
       if (dform && !kd) *dstate = -1;

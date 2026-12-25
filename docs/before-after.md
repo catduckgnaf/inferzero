@@ -81,6 +81,93 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-25, prompt checkpoints with weights decoded just in time, and after the last user message (#239).** The
+  server kept no checkpoint past the system prompt when the weights are decoded just in time, and none after the last
+  user message on any model. Now a prompt decoded just in time is cut where the engine's own segments end (16,384
+  tokens, 8,192 where memory is tight, 8,192 with several slots), so no matrix is decoded more often, and a checkpoint
+  is kept there. Server on an A770, both builds given the same prompts; times are of the prompt.
+
+  | Case (a change at about three quarters) | Tokens | Cached, before / after | Before | After |
+  |---|---|---|---|---|
+  | Muse Glimmer IQ4_XS, chat | 34,261 | 2,798 / 19,182 | 40.2 s | 20.6 s |
+  | Muse Glimmer IQ4_XS, agent (tool results) | 34,261 | 2,816 / 19,200 | 40.8 s | 21.4 s |
+  | Qwen3.5 9B, chat | 40,557 | 3,066 / 19,450 | 10.2 s | 6.7 s |
+  | Qwen3.5 9B, agent | 40,897 | 3,085 / 19,469 | 10.2 s | 6.8 s |
+  | Qwen3.5 9B, two slots, chat | 40,557 | 3,066 / 27,642 | 10.5 s | 4.6 s |
+  | Qwen3.5 4B, weights resident, chat | 40,557 | 27,642 / 27,642 | 6.2 s | 6.2 s |
+  | Qwen3.5 4B, weights resident, agent | 40,897 | 3,085 / 27,661 | 15.6 s | 6.3 s |
+
+  A first read, in the order before, after, after, before: Glimmer 43.4-43.9 s before, 43.5-44.0 after; 4B just in time
+  8.7-8.8 / 8.7-8.9 s; 4B resident, agent 16.5-16.6 / 16.6-16.9 s (+0.7 %: nine checkpoints it did not take before).
+  Two simulated shards of the 9B (one GPU, so no speed claim), the change: 24.0 to 14.4 s by tensors, 10.6 to 6.8 s by
+  layers. With DFlash2 its pass over the prompt runs only in the last call of a stage: after every call, it took Glimmer
+  with its drafter, which does not fit an A770 (`--ctx auto` leaves the drafter out there), from 69-74 to 111-114 s;
+  now 67 s. 9B with DFlash2, which fits: 11.7-11.9 / 11.8-12.0 s. Check: the top-20 log probabilities of 12 generated
+  tokens are equal before and after in every case, and equal between a resumed and a cold read; so are prompts of
+  16,414, 16,684 and 17,384 tokens (just past a segment) on both models.
+- **2026-12-25, prompt chunks of 2,048 against 4,096 where the RAM holds every expert (no default changed).** Qwen4
+  UD-IQ4_XS, fast mode, 8,192 tokens of code, 128 generated, 245K with 45 GiB of RAM, Linux; two runs each, forward then
+  backward, warm passes, all three GPUs held:
+
+  | | Prompt, 4,096 / 2,048 | Generation, 4,096 / 2,048 |
+  |---|---|---|
+  | B580 | 4,001-4,003 / 3,271-3,273 tok/s | 64.7-64.8 / 66.2-66.3 tok/s |
+  | A770 | 2,099-2,112 / 1,856-1,858 tok/s | 50.7-51.1 / 52.2-52.5 tok/s |
+
+  4,096 stays the default. The launchers and USAGE.md now say what a smaller chunk gives.
+- **2026-12-25, Pro B50: Qwen4's one-scale experts and 4,096-token chunks by default** (catduckgnaf, #310, #262, #300;
+  `zero/gemm/kind_defaults.h` at 1,024 threads, `src/prompt_plan.h` `0xE212`). A Pro B50 16 GB, Linux, xe, driver
+  26.44.40734.8, Qwen4 UD-IQ2_XXS (every expert on the GPU), `--ctx 8192 --chunk 4096 --bench-pp 4096 --n 128`, off, on,
+  on, off, on `088146f5`:
+
+  | mode | prompt, off | on | generation, off / on | GPU memory |
+  |---|---|---|---|---|
+  | fast (`ARC_MOE_ONE`) | 2,065 / 2,045 tok/s | 2,328 / 2,317 (+13 %) | 61.4 / 61.6 tok/s | 12.88 → 12.90 GiB |
+  | balanced (`precise_one`) | 938 / 929 | 1,559 / 1,549 (+66 %) | 50.0 / 50.2 | 14.41 → 13.28 GiB |
+
+  - KL on UD-IQ4_XS, 2,048 positions of code against f32, balanced: 0.01482 → 0.01476.
+  - The 4,096-token chunks alone, before the experts' new form: +8.4 % balanced, +15 % fast, the same logits.
+- **2026-12-25, an A770's fast mode: the mixers' down projection in one int8 pass** (`ARC_HC_W8_ONE`, on by default
+  there; after rwbautech-coder's PR #307, #125), activation scales per 32 values instead of two passes with scales per
+  256. The box's A770, Qwen4 UD-IQ4_XS, fast, a chunk of 4,096 tokens, `--prof`:
+
+  | | two passes | down in one | both in one (removed) |
+  |---|---|---|---|
+  | `hc_down` | 152 ms | 55 | 55 |
+  | the up projection, the norm, the mean | 235 ms | 221 | 276 |
+  | GPU time of the chunk | 2,351 ms | 2,241 (-4.7 %) | 2,296 |
+  | KL code / prose, 2,048 positions | 0.0278 / 0.0215 | 0.0262 / 0.0212 | 0.0445 / 0.0366 |
+  | same top token, without near-ties | 95.2 / 94.8 % | 94.6 / 94.5 % | 93.0 / 92.3 % |
+
+  - Speed, both ways in turns (0 / 1 / 1 / 0), a 4,096-token code prompt, warm passes: 1,697-1,700 → 1,771-1,772 tok/s
+    (+4.3 %).
+  - The PR's form with both projections in one pass was left out: `hc_upmix`, an A770's default since 2026-12-23, takes
+    the up projection's two passes in one launch, so one pass of its own was slower as well as less exact.
+  - Balanced and precise: main's logits bit for bit, as with `ARC_HC_W8_ONE=0` in fast mode.
+- **2026-12-25, a tensor split over unlike cards of one chip** (catduckgnaf, #200; `gemm::same_tp_die`). A Pro B60 with
+  four Pro B50s, Ornith 1.5 35B-A3B Q4_K_M, Linux, `ARC_TP_WEIGHTS=2,1,1,1,0.6`; before: an error. KL against f32 over
+  1,317 positions of the prompt path: 0.0180 (`ARC_TP_ATT_QSPLIT=1`), the B60 alone 0.0186. Speed: a 4K prompt 1,755
+  tok/s against 3,340 on the B60 alone, generation 94-97 against 100. Four alike B50s: the same logits as before.
+- **2026-12-25, `ARC_TP_SH_SPLIT=1` with `ARC_TP_WEIGHTS` over more GPUs than shared-expert tiles** (catduckgnaf, #309):
+  an even cut there. Four shards simulated on the box's iGPU, Qwen3.6 35B-A3B UD-IQ4_XS: before "weighted tensor split
+  would leave a GPU without a unit", now it runs; without weights the same logits. On four Pro B50s, weighted, Ornith
+  1.5 35B: KL 0.0172 on the prompt path, one B50 0.0186.
+- **2026-12-25, `ARC_GDN_FAST` (opt-in): the DeltaNet's prompt kernels from local memory** (WitcherWanderer, #306). A Pro
+  B70, Windows, driver 32.0.101.9261, Qwen4 UD-IQ4_XS, 0 / 7 / 7 / 0, bit for bit:
+
+  | | off | `=7` |
+  |---|---|---|
+  | `gdn_state` / `gdn_abt` / `gdn_kq`, 4,096 tokens | 56.1 / 13.9 / 13.1 ms | 24.7 / 12.4 / 9.2 |
+  | fast, pp4096 / pp8192 | 4,925 / 4,867 tok/s | 5,129 / 5,085 (+4.1 / +4.5 %) |
+  | precise 2, pp4096 | 2,551 | 2,613 (+2.4 %) |
+
+  The box's B580, Linux, the same model and order, a 4,096-token prompt: fast 3,947-3,951 → 4,025-4,029 tok/s (+2.0 %),
+  balanced 2,891-2,896 → 2,945-2,951 (+1.9 %), bit for bit. Still opt-in.
+- **2026-12-25, `ARC_MOE_W8_CACHE_GB` (opt-in): decoded experts kept in free GPU memory** (WitcherWanderer, #305). The
+  same B70, Qwen4, 0 / auto / auto / 0, bit for bit: UD-IQ4_XS fast pp4096 4,527 → 4,637 tok/s (+2.5 %, 123 of 480
+  groups, 8.9 GiB), pp8192 +3.1 %; UD-Q4_K_XL fast +1.2 % (4.8 GiB). Taken before `ARC_W8_FAST` and the one-scale
+  experts were on main. With both, on the box's A770 with UD-IQ2_XXS and an 11K prompt: the same logits with and without
+  the cache in each form (13 groups, 0.94 GiB). Balanced and precise keep nothing where the experts have a residual.
 - **2026-12-25, Whisper on the shared engine** (`zero/whisper_engine.h`, an `Engine` without a language model). Its
   products go through `linear`, its encoder's attention through `vit_attention`. arc-dev (Linux), whisper from
   `models/whisper`, a 58.1 s recording, beam 5 with word times, in the order old, new, new, old on a quiet box:
@@ -184,6 +271,33 @@ That property is what every speed change is held to:
   `opt.dry`). Planning copied each matrix's part for GPU 0, four times over for `--ctx auto`. The plan of Qwen3.8 27B
   GSQ-RCO IQ3_S over two simulated B60s (`serverz --plan-gpus "1,2"`, the laptop, nothing loaded): 33 s -> 1.0 s, the
   same plan text. A load that is not dry takes the code it took.
+- **2026-12-24, probes, no engine route: the expert tile with narrow weights and with one scale a column and a token**
+  (catduckgnaf, `queue_catduckgnaf.md` item 1b; `bench/pp_kit_narrow.h` / `.cl`: `pp_kit narrow`;
+  `bench/dpas_narrow.cpp`; `tools/ref_forward.cpp` `REF_EXPW=snap` or `one2` to `one8`). The engine's tile takes a
+  scale per 32 values, so its sums leave the DPAS accumulators every 32 values. With one scale a column and a token
+  they stay there. 16-lane XMX only; the engine is unchanged.
+  - A B50 (Linux, driver 26.44.40734.8), the tile alone: no `decode_w8`, and nothing that would make the one-scale
+    weights. 64 experts, 128 tokens an expert, the median of four runs, ms a call:
+
+    | tile | gate / up 512 x 2,048 | down 2,048 x 512 |
+    |---|---|---|
+    | the engine's: int8, a scale per 32 | 2.66 | 3.01 |
+    | 4-bit weights, a scale per 32, 16 x 32 columns | 1.84 (1.45x) | 2.23 (1.35x) |
+    | int8, one scale, 16 x 32 columns | 1.28 (2.09x) | 1.85 (1.63x) |
+    | int8, one scale, 16 x 64 columns | 1.12 (2.38x) | 1.80 (1.67x) |
+    | 4-bit weights, one scale, 16 x 64 columns | 0.72 (3.69x) | 1.38 (2.18x) |
+
+  - Compiled for the B-series (ocloc 2026.1, bmg-g21), instructions / DPAS / spill messages at 128 registers: a scale
+    per 32, 4-bit, 16 x 16: 1,173 / 16 / 49 (none at 256); one scale, int8, 16 x 16: 722 / 16 / 0; 16 x 32:
+    876 / 32 / 0; 16 x 64: 1,765 / 64 / 243 (1,202 and none at 256); one scale, 4-bit, 16 x 64: 1,278 / 64 / 66.
+  - KL against f32 with only the experts changed (the CPU reference, Qwen4 UD-IQ2_XXS, 256 positions): prose 0.0053
+    unchanged, 0.0075 with int8 weights and activations on one scale, 0.0519 with 4-bit weights on one scale. On code
+    every form is above the limit, the unchanged one too (0.0885, one position of 13 nats), so 256 positions do not
+    answer it.
+  - Checked here: the reference without `REF_EXPW` writes the same bytes before and after (Qwen4 UD-IQ4_XS, 12
+    tokens, every position). `REF_EXPW=one8` on that file gives 0.071 at the last of 12 random tokens: one position,
+    no verdict, but UD-IQ4_XS needs its own KL run before an engine form.
+  - Not measured: any card but the B50, 8-lane XMX, the engine, more than 256 positions.
 - **2026-12-24, Q4_1 and Q5_1 weights exact in the two-pass modes** (`-DPMIN` in `zero/kernels/decode.cl` and
   `decode_moe.cl`, QTYPE 7 in `gemm.cl`; `Engine::w8_mins_on`, `ARC_W8_MINS=0` off). A block of 32 is w = d q + m;
   it was requantized to int8 with one scale. Now q, d and m are kept and m times the block's activation sum is added.

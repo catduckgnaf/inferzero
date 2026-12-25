@@ -714,7 +714,7 @@
     const bool tied = !f_.find("output.weight");
     // (the MTP block's layer only when it is loaded, engine_load.h: opt.mtp && opt.mtp_block; audit 2026-11-16)
     const std::string mtp_pre = "blk." + std::to_string(hp.n_layer) + ".";
-    const bool mtp_on = opt.mtp && opt.mtp_block;
+    const bool mtp_on = opt.mtp && opt.mtp_block && has_nextn();
     // (a layer split's stage, --split layer: only the tensors it loads, its layers [pp_begin, pp_end) and, on the last
     //  stage, the head and the MTP block, as engine_load.h does. Each stage counted the whole model's weights before:
     //  two B60s' 27B put 4.64 / 6.15 GiB of each stage's weights in host memory where none were needed, 0.91 tok/s
@@ -884,7 +884,7 @@
       //  it is as before but for the MTP parts and apart_ (+0.05-0.17))
       // (only when the MTP block loads: load_mtp's own test, --mtp, the block in the file, the last stage of a layer
       //  split (mtp_on alone counted it for a file without the block, audit 2026-11-23); its KV per slot, as kv_est's)
-      const bool mtp_loads = mtp_on && pp_last() && f_.find("blk." + std::to_string(hp.n_layer) + ".nextn.eh_proj.weight");
+      const bool mtp_loads = mtp_on && pp_last() && has_nextn();
       const double mtp_part =
           mtp_loads ? (double)ctx * hp.n_head_kv * (double)kv_pos_bytes() * std::max(opt.slots, 1) + 0.12 * GiB : 0.0;
       const double apart = 4.0 * std::max(ctx / 256 + 1, 512) * hp.n_head * (hp.head_dim + 2) * 4.0;

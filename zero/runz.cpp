@@ -1383,7 +1383,12 @@ int main(int argc, char** argv) {
     return leave(run_main(argc, argv));
   } catch (const std::exception& e) {
     zlog::eprintf("error: %s\n", e.what());
-    return leave(1);
+    // (_Exit, as serverz: after a split model's GPU did not finish, a normal exit ran the Level Zero driver's own
+    //  clean-up, which waited for that work for good and kept the GPU: a B580, 2026-12-25)
+    fflush(stdout);
+    fflush(stderr);
+    const bool gpu = dynamic_cast<const zrt::GpuWaitError*>(&e) || tp_gave_up().load();
+    _Exit(gpu ? (int)gpufail::Other : 1);
   }
 }
 
@@ -1492,9 +1497,11 @@ static int run_main(int argc, char** argv) {
             "                        cost little, but one request runs at about one card's speed. --tensor-split\n"
             "                        a,b,...: each GPU's share of the layers\n"
             "  --attn-f32           f32 attention (f16 K/V)      --act256    one activation scale per 256 values (not 32)\n"
-            "  --precise-f16        Qwen4 / Flash Next's precise mode with the f16 KV cache (ARC_FN_PRECISE=1), Flash\n"
-            "                        Next's default; --faster-precise: the int8 one (=2), Qwen4's default\n"
-            "  --fast               Qwen4 / Flash Next's fast mode (ARC_FN_PRECISE=0), as serverz --fast\n"
+            "  --mode fast|balanced|precise   speed against accuracy (Qwen4, Flash Next; NemoChonk: fast or precise,\n"
+            "                        balanced is its precise). fast: the fastest, less exact on code and tables.\n"
+            "                        balanced: nearly as exact as precise, faster, with less memory; Qwen4's default.\n"
+            "                        precise: the closest to full precision; Flash Next's default. Other models have\n"
+            "                        one mode (ARC_FN_PRECISE=0, 2, 1)\n"
             "  --npu on|off|force    the NPU computes part of each prompt chunk next to the GPU (27B, Gemma 12B; force: any\n"
             "                        Qwen3.5 / 3.6 / 3.8 or Gemma 4 model; default off, or ARC_NPU)\n"
             "profiling:\n"
@@ -1637,9 +1644,13 @@ static int run_main(int argc, char** argv) {
     else if (a == "--driver-reserve-gb" && i + 1 < argc) plat::set_env("ARC_DRIVER_RESERVE_GB", argv[++i]);  // (Engine::driver_slack)
     else if (a == "--act256") eo.act32_all = false;
     else if (a == "--attn-f32") eo.attn_int8 = false;
-    else if (a == "--faster-precise") plat::set_env("ARC_FN_PRECISE", "2");  // (precise mode, the int8 KV cache)
-    else if (a == "--precise-f16") plat::set_env("ARC_FN_PRECISE", "1");  // (precise mode, the f16 KV cache)
-    else if (a == "--fast") plat::set_env("ARC_FN_PRECISE", "0");  // (Qwen4 / Flash Next's fast mode, serverz's too)
+    else if (a == "--mode") {
+      const std::string v = next();
+      const int m = Engine::mode_by_name(v);
+      if (m < 0) throw std::runtime_error("--mode: expected fast, balanced or precise (got \"" + v + "\")");
+      plat::set_env("ARC_FN_PRECISE", std::to_string(m).c_str());
+    }
+    else if (const char* m = Engine::old_mode_flag(a)) throw std::runtime_error(a + " is now " + m);
     else if (a == "--npu") {  // the NPU next to the GPU for prompt chunks (zero/npu): on, off, force
       const std::string v = next();
       eo.npu = v == "on" ? 1 : v == "off" ? 0 : v == "force" ? 2 : -2;
@@ -1984,7 +1995,9 @@ static int run_main(int argc, char** argv) {
     if (eng.hp.qsa_heads > 0) w += " qsa";
     if (ar == "qwen4exp") w += " flashnext";
     // (mtp: the file's nextn block, as the catalog's nextn, whether or not this run drafts: has_mtp is set only with --mtp)
-    if (eng.has_mtp || GgufFile(model).get_int(ar + ".nextn_predict_layers", 0) > 0) w += " mtp";
+    // (not a block this engine does not run: Engine::has_nextn)
+    const bool runs_nextn = !eng.hp.one_mixer && !eng.hp.hc_lin;
+    if (eng.has_mtp || (runs_nextn && GgufFile(model).get_int(ar + ".nextn_predict_layers", 0) > 0)) w += " mtp";
     if (!moe && ar == "qwen35") w += " h8";
     printf("model words: %s\n", w.c_str());
   }

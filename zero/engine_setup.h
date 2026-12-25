@@ -431,6 +431,17 @@
     return 1;
   }
 
+  // The memory a model-wide choice counts: this GPU's, or on a tensor split the smallest of its GPUs'. Every shard must
+  // choose the same weight layout (engine_tp.h refuses the split otherwise), and unlike cards hold different amounts:
+  // a B60 and four B50s, the 35B's 18.3 GiB of experts within the B60's 24 GB and over a B50's 16 (#200)
+  uint64_t split_min_mem() const {
+    uint64_t m = zrt::D().global_mem;
+    if (tp_on() && (int)zrt::devs.size() >= opt.tp_size)
+      for (int r = 0; r < opt.tp_size; ++r)
+        if (zrt::devs[r]->global_mem) m = std::min<uint64_t>(m, zrt::devs[r]->global_mem);
+    return m;
+  }
+
   // Decides whether decoded W8 weights stay resident.
   void plan_weights() {
     if (hp.moe) {  // Q8_0 matrices (repacked at load) and 2-bit experts: nothing is decoded just in time
@@ -461,7 +472,8 @@
         });
       }
       static const bool keep = wr && atoi(wr) != 0;
-      if (hp.moe_std && opt.stream_experts && !keep && zrt::D().global_mem && ex > zrt::D().global_mem) w8_resident = false;
+      const uint64_t mem = split_min_mem();
+      if (hp.moe_std && opt.stream_experts && !keep && mem && ex > mem) w8_resident = false;
       return;
     }
     size_t raw = 0, w8 = 0;

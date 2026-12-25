@@ -1336,8 +1336,9 @@
     return i == 0 ? 0 : i == 1 ? (int)li.part[0] : (int)(li.part[0] + li.part[1]);
   }
   // decode_w8 of experts [e0, e0 + G) of matrix i from their records (moe_gemm)
+  // (extra: -DW8_NV16 / -DW8_MINS; wq, wh: where to, else moe_wq_ / moe_wh_)
   void decode_w8_x(const Layer& L, int i, int e0, int G, int N, int K, const char* extra = "",
-                   cl_mem tstart = nullptr) {  // (extra: -DW8_NV16 / -DW8_MINS)
+                   cl_mem tstart = nullptr, cl_mem wq = nullptr, cl_mem wh = nullptr) {
     const uint32_t type = L.ex_type[i];
     const int nsb = K / 256;
     if (N % 16) throw std::runtime_error("decode_w8_x: N = " + std::to_string(N) + " is not a multiple of 16");
@@ -1353,6 +1354,7 @@
                      type != GGML_IQ1_M && type != GGML_IQ1_S) || sl_rq;
     if (wf > 0) w8_fast_log(wf);
     cl_mem tab = xc_->xtab[L.il];
+    if (!wq) wq = moe_wq_, wh = moe_wh_;
     int NN = G * N, xo = xoff(L, i);
     if (sl) {
       const int sl_ng = sl_rq && nsb <= 4 && N % 32 == 0 && 32 * nsb * sb_b <= 32768 ? 2 : 1;
@@ -1361,7 +1363,7 @@
                                          (sl_ng > 1 ? " -DSL_NG=" + std::to_string(sl_ng) : std::string()) +
                                          (sl_rq ? " -DW8_SL_RQ" : "") + (skip_e ? " -DW8_TSTART" : "") + extra,
                            "decode_w8_sl");
-      set_args(k, 0, tab, NN, K, tabs_, moe_wq_, moe_wh_, tab, e0, N, xo);
+      set_args(k, 0, tab, NN, K, tabs_, wq, wh, tab, e0, N, xo);
       if (skip_e) set_args(k, 10, tstart);
       size_t g1 = (size_t)NN * nsb, l1 = (size_t)16 * sl_ng * nsb;
       run(nm.c_str(), k, 1, &g1, &l1);
@@ -1372,7 +1374,7 @@
     cl_kernel k = kernel("decode", w8sb_grf(type, mins) + "-DXCACHE -DQT=" +
                                          std::to_string(type) + (skip_e ? " -DW8_TSTART" : "") + extra + w8sb_defs(),
                          "decode_w8_sb");
-    set_args(k, 0, tab, NN, K, tabs_, moe_wq_, moe_wh_, tab, e0, N, xo);
+    set_args(k, 0, tab, NN, K, tabs_, wq, wh, tab, e0, N, xo);
     if (skip_e) set_args(k, 10, tstart);
     size_t gws[2] = {(size_t)NN, (size_t)nsb}, lws[2] = {lx, 1};
     run(nm.c_str(), k, 2, gws, lws);

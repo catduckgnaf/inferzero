@@ -591,6 +591,7 @@ inline void pp_mirror_start(Engine& last, const std::function<void(Engine&)>& f,
     Engine& s = rows ? p.seg_on(k) : *p.stages_[r];
     s.rope_shift = last.rope_shift;  // (the fields the server sets on its engine before a call)
     s.prompt_more = last.prompt_more;
+    s.dfl_later = last.dfl_later;
     s.profile = last.profile;
     s.cancel = nullptr;
     if (rows) s.dfl_hand_in();  // (DFlash2: the accumulator's rows of the stage before)

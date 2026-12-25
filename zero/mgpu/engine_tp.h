@@ -1246,7 +1246,7 @@ class TpEngine {
       if (ClRt::open_devices(n, sim, err) != n) throw std::runtime_error("--gpus " + std::to_string(n) + ": " + err);
     }
     zlog::eprintf("inferzero: %d GPUs%s\n", n, sim ? " (ARC_TP_SIM: all on GPU 0)" : "");
-    const uint64_t tp_sysman_cap = Engine::snapshot_tp_sysman_cap(n, true);
+    const std::vector<uint64_t> tp_sysman_caps = Engine::snapshot_tp_sysman_caps(n, true);
     comm_.n = n;
     comm_.half.assign(n, 0);
     comm_.mtp_max.assign(n, -INFINITY);
@@ -1287,7 +1287,7 @@ class TpEngine {
       EngineOptions so = o;
       so.tp_rank = r;
       so.tp_size = n;
-      so.sysman_cap_override = tp_sysman_cap;
+      so.sysman_cap_override = tp_sysman_caps[(size_t)r];
       // (GPU 0 ran without the DFlash2 drafter it could not read: the others too. Their part skips GPU 0's checks, so
       //  they kept theirs and their first draft step waited on a broadcast GPU 0 never sized; 3x B580, #261)
       if (r > 0 && shards_[0] && !shards_[0]->dfl_) so.dflash.clear();
@@ -1968,6 +1968,7 @@ inline void TpMirror::start(Engine* e, std::function<void(Engine&)> f, Gather g,
   for (int r = 1; r < t.gpus(); ++r) {  // (the fields the server sets on its engine before a call)
     Engine& s = t.shard(r);
     s.rope_shift = e->rope_shift;
+    s.dfl_later = e->dfl_later;
     s.profile = e->profile;
     // (a cancel only where shard 0 has one, so every shard takes the same path; shard 0 answers: tp_cancelled)
     s.cancel = e->cancel ? std::function<bool()>([] { return false; }) : nullptr;

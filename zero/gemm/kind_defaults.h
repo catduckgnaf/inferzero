@@ -406,7 +406,14 @@ struct GpuDefaults {
   // on Alchemist since 2026-12-23 (lact-lab, #280: an A770, Qwen4 UD-IQ4_XS, with hc_upmix_tm 8, pp4096 fast +2.9 %,
   // precise +2.2 %, bit for bit); off elsewhere
   bool hc_cnorm_vec = false;  // (set in defaults_for)
+  // Qwen4's fast mode: the mixers' down projection of prompt chunks in one int8 pass with scales per 32 values
+  // (ARC_HC_W8_ONE, engine_flashnext.h; KL-checked): on an A770 since 2026-12-25 (set in defaults_for)
+  bool hc_w8_one = false;
   int gdn_rows = 8;  // (gdn_state's state rows a sub-group, 8 or 4, ARC_GDN_ROWS; set in defaults_for)
+  // ARC_GDN_FAST (bitmask, opt-in, off on every kind): fast SLM-staged forms of gdn_ahead.cl's three kernels (bit 1:
+  // gdn_state cooperative SLM + kh-adjacent head order + 4 rows/SG; bit 2: gdn_kq coalesced SLM; bit 4: gdn_abt paired
+  // multi-SG work-group sharing K K^T and Q K^T). Bit for bit identical to ARC_GDN_FAST=0.
+  int gdn_fast = 0;
   // ... and the streams' values kept in local memory between its two loops, read once (-DHN_SLM, ARC_HC_CNORM_SLM; with
   // the vector form; HC x E floats a work-group, 40 KiB at most; bit for bit): off until a card measures it (the
   // laptop's 125H: slower, hc_cnorm 402.7 -> 637.5 ms, the prompt 487.8 against the old form's 493.2 tok/s)
@@ -423,11 +430,11 @@ struct GpuDefaults {
   // default mode, pp4096 1,527 -> 1,581 tok/s, +3.5 %). Alchemist stays off: an A770 at best 1,021 against 1,021
   bool f32_xmx = false;  // (set in defaults_for)
   // Qwen4's fast mode: the experts of prompt chunks with one scale a column and a token (ARC_MOE_ONE, expert.h;
-  // KL-checked, not bit for bit): on a B580 and a B60 since 2026-12-24 (set in defaults_for)
+  // KL-checked, not bit for bit): on a B580 and a B60 since 2026-12-24, and a Pro B50 since 2026-12-25
   bool moe_one_fast = false;
   // Qwen4's precise mode: the same experts with their two residuals, and the larger dense products in H8 with the
   // weights in two int8 planes, three products in one launch (ARC_MOE_ONE, ARC_H8_DENSE, ARC_H8_W2=2 by default there;
-  // KL-checked, not bit for bit): on a B580, a B60 and an A770 since 2026-12-24 (set in defaults_for)
+  // KL-checked, not bit for bit): on a B580, a B60 and an A770 since 2026-12-24, and a Pro B50 since 2026-12-25
   bool precise_one = false;
   bool moe_lean = false, h8_dense = false, moe_lean_q8 = false;  // (KindEntry's)
   bool moe_w8_inline = false;  // moe_gemm's tiles decode their own weights, as ARC_MOE_W8_INLINE=1 (every kind off)
@@ -491,6 +498,10 @@ struct GpuDefaults {
   // requantized Q4_K / Q5_K / Q2_K (no wv[8][8], 0 spills at 128 GRF); bit 2 skip empty MoE experts via mtstart;
   // bit 3 both. Bit for bit with the default decode_w8.
   int w8_fast = 0;
+  // ARC_MOE_W8_CACHE_GB=auto|<GB> (opt-in, off by default on every kind): keeps decoded W8 expert groups resident in
+  // free GPU memory after the model, context and expert cache are allocated (prioritizing requantized types like
+  // Q4_K/Q5_K/Q2_K, then others). Lazy-filled on first use; bit for bit with just-in-time decode_w8.
+  bool moe_w8_cache = false;
 
   // the per-tile expert kernels' (moe_gateup_q / moe_down_q) smaller forms at 256 registers where they spill at 128:
   // the 140T and Alchemist (32-byte registers; their owners' driver 26.40 spills these forms, an A770's logs #125). Not
@@ -638,11 +649,14 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   d.gdn_ahead = e.gdn_ahead;
   d.vit_xmx = e.vit_xmx, d.vit_attn_xmx = e.vit_attn_xmx;
   d.f32_xmx = k == Kind::Xe2HPG;
-  // (2026-12-24: at the 1,280 threads of the B580 it was timed on and of the B60; the B50, B570, B65 and B70 have
-  //  other thread counts and memory speeds: ARC_MOE_ONE=1 until an owner measures it)
-  d.moe_one_fast = k == Kind::Xe2HPG && dpas && threads == 1280;
+  // (2026-12-24: at the 1,280 threads of the B580 and B60; 2026-12-25: also at the 1,024 threads of a Pro B50,
+  //  Qwen4 UD-IQ2_XXS chunk 4,096 A B B A: fast pp4096 2,055 -> 2,323 (+13 %), precise 933 -> 1,552 (+66 %,
+  //  KL 0.01476 on code vs 0.01482, -1.13 GiB VRAM), generation level; B570, B65 and B70 stay by the switch)
+  d.moe_one_fast = k == Kind::Xe2HPG && dpas && (threads == 1024 || threads == 1280);
   // (Alchemist: at the 4,096 threads of the A770 it was timed on; the A750 and the smaller ones by the switches)
   d.precise_one = d.moe_one_fast || (k == Kind::XeHPG && dpas && threads == 4096);
+  // (2026-12-25, Qwen4 UD-IQ4_XS fast, a 4,096-token chunk's GPU time 2,351 -> 2,241 ms on an A770, the KL level)
+  d.hc_w8_one = k == Kind::XeHPG && dpas && threads == 4096;
   d.moe_lean = e.moe_lean && dpas;
   d.h8_dense = (e.h8_dense || k == Kind::XeHPG) && dpas;
   d.moe_gemm_q8 = dpas ? e.moe_gemm_q8 : 0;

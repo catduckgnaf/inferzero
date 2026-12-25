@@ -106,6 +106,7 @@
   // its own layers to them as one GPU's later layers do: the last stage's context is one GPU's, bit for bit.
   // (acc rows v * max_chunk + r: the rows this call wrote or took, passed on after it)
   int dfl_rows_lo_ = INT_MAX, dfl_rows_hi_ = 0;
+  size_t dfl_window_len() const { return dfl_ ? (size_t)dfl_win_ : 0; }  // (the context rows a draft looks back on)
   void dfl_hand_out(Engine& to) {
     const int lo = dfl_rows_lo_, hi = dfl_rows_hi_, M = max_chunk;
     dfl_rows_lo_ = INT_MAX, dfl_rows_hi_ = 0;
@@ -642,8 +643,12 @@
     dfl_lg_.resize((size_t)(dfl_B_ - 1) * hp.n_vocab);
     dfl_hph_.resize((size_t)(dfl_B_ - 1) * dfl_rank_);
   }
-  // the positions whose features this pass keeps: the last dfl_win_ of [p0, p0 + n)
-  void dfl_window(int p0, int n) {
+  // the positions whose features this pass keeps: the last dfl_win_ of [p0, p0 + n); later (dfl_later): none
+  void dfl_window(int p0, int n, bool later = false) {
+    if (later) {
+      dfl_cap_lo_ = INT_MAX, dfl_cap_base_ = dfl_cap_end_ = 0;
+      return;
+    }
     dfl_cap_lo_ = std::max(p0, p0 + n - dfl_win_);
     dfl_cap_base_ = p0 + (dfl_cap_lo_ - p0) / max_chunk * max_chunk;
     dfl_cap_end_ = p0 + n;

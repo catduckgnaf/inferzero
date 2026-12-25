@@ -28,7 +28,7 @@ exists, and what it needs that the shared layer lacks is added to the shared lay
 RoPE skip and the logit softcap are already there from Glimmer: `engine_rings.h`, the attention plan
 `zero/gemm/attn_plan.h`). When a part moves, its old Gemma code is deleted.
 
-**Every feature, on every size** ([docs/design-model-parity.md](docs/design-model-parity.md) has Gemma 4's row; the
+**Every feature, on every size** ([docs/design-model-parity.md](design-model-parity.md) has Gemma 4's row; the
 "no"s become "yes"):
 - **the products** on the shared GEMM layer (`zero/gemm/`): the planner's routes per GPU kind, DP4a and XMX; H8 in
   its float form where it passes KL (today `h8_float()` / `h8_auto_wanted()` leave Gemma out);

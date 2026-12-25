@@ -7,7 +7,8 @@
 <meta name="description" content="Prompt processing and generation speed of inferzero on every setup tested: Core Ultra laptops and mini PCs, Arc A-series and B-series cards, Data Center GPU Max, several GPUs, model by model.">
 <meta name="color-scheme" content="light">
 <meta property="og:title" content="inferzero: free, open-source AI on your Intel PC">
-<meta property="og:description" content="Run Qwen3.8, Qwen4, Gemma 4, Inkling 2 and DeepSeek-V4.1-Flash on Intel Core Ultra graphics and Arc cards. Free, open source, no cloud.">
+<meta property="og:description"
+  content="Run Qwen3.8, Qwen4, Gemma 4, Muse Glimmer, Inkling 2 and DeepSeek-V4.1 on Intel GPUs. Free, open source.">
 <meta property="og:type" content="website">
 <meta property="og:image" content="https://rizagp.github.io/inferzero/banner.png">
 <meta property="og:image:width" content="2560">
@@ -48,9 +49,9 @@
     <dt>With drafting</dt><dd>generation with the model's draft head (MTP, DFlash2 or Gemma's drafter), which gives exactly the same text.</dd>
   </dl>
   <p class="after">Pick a setup below. <b>December 2026</b> has the newest runs; the others are older, and each row
-    names its release. The model is Qwen3.8 27B unless another is named. Flash Next and Qwen4 have a precise mode (the
-    default; Qwen4's with an 8-bit KV cache since 2026-12-22, <code>--precise-f16</code> the 16-bit one) and a faster
-    one (<code>--fast</code>);
+    names its release. The model is Qwen3.8 27B unless another is named. Flash Next and Qwen4 have three
+    <a href="install.html#modes">modes</a>, Fast, Balanced and Precise; "precise" in Qwen4's rows is its default mode,
+    called Balanced now and kept in 8 bits since 2026-12-22.
     Flash Next's November numbers are the fast one's. Your setup isn't here? <a
     href="https://github.com/rizagp/inferzero/blob/main/CONTRIBUTING.md">Measure it</a>: that helps the most.</p>
   <nav class="jump" aria-label="Setups">
@@ -63,7 +64,8 @@
     <h2>December 2026: the newest runs</h2>
     <p class="setup">Default settings, <code>runz --bench-pp 4096</code> (a 4,096-token prompt) and generation over
       64-128 tokens, unless a row says otherwise · posted by each card's owner in the per-card threads, release or
-      commit and comment linked in each row · releases of 3 to 21 December 2026</p>
+      commit and comment linked in each row (two rows are our own test machine's) · releases of 3 to 24 December
+      2026</p>
     <h3 class="sub">Qwen3.8 27B (dense)</h3>
     <div class="tbl"><table>
       <thead><tr><th>Card, system</th><th class="n">Prompt 4K</th><th class="n">Generation</th><th>Release, who</th></tr></thead>
@@ -101,19 +103,25 @@
       became Alchemist's default in 2026.12.20.02 (lact-lab, <a
       href="https://github.com/rizagp/inferzero/pull/223">#223</a>).</p>
     <h3 class="sub">Qwen4 35B-A3B (mixture of experts, experimental)</h3>
-    <p>Qwen4 runs in three modes. <b>Precise</b> is the default. <b>Fast</b> (<code>--fast</code>;
-      <code>ARC_FN_PRECISE=0</code> in <code>runz</code>) reads prompts about twice as fast and generates a little
-      faster, a little less exact on markdown and code. Since 2026-12-22 the precise mode keeps an 8-bit KV cache
-      (pull request <a href="https://github.com/rizagp/inferzero/pull/233">#233</a>'s faster precise mode;
-      <code>--precise-f16</code> the 16-bit one of before): 0.64 instead of 1.25 GiB at 64K tokens, room the expert
-      cache can use. On an A750 at
-      a 64K context with a 6.5 GiB expert cache it generated 33.8-35.0 tok/s after a 698-token prompt against 25.2-27.3
-      with the 16-bit cache (Antiquete, the change's author; <a
-      href="https://github.com/rizagp/inferzero/blob/main/docs/before-after.md">before-after</a>, 2026-12-20). No other
-      card has timed it yet.</p>
+    <p>Qwen4 runs in three modes (<code>--mode</code>). <b>Balanced</b> is the default, "precise" in the table below.
+      <b>Fast</b> reads prompts about twice as fast and generates a little faster, a little less exact on markdown and
+      code. Balanced keeps an 8-bit KV cache since 2026-12-22 (pull request <a
+      href="https://github.com/rizagp/inferzero/pull/233">#233</a>), <b>Precise</b> the 16-bit one of before: 0.64
+      instead of 1.25 GiB at 64K tokens, room the expert cache can use. On an A750 at a 64K context with a 6.5 GiB
+      expert cache it generated 33.8-35.0 tok/s after a 698-token prompt against 25.2-27.3 with the 16-bit cache
+      (Antiquete, the change's author; <a
+      href="https://github.com/rizagp/inferzero/blob/main/docs/before-after.md">before-after</a>, 2026-12-20).</p>
     <div class="tbl"><table>
       <thead><tr><th>Card, system, file</th><th class="n">Prompt 4K: precise / fast</th><th class="n">Generation: precise / fast</th><th>Release, who</th></tr></thead>
       <tbody>
+        <tr><td>Arc B580 12 GB, Linux <small>UD-IQ4_XS, a code text, room in the RAM for every expert</small></td><td
+          class="n">2,862-2,864 / 3,896-3,926</td><td class="n">57.6-59.5 / 64.6 <small>(after the 4K
+          prompt)</small></td><td>2026.12.24.01, our test machine (<a
+            href="https://github.com/rizagp/inferzero/blob/main/docs/before-after.md">before-after</a>)</td></tr>
+        <tr><td>Arc A770 16 GB, Linux <small>UD-IQ4_XS, a code text, room in the RAM for every expert</small></td><td
+          class="n">1,296-1,301 / – <small>(957-958 with little free RAM)</small></td><td class="n">42.6-49.6 / –
+          <small>(after the 4K prompt)</small></td><td>2026.12.24.01, our test machine (<a
+            href="https://github.com/rizagp/inferzero/blob/main/docs/before-after.md">before-after</a>)</td></tr>
         <tr><td>Arc Pro B70, Windows <small>UD-Q4_K_XL; the card in a chipset x4 slot</small></td><td
           class="n">2,093-2,125 / 4,419-4,421 <small>(16K: 1,855-1,898 / 4,045-4,094)</small></td><td
           class="n">89.1-89.4 / 97.7-98.0</td><td>2026.12.18.07, WitcherWanderer (<a
@@ -149,6 +157,9 @@
           RAM)</small></td><td class="n">– / 1,579-1,593 <small>(16K: 2,244-2,263)</small></td><td class="n">– /
           46.3-46.7 <small>(30.4-30.8 after 16K)</small></td><td>2026.12.18.05, StealthDrifter (<a
             href="https://github.com/rizagp/inferzero/issues/123#issuecomment-7846847239">#123</a>)</td></tr>
+        <tr><td>Arc Pro B50 16 GB, Linux <small>UD-IQ2_XXS</small></td><td class="n">1,549-1,559 / 2,317-2,328</td><td
+          class="n">50.1-50.3 / 61.5-61.6</td><td>2026.12.25.01's defaults, before the release, catduckgnaf (<a
+            href="https://github.com/rizagp/inferzero/pull/310">#310</a>)</td></tr>
         <tr><td>Arc Pro B50 16 GB, Linux <small>UD-IQ4_XS</small></td><td class="n">742 / 1,322-1,324 <small>(16K fast:
           1,204-1,210)</small></td><td class="n">40.9-43.0 / 43.3-43.6</td><td>2026.12.15.01, catduckgnaf (<a
             href="https://github.com/rizagp/inferzero/issues/124#issuecomment-7560653378">#124</a>)</td></tr>
@@ -329,7 +340,9 @@
           class="n">–</td><td>Andr010-lang (<a href="https://github.com/rizagp/inferzero/issues/123">#123</a>)</td></tr>
       </tbody>
     </table></div>
-    <p class="note">Milliseconds to read one 1,200 x 900 picture (1,064 tokens); lower is faster. Since 2026.12.18.02 the encoder's matrix products run on XMX; its attention runs there too on main since 2026-12-18 (<code>ARC_VIT_ATTN_XMX</code>), in the next release.</p>
+    <p class="note">Milliseconds to read one 1,200 x 900 picture (1,064 tokens); lower is faster. Since 2026.12.18.02
+      the encoder's matrix products run on XMX; its attention runs there too since 2026.12.18.03
+      (<code>ARC_VIT_ATTN_XMX</code>).</p>
     <h3 class="sub">One model over several cards</h3>
     <div class="tbl"><table>
       <thead><tr><th>Setup, model</th><th class="n">1 card: prompt 4K / generation</th><th class="n">Split: prompt 4K / generation</th><th>Release, who</th></tr></thead>
@@ -358,6 +371,10 @@
           / –</td><td class="n">2 cards fast 1,688, precise 1,116;<br>4 cards fast 1,629, fast with MTP on code – /
           71.6-71.8</td><td>2026.12.20.01, catduckgnaf (<a
             href="https://github.com/rizagp/inferzero/issues/124#issuecomment-7744294358">#124</a>)</td></tr>
+        <tr><td>2-4 × Arc Pro B50, Linux <small>Gemma 4 31B, split by layers; on one card 2.75 GiB of it in
+          RAM</small></td><td class="n">– / 1.1</td><td class="n">2 cards 154-155 / 9.7-9.9, 22.6 with its drafter;<br>3
+          cards 152-153 / 9.6; 4 cards 153-154 / 8.6</td><td>in 2026.12.24.01, catduckgnaf (<a
+            href="https://github.com/rizagp/inferzero/pull/285">#285</a>)</td></tr>
         <tr><td>2 × Arc A770, Linux, PCIe 4.0 x8 each <small>a 35B-A3B Distill Q4_K_M (Qwen3.6
           architecture)</small></td><td class="n">2,096 / 69.7</td><td class="n">tensor 3,122 / 64.9;<br>by layers
           2,864-2,872 / 71.3-71.6</td><td>2026.12.09.09, zchef2k (<a

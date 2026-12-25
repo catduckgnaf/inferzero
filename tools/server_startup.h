@@ -195,14 +195,14 @@ inline OptionCatalog option_catalog(const std::filesystem::path& exe_dir) {
 }
 // The flags that change what a model answers and have no row in the catalog (test and per-model settings), so that a
 // log never says "the defaults" when one is set (a test run with --attn-f32 did, #121).
-// --fast, --precise and --precise-f16 aren't here: they set ARC_FN_PRECISE, which has a row; nor is --think-budget,
-// which the launchers pass at every start. Nor is --faster-precise, which has its options.tsv row (faster_precise)
+// --think-budget isn't here: the launchers pass it at every start
 struct OutputFlag {
   const char *name, *title;
   bool value;  // (the flag takes one: shown, the last one given counts)
 };
 inline constexpr OutputFlag kOutputFlags[] = {
     {"--attn-f32", "f32 attention", false},
+    {"--mode", "Mode", true},
     {"--act256", "One activation scale per 256 values", false},
     {"--chunk", "Prompt chunk", true},
     {"--npu", "NPU", true},

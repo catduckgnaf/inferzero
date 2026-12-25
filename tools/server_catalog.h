@@ -22,10 +22,15 @@ struct ModelInfo {
   bool audio = false;  // the image projector also holds a Gemma 4 audio encoder (loaded with it: vision variants only)
   bool flashnext = false, qsa = false;  // (Qwen3.8 Flash Next; a trained QSA attention indexer: the catalog's applies words)
   std::string projector;  // the file behind the vision variant, for comparison with --mmproj
+  bool qwen4 = false;  // (Qwen4-35B-A3B: its own default mode is balanced, Flash Next's precise)
   std::string vopt, vval;  // (an option variant, with_variant: the catalog option and its value; empty: none)
+  std::string vbase;       // (and the alias of the entry it was made from)
   // inferzero, a file with a DFlash2 drafter: 0 both drafters, picked per step (the file's id); 1 the MTP block
   // only (-nodf); 2 DFlash2 only, the MTP block not loaded (-df)
   int draft = 0;
+  // (the model the server was started with (-m FILE) under a name the catalog does not give it: loaded again with the
+  //  options of the start, only its mode changes)
+  bool as_started = false;
   std::string base, tags;
   std::string note;  // (why it cannot load, when the file says: a package or GSQ conversion from before 2026-11-10)
   // (the id this variant had until release 2026.11.22.24, for a file whose id ends in "-mtp": still accepted as a
@@ -331,9 +336,10 @@ static bool qwen4_file(const GgufFile& g) {
   return a == "qwen4exp" && g.get_int(a + ".embedding_length", 0) == 2048 &&
          g.get_int(a + ".block_count", 0) - g.get_int(a + ".nextn_predict_layers", 0) == 40;
 }
-static std::vector<ModelInfo> scan_models() {
+// only: that one file, wherever it is, in place of the folders' files
+static std::vector<ModelInfo> scan_models(const std::string& only = "") {
   namespace fs = std::filesystem;
-  const std::string hub = hf_hub_dir();
+  const std::string hub = only.empty() ? hf_hub_dir() : std::string();
   // (prio: 0 the Hugging Face cache and inferzero's own folders, 1+ the extra model folders in their order, so a model
   //  kept in both places loads from the first)
   struct Cand { std::string name, file; fs::path path; fs::file_time_type t; int prio = 0; };
@@ -373,7 +379,10 @@ static std::vector<ModelInfo> scan_models() {
     }
   };
   if (!hub.empty()) scan_hub(hub, 0);
-  {
+  if (!only.empty()) {
+    const fs::path p(only);
+    cands.push_back({"local/" + p.stem().string(), p.filename().string(), p, fs::last_write_time(p, ec)});
+  } else {
     int prio = 1;
     for (const auto& d : extra_model_dirs()) {
       const int r = folder_reachable(fs::path(d));
@@ -382,10 +391,10 @@ static std::vector<ModelInfo> scan_models() {
       ++prio;
     }
   }
-  for (const auto& e : dir_list(fs::path(app_dir()) / "models"))
+  for (const auto& e : only.empty() ? dir_list(fs::path(app_dir()) / "models") : decltype(dir_list(fs::path())){})
     if (is_model(e.path())) cands.push_back({"inferzero/" + e.path().stem().string(), e.path().filename().string(), e.path(), e.last_write_time(ec)});
   // inferzero packages (zero/gguf_pack.h): %USERPROFILE%\.inferzero\zero\models\<name>\<name>.gguf
-  for (const auto& d : dir_list(zpack::packages_dir())) {
+  for (const auto& d : only.empty() ? dir_list(zpack::packages_dir()) : decltype(dir_list(fs::path())){}) {
     const fs::path g = d.path() / (d.path().filename().string() + ".gguf");
     if (d.is_directory(ec) && fs::exists(g, ec))
       cands.push_back({"inferzero/" + d.path().filename().string(), g.filename().string(), g, fs::last_write_time(g, ec)});
@@ -480,7 +489,7 @@ static std::vector<ModelInfo> scan_models() {
       gsq = g.get_str("inferzero.expert_format", "") == "gsq2-v1";
       m.ctx_train = g.get_int(m.arch + ".context_length", 0);
       nextn = g.get_int(m.arch + ".nextn_predict_layers", 0);
-      qwen4 = qwen4_file(g);
+      qwen4 = m.qwen4 = qwen4_file(g);
       m.moe = g.get_int(m.arch + ".expert_count", 0) > 0;
       m.flashnext = m.arch == "qwen4exp";
       m.qsa = g.get_int(m.arch + ".attention.indexer.head_count", 0) > 0;  // (a trained attention indexer: the QSA 27B, Flash Next)
@@ -557,6 +566,8 @@ static std::vector<ModelInfo> scan_models() {
     m.audio = audio;
     // (Qwen3.8 Flash Next: its MTP head in an mtp-*.gguf next to it, QUEUE F34; the engine checks the file)
     // (DeepSeek-V4.1: its drafter is not supported yet; models without an MTP block can still use a DFlash2 drafter)
+    // (Nemotron-H and NemoChonk: a block in the file is not run, Engine::has_nextn)
+    if (m.arch == "nemotron_h_moe" || m.arch == "nemochonk") nextn = 0;
     const bool has_mtp_blk = ((m.arch == "gemma4" || m.arch == "qwen4exp") && drafter) ||
                              (nextn > 0 && m.arch != "deepseek41");
     m.dflash_only = !has_mtp_blk && m.arch != "gemma4" && m.arch != "deepseek41" &&
@@ -901,15 +912,17 @@ static bool device_integrated() {
 static std::string ctx_cache_file() {
   return plat::path_narrow(app_dir()) + ARC_DATA "ctx-auto.txt";
 }
-// (Flash Next's precise mode, whose f16 K/V rows take about twice the bytes of int8 ones: its default since 2026-11-22
-//  (ARC_FN_PRECISE=0 / --fast: the fast mode); in the context key, so a size
-//  worked out in one mode is not reused in the other. Audit 2026-11-14. Only Flash Next files: the mode is theirs, and
+// (Flash Next's and NemoChonk's precise mode, whose f16 K/V rows take about twice the bytes of int8 ones: Flash
+//  Next's default since 2026-11-22
+//  (ARC_FN_PRECISE=0 / --mode fast); in the context key, so a size
+//  worked out in one mode is not reused in the other. Audit 2026-11-14. Only these files: the mode is theirs, and
 //  the other models' keys stay as they were now that it is on by default)
 static bool precise_model(const std::string& model, int opt_precise = -1) {  // (opt_precise: EngineOptions::fn_precise)
   static const bool env = Engine::fn_mode_env() != 0;
   try {
     const GgufFile g(model);
-    if (g.get_str("general.architecture", "") != "qwen4exp") return false;
+    const std::string arch = g.get_str("general.architecture", "");
+    if (arch != "qwen4exp" && arch != "nemochonk") return false;
   } catch (const std::exception&) {
     return false;
   }
@@ -966,6 +979,10 @@ static std::string ctx_key(const std::string& model, const EngineOptions& eo) {
          (kv8_model(model, eo) ? "|kv8" : std::string()) +
          "|" + std::to_string(device_global_mem()) +
          (eo.tp_size > 1 ? "|tp" + std::to_string(eo.tp_size) + sim : std::string()) +  // (a split: shard 0's memory)
+         // (only when set, so the keys of before stay: ARC_TP_WEIGHTS changes every shard's share; a shard past 0 is
+         //  probed on its own GPU, whose memory device_global_mem (GPU 0's) does not show, #200)
+         (eo.tp_size > 1 && getenv("ARC_TP_WEIGHTS") ? "|tw" + std::string(getenv("ARC_TP_WEIGHTS")) : std::string()) +
+         (eo.tp_size > 1 && eo.tp_rank > 0 ? "|r" + std::to_string(eo.tp_rank) : std::string()) +
          (eo.pp_size > 1 ? "|pp" + std::to_string(eo.pp_begin) + "-" + std::to_string(eo.pp_end) + "/" +
                                std::to_string(eo.pp_size) + sim : std::string()) +  // (a layer split: a stage's)
          "|kf" + std::string(getenv("ARC_G4_KF16") ? getenv("ARC_G4_KF16") : "") + "/" +
@@ -1139,9 +1156,9 @@ static AutoCtx auto_ctx(const std::string& model, EngineOptions eo, bool budget_
   // (cross-process free VRAM via Sysman: a layer split's auto VRAM shares, or a Linux discrete card's one-GPU /
   //  tensor-split plan moves with other processes, so ctx-auto.txt is neither read nor written)
 #ifdef _WIN32
-  const bool dyn_vram = eo.pp_size > 1 && ClRt::use_sysman();
+  const bool dyn_vram = (eo.pp_size > 1 && ClRt::use_sysman()) || (eo.tp_size > 1 && eo.tp_rank > 0);
 #else
-  bool dyn_vram = eo.pp_size > 1 && ClRt::use_sysman();
+  bool dyn_vram = (eo.pp_size > 1 && ClRt::use_sysman()) || (eo.tp_size > 1 && eo.tp_rank > 0);
   if (!dyn_vram && !device_integrated() && sysman_vram::enabled() && !zrt::plan_as.on) {
     uint64_t free_bytes = 0, total_bytes = 0;
     const bool queried = ze_sysman_mem(zrt::D().dev, free_bytes, total_bytes);
@@ -1150,6 +1167,7 @@ static AutoCtx auto_ctx(const std::string& model, EngineOptions eo, bool budget_
     dyn_vram = cap < zrt::D().global_mem && zrt::D().global_mem - cap > sysman_vram::kCtxCacheMargin;
   }
 #endif
+  // (a tensor split shard past 0, probed on its own GPU (#200): not remembered, ctx-auto.txt keys GPU 0's memory)
   // (the plan calculator's GPU: never a remembered row, and none written, serverz --plan-for)
   if (!dyn_vram && !zrt::plan_as.on && cached_ctx(key, eo, r)) return r;
   // (the model list's figures kept for the process too, the ones ctx-auto.txt does not remember included (a model
@@ -1556,6 +1574,74 @@ static AutoCtx moe_grow_chunk(const std::string& model, EngineOptions& eo, AutoC
   return a;
 }
 
+// --ctx auto on a tensor split (o.tp_size GPUs, o.tp_rank 0), for the server's load and the model list alike.
+// Identical cards without ARC_TP_WEIGHTS: the one probe of shard 0 on GPU 0, the largest part, as before. Cards whose
+// memory differs (a Pro B60 with Pro B50s) or ARC_TP_WEIGHTS: shard 0 is no longer the tightest, so every shard is
+// probed on its own GPU with its own share, as the layer split probes its stages, and the context is the smallest
+// that every shard fits. Before, shard 0's probe on GPU 0 sized the context for a 24 GB card that a 16 GB one then
+// paged (#200 review, 2026-12-15). ARC_TP_SIM keeps shard 0's probe: every shard is on GPU 0 there and counted
+// against 1 / N of it, with weights too (a simulated weighted split's context is shard 0's, not the smallest).
+static bool tp_probe_every_shard(int n) {
+  if (getenv("ARC_TP_SIM") && atoi(getenv("ARC_TP_SIM")) != 0) return false;
+  static std::mutex mu;
+  static std::map<int, bool> known;  // (the GPUs do not change while the process runs)
+  std::lock_guard<std::mutex> g(mu);
+  if (auto it = known.find(n); it != known.end()) return it->second;
+  bool every = false;
+  {
+    ClRt rt;
+    std::string err;
+    if (!rt.init() || ClRt::open_devices(n, false, err) != n) return false;  // (not remembered: the load says why)
+  }
+  if (getenv("ARC_TP_WEIGHTS")) {
+    every = true;
+  } else {
+    uint64_t m0 = 0;
+    for (int r = 0; r < n && !every; ++r) {
+      uint32_t c = 0;
+      uint64_t mem = 0;
+      zeDeviceGetMemoryProperties(zrt::devs[r]->dev, &c, nullptr);
+      std::vector<ze_device_memory_properties_t> mp(c);
+      for (auto& x : mp) x.stype = ZE_STYPE_DEVICE_MEMORY_PROPERTIES;
+      if (c && zeDeviceGetMemoryProperties(zrt::devs[r]->dev, &c, mp.data()) == 0)
+        for (auto& x : mp) mem += x.totalSize;
+      if (r == 0) m0 = mem;
+      else if (mem != m0) every = true;
+    }
+  }
+  return known[n] = every;
+}
+static AutoCtx auto_ctx_tp(const std::string& model, EngineOptions o, bool budget_given, size_t enc, bool say) {
+  if (!tp_probe_every_shard(o.tp_size)) return auto_ctx(model, o, budget_given, enc);
+  zrt::Dev* const saved = zrt::cur;
+  struct Back { zrt::Dev* s; ~Back() { zrt::cur = s; } } back{saved};
+  AutoCtx m;
+  double min_budget = -1, host_gb = 0;
+  // (each shard's own ceiling, as the load gives it: engine_tp.h)
+  const std::vector<uint64_t> caps = Engine::snapshot_tp_sysman_caps(o.tp_size, false);
+  for (int r = 0; r < o.tp_size; ++r) {
+    zrt::cur = zrt::devs[r];
+    o.tp_rank = r;
+    if (o.sysman_cap_override) o.sysman_cap_override = caps[(size_t)r];
+    const AutoCtx s = auto_ctx(model, o, budget_given, r == 0 ? enc : 0);  // (the encoders load on GPU 0)
+    if (say) zlog::eprintf("--ctx auto: shard %d (GPU %d, %.2f GiB): %d tokens\n", r, r, s.dev / 1073741824.0, s.ctx);
+    host_gb = std::max(host_gb, s.host_gb);
+    if (s.budget_gb >= 0) min_budget = min_budget < 0 ? s.budget_gb : std::min(min_budget, s.budget_gb);
+    if (r == 0 || s.ctx < m.ctx) {
+      const bool res = r == 0 ? s.resident : m.resident && s.resident;
+      m = s;
+      m.resident = res;
+    } else {
+      m.resident = m.resident && s.resident;
+    }
+  }
+  m.budget_gb = min_budget;
+  // (the load builds every shard from one set of options, eo.host_weights_gb from this (server_load.h): the largest
+  //  share any shard's probe needed)
+  m.host_gb = host_gb;
+  return m;
+}
+
 static int auto_ctx_tokens(const std::string& model, bool mtp, bool vision) {
   EngineOptions eo;
   eo.mtp = mtp;
@@ -1580,7 +1666,7 @@ static AutoCtx list_ctx(const std::string& path, const EngineOptions& eo, size_t
     s.tp_size = gpus, s.tp_rank = 0;
     s.mtp = false, s.dflash.clear(), s.mtp_block = EngineOptions().mtp_block;
     try {
-      AutoCtx a = auto_ctx(path, s, false, enc);
+      AutoCtx a = auto_ctx_tp(path, s, false, enc, false);  // (every shard where the load probes every shard, #200)
       if (a.ctx <= 0) a.ctx = 4096;  // (as server_load.h: the floor, the split's own load decides)
       return a;
     } catch (const std::exception&) {}
@@ -1614,6 +1700,21 @@ static std::map<std::string, bool> model_words(const ModelInfo& m) {
   return {{"dense", !m.moe}, {"moe", m.moe}, {"moe_std", m.moe && m.arch == "qwen35moe"}, {"qsa", m.qsa},
           {"flashnext", m.flashnext}, {"mtp", m.mtp && !glim}, {"dflash", m.mtp && glim},
           {"h8", !m.moe && m.arch == "qwen35"}, {"by_layers", m.supported && m.arch != "deepseek41"}};
+}
+// The modes a model really has, by Engine::mode_name's names (docs/design-three-modes.md): Qwen4 and Flash Next all
+// three; NemoChonk one int8 pass (fast) or two with its K/V cache in f16 (precise); the others one form, so none
+static std::vector<int> model_modes(const ModelInfo& m) {
+  if (!m.supported) return {};
+  if (m.flashnext) return {0, 2, 1};
+  if (m.arch == "nemochonk") return {0, 1};
+  return {};
+}
+// the mode an entry loads in: `opt` (EngineOptions::fn_precise), else the server's --mode, else the model's own
+// (Engine::fn_mode's rule)
+static int model_mode(const ModelInfo& m, int opt = -1) {
+  const int v = opt >= 0 ? opt : Engine::fn_mode_env();
+  const int r = v >= 0 && v != Engine::kFnPreciseOwn ? v : m.qwen4 || Engine::fn_qwen4_env() ? 2 : 1;
+  return m.flashnext ? r : r == 0 ? 0 : 1;
 }
 static std::vector<ModelVariant> variants_of(const ModelInfo& m, const srvstart::OptionCatalog& cat) {
   std::vector<ModelVariant> out;
@@ -1653,6 +1754,9 @@ static std::vector<ModelVariant> variants_of(const ModelInfo& m, const srvstart:
       out.push_back(v);
     }
   }
+  // (-fast, -balanced, -precise: the web UI's and Pi's way to a mode, by the model's name)
+  for (const int k : model_modes(m))
+    out.push_back({std::string("-") + Engine::mode_name(k), "fn_precise", std::to_string(k)});
   return out;
 }
 // A variant's option into the engine's options (EngineOptions' fields for them, zero/engine.h): false for an option
@@ -1662,7 +1766,7 @@ static bool apply_variant(EngineOptions& eo, const std::string& option, const st
   if (option == "qsa") eo.qsa = v != 0 ? 1 : 0;
   else if (option == "mtp_vocab") eo.mtp_vocab = std::max(0, v);
   else if (option == "h8_q2") eo.h8_q2 = v != 0 ? 1 : 0;
-  else if (option == "fn_precise")  // (-fast:0, the fast mode; 1 f16 KV, 2 int8 KV, else the model's own)
+  else if (option == "fn_precise")  // (the mode: 0 fast, 1 precise, 2 balanced, else the model's own)
     eo.fn_precise = value == "0" || value == "off" ? 0 : value == "1" ? 1 : value == "2" ? 2 : Engine::kFnPreciseOwn;
   else return false;
   return true;
@@ -1673,7 +1777,7 @@ static ModelInfo with_variant(const ModelInfo& m, const ModelVariant& v) {
   x.alias = m.alias + v.suffix;
   if (!m.shortcut.empty()) x.shortcut = m.shortcut + v.suffix;
   x.name = m.name + v.suffix;
-  x.vopt = v.option, x.vval = v.value;
+  x.vopt = v.option, x.vval = v.value, x.vbase = m.alias;
   x.tags = (m.tags.empty() ? std::string() : m.tags + ", ") + v.option + "=" + v.value;
   return x;
 }
@@ -1761,6 +1865,11 @@ static int list_models(size_t speech = 0, int gpus = 1, const std::filesystem::p
       vs.push(x);
     }
     j.set("variants", vs);
+    // (the modes to choose from, and the one a start without --mode takes: the launchers' Mode)
+    Json md = Json::array();
+    for (const int k : model_modes(m)) md.push(std::string(Engine::mode_name(k)));
+    j.set("modes", md);
+    if (md.size()) j.set("mode", std::string(Engine::mode_name(model_mode(m))));
     if (m.supported) {  // the values the server picks for this variant when not given (the launcher fills them in)
       Json d = Json::object();
       bool moe = m.arch == "qwen35moe" || m.arch == "qwen4exp";

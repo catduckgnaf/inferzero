@@ -192,19 +192,23 @@ Unit "PowerShell scripts parse in 5.1 and 7, text read as UTF-8" (Get-Command po
 Unit "No static std::string from a ?: of temporaries (MSVC leaves it empty)" (Get-Command powershell).Source @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tests\test_static_ternary.ps1") "test_static_ternary: all passed"
 Unit "The launchers' option catalog is consistent (tips, relations, applies, variants)" (Get-Command powershell).Source @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tests\test_launcher_options.ps1") "test_launcher_options: all passed"
 Unit "The launchers' switches: greyed with the right reason, every switch with a tip" (Get-Command powershell).Source @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tests\test_launcher_switches.ps1") "test_launcher_switches: all passed"
+Unit "The models' modes: old switches, saved options, presets, kept choices" (Get-Command powershell).Source @(
+  "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+  "tests\test_launcher_modes.ps1") "test_launcher_modes: all passed"
 Unit "Inkling 2's DSpark drafter: found next to the model, passed by zero-server (dry runs)" (Get-Command powershell).Source @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tests\test_dspark.ps1") "test_dspark: all passed"
 Unit "The list of ARC_* switches the programs read is current (src/arc_switches.h)" (Get-Command powershell).Source @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tests\test_switch_list.ps1") "is current"
 Unit "Every kernel has a route in docs/routes.md (the migration leaves none behind)" (Get-Command powershell).Source @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tests\test_route_table.ps1") " 0 problem\(s\)"
 Unit "Every switch has a kind and a fate in scripts/switches.tsv (the registry's first step)" (Get-Command powershell).Source @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tests\test_switch_registry.ps1") "is current"
 if (Test-Path .\bin\serverz.exe) {
-  $o = Run-Exe .\bin\serverz.exe @("--faster-precise", "--precise-f16", "--help")
-  Check "serverz accepts --faster-precise and --precise-f16, --help lists --precise-f16" ($script:exitCode -eq 0 -and
-      $o -match '--precise-f16')
+  $o = Run-Exe .\bin\serverz.exe @("--mode", "balanced", "--help")
+  Check "serverz accepts --mode, --help lists it" ($script:exitCode -eq 0 -and
+      $o -match '--mode fast\|balanced\|precise')
+  $o = Run-Exe .\bin\serverz.exe @("--faster-precise")
+  Check "serverz --faster-precise: refused, with its new name" ($script:exitCode -ne 0 -and $o -match '--mode balanced')
 }
 if (Test-Path .\bin\runz.exe) {
   $o = Run-Exe .\bin\runz.exe @("--help")
-  Check "runz --help lists --precise-f16 and --faster-precise" ($script:exitCode -eq 0 -and
-      $o -match '--precise-f16' -and $o -match '--faster-precise')
+  Check "runz --help lists --mode" ($script:exitCode -eq 0 -and $o -match '--mode')
 }
 # (g++ in WSL refuses what MSVC lets through, e.g. narrowing in gemm::KindEntry's positional rows)
 Unit "The programs parse under g++ (WSL)" (Get-Command powershell).Source @(
@@ -620,7 +624,10 @@ foreach ($eng in $engines) {
     foreach ($v in $same) {
       if ($v.alias -ne $canonical.alias) { $conflicts["variant $($v.tags)"] = $v.alias }
     }
-    foreach ($v in $canonical.variants) { $conflicts["option $($v.option)=$($v.value)"] = $v.alias }
+    # (a mode's name that is the one the server loads anyway is the same model)
+    foreach ($v in @($canonical.variants | Where-Object { $_.suffix -ne "-$($canonical.mode)" })) {
+      $conflicts["option $($v.option)=$($v.value)"] = $v.alias
+    }
     foreach ($path in @("/v1/chat/completions/input_tokens", "/v1/messages/count_tokens")) {
       $request = @{model="test"; messages=$fixtures["simple"].messages}
       $body = $request | ConvertTo-Json -Depth 8 -Compress

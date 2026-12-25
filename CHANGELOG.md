@@ -1,7 +1,63 @@
 # Changelog
 
-## Unreleased
+## 2026-12-25: released as 2026.12.25.01
 
+- **A change in the middle of a long chat no longer reads everything again** (Andr010-lang, #239). The server keeps
+  points it can go back to, but it had none past the system prompt where the weights are decoded just in time (a model
+  whose decoded copy does not stay on the GPU, such as Muse Glimmer on a 16 GB card), and none after the user's last message on
+  any model, where an agent's tool results are. Now it has them in both cases. Muse Glimmer on an A770, a 34K-token
+  prompt changed at three quarters: 20.6 s instead of 40.2. A first read takes as long as before, the answers are the
+  same, and each point takes ~42 MB of ordinary RAM for Glimmer (`ARC_PROMPT_CKPT_GB`, 1 GiB in all by default).
+- **A Nemotron-H or NemoChonk file with an MTP block loads.** The engine does not run that block for these models: the
+  file loads without it, a start with `--mtp` says so, and the server lists the model without MTP.
+- **NemoChonk: a long run of digits no longer holds the server up.** Splitting it took time with the square of its length.
+- **When there is no room to write an expert file again,** the message says which part of the model is newer and that
+  deleting the old file makes the room.
+- **A chat is answered by the model and mode it asked for, also when several clients ask for different ones.** While
+  one request loaded its model, another that waited could load a different one before the first was answered, and that
+  one answered both. Two programs that ask for two modes in turn now each get their own.
+- **`qwen3.5-4b-fast` is Qwen3.5 4B, whatever is loaded:** a mode after the name of a model that has no modes was an
+  unknown name, and the loaded model answered.
+- **`--mmproj`, `--mtp-model` and `--dflash` files given at the start stay when the mode changes,** and after a switch
+  to another model and back. `zero-server -Mmproj` works for a model that has no projector beside it.
+- **`zero-server restart` starts what is running now,** the model and mode chosen in the web UI, not those the server
+  was started with. `-Mode` also counts for a model file outside the model folders.
+- **Presets and saved options of before the named modes choose their mode again:** a preset with the option
+  `faster_precise` or `fn_precise` stopped with an error, one with `-Precise` left a running server in Fast, and the
+  same options saved in `options.json` were dropped without a word.
+- **Smaller fixes to the modes:** Pi's list has every mode of a server started with `--mode precise`; the web UI no
+  longer writes a mode twice; `GET /v1/models` marks a mode that is loading and keeps a model file from outside the
+  folders in the list, which can be unloaded too; `/api/show` knows `<model>-fast` before its first load.
+- **runz ends after a split model's GPU stops answering.** It printed the error and then stayed in the GPU driver's
+  clean-up, holding the GPU until it was killed. serverz was not affected.
+- **Choose Fast, Balanced or Precise.** Qwen4 and Qwen3.8 Flash Next can run in three modes, speed against accuracy, and
+  they now have names. Both launchers ask which one you want, once for each model, and keep it; the web UI's model menu
+  has the modes under the model's name; every program takes `--mode fast`, `balanced` or `precise` (`zero-server start
+  -Mode fast`), and an API client adds `-fast`, `-balanced` or `-precise` to the model's id. Pi starts in Balanced.
+  **The old switches are gone:** `--fast`, `--precise`, `--faster-precise`, `--precise-f16`, zero-server's `-Fast`,
+  `-Precise`, `-FasterPrecise`, `-PreciseF16` and the option `fn_precise`; a program given one says what to write
+  instead. Saved presets still work. Without a choice nothing changes: Qwen4 runs in Balanced, Flash Next in Precise.
+  Flash Next's accuracy in Balanced is not measured yet.
+- **zero-server restarts a server when another mode is asked for**, and leaves one alone whose mode was picked in the
+  web UI. Before, `-Model flash-fast` with Flash Next already running in precise did nothing.
+- **The launchers say what a larger or smaller prompt chunk does.** Every size could be chosen before (`--chunk N`,
+  **Prompt chunk**), without a word on when. The default is unchanged: with Qwen4 in fast mode 4,096 reads prompts
+  faster, 2,048 generates 2-3 % faster (`docs/before-after.md`).
+- **Qwen4 reads prompts much faster on an Arc Pro B50 16 GB:** a 4K prompt at 1,552 tok/s instead of 933 in Balanced,
+  with 1.1 GiB less GPU memory, and at 2,323 instead of 2,055 in Fast, both at 4,096-token chunks. The experts' faster
+  form that the B580 and B60 have, and chunks of 4,096 tokens, are now its defaults (catduckgnaf, #310; the file with
+  every expert on the GPU). Generation and accuracy as before.
+- **Qwen4 in Fast mode reads prompts faster on an Arc A770:** one of its mixers' two products takes one pass instead of
+  two, 4.7 % less GPU time for a 4K prompt at the same accuracy (after rwbautech-coder's PR #307; `ARC_HC_W8_ONE`).
+- **One model over a Pro B60 and Pro B50s with `--split tensor`** (catduckgnaf, #200): cards with the same chip can now
+  share each token's work, also a B580 or B570 with them, or a B65 with a B70 (those pairs not tried yet). Each card
+  plans with its own memory and `--ctx auto` takes the smallest context. It is for models that one card cannot hold: a
+  35B that fits the B60 reads prompts faster on the B60 alone. The launchers offer it for these cards too.
+- **`ARC_TP_SH_SPLIT=1` with `ARC_TP_WEIGHTS` loads on more GPUs than the shared expert has parts,** where it stopped
+  with an error (catduckgnaf, #309).
+- **Two opt-in switches for prompts, the same results bit for bit** (WitcherWanderer): `ARC_GDN_FAST=7` runs three
+  DeltaNet kernels of the B-series from local memory (a B70: Qwen4's 4K prompt +4.1 % in Fast, #306), and
+  `ARC_MOE_W8_CACHE_GB=auto` keeps decoded experts in GPU memory that is left over (a B70: +2.5 %, #305).
 - **Whisper transcribes faster on a B580 and on a desktop iGPU:** a 58-second recording at 27.3x real time instead of 24.2x
   on a B580 (its encoder now on XMX) and at 5.7x instead of 5.4x on a 245K's iGPU; an A770 as before (19.5x). It runs on
   the engine the chat models use, and takes its choices for each GPU. The text is the same on the A770 and the iGPU. On
@@ -68,7 +124,7 @@
   generated token takes 75 kernel launches, from 83, with the same results bit for bit; `ARC_MOE_ROUTE_EPI=1` makes it
   71. The model has the precise mode only, with its attention in float (the shared form of Qwen3 and Gemma 4, f16 K /
   V): the 30B IQ4_XS file on a B580 is within KL 0.001 of the f32 reference on four texts, where int8 attention gave
-  up to 0.0099. `--fast` is ignored with a message: one int8 pass gave KL 0.0405 on code.
+  up to 0.0099. `--mode fast` is ignored with a message: one int8 pass gave KL 0.0405 on code.
 - **Nemotron-Labs Cascade 3 30B-A3B is in the catalog and both launchers** (`nemotron`: mradermacher's i1-IQ4_XS, 18 GB,
   text only; #245). The real file ran in the server on a B580 and an A770: thinking on and off, tool calls, a
   conversation loaded from disk after a restart, two conversations at once.
@@ -100,6 +156,12 @@
   was matched to the first part alone. When a later part, where the experts are, was replaced or finished downloading
   after the first start, the old expert file stayed in use and the text could be garbage. It is written again now, with
   a line that names the part.
+- **For testers: `pp_kit narrow` times new forms of the expert tile (catduckgnaf).** On cards with 16-lane XMX
+  (B-series, Lunar Lake, Panther Lake) it runs the tile with 4- and 2-bit weights and with one scale for a whole
+  column and token, against today's tile on the same values. On a B50 the one-scale form ran the tile about twice as
+  fast. Nothing in the engine uses these forms yet: their accuracy on long prompts is not measured.
+  `bench/dpas_narrow` (built from the sources) checks the narrow products themselves, and `ref_forward` takes
+  `REF_EXPW` to measure what such weights cost in accuracy.
 
 ## 2026-12-24: released as 2026.12.24.01
 

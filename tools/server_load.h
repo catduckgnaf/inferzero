@@ -54,12 +54,15 @@ struct ServeOpts {
   bool split_layer = false;
   std::vector<double> shares;
   std::string vopt, vval;  // the catalog option selected for this load, if any
-  void select_variant(const ModelInfo& m) {
-    eo.mtp = m.mtp;
-    dflash_auto = m.draft != 1;
-    eo.mtp_block = m.draft != 2;
-    if (m.draft == 1) eo.dflash.clear();
-    mmproj = m.vision ? "" : "-";
+  // own: the entry the server was started with, or a mode of it: the start's own drafter and image options stay
+  void select_variant(const ModelInfo& m, bool own) {
+    if (!own) {
+      eo.mtp = m.mtp;
+      dflash_auto = m.draft != 1;
+      eo.mtp_block = m.draft != 2;
+      if (m.draft == 1) eo.dflash.clear();
+      mmproj = m.vision ? "" : "-";
+    }
     vopt = m.vopt;
     vval = m.vval;
     if (!vopt.empty()) apply_variant(eo, vopt, vval);
@@ -281,11 +284,11 @@ static std::unique_ptr<Loaded> load_model(const std::string& model, const std::s
           ClRt rt;
           std::string err;
           if (rt.init() && ClRt::open_devices(so.gpus, false, err) == so.gpus)
-            s.sysman_cap_override = Engine::snapshot_tp_sysman_cap(so.gpus, false);
+            s.sysman_cap_override = Engine::snapshot_tp_sysman_caps(so.gpus, false)[0];
         }
 #endif
         try {
-          return auto_ctx(model, s, so.budget_given, enc);
+          return auto_ctx_tp(model, s, so.budget_given, enc, true);
         } catch (const std::exception& e) {
           if (zrt::plan_as.on) throw;
           LOG_WRN("--ctx auto: the split over %d GPUs could not be sized (%s): sized as on one GPU\n", so.gpus, e.what());

@@ -49,11 +49,8 @@ param(
   [object]$Gpus = 0,  # (a count N, or the cards a,b,c by number, the first the main one: -Gpus 1,0; #131 item 3)
   [int]$MainGpu = -1,  # (the main card, GPU 0 of a split, by the number -GpuOrder uses; it goes first in the order)
   [string]$Npu = "",
-  [switch]$Precise,
-  [switch]$NoPrecise,
-  [switch]$Fast,
-  [switch]$FasterPrecise,
-  [switch]$PreciseF16,
+  [string]$Mode = "",  # (fast, balanced or precise: serverz --mode, scripts\modes.ps1)
+  [string]$ModeDefault = "",  # (zero-pi's: the mode when neither this start nor the running server names one)
   [switch]$SplitLayer,
   [object]$TensorSplit = "",  # (a list: 3,1 or "3,1"; joined to text after the preset)
   [object]$GpuOrder = "",  # (a list too. ARC_GPU_ORDER: which card is GPU 0, 1, ...; empty: measured, #120)
@@ -118,6 +115,7 @@ param(
   [string]$PlanCards = ""
 )
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "modes.ps1")
 if ($PlanGpus) { $DryRun = $true; $Gpus = 1; $PSBoundParameters["Gpus"] = 1 }  # (each choice says its own cards)
 # (an option this script does not have went to $args and was ignored: "-Whispr on" started the server without
 #  speech. Now it stops, with the option meant: one dash or two, any case, the closest name)
@@ -148,6 +146,7 @@ if ($rest.Count) {
   # (ties: a name with the same first letter first, so --hots suggests -Host, not -Slots)
   $best = $names | Sort-Object { Edit-Distance $key ($_.ToLower() -replace '-', '') }, { $_.ToLower()[0] -ne $key[0] } | Select-Object -First 1
   $hint = if ($best -and (Edit-Distance $key ($best.ToLower() -replace '-', '')) -le 3) { ": did you mean -$($best)?" } else { "" }
+  if ($old = Get-OldModeHint $bad) { throw "zero-server: $bad is now $old" }
   $what = if ($bad -like "-*") { "unknown option $bad" } else { "'$bad' is a value without an option before it (a path with spaces goes in quotes)" }
   throw "zero-server: $what$hint (zero-server help lists the options)"
 }
@@ -186,6 +185,9 @@ if (Test-Path -LiteralPath $optFile) {
 }
 function Find-Opt([string]$id) {
   $o = @($optCatalog | Where-Object { $_.id -eq $id })[0]
+  if ($id -in $OldModeOpts) {
+    throw "zero-server: the option $id is now -Mode fast, balanced or precise"
+  }
   if (-not $o) { throw "zero-server: no option '$id' (the options: $(($optCatalog | ForEach-Object { $_.id }) -join ', '); zero-server options)" }
   return $o
 }
@@ -195,8 +197,9 @@ function Find-Opt([string]$id) {
 # zero-server's own option names (the launcher's "Save as preset" writes the same). start -Preset <name> takes them;
 # an option given on the command line wins over the preset's.
 $presetDir = Join-Path $stateDir "presets"
-$presetKeys = @("Model", "Ctx", "Chunk", "SessionCacheGb", "Port", "NoMtp", "Vision", "NoStream", "Slots", "Gpus", "Npu", "Precise",
-  "NoPrecise", "Fast", "FasterPrecise", "PreciseF16", "SplitLayer", "TensorSplit", "Opt", "NoOpt", "DefaultOpt",
+$presetKeys = @("Model", "Ctx", "Chunk", "SessionCacheGb", "Port", "NoMtp", "Vision", "NoStream", "Slots", "Gpus",
+  "Npu", "Mode",
+  "SplitLayer", "TensorSplit", "Opt", "NoOpt", "DefaultOpt",
   "ExpertRamGb",
   "ExpertCacheGb",
   "ExpertCachePct", "MtpModel", "Mmproj", "Alias", "NoWebTools", "NoTerminal", "NoWebui", "LogFile", "LogVerbosity", "Whisper", "WhisperDevice", "Asr", "WhisperMaxMinutes", "AsrSlots", "MtpDrafts", "DFlash", "DriverReserveGb",
@@ -211,11 +214,21 @@ if ($Preset -and $Action -in "start", "restart") {
   $pp = Preset-Path $Preset
   if (-not (Test-Path -LiteralPath $pp)) { throw "-Preset: no preset '$Preset' ($pp); zero-server presets lists them" }
   try { $po = Get-Content -Encoding UTF8 -LiteralPath $pp -Raw | ConvertFrom-Json } catch { throw "preset '$Preset' ($pp) is not valid JSON: $($_.Exception.Message)" }
+  # (a preset saved before 2026-12-25 names its mode by the switches of then)
+  if (-not $Mode) {
+    $Mode = Get-PresetMode $po
+    if ($Mode -eq "default") { $Mode = ""; $modeOwn = $true }  # (the model's own, not the running server's)
+  }
   foreach ($p in $po.PSObject.Properties) {
+    if ($p.Name -in "Precise", "NoPrecise", "Fast", "FasterPrecise", "PreciseF16") { continue }
     $k = @($presetKeys | Where-Object { $_ -eq $p.Name })[0]  # (the script's spelling: -eq ignores case)
     if (-not $k) { throw "preset '$Preset': unknown option '$($p.Name)' ($pp)" }
     if ($PSBoundParameters.ContainsKey($k)) { continue }  # (the command line wins)
     $v = $p.Value
+    if ($k -in "Opt", "NoOpt", "DefaultOpt") {  # (the mode's options of before: Get-PresetMode took them)
+      $v = @(Remove-OldModeOpts $v)
+      if (-not $v.Count) { continue }
+    }
     if ((Get-Variable $k).Value -is [switch]) { $v = [switch][bool]$v }
     Set-Variable -Name $k -Value $v  # (the parameter's type converts it: "4096" for -Chunk becomes 4096)
     $PSBoundParameters[$k] = $v      # (counts as given: a running server with other options is restarted)
@@ -240,6 +253,10 @@ foreach ($s in @($NoOpt | ForEach-Object { "$_" -split ',' } | Where-Object { $_
   $optChanged = $true
 }
 foreach ($s in @($DefaultOpt | ForEach-Object { "$_" -split ',' } | Where-Object { $_ })) {
+  # (a mode's option saved before 2026-12-25: forgotten, though -Opt no longer takes it)
+  if ($s.Trim() -in $OldModeOpts -and $optChoice.Contains($s.Trim())) {
+    $optChoice.Remove($s.Trim()); $optChanged = $true; continue
+  }
   $o = Find-Opt $s.Trim()
   if ($optChoice.Contains($o.id)) { $optChoice.Remove($o.id) }
   $optChanged = $true
@@ -270,7 +287,7 @@ function Opt-Effect {
 . (Join-Path $PSScriptRoot "pc-kinds.ps1")
 function PC-Kinds { Get-PcKinds }
 # a running server's options from its state file, with the quoted values (a Whisper or ASR folder) left out, for the
-# flag tests: a faster-whisper folder holds "--faster", which read as --fast (the Researcher, 2026-11-22). Its folders
+# flag tests: a faster-whisper folder's name must not read as an option (the Researcher, 2026-11-22). Its folders
 # are read from the state's own whisper / asr fields (a state file of before: from extra, once)
 function Get-StateFlags($s) { if ($s) { "$($s.extra)" -replace '"[^"]*"', '""' } else { "" } }
 
@@ -382,6 +399,16 @@ function Get-Running {
   if ($l.Count) { return $l[0].id } else { return "none" }  # (-Model none, or a failed switch: no chat model)
 }
 
+# the loaded model's entry in the running server's list; $null: none
+function Get-RunningEntry {
+  if (-not $running) { return $null }
+  try { $l = @((Invoke-RestMethod "$base/v1/models" -TimeoutSec 2).data | Where-Object { $_.loaded -eq $true }) }
+  catch { return $null }
+  return $(if ($l.Count) { $l[0] } else { $null })
+}
+# the mode that model is in ("": it has one form, or the server is of before 2026-12-25)
+function Get-RunningMode { return "$((Get-RunningEntry).mode)" }
+
 # Model files compared by full path: serverz.exe lists Hugging Face cache paths with mixed separators
 # (C:\Users\me/.cache/huggingface/hub\models--...), a resolved path has only backslashes.
 function Same-Path($a, $b) {
@@ -446,10 +473,24 @@ function Sync-PiModels {
       if ($p.PSObject.Properties["gpus"]) { $ng = [int]$p.gpus }  # (a split server: every model's context as split)
     } catch {}
   }
-  try { $ids = @(Update-PiModels $exe $base $id $n $sr $ng) } catch { Say "  (Pi's model list not updated: $_)"; return }
+  $md = ""  # (the server's --mode: what every model without a mode in its id loads in)
+  if ($id -and (Test-Path $stateFile)) {
+    $s = Get-Content -Encoding UTF8 $stateFile -Raw | ConvertFrom-Json
+    if (-not $s.port -or "$($s.port)" -eq "$Port") { $md = Get-FlagsMode (Get-StateFlags $s) }
+  }
+  try { $ids = @(Update-PiModels $exe $base $id $n $sr $ng $md) }
+  catch { Say "  (Pi's model list not updated: $_)"; return }
   if ((Test-Path $cfgPath) -and (Get-Item $cfgPath).LastWriteTime -ne $before) { Say "Pi's model list updated: $($ids.Count) models" }
 }
 
+# a model's option variant by its id or shortcut (flash-fast, 27b-precise-prompt): its entry and the variant, or $null
+function Find-Variant([string]$id) {
+  foreach ($e in @($models | Where-Object { $_.supported })) {
+    $v = @($e.variants | Where-Object { $_ -and ($_.alias -eq $id -or ($_.short -and $_.short -eq $id)) })
+    if ($v.Count) { return @{ entry = $e; variant = $v[0] } }
+  }
+  return $null
+}
 function Pick-Model($models, $runningPath, $runningAlias) {
   $ok = @($models | Where-Object { $_.supported })
   Write-Host ""
@@ -506,7 +547,7 @@ Common options for start / restart:
   -Slots <N>         conversations at once          -Host 0.0.0.0   reachable from other computers
   -Gpus <N>          one model split over N GPUs (Qwen3.5 / 3.6 / 3.8, Qwen4, Flash Next, Inkling 2, DeepSeek-V4.1;
                      not Gemma 4)
-  -Fast | -PreciseF16      Qwen4 / Flash Next's fast mode | their precise mode with the f16 KV cache
+  -Mode fast|balanced|precise   speed against accuracy (Qwen4, Flash Next; NemoChonk: fast or precise)
   -DryRun           check the options, print the server's command line and a GPU memory estimate; start nothing
 
 More: zero-server help options (every option) | help writing (values, paths) | help errors (what a message means)
@@ -611,17 +652,15 @@ Options for start / restart:
   -Npu on|off                    the NPU (Intel AI Boost) computes part of each prompt chunk next to the GPU
                                  (Qwen3.8 27B +15 %, Gemma 4 12B +10 %, 0.4 GB of RAM; other models stay off). Kept when
                                  the model changes (zero-pi, Pi's /model) and on a restart; off again after stop
-  -Fast / -Precise               Qwen4 / Qwen3.8 Flash Next's fast mode: about 1.7x the prompt speed, less exact
-                                 (Flash Next's KL on markdown 0.0033 -> 0.0415, prose 0.0073 -> 0.0109). The default is
-                                 its precise mode (BF16 hyper-connection, router and PLE rows, two int8 passes
-                                 everywhere; Qwen4's keys and values int8, Flash Next's f16); other models are
-                                 unchanged. Kept like -Npu; -Precise goes back (-NoPrecise: -Fast)
-  -FasterPrecise                 the precise mode with the int8 KV cache: Qwen4's default since 2026-12-22, on Flash
-                                 Next only with this (its accuracy is not measured yet). Kept like -Npu; -Precise
-                                 goes back to the model's default
-  -PreciseF16                    the precise mode with the f16 KV cache: Flash Next's default, Qwen4's before
-                                 2026-12-22 (a little closer to full precision, more memory, no saved
-                                 conversations). Kept like -Npu; -Precise goes back
+  -Mode fast|balanced|precise    speed against accuracy, for the models with more than one mode: Qwen4 and Flash Next
+                                 (all three), NemoChonk (fast and precise; balanced is its precise). The others are
+                                 unchanged. Kept like -Npu; the web UI's model menu changes it too
+                                   fast      about 1.7x the prompt speed, less exact on code and tables (Flash Next's
+                                             KL on markdown 0.0033 -> 0.0415, prose 0.0073 -> 0.0109)
+                                   balanced  nearly as exact as precise, faster, with less memory (keys and values
+                                             in int8). Qwen4's default; not measured yet on Flash Next
+                                   precise   the closest to full precision (keys and values in f16); no saved
+                                             conversations. Flash Next's default
   -Whisper auto|on|off|<folder>  speech to text at /v1/audio/transcriptions (OpenAI's API) and the Transcripts tab:
                                  Qwen3-ASR (default), Gemma 4 E4B or Whisper large-v3 (turbo when large-v3 is not
                                  in the Hugging Face cache; <folder>: a faster-whisper folder); Whisper and Qwen3-ASR
@@ -1230,17 +1269,8 @@ switch ($Action) {
       if ((Test-Path $stateFile) -and (Get-StateFlags (Get-Content -Encoding UTF8 $stateFile -Raw | ConvertFrom-Json)) -match "--npu on") {
         Say "  NPU: on (-Npu on; kept when the model changes and on a restart, off after stop)"
       }
-      if ((Test-Path $stateFile) -and (Get-StateFlags (Get-Content -Encoding UTF8 $stateFile -Raw | ConvertFrom-Json)) -match '(^|\s)--fast(\s|\||$)') {
-        Say "  fast mode: on (-Fast; Qwen4 / Flash Next; kept like -Npu, -Precise turns it off)"
-      }
-      $stF = ""
-      if (Test-Path $stateFile) { $stF = Get-StateFlags (Get-Content -Encoding UTF8 $stateFile -Raw | ConvertFrom-Json)}
-      if ($stF -match '(^|\s)--precise-f16(\s|\||$)') {
-        Say "  precise mode with the f16 KV cache: on (-PreciseF16; kept like -Npu, -Precise turns it off)"
-      }
-      if ($stF -match '(^|\s)--faster-precise(\s|\||$)') {
-        Say "  precise mode with the int8 KV cache: on (-FasterPrecise; kept like -Npu, -Precise turns it off)"
-      }
+      $rm = Get-RunningMode
+      if ($rm) { Say "  mode: $rm (-Mode fast|balanced|precise, or the web UI's model menu)" }
       if ((Test-Path $stateFile) -and ($c = (Get-Content -Encoding UTF8 $stateFile -Raw | ConvertFrom-Json).cmd)) { Say "  command: $c" }
     } else { Say "inferzero server is not running." }
     $files = @(Get-ChildItem $sessDir -Recurse -Filter *.arcs -ErrorAction SilentlyContinue)
@@ -1291,6 +1321,14 @@ if ($Model -eq "none" -or (-not $Model -and $Action -eq "restart" -and $running 
 } elseif (-not $Model -and $Action -eq "restart" -and $running) {
   # (restart without -Model: the running model again, with the options given; no menu)
   $m = $models | Where-Object { $_.alias -eq $running } | Select-Object -First 1
+  # (one of its modes or options, chosen in the web UI or by a request: that one again. The state file names the model
+  #  the server was started with, which may be another)
+  $re = Get-RunningEntry
+  if (-not $m -and ($fv = Find-Variant $running)) {
+    $m = $fv.entry
+    if ($fv.variant.option -ne "fn_precise") { $optChoice[$fv.variant.option] = "$($fv.variant.value)" }
+  }
+  if ($re -and $re.variant_of -and -not $Mode -and -not $modeOwn) { $Mode = "$($re.mode)" }
   if (-not $m -and $st) { $m = $models | Where-Object { Same-Path $_.path $st.path } | Select-Object -First 1 }
   if (-not $m) { throw "the running model $running is not in the model list: zero-server restart -Model <id>" }
 } elseif (-not $Model) {
@@ -1323,15 +1361,11 @@ if ($Model -eq "none" -or (-not $Model -and $Action -eq "restart" -and $running 
   #  variant's option for this start (not kept in options.json, as -Opt would be). The repair list C11, 2026-11-22:
   #  the variants are nested in their entries, so -Model found none)
   if (-not $m) {
-    foreach ($e in @($models | Where-Object { $_.supported })) {
-      $v = @($e.variants | Where-Object { $_ -and ($_.alias -eq $Model.ToLower() -or ($_.short -and $_.short -eq $Model.ToLower())) })
-      if ($v.Count) {
-        $m = $e
-        if ($v[0].option -eq "fn_precise") {  # (precise mode is -Precise / -Fast's: --fast for -fast)
-          if ("$($v[0].value)" -eq "0") { $Fast = [switch]$true; $Precise = [switch]$false } else { $Precise = [switch]$true }
-        } else { $optChoice[$v[0].option] = "$($v[0].value)" }
-        break
-      }
+    if ($fv = Find-Variant $Model.ToLower()) {
+      $m = $fv.entry
+      if ($fv.variant.option -eq "fn_precise") {  # (a mode by the model's name, qwen4-fast; -Mode wins)
+        if (-not $Mode) { $Mode = "$($fv.variant.suffix)".TrimStart("-") }
+      } else { $optChoice[$fv.variant.option] = "$($fv.variant.value)" }
     }
   }
   if (-not $m) {
@@ -1421,21 +1455,23 @@ if ($gpuList -or $MainGpu -ge 0) {
 # inside the server) and a restart keep a running server's setting (-Npu off turns it off); a start after stop is off
 # unless -Npu on is given (a restart dropped it: the 27B lost the NPU when -Whisper was added)
 if (-not $Npu -and $Action -in "start", "restart" -and $st -and (Get-StateFlags $st) -match "--npu on") { $Npu = "on" }
-# -Fast: Qwen4 / Flash Next's fast mode (serverz --fast; precise mode the default since 2026-11-22), kept the same way
-# (-Precise turns it off; -NoPrecise, the switch of before, is -Fast)
-# -PreciseF16: precise mode with the f16 KV cache (serverz --precise-f16), kept like -Fast. -FasterPrecise: the int8
-# one (serverz --faster-precise), Qwen4's default since 2026-12-22 and Flash Next's when asked for, kept the same way.
-# -Precise: the model's own default
-if ($NoPrecise) { $Fast = [switch]$true }
-$modeGiven = $Fast -or $Precise -or $FasterPrecise -or $PreciseF16
-if (-not $modeGiven -and $Action -in "start", "restart" -and $st) {
-  $stFlags = Get-StateFlags $st
-  if ($stFlags -match '(^|\s)--fast(\s|\||$)') { $Fast = [switch]$true }
-  elseif ($stFlags -match '(^|\s)--precise-f16(\s|\||$)') { $PreciseF16 = [switch]$true }
-  elseif ($stFlags -match '(^|\s)--faster-precise(\s|\||$)') { $FasterPrecise = [switch]$true }
+# -Mode: fast, balanced or precise (serverz --mode), kept the same way; -ModeDefault where neither names one
+if (-not $Mode -and -not $modeOwn -and $Action -in "start", "restart" -and $st) {
+  $Mode = Get-FlagsMode (Get-StateFlags $st); $modeKept = $true
 }
-if ($Precise -or $FasterPrecise) { $Fast = [switch]$false; $PreciseF16 = [switch]$false }
-if ($PreciseF16) { $Fast = [switch]$false }
+# ($modeOwn: a preset of before 2026-12-25 with -Precise, the model's own mode)
+$modeAsked = $(if ($modeKept) { "" } elseif ($modeOwn -and -not $Mode) { "$($m.mode)" } else { $Mode })
+# (an option of before 2026-12-25 still in options.json: the mode it chose, where nothing else names one)
+if (-not $Mode -and -not $modeOwn -and ($om = Get-OptMode $optChoice) -in $ModeNames) {
+  $Mode = $om
+  if (-not $Json -and -not $PlanGpus) {
+    $ok = @($OldModeOpts | Where-Object { $optChoice.Contains($_) }) -join ","
+    Say "Mode $Mode, from $ok in $optFile (-Mode chooses another; -DefaultOpt $ok forgets it)"
+  }
+}
+if (-not $Mode) { $Mode = $ModeDefault }
+$Mode = $Mode.Trim().ToLower()
+if ($Mode -and $Mode -notin $ModeNames) { throw "-Mode: expected fast, balanced or precise (got '$Mode')" }
 # -Whisper: kept the same way (with its device; -Whisper off turns it off)
 $stWhisper = $(if (-not $st) { "" } elseif ($st.PSObject.Properties["whisper"]) { "$($st.whisper)" } elseif ("$($st.extra)" -match '--whisper ("[^"]*"|[^\s|]+)') { $Matches[1].Trim('"') } else { "" })
 if (-not $Whisper -and $Action -in "start", "restart" -and $stWhisper) {
@@ -1453,7 +1489,8 @@ $ctxArg = if ($Ctx) { $Ctx } elseif ($Slots -gt 1 -or $Gpus -gt 1) { "auto" } el
 # (-Vision off counts as well as the entry's own setting: a file outside the list has an entry of its own with no
 #  vision value and no variants, so the variant search above found nothing and --no-mmproj was never passed; a
 #  projector next to the file still loaded. A B580 user on Reddit, 2026.12.19.05, 2026-12-20)
-$novision = $(if ($Vision -eq "off" -or $m.vision -eq $false) { "1" } else { "0" })
+# (-Mmproj: a projector the list does not know of; the entry then has no images, and --no-mmproj undid it)
+$novision = $(if ($Vision -eq "off" -or ($m.vision -eq $false -and -not $Mmproj)) { "1" } else { "0" })
 # the other options, as server arguments (also kept in the state file: a change restarts the server)
 $extra = @()
 if ($MtpDrafts -gt 0) { $extra += @("--mtp-drafts", $MtpDrafts) }
@@ -1494,11 +1531,7 @@ if ($DriverReserveGb -ge 0) {
 if ($Slots -gt 1) { $extra += @("--slots", $Slots) }
 if ($Gpus -gt 1) { $extra += @("--gpus", $Gpus) }
 if ($Npu -eq "on") { $extra += @("--npu", "on") }
-# (-Precise passes --precise too: it then wins over an ARC_FN_PRECISE=0 from options.json)
-if ($Fast) { $extra += "--fast" }
-elseif ($PreciseF16) { $extra += "--precise-f16" }
-elseif ($Precise) { $extra += "--precise" }
-if ($FasterPrecise -and -not $PreciseF16) { $extra += "--faster-precise" }
+if ($Mode) { $extra += @("--mode", $Mode) }
 if ($Whisper -and $Whisper -ne "off") {
   $extra += @("--whisper", $(if ($Whisper -eq "auto") { "auto" } else { "`"$Whisper`"" }))
   if ($WhisperDevice -eq "npu") { $extra += @("--whisper-device", "npu") }
@@ -1558,14 +1591,23 @@ if ($TensorSplit) { $extra += @("--tensor-split", $TensorSplit) }
 $extraKey = "$($extra -join ' ')|think $ThinkBudget$(if ($optFx.envs.Count) { '|env ' + (($optFx.envs.Keys | ForEach-Object { "$_=$($optFx.envs[$_])" }) -join ' ') })"
 # (compared with the running server's only when given: zero-pi's plain start keeps a server started with other options)
 $extraGiven = @("MtpDrafts", "DFlash", "DSpark", "DriverReserveGb", "ThinkBudget", "ImageMinTokens", "ImageMaxTokens", "BudgetGb", "AttnF32", "PreserveThinking", "NoPrefixCache",
-  "PrefixCacheGb", "NoSwap", "ListenHost", "SessionDir", "Slots", "Gpus", "NoStream", "Npu", "Precise", "NoPrecise",
-  "Fast", "FasterPrecise", "PreciseF16", "SplitLayer", "TensorSplit", "GpuOrder", "MainGpu", "Whisper", "WhisperDevice",
+  "PrefixCacheGb", "NoSwap", "ListenHost", "SessionDir", "Slots", "Gpus", "NoStream", "Npu", "SplitLayer",
+  "TensorSplit", "GpuOrder", "MainGpu", "Whisper", "WhisperDevice",
   "Asr", "AsrSlots",
   "WhisperMaxMinutes", "Opt", "NoOpt", "DefaultOpt", "ExpertRamGb", "ExpertCacheGb", "ExpertCachePct", "MtpModel",
   "Mmproj", "Alias", "NoWebTools", "NoTerminal", "NoWebui",
   "LogFile", "LogVerbosity" | Where-Object { $PSBoundParameters.ContainsKey($_) }).Count -gt 0
 # the running server is kept unless an option given now differs from what it runs with (empty / 0 = not given)
-$same = $running -eq $m.alias -and (-not $Ctx -or ($st -and "$($st.ctx)" -eq $ctxArg)) -and
+# (the mode is the running model's own, whichever way it was chosen, also in the web UI: serverz says it for the models
+#  that have modes, so another model is not restarted for one)
+# (its modes too from the server: a file outside the model folders is not in the list)
+$re = Get-RunningEntry
+$runMode = "$($re.mode)"
+$same = ($running -eq $m.alias -or ($runMode -and $running -eq "$($m.alias)-$runMode")) -and
+  (-not $modeAsked -or -not $runMode -or $runMode -eq $modeAsked -or
+    ($modeAsked -eq "balanced" -and @($re.modes | ForEach-Object { $_.mode }) -notcontains "balanced" -and
+      $runMode -eq "precise")) -and
+  (-not $Ctx -or ($st -and "$($st.ctx)" -eq $ctxArg)) -and
   ($Chunk -eq 0 -or ($st -and "$($st.chunk)" -eq "$Chunk")) -and (-not $PSBoundParameters.ContainsKey("SessionCacheGb") -or ($st -and "$($st.sess)" -eq "$SessionCacheGb")) -and
   (-not $extraGiven -or ($st -and "$(if ($st.extra) { $st.extra } else { '|think 8192' })" -eq $extraKey)) -and
   (-not $st -or "$(if ($st.engine) { $st.engine } else { 'opencl' })" -eq $Engine)
