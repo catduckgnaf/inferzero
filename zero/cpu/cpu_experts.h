@@ -32,12 +32,22 @@ template <bool G> struct Iq3xxs { static constexpr size_t SB = G ? 104 : 98, D =
 template <bool G> struct Iq3s {
   static constexpr size_t SB = G ? 112 : 110, D = G ? 108 : 0, QS = G ? 0 : 2, QH = QS + 64, SG = QS + 72, SC = QS + 104;
 };
+// (IQ1_S and IQ1_M keep the GGUF's field order in both layouts, IQ1_S padded to 56 bytes)
+template <bool G> struct Iq2xxs { static constexpr size_t SB = G ? 72 : 66, D = G ? 64 : 0, QS = G ? 0 : 2; };
+template <bool G> struct Iq2xs {
+  static constexpr size_t SB = G ? 80 : 74, D = G ? 72 : 0, QS = G ? 0 : 2, SC = QS + 64;
+};
 // per-32 / per-64 types: block b's d and quants
 template <bool G> inline const uint8_t* nl_d(const uint8_t* x, int b) { return G ? x + (b >> 3) * 144 + 2 * (b & 7) : x + 18 * b; }
 template <bool G> inline const uint8_t* nl_q(const uint8_t* x, int b) { return G ? x + (b >> 3) * 144 + 16 + 16 * (b & 7) : x + 18 * b + 2; }
 template <bool G> inline const uint8_t* q20_d(const uint8_t* x, int b) { return G ? x + (b >> 2) * 72 + 2 * (b & 3) : x + 18 * b; }
 template <bool G> inline const uint8_t* q20_q(const uint8_t* x, int b) { return G ? x + (b >> 2) * 72 + 8 + 16 * (b & 3) : x + 18 * b + 2; }
 
+// a gate-less expert's activation, moe.cl's MOE_ACT: max(16 tanh(x / 16), 0)^2, or without the clamp max(x, 0)^2
+inline float relu2(float x, bool plain) {
+  const float r = std::max(plain ? x : 16.0f * std::tanh(x * 0.0625f), 0.0f);
+  return r * r;
+}
 // activations: int8 and one f32 scale per 32 values, as moe_quant writes them (amax / 127, round to nearest even)
 inline void quant_act32(const float* x, int8_t* q, float* sc, int K) {
   for (int b = 0; b < K / 32; ++b, x += 32, q += 32) {
@@ -231,6 +241,91 @@ template <bool G> float dot_iq3_s(int n, const void* vx, const int8_t* aq, const
   return hsum8(accumf);
 }
 
+// ---- the codebook types of 1 and 2 bits (2026-12-25: NemoChonk's UD-IQ2_XXS has IQ2_XXS up and IQ1_S down experts).
+// One loop for all: each block of 32 weights unpacked to int8 (B::block), a scale per 16 (low and high half of the
+// block), the superblock's f16 d last. The integers are the engine's W8 view of these types (src/quants.h decode_sb)
+template <class B> float dot_codebook(int n, const void* vx, const int8_t* aq, const float* as) {
+  const uint8_t* x = (const uint8_t*)vx;
+  __m256 acc = _mm256_setzero_ps();
+  for (int i = 0; i < n / QK; ++i, x += B::SB) {
+    const float d = B::scale(x);
+    for (int ib = 0; ib < QK / 32; ++ib) {
+      int s0, s1;
+      const __m256i w = B::block(x, ib, s0, s1);
+      const __m256i a = _mm256_loadu_si256((const __m256i*)(aq + QK * i + 32 * ib));
+      const __m256i sc = CPUX_SET_M128I(_mm_set1_epi16((short)s1), _mm_set1_epi16((short)s0));
+      const __m256i p = _mm256_madd_epi16(mul_add_epi8(w, a), sc);  // (|w| <= 43: two products fit 16 bits)
+      acc = _mm256_fmadd_ps(_mm256_set1_ps(d * as[8 * i + ib]), _mm256_cvtepi32_ps(p), acc);
+    }
+  }
+  return 0.125f * hsum8(acc);
+}
+template <bool G> struct BlkIq2xxs {
+  using L = Iq2xxs<G>;
+  static constexpr size_t SB = L::SB;
+  static float scale(const uint8_t* x) { return d16(x + L::D); }
+  static __m256i block(const uint8_t* x, int ib, int& s0, int& s1) {
+    const uint8_t* q = x + L::QS + 8 * ib;
+    const uint32_t a = rd32(q + 4);
+    const uint64_t* sg = keven_signs();
+    s0 = s1 = 1 + 2 * (int)(a >> 28);
+    return _mm256_sign_epi8(
+        _mm256_set_epi64x(iq2xxs_grid[q[3]], iq2xxs_grid[q[2]], iq2xxs_grid[q[1]], iq2xxs_grid[q[0]]),
+        _mm256_set_epi64x(sg[(a >> 21) & 127], sg[(a >> 14) & 127], sg[(a >> 7) & 127], sg[a & 127]));
+  }
+};
+template <bool G> struct BlkIq2xs {
+  using L = Iq2xs<G>;
+  static constexpr size_t SB = L::SB;
+  static float scale(const uint8_t* x) { return d16(x + L::D); }
+  static __m256i block(const uint8_t* x, int ib, int& s0, int& s1) {
+    const uint8_t* q = x + L::QS + 8 * ib;
+    const uint16_t c[4] = {rd16(q), rd16(q + 2), rd16(q + 4), rd16(q + 6)};
+    const uint64_t* sg = keven_signs();
+    const uint8_t s = x[L::SC + ib];
+    s0 = 1 + 2 * (s & 0xF), s1 = 1 + 2 * (s >> 4);
+    return _mm256_sign_epi8(
+        _mm256_set_epi64x(iq2xs_grid[c[3] & 511], iq2xs_grid[c[2] & 511], iq2xs_grid[c[1] & 511],
+                          iq2xs_grid[c[0] & 511]),
+        _mm256_set_epi64x(sg[c[3] >> 9], sg[c[2] >> 9], sg[c[1] >> 9], sg[c[0] >> 9]));
+  }
+};
+// (IQ1: 8 * grid + delta, the grid -1 / 0 / 1, the delta +-1 a block of 32 (IQ1_S) or of 8 (IQ1_M))
+inline __m256i iq1_w8(const int idx[4], __m256i delta) {
+  const __m256i g = _mm256_set_epi64x(iq1s_grid[idx[3]], iq1s_grid[idx[2]], iq1s_grid[idx[1]], iq1s_grid[idx[0]]);
+  const __m256i g2 = _mm256_add_epi8(g, g), g4 = _mm256_add_epi8(g2, g2);
+  return _mm256_add_epi8(_mm256_add_epi8(g4, g4), delta);
+}
+template <bool G> struct BlkIq1s {
+  static constexpr size_t SB = G ? 56 : 50;
+  static float scale(const uint8_t* x) { return d16(x); }
+  static __m256i block(const uint8_t* x, int ib, int& s0, int& s1) {
+    const uint8_t* q = x + 2 + 4 * ib;
+    const int h = rd16(x + 34 + 2 * ib);
+    s0 = s1 = 2 * ((h >> 12) & 7) + 1;
+    const int idx[4] = {q[0] | (h & 7) << 8, q[1] | ((h >> 3) & 7) << 8, q[2] | ((h >> 6) & 7) << 8,
+                        q[3] | ((h >> 9) & 7) << 8};
+    return iq1_w8(idx, _mm256_set1_epi8((h & 0x8000) ? -1 : 1));
+  }
+};
+struct BlkIq1m {
+  static constexpr size_t SB = 56;
+  static float scale(const uint8_t* x) {  // (the top nibbles of the four scale words)
+    return h2f((uint16_t)((rd16(x + 48) >> 12) | ((rd16(x + 50) >> 8) & 0x00f0) | ((rd16(x + 52) >> 4) & 0x0f00) |
+                          (rd16(x + 54) & 0xf000)));
+  }
+  static __m256i block(const uint8_t* x, int ib, int& s0, int& s1) {
+    const uint8_t* q = x + 4 * ib;
+    const int h0 = x[32 + 2 * ib], h1 = x[33 + 2 * ib], sc = rd16(x + 48 + 2 * (ib / 2)) >> (6 * (ib % 2));
+    s0 = 2 * (sc & 7) + 1, s1 = 2 * ((sc >> 3) & 7) + 1;
+    const int idx[4] = {q[0] | (h0 & 7) << 8, q[1] | ((h0 >> 4) & 7) << 8, q[2] | (h1 & 7) << 8,
+                        q[3] | ((h1 >> 4) & 7) << 8};
+    const long long one = 0x0101010101010101LL, neg = -1;
+    return iq1_w8(idx, _mm256_set_epi64x((h1 & 0x80) ? neg : one, (h1 & 0x08) ? neg : one, (h0 & 0x80) ? neg : one,
+                                         (h0 & 0x08) ? neg : one));
+  }
+};
+
 // (IQ4_XS: the same superblock in both layouts: d, scales_h, scales_l[4], qs[128])
 inline float dot_iq4_xs(int n, const void* vx, const int8_t* aq, const float* as) {
   const uint8_t* x = (const uint8_t*)vx;
@@ -352,6 +447,74 @@ template <bool G> float dot_q8_0(int n, const void* vx, const int8_t* aq, const 
     const __m256i w = _mm256_loadu_si256((const __m256i*)q8_q<G>(x, ib));
     const __m256i p = _mm256_madd_epi16(mul_add_epi8(w, _mm256_loadu_si256((const __m256i*)(aq + 32 * ib))), mone);
     acc = _mm256_fmadd_ps(_mm256_set1_ps(as[ib] * d16(q8_d<G>(x, ib))), _mm256_cvtepi32_ps(p), acc);
+  }
+  return hsum8(acc);
+}
+// 16 bytes of nibbles as 32 codes, the low ones first
+inline __m256i nibbles32(const uint8_t* p) {
+  const __m128i q = _mm_loadu_si128((const __m128i*)p), m4b = _mm_set1_epi8(0x0f);
+  return CPUX_SET_M128I(_mm_and_si128(_mm_srli_epi16(q, 4), m4b), _mm_and_si128(q, m4b));
+}
+// Q4_0 (blocks of 32: f16 d + 16 bytes of nibbles, value d (q - 8); the GPU raw form as IQ4_NL's)
+template <bool G> float dot_q4_0(int n, const void* vx, const int8_t* aq, const float* as) {
+  const uint8_t* x = (const uint8_t*)vx;
+  const __m256i mone = _mm256_set1_epi16(1), m8 = _mm256_set1_epi8(8);
+  __m256 acc = _mm256_setzero_ps();
+  for (int ib = 0; ib < n / 32; ++ib) {
+    const __m256i w = _mm256_sub_epi8(nibbles32(nl_q<G>(x, ib)), m8);
+    const __m256i p = _mm256_madd_epi16(mul_add_epi8(w, _mm256_loadu_si256((const __m256i*)(aq + 32 * ib))), mone);
+    acc = _mm256_fmadd_ps(_mm256_set1_ps(as[ib] * d16(nl_d<G>(x, ib))), _mm256_cvtepi32_ps(p), acc);
+  }
+  return hsum8(acc);
+}
+// Q4_1 (blocks of 32 in 20 bytes: f16 d, f16 m, 16 bytes of nibbles; value d q + m; the expert file keeps the GGUF
+// layout)
+inline float dot_q4_1(int n, const void* vx, const int8_t* aq, const float* as) {
+  const uint8_t* x = (const uint8_t*)vx;
+  const __m256i mone = _mm256_set1_epi16(1), one8 = _mm256_set1_epi8(1);
+  __m256 acc = _mm256_setzero_ps();
+  for (int ib = 0; ib < n / 32; ++ib) {
+    const uint8_t* p = x + 20 * ib;
+    const __m256i a = _mm256_loadu_si256((const __m256i*)(aq + 32 * ib));
+    const __m256i pq = _mm256_madd_epi16(_mm256_maddubs_epi16(nibbles32(p + 4), a), mone);  // sum q a
+    const __m256i pa = _mm256_madd_epi16(_mm256_maddubs_epi16(one8, a), mone);              // sum a
+    acc = _mm256_fmadd_ps(_mm256_set1_ps(as[ib] * d16(p)), _mm256_cvtepi32_ps(pq), acc);
+    acc = _mm256_fmadd_ps(_mm256_set1_ps(as[ib] * d16(p + 2)), _mm256_cvtepi32_ps(pa), acc);
+  }
+  return hsum8(acc);
+}
+// Q8_1 (blocks of 32 in 36 bytes: f16 d, a sum not needed here, 32 int8; the expert file keeps the GGUF layout)
+inline float dot_q8_1(int n, const void* vx, const int8_t* aq, const float* as) {
+  const uint8_t* x = (const uint8_t*)vx;
+  const __m256i mone = _mm256_set1_epi16(1);
+  __m256 acc = _mm256_setzero_ps();
+  for (int ib = 0; ib < n / 32; ++ib) {
+    const __m256i w = _mm256_loadu_si256((const __m256i*)(x + 36 * ib + 4));
+    const __m256i p = _mm256_madd_epi16(mul_add_epi8(w, _mm256_loadu_si256((const __m256i*)(aq + 32 * ib))), mone);
+    acc = _mm256_fmadd_ps(_mm256_set1_ps(as[ib] * d16(x + 36 * ib)), _mm256_cvtepi32_ps(p), acc);
+  }
+  return hsum8(acc);
+}
+// NVFP4 (blocks of 64 in 36 bytes: a scale byte per 16 values, then 8 bytes of E2M1 codes for each 16, the low nibbles
+// first; the GPU raw form: a superblock's 16 scale bytes, then its 4 x 32 code bytes)
+template <bool G> float dot_nvfp4(int n, const void* vx, const int8_t* aq, const float* as) {
+  const uint8_t* x = (const uint8_t*)vx;
+  const __m128i values = _mm_loadu_si128((const __m128i*)kvalues_mxfp4), m4b = _mm_set1_epi8(0x0f);
+  const __m256i mone = _mm256_set1_epi16(1);
+  __m256 acc = _mm256_setzero_ps();
+  for (int b = 0; b < n / 32; ++b) {  // (32 values: half a block)
+    const int blk = b / 2, hf = b % 2;
+    const uint8_t* sb = x + (size_t)(blk / 4) * 144;
+    const uint8_t* s = (G ? sb + 4 * (blk % 4) : x + (size_t)blk * 36) + 2 * hf;
+    const uint8_t* q = (G ? sb + 16 + 32 * (blk % 4) : x + (size_t)blk * 36 + 4) + 16 * hf;
+    const __m128i c = _mm_loadu_si128((const __m128i*)q);
+    const __m128i lo = _mm_and_si128(c, m4b), hi = _mm_and_si128(_mm_srli_epi16(c, 4), m4b);
+    // (bytes 0-7: values 0-7 in the low nibbles, 8-15 in the high ones; bytes 8-15 the next 16 values)
+    const __m256i w = CPUX_SET_M128I(_mm_shuffle_epi8(values, _mm_unpackhi_epi64(lo, hi)),
+                                     _mm_shuffle_epi8(values, _mm_unpacklo_epi64(lo, hi)));
+    const __m256i p = _mm256_madd_epi16(mul_add_epi8(w, _mm256_loadu_si256((const __m256i*)(aq + 32 * b))), mone);
+    const __m256 sc = _mm256_set_m128(_mm_set1_ps(nvfp4_scale(s[1])), _mm_set1_ps(nvfp4_scale(s[0])));
+    acc = _mm256_fmadd_ps(_mm256_mul_ps(sc, _mm256_set1_ps(as[b])), _mm256_cvtepi32_ps(p), acc);
   }
   return hsum8(acc);
 }
@@ -551,6 +714,12 @@ struct Kern {
 inline Kern kern(uint32_t t, bool gpu) {
 #ifdef __AVX2__
   switch (t) {
+    case GGML_IQ1_S: return {gpu ? dot_codebook<BlkIq1s<true>> : dot_codebook<BlkIq1s<false>>, 256, gpu ? 56u : 50u};
+    case GGML_IQ1_M: return {dot_codebook<BlkIq1m>, 256, 56};
+    case GGML_IQ2_XXS:
+      return {gpu ? dot_codebook<BlkIq2xxs<true>> : dot_codebook<BlkIq2xxs<false>>, 256, gpu ? 72u : 66u};
+    case GGML_IQ2_XS:
+      return {gpu ? dot_codebook<BlkIq2xs<true>> : dot_codebook<BlkIq2xs<false>>, 256, gpu ? 80u : 74u};
     case GGML_IQ2_S: return {gpu ? dot_iq2_s<true> : dot_iq2_s<false>, 256, gpu ? Iq2s<true>::SB : Iq2s<false>::SB};
     case GGML_IQ3_XXS: return {gpu ? dot_iq3_xxs<true> : dot_iq3_xxs<false>, 256, gpu ? Iq3xxs<true>::SB : Iq3xxs<false>::SB};
     case GGML_IQ3_S: return {gpu ? dot_iq3_s<true> : dot_iq3_s<false>, 256, gpu ? Iq3s<true>::SB : Iq3s<false>::SB};
@@ -559,6 +728,10 @@ inline Kern kern(uint32_t t, bool gpu) {
     case GGML_Q2_0: return {gpu ? dot_q2_0<true> : dot_q2_0<false>, 64, 72};
     case GGML_MXFP4: return {gpu ? dot_mxfp4<true> : dot_mxfp4<false>, 32, 136};
     case GGML_Q8_0: return {gpu ? dot_q8_0<true> : dot_q8_0<false>, 32, 272};
+    case GGML_NVFP4: return {gpu ? dot_nvfp4<true> : dot_nvfp4<false>, 64, 144};
+    case GGML_Q4_0: return {gpu ? dot_q4_0<true> : dot_q4_0<false>, 32, 144};
+    case GGML_Q4_1: return {dot_q4_1, 32, 160};
+    case GGML_Q8_1: return {dot_q8_1, 32, 288};
     case GGML_Q5_1: return {dot_q5_1<false>, 32, 192};
     case GGML_Q5_0: return {dot_q5_0<false>, 32, 176};
     // (the K-quants: the GGUF superblock, padded to 8 bytes in the GPU raw form)

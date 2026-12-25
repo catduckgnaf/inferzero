@@ -46,7 +46,8 @@ runs on a 32 GB laptop; Gemma 4 26B-A4B, Qwen4 35B-A3B (experimental) and Inklin
   [plan-for.md](plan-for.md)).
 - **The CPU can compute the experts the card misses** (`ARC_XCPU`): on by default for Flash Next on B-series cards
   (a Pro B60 on PCIe 3.0 x8: 22.66 -> 26.33 tok/s, 2026-11-20), off for other models since 2026-12-10, where the
-  GPU waited on it (`--opt xcpu` turns it on).
+  GPU waited on it (`--opt xcpu` turns it on). Since 2026-12-25 it takes every weight type, and the experts of
+  NemoChonk and Nemotron-H, not measured there yet.
 - **A dense model a little larger than the card** keeps part of its weights in RAM, and since 2026-11-19 the CPU
   computes them for each token (`ARC_HOST_CPU`, on by default on discrete cards): an Arc B580 12 GB runs Qwen3.8 27B
   with 0.49 GiB in RAM at 13.70 tok/s (7.11 when the GPU read them over PCIe; issue #37).

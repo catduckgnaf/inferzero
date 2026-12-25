@@ -99,6 +99,14 @@
 - **The expert file and packages (`serverz --pack`) take experts without a gate matrix** (NemoChonk's: up and down
   only). A record is then the up rows and the down rows; other models' files keep their layout, so none is written
   again.
+- **The CPU can compute NemoChonk's and Nemotron-H's experts** (`ARC_XCPU=1` / `--opt xcpu`, opt-in): the experts the
+  card misses, from RAM, as for the other models. Before, the switch did nothing on experts without a gate matrix. In
+  precise mode the CPU runs both int8 passes (`ARC_XCPU_Q2=0`: one).
+- **CPU experts take every weight type**: new are IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, Q4_0, Q4_1, Q8_1 and NVFP4, and
+  NemoChonk's BF16 / F16 / F32 experts, kept as Q8_0. All checked on the CPU against the exact values. Where CPU experts
+  are on without being asked for (Flash Next on the B-series), the new types stay on the GPU until they are measured.
+- **`tests/test_tiny_nemochonk.sh`**: NemoChonk on small models, all 26 weight types and every form of the text path;
+  a short form in `run_tests.ps1`.
 - **NemoChonk's DeltaNet with its products made ahead, opt-in** (`ARC_GDN_AHEAD=1`), and the same for 8-lane XMX
   (Alchemist, the Arc 140T; `gdn_ahead8.cl`), there for Qwen3.5 / 3.6 / 3.8 and Qwen4 too. Not run on a GPU yet: the
   kernels' text run on the CPU is within 0.00001 of the rule computed token by token in f64, and it compiles for these

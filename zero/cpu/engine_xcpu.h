@@ -18,7 +18,7 @@
 
 
 struct XcpuLayer {
-  const uint8_t* w[3] = {};  // gate, up, down: expert 0's first row in the GGUF's mapping
+  const uint8_t* w[3] = {};  // gate, up, down: expert 0's first row in the GGUF's mapping (no gate: slot 0 unused)
   size_t rb[3] = {};         // bytes a row there
   size_t eb[3] = {};         // bytes an expert there
   cpux::Kern k[3], kg[3];    // the kernels for the GGUF's layout and for the expert file's (GPU raw form)
@@ -30,7 +30,7 @@ std::vector<XcpuLayer> xcpu_l_;
 std::vector<int8_t> xcpu_aq_, xcpu_aq2_;  // (the activations; in two-pass mode their rounding residual)
 std::vector<float> xcpu_asc_, xcpu_asc2_, xcpu_swt_, xcpu_as_, xcpu_as2_, xcpu_gu_, xcpu_h_, xcpu_hs_, xcpu_hs2_;
 std::vector<int8_t> xcpu_hq_, xcpu_hq2_;
-float* xcpu_y_ = nullptr;  // (host memory the GPU copies from: NU rows of n_embd)
+float* xcpu_y_ = nullptr;  // (host memory the GPU copies from: NU rows of exp_embd())
 uint8_t* xcpu_in_ = nullptr;  // (host memory the inputs are copied into)
 uint64_t xcpu_n_ = 0, xcpu_ram_ = 0;  // (experts computed; of them read from the RAM tier)
 double xcpu_ms_ = 0, xcpu_rd_ms_ = 0, xcpu_fill_ms_ = 0;  // (compute + copies; the input reads; fills and commits)
@@ -72,7 +72,7 @@ bool xcpu_on() const {
 //  whatever this says)
 bool xcpu_q2() const {
   static const int e = getenv("ARC_XCPU_Q2") ? (atoi(getenv("ARC_XCPU_Q2")) != 0 ? 1 : 0) : -1;
-  return e >= 0 ? e == 1 : hp.qwen4;
+  return e >= 0 ? e == 1 : hp.qwen4 || !hp.expert_gate();  // (gate-less experts: one pass is not measured there)
 }
 static int xcpu_threads() {
   static const int t = getenv("ARC_XCPU_THREADS") ? std::max(1, atoi(getenv("ARC_XCPU_THREADS")))
@@ -82,24 +82,33 @@ static int xcpu_threads() {
 // At load, where ARC_XCPU is on: the MoE layers whose expert types have no CPU kernel (cpux::kern), named once. Those
 // layers keep every expert on the GPU, and before this nothing said so: a Q3_K_M / Q4_K_M MoE file got no CPU experts
 // at all on the B-series, where the switch is on by default (#146, 2026-12-09)
+// (type t's rows have a CPU kernel; a float expert's record is Q8_0, float_experts_q8)
+uint32_t xcpu_rec_type(uint32_t t) const {
+  return float_experts_q8() && ExpertStore::is_float_type(t) ? (uint32_t)GGML_Q8_0 : t;
+}
+bool xcpu_kern(uint32_t t) const {
+  const uint32_t r = xcpu_rec_type(t);
+  // (the types added 2026-12-25: a model whose CPU experts are on by default keeps them on the GPU, as before, until
+  //  they are measured there; asked for with ARC_XCPU=1, or on gate-less experts, every type)
+  const bool added = r == GGML_IQ1_S || r == GGML_IQ1_M || r == GGML_IQ2_XXS || r == GGML_IQ2_XS || r == GGML_Q4_0 ||
+                     r == GGML_Q4_1 || r == GGML_Q8_1 || r == GGML_NVFP4;
+  static const bool asked = getenv("ARC_XCPU") && atoi(getenv("ARC_XCPU")) != 0;
+  if (added && hp.expert_gate() && !asked) return false;
+  return cpux::kern(r, false).dot && cpux::kern(r, true).dot;
+}
 void xcpu_report() {
   if (!xcpu_on() || !hp.moe_std || hp.gemma || hp.inkling) return;
-  if (!hp.expert_gate()) {  // (xcpu_layer_ok takes none of its layers)
-    LOG_INF("CPU experts (ARC_XCPU): off for this model: its experts have no gate matrix, which the CPU's kernels do "
-            "not cover yet (they stay on the GPU)\n");
-    return;
-  }
   const char* nm[3] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
   int moe = 0, off = 0;
   std::vector<uint32_t> miss;
   for (int il = 0; il < hp.n_layer; ++il) {
     const std::string p = "blk." + std::to_string(il) + ".";
-    if (!f_.find(p + nm[0])) continue;
+    if (!f_.find(p + nm[1])) continue;
     ++moe;
     bool lack = false;
     for (int i = 0; i < 3; ++i) {
       const GgufTensor* t = f_.find(p + nm[i]);
-      if (!t || (cpux::kern(t->type, false).dot && cpux::kern(t->type, true).dot)) continue;
+      if (!t || xcpu_kern(t->type)) continue;
       lack = true;
       if (std::find(miss.begin(), miss.end(), t->type) == miss.end()) miss.push_back(t->type);
     }
@@ -118,12 +127,13 @@ bool xcpu_gguf_test(const Layer& L) const {
   static const bool on = getenv("ARC_XCPU_GGUF") && atoi(getenv("ARC_XCPU_GGUF")) != 0;
   return on && L.il >= 0 && L.il < (int)xcpu_l_.size() && xcpu_l_[L.il].ok && xcpu_l_[L.il].gguf;
 }
-// (this layer's experts all have CPU kernels, separate gate / up, a down width the activations' blocks divide)
+// (this layer's experts all have CPU kernels, gate and up apart or no gate, a down width the activations' blocks
+//  divide)
 bool xcpu_layer_ok(const Layer& L) {
   // (DeepSeek-V4.1 since 2026-11-19: its MXFP4 / Q5_1 / Q8_0 experts and its SwiGLU clamp; Gemma 4 not: gate_up fused)
   // (Inkling 2: not yet; its situ, the gate-up scales and NVFP4's CPU dot come with I2, docs/inkling2.md)
-  // (experts without a gate matrix: not yet, their activation is on the GPU alone)
-  if (!xcpu_on() || !hp.moe_std || hp.gemma || hp.inkling || !hp.expert_gate()) return false;
+  // (experts without a gate matrix, NemoChonk's and Nemotron-H's, since 2026-12-25: up, their squared ReLU, down)
+  if (!xcpu_on() || !hp.moe_std || hp.gemma || hp.inkling) return false;
   if (xcpu_l_.empty()) xcpu_l_.resize(hp.n_layer + 1);
   if (L.il < 0 || L.il >= (int)xcpu_l_.size()) return false;
   XcpuLayer& X = xcpu_l_[L.il];
@@ -135,22 +145,30 @@ bool xcpu_layer_ok(const Layer& L) {
   //  which is all it computes anyway (engine_moe.h sends it a miss only when its record is there, and a published
   //  record stays). Before 2026-11-20 such layers were refused: ARC_XCPU did nothing on a packaged model)
   X.gguf = true;
-  for (int i = 0; i < 3; ++i) {
+  const int g0 = hp.expert_gate() ? 0 : 1;
+  const uint64_t Ex = hp.exp_embd(), Fx = hp.n_ff_exp;
+  const ExpertStore::LayerInfo& LI = xc_->st.layers[L.il];
+  for (int i = g0; i < 3; ++i) {
     const GgufTensor* t = f_.find(p + nm[i]);
     if (!t || t->dims.size() != 3) return false;
     if (!t->data) X.gguf = false;
-    X.k[i] = cpux::kern(t->type, false);
-    X.kg[i] = cpux::kern(t->type, true);
+    // (ty: the record's type. Where the record differs from the GGUF's rows, a float type kept as Q8_0 or rows padded
+    //  to whole superblocks, only the RAM tier's records are read)
+    const uint32_t ty = xcpu_rec_type(t->type);
+    if (ty != t->type) X.gguf = false;
+    X.k[i] = cpux::kern(ty, false);
+    X.kg[i] = cpux::kern(ty, true);
     const uint64_t K = t->dims[0], N = t->dims[1], NE = t->dims[2];
-    if (!X.k[i].dot || !X.kg[i].dot || K % X.k[i].blk || (int)NE != hp.n_expert) return false;
-    // (the record's matrix: N rows of padded_k(K) values in superblocks of the GPU raw form, expert_store.h build)
-    const ExpertStore::LayerInfo& LI = xc_->st.layers[L.il];
-    if (LI.type[i] != t->type || LI.part[i] != N * (padded_k((int)K) / 256) * X.kg[i].sb) return false;
-    X.prb[i] = LI.part[i] / N;
+    if (!xcpu_kern(t->type) || K % X.k[i].blk || (int)NE != hp.n_expert) return false;
+    // (the record's matrix: Nw rows of padded_k(K) values in superblocks of the GPU raw form, expert_store.h build)
+    const uint64_t Kw = i < 2 ? Ex : Fx, Nw = i < 2 ? Fx : Ex;
+    if (K != Kw || N != Nw) {  // (a model kept at a padded width: its records are whole rows of it)
+      if (g0 == 0 || K > Kw || N > Nw || (i < 2 && (uint64_t)padded_k((int)K) != Kw)) return false;
+      X.gguf = false;
+    }
+    if (LI.type[i] != ty || LI.part[i] != Nw * (padded_k((int)K) / 256) * X.kg[i].sb) return false;
+    X.prb[i] = LI.part[i] / Nw;
     X.poff[i] = i == 0 ? 0 : X.poff[i - 1] + LI.part[i - 1];
-    if ((i < 2 && (K != (uint64_t)hp.n_embd || N != (uint64_t)hp.n_ff_exp)) ||
-        (i == 2 && (K != (uint64_t)hp.n_ff_exp || N != (uint64_t)hp.n_embd)))
-      return false;
     X.rb[i] = t->nbytes / (N * NE);
     X.eb[i] = X.rb[i] * N;
     X.w[i] = t->data;
@@ -163,7 +181,7 @@ bool xcpu_layer_ok(const Layer& L) {
 void xcpu_read_tiles(int Mp, std::vector<int>& tl, bool q2) {
   const zrt::WhyDefault why_("XCPU: tiles read");  // (ARC_LAUNCH_STATS: its waits and cuts by cause)
   const auto t0 = std::chrono::steady_clock::now();
-  const int E = hp.n_embd, NB = E / 32, NU = hp.n_expert_used;
+  const int E = hp.exp_embd(), NB = E / 32, NU = hp.n_expert_used;
   const size_t nt = (tl.size() * 4 + 63) / 64 * 64, na = (size_t)(E + 63) / 64 * 64, ns = (size_t)NB * Mp * 4, nw = (size_t)NU * 4;
   const size_t nw64 = (nw + 63) / 64 * 64, ns64 = (ns + 63) / 64 * 64, o2 = nt + na + ns64 + nw64;  // (the residual's)
   // (room for the residual's copies always: the size is fixed at the first allocation)
@@ -199,14 +217,15 @@ void xcpu_run(const Layer& L, const std::vector<std::pair<int, int>>& miss, int 
   const zrt::WhyDefault why_("XCPU: misses on the CPU");  // (ARC_LAUNCH_STATS: its waits and cuts by cause)
   const auto t0 = std::chrono::steady_clock::now();
   const XcpuLayer& X = xcpu_l_[L.il];
-  const int E = hp.n_embd, F = hp.n_ff_exp, Fp = padded_k(F), NB = E / 32, NM = (int)miss.size();
+  const int E = hp.exp_embd(), F = hp.n_ff_exp, Fp = padded_k(F), NB = E / 32, NM = (int)miss.size();
+  const int g0 = hp.expert_gate() ? 0 : 1, FG = (2 - g0) * F;  // (rows ahead of the activation: gate and up, or up)
   struct Src { const uint8_t* w[3]; size_t rb[3]; const cpux::Kern* k[3]; int kd; };  // (kd: the down rows' width)
   std::vector<Src> src(NM);
   for (int m = 0; m < NM; ++m) {
     const int e = miss[m].first;
     Src& S = src[m];
     if (const uint8_t* rec = (const uint8_t*)xc_->st.ram_src(L.il, e)) {
-      for (int i = 0; i < 3; ++i) S.w[i] = rec + X.poff[i], S.rb[i] = X.prb[i], S.k[i] = &X.kg[i];
+      for (int i = g0; i < 3; ++i) S.w[i] = rec + X.poff[i], S.rb[i] = X.prb[i], S.k[i] = &X.kg[i];
       // (a per-32 / per-64 type's padded down rows read to F only: the blocks past it are zero; superblock types: all)
       S.kd = X.kg[2].blk < 256 ? F : Fp;
       ++xcpu_ram_;
@@ -217,7 +236,7 @@ void xcpu_run(const Layer& L, const std::vector<std::pair<int, int>>& miss, int 
       if (!X.gguf)
         throw std::runtime_error("ARC_XCPU: layer " + std::to_string(L.il) + " expert " + std::to_string(e) +
                                  " is in neither the RAM tier nor the GGUF");
-      for (int i = 0; i < 3; ++i) S.w[i] = X.w[i] + (size_t)e * X.eb[i], S.rb[i] = X.rb[i], S.k[i] = &X.k[i];
+      for (int i = g0; i < 3; ++i) S.w[i] = X.w[i] + (size_t)e * X.eb[i], S.rb[i] = X.rb[i], S.k[i] = &X.k[i];
       S.kd = F;
     }
   }
@@ -229,7 +248,7 @@ void xcpu_run(const Layer& L, const std::vector<std::pair<int, int>>& miss, int 
     for (int b = 0; b < NB; ++b) xcpu_as2_[b] = xcpu_asc2_[(size_t)b * Mp];
   }
   // (h quantized as moe_quant does, at Fp values, zero past F: the GGUF's rows read the first F, the record's all Fp)
-  xcpu_gu_.resize((size_t)NM * 2 * F);
+  xcpu_gu_.resize((size_t)NM * FG);
   xcpu_h_.assign((size_t)NM * Fp, 0.0f);
   xcpu_hq_.resize((size_t)NM * Fp);
   xcpu_hs_.resize((size_t)NM * Fp / 32);
@@ -249,8 +268,8 @@ void xcpu_run(const Layer& L, const std::vector<std::pair<int, int>>& miss, int 
 #pragma omp parallel num_threads(xcpu_threads())
   {
 #pragma omp for schedule(static)
-    for (int r = 0; r < NM * 2 * F; ++r) {  // gate and up rows of every miss
-      const int m = r / (2 * F), j = r % (2 * F), g = j < F ? 0 : 1;
+    for (int r = 0; r < NM * FG; ++r) {  // gate and up rows of every miss
+      const int m = r / FG, j = r % FG, g = j < F ? g0 : 1;
       const Src& S = src[m];
       const uint8_t* w = S.w[g] + (size_t)(j % F) * S.rb[g];
       // (two passes: the value's sum, then the residual's added, as moe_gateup_q -DQ2F)
@@ -258,9 +277,12 @@ void xcpu_run(const Layer& L, const std::vector<std::pair<int, int>>& miss, int 
     }
 #pragma omp for schedule(static)
     for (int m = 0; m < NM; ++m) {
-      const float* gu = &xcpu_gu_[(size_t)m * 2 * F];
+      const float* gu = &xcpu_gu_[(size_t)m * FG];
       float* h = &xcpu_h_[(size_t)m * Fp];
-      if (L_clamp > 0.0f) {  // (DeepSeek-V4.1: the gate clamped from above, the up both ways, as moe_gateup_q's SWI_CLAMP)
+      if (g0) {  // (no gate: the up rows' squared ReLU, as moe_quant's MOE_ACT)
+        for (int j = 0; j < F; ++j) h[j] = cpux::relu2(gu[j], hp.relu2_plain);
+      } else if (L_clamp > 0.0f) {
+        // (DeepSeek-V4.1: the gate clamped from above, the up both ways, as moe_gateup_q's SWI_CLAMP)
         for (int j = 0; j < F; ++j) {
           const float gc = std::min(gu[j], L_clamp), uc = std::clamp(gu[F + j], -L_clamp, L_clamp);
           h[j] = gc / (1.0f + std::exp(-gc)) * uc;

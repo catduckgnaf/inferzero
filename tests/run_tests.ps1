@@ -353,6 +353,55 @@ elseif (-not (Test-Path .\bin\make_tiny_nanbeige.exe) -or -not (Test-Path .\bin\
     Remove-Item -LiteralPath $tiny, $tref -Force -ErrorAction SilentlyContinue
   }
 }
+# NemoChonk on a small model of random weights (tools/make_tiny_nemochonk.cpp): the prompt's KL in both modes and token
+# by token, the same with the experts on the CPU, slots, snapshots; two shards. Every weight type and form, on Linux:
+# tests/test_tiny_nemochonk.sh
+if ($SkipGpu) { Skip "NemoChonk on a small model" "-SkipGpu" }
+elseif (-not (Test-Path .\bin\make_tiny_nemochonk.exe) -or -not (Test-Path .\bin\ref_forward.exe)) {
+  Skip "NemoChonk on a small model" "bin\make_tiny_nemochonk.exe or bin\ref_forward.exe not built"
+} else {
+  # (inside the data folder, so the expert file is written next to the model and goes with it)
+  $data = if ($env:ARC_DATA_DIR) { $env:ARC_DATA_DIR } else { Join-Path $env:USERPROFILE ".inferzero" }
+  $tdir = Join-Path $data ("tiny-nemochonk-{0}" -f $PID)
+  $tiny = Join-Path $tdir "m.gguf"
+  $tref = "$tiny.ref"
+  $tids = (@(1..96 | ForEach-Object { 3 + ($_ * 37) % 480 }) -join ",")
+  $xcpu = @("ARC_XCPU", "ARC_XCPU_GGUF", "ARC_XWARM", "ARC_XALL")
+  $before = @{}
+  foreach ($v in ($xcpu + "ARC_TP_SIM")) { $before[$v] = [Environment]::GetEnvironmentVariable($v) }
+  try {
+    New-Item -ItemType Directory -Force $tdir | Out-Null
+    Run-Exe .\bin\make_tiny_nemochonk.exe @($tiny, "--seed", "4", "--byte-vocab") | Out-Null
+    Make-Ref $tiny $tids $tref
+    foreach ($f in @(@("precise", @(), 0.015), @("fast", @("--fast"), 0.05))) {
+      $a = @($tiny, "--tokens", $tids) + $f[1]
+      $kl = Get-KL (Run-Exe .\bin\runz.exe ($a + @("--n", "4", "--kl-ref", $tref)))
+      Check "tiny NemoChonk, $($f[0]): KL, prompt" ($null -ne $kl -and $kl -lt $f[2]) "KL = $kl"
+      $kl = Get-KL (Run-Exe .\bin\runz.exe ($a + @("--n", "4", "--kl-ref", $tref, "--kl-decode")))
+      Check "tiny NemoChonk, $($f[0]): KL, token by token" ($null -ne $kl -and $kl -lt $f[2]) "KL = $kl"
+      # (a cold cache: every expert's first use is a miss, which the CPU computes)
+      $env:ARC_XCPU = "1"; $env:ARC_XCPU_GGUF = "1"; $env:ARC_XWARM = "0"; $env:ARC_XALL = "0"
+      $kl = Get-KL (Run-Exe .\bin\runz.exe ($a + @("--n", "4", "--kl-ref", $tref, "--kl-decode")))
+      Check "tiny NemoChonk, $($f[0]), CPU experts: KL, token by token" ($null -ne $kl -and $kl -lt $f[2]) "KL = $kl"
+      $o = Run-Exe .\bin\runz.exe ($a + @("--n", "16"))
+      Check "tiny NemoChonk, $($f[0]): the CPU computed experts" `
+        ($o -match "CPU experts \(ARC_XCPU\): [1-9]\d* computed")
+      foreach ($v in $xcpu) { [Environment]::SetEnvironmentVariable($v, $before[$v]) }
+      $env:ARC_TP_SIM = "1"
+      $kl = Get-KL (Run-Exe .\bin\runz.exe ($a + @("--n", "4", "--kl-ref", $tref, "--gpus", "2")))
+      Check "tiny NemoChonk, $($f[0]), two shards: KL, prompt" ($null -ne $kl -and $kl -lt $f[2]) "KL = $kl"
+      [Environment]::SetEnvironmentVariable("ARC_TP_SIM", $before["ARC_TP_SIM"])
+      $o = Run-Exe .\bin\runz.exe ($a + @("--n", "9", "--slots-check"))
+      Check "tiny NemoChonk, $($f[0]): two slots" ($o -match "slots check: passed")
+      $o = Run-Exe .\bin\runz.exe ($a + @("--snap-test"))
+      Check "tiny NemoChonk, $($f[0]): snapshots bit for bit" `
+        ($script:exitCode -eq 0 -and $o -match "bit-identical" -and $o -notmatch "DIFFER|FAILED")
+    }
+  } finally {
+    foreach ($v in ($xcpu + "ARC_TP_SIM")) { [Environment]::SetEnvironmentVariable($v, $before[$v]) }
+    Remove-Item -LiteralPath $tdir -Recurse -Force -ErrorAction SilentlyContinue
+  }
+}
 # the spill budget (docs/spills.md): runz --spill-scan of each model in tests\spill_budget.txt found in the HF cache, on
 # this GPU; a new spilling form or one that spills more is listed, not failed (-AllowNone: a card
 # with no rows yet passes, its forms printed to add them)

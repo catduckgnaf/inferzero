@@ -209,7 +209,7 @@
     it;
   - a JSON schema (`response_format`) also goes into the prompt's settings, as the template does;
   - tool calls are held to the tools' schemas, and `tool_choice` `required` or a named function is forced;
-  - an image in a user message needs its encoder, which is not there yet.
+  - images in a user message go through its own encoder (the `mmproj-*` file next to the model); PDFs as pages.
 - Nemotron-H's chat format (`src/chat_nemotron.h`, its GGUF template written out in C++):
   - thinking on or off, as Qwen's; tool calls have Qwen's form and are held to the tools' schemas the same way;
   - earlier turns keep their reasoning, the template's default; `chat_template_kwargs.preserve_thinking` false (or its
