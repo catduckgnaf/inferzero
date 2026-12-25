@@ -4,9 +4,9 @@
 #                                     (and %USERPROFILE%\.inferzero\models), listed by its full name; Enter keeps the
 #                                     running one. Waits until the server is ready.
 #   zero-server start -Model 27b       the same without asking: a shortcut (27b 35b 35b-s 35b-mtp qwen4 inkling glimmer
-#                                     nemochonk nb3b spark flash 9b 4b g12 e4b g26 g31, with -mtp / -vision / -std /
-#                                     -nodf / -df for a variant), a model id, part of a model's name (e.g. swift) or a
-#                                     path to a .gguf file
+#                                     nemochonk nemotron nb3b spark flash 9b 4b g12 e4b g26 g31, with -mtp / -vision /
+#                                     -std / -nodf / -df for a variant), a model id, part of a model's name (e.g.
+#                                     swift) or a path to a .gguf file
 #        [-SessionCacheGb N]          save conversations to disk when switching (N GB, all models together; default 8, 0 = off)
 #        [-Vision on|off]             image / audio encoders (default on; off: no mmproj, more context)
 #        [-Ctx N|auto] [-Chunk N] [-NoMtp]  context (default: auto, the largest that fits the GPU memory),
@@ -109,9 +109,16 @@ param(
   [string[]]$Opt = @(),   # speed / accuracy options by id (scripts\options.tsv): on, kept for later starts; id=value for a value
   [string[]]$NoOpt = @(), # the same, off (a default-on option: turned off); zero-server options lists them
   [string[]]$DefaultOpt = @(),  # the same, back to its default (the saved choice forgotten)
-  [string]$DSpark = ""    # Inkling 2's DSpark drafter: its dspark-*.gguf, or off (default: found next to the model)
+  [string]$DSpark = "",   # Inkling 2's DSpark drafter: its dspark-*.gguf, or off (default: found next to the model)
+  # start, for the launcher's GPU list: start nothing, print serverz --plan-gpus' JSON for these choices
+  # ("0;1;1,0:layer")
+  # with the options given; the models from a saved serverz --list-models and the cards from a saved --list-gpus --json
+  [string]$PlanGpus = "",
+  [string]$PlanModels = "",
+  [string]$PlanCards = ""
 )
 $ErrorActionPreference = "Stop"
+if ($PlanGpus) { $DryRun = $true; $Gpus = 1; $PSBoundParameters["Gpus"] = 1 }  # (each choice says its own cards)
 # (an option this script does not have went to $args and was ignored: "-Whispr on" started the server without
 #  speech. Now it stops, with the option meant: one dash or two, any case, the closest name)
 # (--host=0.0.0.0 / --port=8091, the form other servers take; PowerShell binds "--host 0.0.0.0" by the alias, not
@@ -365,6 +372,11 @@ function Say($msg) { if (-not $Quiet) { Write-Host $msg } }
 # The id of the model the server has loaded: the entry marked loaded (the server lists every model it can switch
 # to), else the first (servers that list only the loaded one).
 function Get-Running {
+  # (nothing listens on the port: no server. Windows takes 2 s to refuse a connection to a closed port of its own)
+  try {
+    $on = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
+    if (-not @($on | Where-Object { $_.Port -eq $Port }).Count) { return $null }
+  } catch {}
   try { $d = @((Invoke-RestMethod "$base/v1/models" -TimeoutSec 2).data) } catch { return $null }
   $l = @($d | Where-Object { $_.loaded -eq $true })
   if ($l.Count) { return $l[0].id } else { return "none" }  # (-Model none, or a failed switch: no chat model)
@@ -409,7 +421,10 @@ function Stop-Arc {
 
 # The models serverz.exe finds (Hugging Face cache + inferzero's model folder), with their alias.
 function Get-Models {
-  $all = @(& $exe --list-models | ConvertFrom-Json | ForEach-Object { $_ })  # (Windows PowerShell: unroll the array)
+  # (Windows PowerShell: unroll the array)
+  $all = $(if ($PlanModels -and (Test-Path -LiteralPath $PlanModels)) {
+    Get-Content -Encoding UTF8 -LiteralPath $PlanModels -Raw } else { & $exe --list-models })
+  $all = @($all | ConvertFrom-Json | ForEach-Object { $_ })
   foreach ($m in $all) { $m | Add-Member ctx 0 -Force }  # (only -Ctx sets a fixed context here)
   return $all
 }
@@ -473,14 +488,15 @@ clients. Options take one dash or two, any case.
   zero-server logs [-Follow]        the server's log                    zero-server doctor    a check to paste into a bug report
   zero-server model-dirs [-Add D] [-Remove D]   the folders searched for models (with the Hugging Face cache)
   zero-server version [-Check]      this package, and whether a newer one is out
-  zero-server pull <keys>           download models: 4b 9b 35b 27b qwen4 inkling glimmer nemochonk nb3b spark flash g12
-                                    g31 e4b asr whisper (pull alone lists them)
+  zero-server pull <keys>           download models: 4b 9b 35b 27b qwen4 inkling glimmer nemochonk nemotron nb3b spark
+                                    flash g12 g31 e4b asr whisper (pull alone lists them)
   zero-server presets               the saved presets;  save-preset -Preset <name> [options] saves one
   zero-server clear-cache           delete saved conversations;  record / record-stop / record-status: meetings
 
 Common options for start / restart:
-  -Model 27b | 35b | qwen4 | inkling | 9b | 4b | g12 | e4b | g26 | g31 | flash | none    (zero-server list: every id and shortcut;
-                                 g26: a file you downloaded yourself, pull does not fetch it)
+  -Model 27b | 35b | qwen4 | inkling | glimmer | nemotron | 9b | 4b | g12 | e4b | g26 | g31 | flash | none
+                                 (zero-server list: every id and shortcut; g26: a file you downloaded
+                                 yourself, pull does not fetch it)
   -Ctx <N|auto>      context in tokens (auto: the largest that fits)
   -Preset <name>     the options of a saved preset (an option on the command line wins)
   -Drafter auto|mtp|dflash|dspark|off|<folder>|<file>   speculative decoding: which drafter, or none
@@ -526,8 +542,8 @@ values and paths, WHEN IT FAILS what an error means.
                                  port, other serverz / runz processes: a report to paste into a GitHub issue
   zero-server version [-Check]    this package's version and commit; -Check asks GitHub for the latest release
   zero-server pull <key,key>      download models of the catalog into the Hugging Face cache (no Python):
-                                 4b 9b 35b 27b qwen4 inkling glimmer nemochonk nb3b spark flash g12 g31 e4b asr
-                                 whisper; pull alone lists them (also get)
+                                 4b 9b 35b 27b qwen4 inkling glimmer nemochonk nemotron nb3b spark flash g12 g31
+                                 e4b asr whisper; pull alone lists them (also get)
   zero-server pack -Model <m>     an inferzero package of a MoE model (its experts in a file of their own, in
                                  %USERPROFILE%\.inferzero\zero\models; inferzero reads it, other programs do not); its
                                  mmproj / mtp- files are copied in. remove-original -Model <.gguf> then deletes the
@@ -538,8 +554,8 @@ values and paths, WHEN IT FAILS what an error means.
   zero-server help [options|writing|errors|all]   help (also --help, -h)
 
 Options for start / restart:
-  -Model <shortcut|text|path>    27b 35b 35b-s 35b-mtp qwen4 inkling glimmer nemochonk nb3b spark flash 9b 4b g12 e4b
-                                 g26 g31 (g26: your own file); a variant with -mtp (MTP, no images),
+  -Model <shortcut|text|path>    27b 35b 35b-s 35b-mtp qwen4 inkling glimmer nemochonk nemotron nb3b spark flash 9b
+                                 4b g12 e4b g26 g31 (g26: your own file); a variant with -mtp (MTP, no images),
                                  -vision (images, no MTP) or -std (neither), e.g. 9b-std, 27b-std; a model id
                                  (as in Pi's /model), part of a model's name (e.g. swift) or a .gguf path.
                                  none: speech to text only (Qwen3-ASR; -Whisper auto adds Whisper), the web UI's
@@ -1607,6 +1623,16 @@ function Est-Text($e) {
   if (-not $e) { return "memory: the server sizes this model when it starts (an estimate here only for models in the list)" }
   "GPU memory estimate: {0:N1} of {1:N1} GiB (weights and buffers {2:N1}, context {3:N1}{4}){5}: {6}" -f ($e.need / 1GB), ($e.free / 1GB),
   ($e.fixed / 1GB), ($e.context / 1GB), $(if ($e.speech) { ", speech {0:N1}" -f ($e.speech / 1GB) } else { "" }), ("" + $(if ($e.slots -gt 1) { ", $($e.slots) slots" } else { "" }) + $(if ($Gpus -gt 1) { ", on each of $Gpus GPUs" } else { "" })), $e.note
+}
+if ($PlanGpus) {
+  $planArgs = $srvArgs + @("--plan-gpus", (Quote-Arg $PlanGpus))
+  if ($PlanCards) { $planArgs += @("--gpu-list", (Quote-Arg $PlanCards)) }
+  if ($running) { $planArgs += "--plan-whole" }  # (Start stops the running server first: its memory counts as free)
+  foreach ($k in $optFx.envs.Keys) { Set-Item "Env:$k" $optFx.envs[$k] }  # (this process ends with the plan)
+  $p = Start-Process -FilePath $exe -ArgumentList $planArgs -WorkingDirectory $root -NoNewWindow -PassThru
+  $null = $p.Handle  # (5.1: no ExitCode without it)
+  $p.WaitForExit()
+  exit $p.ExitCode
 }
 if ($DryRun) {
   $what = if ($Action -eq "start" -and $same) { "keep the running server" } elseif ($running) { "switch the running server ($running)" } else { "start the server" }

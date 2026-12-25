@@ -50,7 +50,36 @@ its own size gives what a real load of Qwen4 35B-A3B gives: 131,072 tokens, chun
 | `--gpus N` | a tensor split over N cards of that size: GPU 0's share, as `--ctx auto`'s probe (`--split layer` is not planned) |
 | others | as for a start: `--mtp`, `--slots`, `--fast`, `--ctx N` (that context, not auto), `--mmproj -`, ... |
 
-Assumptions, said in the lines:
+## This computer's own cards: `--plan-gpus`
+
+```
+bin\serverz.exe -m C:\models\Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf --plan-gpus "0;1;1,0;1,0:layer"
+```
+
+One line of JSON, one entry a choice, for the launchers' GPU list. A choice names the cards by the numbers of
+`--list-gpus`, the main one first; several share the model by tensors, or by layers with `:layer`.
+
+| Field | What it says |
+|---|---|
+| `where` | `gpu`: all on the GPU; `ram`: `ram_bytes` of it in RAM; `ssd`: experts are read from the SSD too; `no`: it cannot run, `reason` |
+| `busy` | with `no`: only the memory in use now stands in the way; it runs on cards that are free |
+| `ctx`, `chunk` | the context and the prompt chunk such a start gets |
+| `cards` | the bytes the start takes of each card's memory, the main card first |
+
+- The cards' free memory at that moment counts, so a card another program fills says `no`. `--plan-whole` counts the
+  whole memory: for a start that replaces the running server.
+- The free RAM counts too, by the load's own rules: one card's experts in RAM grow to what its cache lacks, while a
+  layer split's stages share half the RAM free beyond 16 GiB, so a split reads from the SSD sooner.
+  `ARC_PP_XRAM=1` (opt-in, each GPU in a context of its own) is not planned: that load can take more RAM than the
+  plan says.
+- `--gpu-list FILE` takes the cards from a saved `--list-gpus --json`, to test a list without the cards.
+- A tensor split gives every card the same share, so it is planned as the card with the least memory.
+  Unlike cards say `no`: only the layer split takes them.
+- Nothing is loaded and no GPU is used. A choice takes about a second.
+
+## Assumptions of `--plan-for`
+
+Said in the lines:
 
 - The RAM free at load is the total less 4 GiB (or a quarter of a smaller RAM).
 - Windows' budget for a card is its whole memory: what other programs hold there is not counted.

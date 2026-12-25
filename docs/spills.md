@@ -171,6 +171,8 @@ even though it spills", "it applies for all cards"). It replaces the rule of 202
   pp4096 111.5 -> 127-138 tok/s). The second (2026-12-10): `moe_rg`'s DP4a form, its 16-slot tile in two halves
   (`-DRG_TH=8`, the form `ARC_MOE_RG_TH=8` asks for), for zchef2k's A770 on Linux, whose compiler (IGC 2.28.4) spilled
   the whole tile at 256 registers (Q4_K 896 bytes a thread, Q5_K 288; ocloc 26.40 dg2-g10: neither form spills).
+  Since 2026-12-25 Xe-LPG iGPUs and Alchemist keep the whole tile although it spills: measured faster there
+  (`GpuDefaults::moe_rg_whole`; `ARC_MOE_RG_TH=8` gives the halves).
   `ARC_SPILL_REBUILD=0` turns both off; `=2` is a test that takes every kernel as spilling and runs both steps where
   they build (the logits must equal `=0`'s).
 

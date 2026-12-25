@@ -136,13 +136,14 @@ TUI_FOC=$((${#TUI_ITEMS[@]} - 6)); TUI_DRAFT[$k]=off; tui_keep_focus "$last"; af
 [ "${TUI_ITEMS[$TUI_FOC]}" = "$last" ] && [ ${#after[@]} -le ${#before[@]} ]
 ok $? "the focus follows the option after a toggle (${#before[@]} -> ${#after[@]} items, on $last)"
 unset 'TUI_DRAFT[27b]'; TUI_NA_SET=0; TUI_ADV=0
-# 16b3. the two levels (the user, 2026-12-03): Advanced closed, the summary and Advanced alone, the focus on Advanced;
-#       Space there opens every option (Advanced first, the start's values last); Space again closes it
+# 16b3. the two levels (the user, 2026-12-03 / 12-25): Advanced closed, the context, the prompt chunk, the summary and
+#       Advanced; Space on Advanced opens every option (the start's values last); Space again closes it
 k=27b; tui_state $k; tui_items $k; a="${TUI_ITEMS[*]}"
-TUI_PANE=opts; TUI_FOC=0; tui_draw > /dev/null; f1=${TUI_ITEMS[$TUI_FOC]}
+TUI_PANE=opts; TUI_FOC=5; tui_draw > /dev/null; f1=${TUI_ITEMS[$TUI_FOC]}
 tui_toggle; tui_keep_focus adv; b="${TUI_ITEMS[*]}"; f2=${TUI_ITEMS[$TUI_FOC]}
 tui_toggle; tui_keep_focus adv; c="${TUI_ITEMS[*]}"
-[ "$a" = "s_gpu s_ctx s_mem s_pick adv" ] && [ "$f1" = adv ] && [[ "$b" == "adv draft img"* ]] && [[ "$b" == *"ctx budget api gpus"* ]] &&
+[ "$a" = "ctx chunk s_gpu s_mem s_pick adv" ] && [ "$f1" = adv ] && [[ "$b" == "ctx chunk adv draft img"* ]] &&
+  [[ "$b" == *"budget api gpus"* ]] &&
   [ "$f2" = adv ] && [ "$c" = "$a" ] && [ "$TUI_ADV" = 0 ]
 ok $? "two levels: summary, then Advanced ($a | $b)"
 # 16b4. the start's values from the menu: Decoded weights kept off -> --budget 0 in place of options.json's budget;

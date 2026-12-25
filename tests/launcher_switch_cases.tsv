@@ -16,13 +16,13 @@ dense;mtp;h8	b-series	1	1	-	tp_p2p	needs 2 or more GPUs
 dense;mtp;h8	b-series;multi-gpu	1	1	-	tp_p2p	choose a Multi-GPU split first
 dense;mtp;h8	b-series;multi-gpu	2	1	-	tp_p2p	-
 dense;mtp;h8	b-series;multi-gpu	2	1	split_layer=on	tp_p2p	not with Multi-GPU by layers
-dense;mtp;h8	b-series	1	1	-	split_layer	needs 2 or more GPUs
-dense;mtp;h8	b-series;multi-gpu	2	1	tp_p2p=on	split_layer	not with Multi-GPU sums
-dense;mtp;h8;qsa	b-series;multi-gpu	2	1	qsa=on	split_layer	not with Attention: sparse (on) or full (off)
-dense;mtp;h8;qsa	b-series;multi-gpu	2	1	qsa=off	split_layer	-
-moe;mtp	b-series;multi-gpu	2	1	-	split_layer	for dense models or standard MoE models only
-moe;moe_std;mtp	b-series;multi-gpu	2	1	-	split_layer	-
-moe;qsa;flashnext	b-series;multi-gpu	2	0	-	split_layer	for dense models or standard MoE models only
+dense;mtp;h8;by_layers	b-series	1	1	-	split_layer	needs 2 or more GPUs
+dense;mtp;h8;by_layers	b-series;multi-gpu	2	1	tp_p2p=on	split_layer	not with Multi-GPU sums
+dense;mtp;h8;qsa;by_layers	b-series;multi-gpu	2	1	qsa=on	split_layer	not with Attention: sparse (on) or full (off)
+dense;mtp;h8;qsa;by_layers	b-series;multi-gpu	2	1	qsa=off	split_layer	-
+moe;mtp	b-series;multi-gpu	2	1	-	split_layer	for models other than DeepSeek only
+moe;moe_std;mtp;by_layers	b-series;multi-gpu	2	1	-	split_layer	-
+moe;qsa;flashnext;by_layers	b-series;multi-gpu	2	0	-	split_layer	-
 moe;qsa;flashnext	b-series	1	0	-	xcpu_q2	-
 moe;qsa;flashnext	b-series	1	0	fn_precise=on	xcpu_q2	-
 moe;qsa;flashnext	b-series	1	0	fn_precise=on,xcpu=off	xcpu_q2	turn CPU experts on first

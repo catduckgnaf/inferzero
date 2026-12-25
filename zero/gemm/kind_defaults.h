@@ -220,8 +220,8 @@ struct KindEntry {
   // takes the tile in two halves, half the sums live, the weights decoded twice. On the 32-byte-register kinds the whole
   // tile's sums spill with ocloc 26.40 (256 registers, RG_TP 4: arl-h up to 28 scratch messages, dg2-g10 up to 92, mtl-h
   // up to 94; with halves 0 but mtl-h Q4_1, 10 -> 189), but the laptop's 125H, whose driver builds it without a spill,
-  // took 205 / 215 -> 168 / 176 tok/s with halves (Qwen4 UD-IQ4_XS pp4096, A B B A, 2026-12-08): 8 here once a 140T or
-  // an A770 measures it faster. Not Xe-LP: tgllp spills with both forms
+  // took 205 / 215 -> 168 / 176 tok/s with halves (Qwen4 UD-IQ4_XS pp4096, A B B A, 2026-12-08): 8 here once a 140T
+  // measures it faster (the A770 did not: GpuDefaults::moe_rg_whole). Not Xe-LP: tgllp spills with both forms
   int moe_rg_th = 16;
   // moe_rg on XMX (ARC_MOE_RG_XMX, zero/xe2/engine_moe_xw.h; bit for bit, checked at each type's first use) and a
   // two-pass model's passes in one launch (ARC_MOE_RG_FOLD, zero/gemm/strategies/expert.h; bit for bit): on the B-series
@@ -395,6 +395,7 @@ struct GpuDefaults {
   bool w8min_tp_keep = false;
   bool moe_rg_kq = false;  // (KindEntry::moe_rg_kq)
   int moe_rg_th = 16;      // (KindEntry::moe_rg_th)
+  bool moe_rg_whole = false;  // (the DP4a tile kept whole though the driver spills it, expert.h moe_rg_whole)
   int moe_rg_tm = 16;      // (KindEntry::moe_rg_tm)
   bool moe_rg_xmx = false, moe_rg_fold = false, hc_w8 = false, hc_upmix = false, hc_cnorm = false;  // (KindEntry's)
   // hc_norm_quant's second loop (hc_cnorm / hc_norm, a prompt chunk's mixer norms) with a lane's 16 values read and
@@ -672,6 +673,14 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   //  whose rows use fewer experts, so fewer were decoded. The same results bit for bit but for Q2_K / Q4_K /
   //  Q5_K parts, which the GEMM requantizes and moe_rg reads as they are. Not measured on other kinds)
   if (k == Kind::XeLPG) d.moe_rg_max = 2048;
+  // (the DP4a tile whole although the driver spills it, 2026-12-25: the box's 245K iGPU, Linux 26.44, spills 224 bytes
+  //  a thread in IQ4_XS's form; whole against halves, A B B A, bit for bit: Qwen3.6 35B UD-IQ4_XS pp512 296 -> 329,
+  //  pp1024 326 -> 370 tok/s; Qwen4 UD-IQ4_XS precise int8 pp512 113 -> 138, pp1024 119 -> 149, fast pp1024 225 -> 277.
+  //  The laptop's driver spills nothing there and runs the tile whole already)
+  // (Alchemist, the box's A770, Linux xe 26.44, 640 bytes a thread, whole against halves: Qwen3.6 35B UD-IQ4_XS fast
+  //  pp512 1,347 / 1,450 -> 1,502 / 1,576, pp1024 1,752 -> 1,944 tok/s, Qwen4 UD-IQ4_XS fast pp1024 882-899 ->
+  //  995-1,012, pp2048 and pp4096 equal; the XMX form 8 lanes wide is slower than both)
+  if (k == Kind::XeLPG || k == Kind::XeHPG) d.moe_rg_whole = true;
   // (Xe-LPG, 2026-12-19: the laptop's 125H, Qwen4 UD-IQ4_XS fast, --mtp, the code prompt, 256 tokens, the 2-8 rows'
   //  down 8 rows a sub-group instead of 4, in the order 4 8 2 8 2 4: Q4_K moe_down 850 / 720 / 1,052 / 723 / 1,051 /
   //  852 ms, 28.90 / 29.59 / 28.12 / 29.40 / 27.84 / 28.79 tok/s, the same logits. Not the precise mode's two-pass

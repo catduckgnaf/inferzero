@@ -667,6 +667,7 @@
                       (tp_moe() ? ".gpu" + std::to_string(opt.tp_rank) + "of" + std::to_string(opt.tp_size) : std::string()) +
                       (opt.pp_size > 1 ? ".layers" + std::to_string(std::max(0, opt.pp_begin)) + "-" + std::to_string(opt.pp_end) : std::string()) +
                       ".lru";
+    xc_->state_fixed = opt.expert_list_fixed;
     fit_tier_to_complement(*xc_);
     if (XCache::xhost_mode() < 0 && xc_->xhost_hyb() && (!tp_on() || opt.tp_rank == 0))
       zlog::eprintf("inferzero: experts in the RAM tier read in place on their first use (ARC_XHOST=2): the tier holds "

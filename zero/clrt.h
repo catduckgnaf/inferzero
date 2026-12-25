@@ -1309,6 +1309,12 @@ struct PlanAs {
   std::string name;
 };
 inline PlanAs plan_as;
+inline std::vector<PlanAs> plan_cards;  // (--plan-gpus: the cards of the choice planned, the main one first)
+// plan as card g of plan_cards from here on (a layer split's stages, each on its own card)
+inline void plan_card(int g) {
+  plan_as = plan_cards.at((size_t)g);
+  D().global_mem = plan_as.mem;
+}
 // this thread's GPU shares the system RAM (an iGPU: ZE_DEVICE_PROPERTY_FLAG_INTEGRATED)
 inline bool integrated() {
   if (plan_as.on) return plan_as.integrated;
@@ -2819,6 +2825,27 @@ struct ClRt {
     }();
     return ord;
   }
+  // Every GPU with its driver, in the order ARC_GPU_ORDER's numbers count: the first GPU driver's own list, then the
+  // next driver's. Linux's runtime can list each kind of GPU on a driver of its own (a B580 driver 0, an A770 driver 1,
+  // an iGPU driver 2: the test box, 2026-12-25), and until then a number past the first driver's cards was ignored
+  static std::vector<std::pair<ze_device_handle_t, ze_driver_handle_t>> numbered_gpus() {
+    std::vector<std::pair<ze_device_handle_t, ze_driver_handle_t>> out;
+    uint32_t nd = 0;
+    if (zeDriverGet(&nd, nullptr) != ZE_RESULT_SUCCESS || !nd) return out;
+    std::vector<ze_driver_handle_t> drvs(nd);
+    if (zeDriverGet(&nd, drvs.data()) != ZE_RESULT_SUCCESS) return out;
+    for (ze_driver_handle_t d : drvs) {
+      uint32_t n = 0;
+      if (zeDeviceGet(d, &n, nullptr) != ZE_RESULT_SUCCESS || !n) continue;
+      std::vector<ze_device_handle_t> all(n);
+      if (zeDeviceGet(d, &n, all.data()) != ZE_RESULT_SUCCESS) continue;
+      ze_device_properties_t p{};
+      p.stype = ZE_STYPE_DEVICE_PROPERTIES;
+      if (zeDeviceGetProperties(all[0], &p) != ZE_RESULT_SUCCESS || p.type != 1) continue;  // (the NPU's driver)
+      for (ze_device_handle_t x : all) out.push_back({x, d});
+    }
+    return out;
+  }
   // The GPUs the program will split a model over (--gpus N; 1: one GPU), set by runz and the server from their
   // arguments before the first engine starts, for link_order
   static int& split_gpus() {
@@ -2837,6 +2864,32 @@ struct ClRt {
   static void enable_sysman() {
     if (use_sysman() && !getenv("ZES_ENABLE_SYSMAN")) plat::set_env("ZES_ENABLE_SYSMAN", "1");
   }
+  // the first g.size() of the driver's GPUs as discrete cards of one device ID: their ids, and the key gpu_order.txt
+  // keeps their order under. False for anything else (unlike cards, an iGPU, no PCI address)
+  static bool alike_cards(ze_driver_handle_t drv, const std::vector<ze_device_handle_t>& all,
+                          std::vector<gpuorder::Gpu>& g, std::string& key) {
+    uint32_t id0 = 0;
+    for (size_t k = 0; k < g.size(); ++k) {
+      ze_device_properties_t p{};
+      p.stype = ZE_STYPE_DEVICE_PROPERTIES;
+      if (zeDeviceGetProperties(all[k], &p) != ZE_RESULT_SUCCESS || p.type != 1 || (p.flags & 1u)) return false;
+      if (k == 0) id0 = p.deviceId;
+      else if (p.deviceId != id0) return false;  // (unlike cards: the driver's order)
+      char a[24], id[48];
+      ze_pci_address(all[k], a, sizeof a);
+      if (!a[0]) return false;  // (no PCI address: nothing to key the cache on)
+      snprintf(id, sizeof id, "%s/%04x", a, p.deviceId);
+      g[k].id = id;
+    }
+    char ver[32] = "?";
+    if (zeDriverGetProperties) {
+      ze_driver_properties_t dp{};
+      dp.stype = ZE_STYPE_DRIVER_PROPERTIES;
+      if (zeDriverGetProperties(drv, &dp) == ZE_RESULT_SUCCESS) snprintf(ver, sizeof ver, "%u", dp.driverVersion);
+    }
+    key = gpuorder::key(ver, g);
+    return true;
+  }
   // The GPU order where the user chose none, from the GPUs' host links (issue #113, #162; the ranking and its cache:
   // src/gpu_order.h). The user's choice of cards comes first: with ARC_GPU_ORDER set nothing is timed, and
   // ZE_AFFINITY_MASK's cards are the only ones seen. A split's first n GPUs are ordered, never others chosen; a one-GPU
@@ -2850,27 +2903,9 @@ struct ClRt {
     const size_t n = split_gpus() > 1 ? std::min(all.size(), (size_t)split_gpus()) : all.size();
     if (n < 2 || !gpu_order().empty() || !gpufail::pending_probe.empty()) return;
     std::vector<gpuorder::Gpu> g(n);
-    uint32_t id0 = 0;
-    for (size_t k = 0; k < n; ++k) {
-      ze_device_properties_t p{};
-      p.stype = ZE_STYPE_DEVICE_PROPERTIES;
-      if (zeDeviceGetProperties(all[k], &p) != ZE_RESULT_SUCCESS || p.type != 1 || (p.flags & 1u)) return;
-      if (k == 0) id0 = p.deviceId;
-      else if (p.deviceId != id0) return;  // (unlike cards: the driver's order)
-      char a[24], id[48];
-      ze_pci_address(all[k], a, sizeof a);
-      if (!a[0]) return;  // (no PCI address: nothing to key the cache on)
-      snprintf(id, sizeof id, "%s/%04x", a, p.deviceId);
-      g[k].id = id;
-    }
-    char ver[32] = "?";
-    if (zeDriverGetProperties) {
-      ze_driver_properties_t dp{};
-      dp.stype = ZE_STYPE_DRIVER_PROPERTIES;
-      if (zeDriverGetProperties(drv, &dp) == ZE_RESULT_SUCCESS) snprintf(ver, sizeof ver, "%u", dp.driverVersion);
-    }
+    std::string key;
+    if (!alike_cards(drv, all, g, key)) return;
     const std::filesystem::path file = app_dir() / "gpu_order.txt";
-    const std::string key = gpuorder::key(ver, g);
     std::vector<int> o;
     if (gpuorder::load(file, key, n, o)) {
       const std::string file_text = plat::path_utf8(file);
@@ -2963,6 +2998,12 @@ struct ClRt {
       // (the driver's first GPU, or ARC_GPU_ORDER's / the links' first)
       const std::vector<int>& ord = gpu_order();
       ze_device_handle_t x = !ord.empty() && ord[0] >= 0 && ord[0] < (int)n ? all_x[(size_t)ord[0]] : all_x[0];
+      if (!ord.empty() && ord[0] >= (int)n) {  // (a card of another driver, numbered_gpus)
+        const auto num = numbered_gpus();
+        if (ord[0] < (int)num.size()) x = num[(size_t)ord[0]].first, d = num[(size_t)ord[0]].second;
+        else
+          LOG_WRN("inferzero: ARC_GPU_ORDER: no GPU %d here (%zu found): GPU 0 is used\n", ord[0], num.size());
+      }
       ze_device_properties_t p{};
       p.stype = ZE_STYPE_DEVICE_PROPERTIES;
       if (zeDeviceGetProperties(x, &p) == 0 && p.type == 1) {
@@ -3143,12 +3184,7 @@ struct ClRt {
           for (auto& g : *o) gpus.push_back(g.first), gpu_drv.push_back(g.second);
       // (ARC_GPU_ORDER: GPU 0 is its first, chosen at the start; the others in its order, then the rest)
       if (const std::vector<int>& ord = gpu_order(); !ord.empty()) {
-        uint32_t c = 0;
-        std::vector<ze_device_handle_t> all;
-        if (zeDeviceGet(zrt::driver, &c, nullptr) == 0 && c) {
-          all.resize(c);
-          if (zeDeviceGet(zrt::driver, &c, all.data()) != 0) all.clear();
-        }
+        const auto all = numbered_gpus();
         std::vector<ze_device_handle_t> g2;
         std::vector<ze_driver_handle_t> d2;
         auto take = [&](ze_device_handle_t x) {
@@ -3160,15 +3196,18 @@ struct ClRt {
         };
         take(zrt::dev0.dev);
         for (int k : ord)
-          if (k >= 0 && k < (int)all.size()) take(all[(size_t)k]);
+          if (k >= 0 && k < (int)all.size()) take(all[(size_t)k].first);
         for (size_t k = 0, e = gpus.size(); k < e; ++k) take(gpus[k]);
         gpus.swap(g2);
         gpu_drv.swap(d2);
       }
       if ((int)gpus.size() < n) {
+        // (every other GPU: of another kind, or of GPU 0's on a driver of its own)
+        if (!mixed) other = (int)numbered_gpus().size() - (int)gpus.size();
         err = std::to_string(n) + " GPUs asked for, " + (mixed ? "the drivers have " : "the driver has ") +
               std::to_string(gpus.size()) + (mixed ? "" : " of GPU 0's kind") +
-              (other && !mixed ? " (and " + std::to_string(other) + " of another kind: --split layer can use them)" : "");
+              (other > 0 && !mixed
+                   ? " (and " + std::to_string(other) + " of another kind or driver: --split layer can use them)" : "");
         return 0;
       }
     }

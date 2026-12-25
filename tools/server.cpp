@@ -1305,7 +1305,8 @@ class Server {
 #include "server_catalog.h"  // (model catalog, --ctx auto)
 
 #include "server_load.h"  // (loading a model)
-#include "server_plan.h"  // (--plan-for: the load's plan for other GPUs)
+#include "server_gpus.h"  // (--list-gpus: this computer's GPUs, for the launchers)
+#include "server_plan.h"  // (--plan-for, --plan-gpus: the load's plan for other GPUs, for this computer's)
 #include "server_whisper.h"  // (the speech service: Whisper, Qwen3-ASR, the transcript library)
 #include "server_speech.h"  // (starting it, Gemma 4 E4B for transcripts, /v1/audio/*)
 
@@ -1346,6 +1347,12 @@ static int server_main(int argc, char** argv) {
   crashlog::install();
   crashlog::extra = [] { zrt::print_last_launch(); };  // (a crash inside a launch: which kernel, with what)
   full_speed_process();
+  for (int i = 1; i < argc; ++i)
+    if (std::string(argv[i]) == "--list-gpus") {
+      bool json = false;
+      for (int j = 1; j < argc; ++j) json = json || std::string(argv[j]) == "--json";
+      return gpulist::run(json);
+    }
   for (int i = 1; i < argc; ++i)
     if (std::string(argv[i]) == "--list-models") {
       size_t speech = 0;  // (--speech-reserve N: bytes a running server keeps for speech to text, its /props)
@@ -1411,10 +1418,13 @@ static int server_main(int argc, char** argv) {
       {"--whisper", "auto (or on), off, or a faster-whisper folder with model.bin"},
       {"--asr", "auto (or on), off, or a Qwen3-ASR .gguf file"}, {"--asr-slots", "1..4"},
       {"--whisper-device", "gpu or npu"}, {"--whisper-max-minutes", "minutes, 1..600"}, {"--no-terminal", ""}, {"--no-webui", ""}, {"--trust-local-proxy", ""},
-      {"--no-prefix-cache", ""}, {"--prefix-cache-gb", "GiB"}, {"--list-models", ""}, {"--help", ""}, {"--help-all", ""},
+      {"--no-prefix-cache", ""}, {"--prefix-cache-gb", "GiB"}, {"--list-models", ""}, {"--list-gpus", ""},
+      {"--json", ""}, {"--help", ""}, {"--help-all", ""},
       {"--plan-for", "GiB sizes, e.g. 8,12,16,24"}, {"--kind", "b70, b60, b580, a770, 140t, 140v, b390 or xe-lpg"},
       {"--ram", "GiB of system RAM"}, {"--plan-ram", "GiB of RAM the GPUs may map"},
       {"--trace", "an expert trace (ARC_XTRACE)"},
+      {"--plan-gpus", "choices of this computer's GPUs, e.g. \"0;1;1,0;1,0:layer\""},
+      {"--gpu-list", "a file with --list-gpus --json's output"}, {"--plan-whole", ""},
       {"--log-verbosity", "0 errors, 1 warnings, 2 info, 3 debug (or error / warn / info / debug)"},
       {"--log-timestamps", "on or off"}, {"--log-colors", "auto, on or off"}, {"--log-file", "a file"}, {"--log-dir", "a folder"}, {"--log-disable", ""}};
   auto takes = [&](std::string o) {  // (what option o takes, as " (...)")
@@ -1437,6 +1447,9 @@ static int server_main(int argc, char** argv) {
     };
     if (a == "-m" || a == "--model") model = next();
     else if (a == "--plan-for") plan_o.sizes = plan::parse_sizes(next());
+    else if (a == "--plan-gpus") plan_o.choices = next();
+    else if (a == "--gpu-list") plan_o.list = next();
+    else if (a == "--plan-whole") plan_o.whole = true;
     else if (a == "--kind") plan_o.kind = next();
     else if (a == "--ram") plan_o.ram_gb = std::clamp(to_double(a, next()), 1.0, 65536.0);
     else if (a == "--plan-ram") plan_o.map_gb = std::clamp(to_double(a, next()), 1.0, 65536.0);
@@ -1716,6 +1729,7 @@ static int server_main(int argc, char** argv) {
             "  --think-budget N      at most N reasoning tokens a reply\n"
             "  --alias NAME          the model's id in the API (default: the file name)\n"
             "  --list-models         the models it can load, as JSON, each with its automatic context\n"
+            "  --list-gpus [--json]  this computer's GPUs: number, name, memory, PCIe link; nothing loaded\n"
             "  --trust-local-proxy   accept a proxy on this machine (llama-swap: X-Forwarded-For); not with a tunnel\n"
             "\n"
             "examples:\n"
@@ -1737,6 +1751,9 @@ static int server_main(int argc, char** argv) {
             "                        (--speech-reserve BYTES: that much GPU memory kept for speech to text, a running server's\n"
             "                         /props speech_reserve_bytes, as its model switches keep it; --gpus N: as a split\n"
             "                         over N GPUs, shard 0's memory)\n"
+            "       inferzero-server --list-gpus [--json]      this computer's GPUs: the number --gpu-order uses,\n"
+            "                        name, PCI address, memory and what is free of it, PCIe link\n"
+            "                        (docs/launcher-design.md)\n"
             "       inferzero-server -m FILE --plan-for 8,12,16,24 [--kind K] [--ram GB] [--plan-ram GB] [--trace F]\n"
             "                        what --ctx auto would load on GPUs of those sizes (GiB; an iGPU's: the\n"
             "                        RAM), nothing loaded: the context, the GPU's memory, the expert cache and its\n"
@@ -1746,6 +1763,13 @@ static int server_main(int argc, char** argv) {
             "                        Windows does); it changes this plan only, not a start;\n"
             "                        --trace: an expert trace (ARC_XTRACE) replayed through each cache; other\n"
             "                        options as for a start (docs/plan-for.md)\n"
+            "       inferzero-server -m FILE --plan-gpus \"0;1;1,0;1,0:layer\" [--gpu-list FILE] [--plan-whole]\n"
+            "                        the same for this computer's own GPUs, as JSON: each choice's cards by number,\n"
+            "                        the main one first, :layer for a layer split. Where the model would be (gpu,\n"
+            "                        ram, ssd, or no with the reason), its context and prompt chunk\n"
+            "                        (docs/plan-for.md).\n"
+            "                        --gpu-list: the cards from a file instead; --plan-whole: their whole memory, not\n"
+            "                        what is free now\n"
             "  -m, --model FILE      model GGUF; an mmproj-* image projector and an mtp-* drafter next to it are found\n"
             "  --host H, --port P    listen address (default 127.0.0.1:8090). A browser page of another origin (another\n"
             "                        site, or another port of this computer) reaches only the model endpoints: not the\n"
@@ -1949,6 +1973,12 @@ static int server_main(int argc, char** argv) {
   std::error_code cwd_ec;
   const std::filesystem::path cwd = std::filesystem::current_path(cwd_ec);
   so.eo.kernel_dir = finddir::kernel_dir(so.eo.kernel_dir, exe_dir, cwd);
+  if (!plan_o.choices.empty()) {  // (--plan-gpus: the same for this computer's cards, as JSON)
+    if (alias.empty()) alias = std::filesystem::path(model).stem().string();
+    return plan::run_gpus(model, alias, so, plan_o);
+  }
+  if (!plan_o.list.empty() || plan_o.whole)
+    throw std::runtime_error("--gpu-list and --plan-whole are options of --plan-gpus");
   if (!plan_o.sizes.empty()) {  // (--plan-for: the plans on stdout, then the end; no server, no log file)
     if (alias.empty()) alias = std::filesystem::path(model).stem().string();
     return plan::run(model, alias, so, plan_o);

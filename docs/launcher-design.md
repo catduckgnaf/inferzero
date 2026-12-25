@@ -88,7 +88,13 @@ PCs it fits) and `serverz --list-models` (each model's variants, each with its o
 The user's asks this follows: model options shown as part of a model, a tooltip on every option, which options need
 or exclude each other, options that can or can't be chosen, ease of use, Windows and Linux.
 
-## Choosing the GPUs from a list (design, 2026-12-25; not built)
+## Choosing the GPUs from a list (design and built, 2026-12-25)
+
+**The code:** `scripts/launcher-gpus.ps1` (the window's block) and `scripts/launcher-gpus.sh` (the Linux menu and prompt)
+hold the same rules; the list is `serverz --list-gpus --json` (`tools/server_gpus.h`), the lines `serverz --plan-gpus`
+([plan-for.md](plan-for.md)), the saved choices `gpu-choice.tsv` (path, PCI addresses with the main card first, split).
+Until a plan is there, the line compares the free memory with the model's size. Tests: `tests/test_launcher_gpus.ps1`
+and `.sh`, with saved lists of 1, 2 and 4 GPUs.
 
 The user found today's way hard to use: a card is chosen by typing its number into Advanced > GPU order. In its place,
 on PCs with two or more GPUs, both launchers show this under the model:
@@ -110,9 +116,9 @@ Run on:   [x] Arc Pro B70   32 GB   31 GB free   PCIe 5.0 x16   all on the GPU
   set, that value holds, and the card's line says what no longer fits on it.
 - **Each card says where the model would be:** "all on the GPU", "N GB in RAM, slower", "part on the SSD, much slower",
   or that it cannot run. A change of context, chunk, slots, drafting or images works the lines out again.
-- **The same calculation as the load's,** not one of the launcher's own: `serverz --plan-for` (docs/plan-for.md) takes
-  `--ctx` already. To be added: the prompt chunk, several sizes and kinds of card in one call, a layer split, and the
-  output as JSON. It runs in the background: the last lines stay, greyed, until the new ones are there.
+- **The same calculation as the load's,** not one of the launcher's own: `serverz --plan-gpus` with the start's own
+  options (docs/plan-for.md). It runs in the background: the last lines stay, greyed, until the new ones are there (on
+  Linux the estimate shows meanwhile).
 
 - **The GPUs have no Automatic** (the user, 2026-12-25: "run on not automatic, the possible automatic is for ctx and
   chunk"). The user ticks the cards. The list opens with the cards used last for this model ticked, or the first time
@@ -121,6 +127,8 @@ Run on:   [x] Arc Pro B70   32 GB   31 GB free   PCIe 5.0 x16   all on the GPU
 - **With one GPU the list is not shown;** context and prompt chunk are.
 - **A card is shown by its name, memory, free memory and PCIe speed** (the user: "PCIe speeds should appear beside GPU
   selection"). "slow link" where it matters for a split. A card that cannot run the model is grey, with the reason.
+  - Where only the memory in use now stands in the way (another program holds the card), it says "not now" with the
+    reason. Start stays on, and Windows asks again every 10 seconds while the window is in front.
 - **Two alike cards** get what tells them apart: "(slot 1)", "(slot 2)" in the order of their PCI addresses.
 - **With two or more ticked, the user chooses the split and the main card,** both in the open, not in Advanced (the
   user, 2026-12-25: "for tensor split and layer split, user need to chose which GPU for main and slave"):
@@ -146,15 +154,19 @@ Split:    (•) Tensor split: every card works on every token
 - **Linux:** the same list in the full-screen menu, arrow keys and Space. The plain prompt asks one question, with
   the ticked cards as Enter.
 
-**Where the values come from:** `serverz --list-gpus --json`, to be written: number, name, PCI address, total and free
-memory, PCIe link. It also serves the launchers of a PC whose driver lists cards in another order.
-- **PCIe on Linux:** `/sys/bus/pci`, `current_link_speed` / `_width`. Not the GPU's own entry, nor the port just above
-  it: on a B580 and an A770 both say 2.5 GT/s x1, the card's inner link. Go up while the parent is an Intel bridge on
-  the card and read the last one's (checked on the test box, 2026-12-24). A card at rest may report a lower
-  generation: not checked; `max_link_*` beside it tells.
-- **PCIe on Windows:** not checked on a discrete card. Until it is, the measured GB/s of `time_host_links`
-  (`zero/clrt.h`, kept in `gpu_order.txt`) is shown in its place. Sysman gives -1 for the link on Linux.
+**Where the values come from:** `serverz --list-gpus --json` (`tools/server_gpus.h`): number, name, PCI address, total
+and free memory, PCIe link. It also serves the launchers of a PC whose driver lists cards in another order.
+- **PCIe on Linux:** `/sys/bus/pci` (`src/pcie_link.h`). The GPU's own entry and the port just above it say 2.5 GT/s
+  x1 on a B580 and an A770: the card's inner link. The card's link to the computer is the topmost bridge on the card.
+  The computer's own port is an Intel bridge too, on an Intel computer: it is told apart by having no PCI device above
+  it (checked on the test box, 2026-12-24). A card behind more bridges than its own two (a switch on the board, a
+  Thunderbolt or M.2 adapter) says "link not known": its narrowest link may be another one. A card at rest may report a lower generation: `max_link_*` is shown.
+- **PCIe on Windows:** the generation and lanes are not read yet; an earlier start's measured GB/s
+  (`time_host_links`, `zero/clrt.h`, kept in `gpu_order.txt`) is shown in their place, else "link not known".
 - An integrated GPU says "built in".
+- **With a split** each ticked card says what it holds ("holds 12 GB": weights, context and buffers, from the plan), and
+  "slow link" in a tensor split on less than about 12 GB/s. The model table's "Fits" and "Auto context" are for the
+  ticked cards: the selected model from its plan, the others by an estimate.
 
 ## What changes for the user
 

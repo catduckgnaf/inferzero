@@ -739,12 +739,13 @@ struct XCache {
   // then (state_path); a new process loads the same experts before its first request (warm). Without a saved state the
   // slots are filled with the first experts of every layer of the pool.
   std::string state_path;
+  bool state_fixed = false;  // (read at the start, never written: runz's measuring modes, so that runs start alike)
   std::chrono::steady_clock::time_point saved_at = std::chrono::steady_clock::now();
   uint64_t warm_bytes = 0;
   double warm_ms = 0;
   int fill_copies_ = 0;  // (ARC_XFILL_OOM_TEST's count)
   void save_state() {
-    if (state_path.empty()) return;
+    if (state_path.empty() || state_fixed) return;
     FILE* f = fopen((state_path + ".tmp").c_str(), "wb");
     if (!f) return;
     const int hdr[3] = {NL, NE, (int)pools.size()};

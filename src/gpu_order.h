@@ -72,14 +72,16 @@ inline bool parse(const std::string& s, size_t n, std::vector<int>& o) {
 }
 
 // The cache file: a line per set of GPUs, "key<TAB>order<TAB>note" (the note: the links as measured, for people).
-// load: the order kept for this key, if it is one of n GPUs
-inline bool load(const std::filesystem::path& file, const std::string& k, size_t n, std::vector<int>& o) {
+// load: the order kept for this key, if it is one of n GPUs (note: its line's note too, where asked)
+inline bool load(const std::filesystem::path& file, const std::string& k, size_t n, std::vector<int>& o,
+                 std::string* note = nullptr) {
   std::ifstream f(file);
   std::string line;
   while (std::getline(f, line)) {
     const size_t t1 = line.find('\t');
     if (t1 == std::string::npos || line.compare(0, t1, k) != 0 || t1 != k.size()) continue;
     const size_t t2 = line.find('\t', t1 + 1);
+    if (note) *note = t2 == std::string::npos ? "" : line.substr(t2 + 1);
     return parse(line.substr(t1 + 1, t2 == std::string::npos ? std::string::npos : t2 - t1 - 1), n, o);
   }
   return false;

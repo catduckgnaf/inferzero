@@ -168,7 +168,7 @@ On Windows: `zero-server start -Opt <id>` turns one on (kept for later starts), 
 - **Cost:** about one card's speed for one request (a token visits each GPU in turn).
 - **Output:** the same, bit for bit.
 - **Measured:** bit for bit against one GPU (ARC_TP_SIM, the 4B and 27B, 2 and 3 GPUs); two A770s, one in a PCIe 3.0 x4 slot: Qwen4 generation 16.9 tok/s on the tensor split, 42.0 by layers (lact-lab, #151, 2026-12-10); with --mtp the 27B 22.6 -> 40.8 tok/s on code, 28.3 on a story (#203).
-- **Note:** needs --gpus 2 or more; Qwen dense, standard MoE, Flash Next, Qwen4 and Inkling 2 models (not Gemma 4 or DeepSeek); no DFlash2, saved prompts or sessions yet.
+- **Note:** needs --gpus 2 or more; every model but DeepSeek; no DFlash2, saved prompts or sessions yet.
 - **Works with:** needs `--gpus 2` or more; not with Multi-GPU sums; not with Attention: sparse (on) or full (off); not with Attention by kv-head (3+ GPUs).
 - **More:** [docs/multi-gpu.md](multi-gpu.md), experimental.
 

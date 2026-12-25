@@ -40,6 +40,12 @@ $ArcModels = @(
       "companies above US$1 billion revenue and model hosting services need Mistral's. ~58 GB of disk."
     files = @("NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf", "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
       "mmproj-F16.gguf") },
+  # (the first start writes a 17 GB expert file, which `disk` counts)
+  [pscustomobject]@{ key = "nemotron"; name = "Nemotron Cascade 3 30B-A3B (new; mixture of experts; text only)"
+    repo = "mradermacher/Nemotron-Labs-Cascade-3-30B-A3B-i1-GGUF"; gb = 18.0; disk = 35; ram = 32
+    plain = "NVIDIA's mixture of experts for code and tools; its memory use grows little with a long context. " +
+      "New here, text only. 32 GB laptops, ~35 GB of disk."
+    files = @("Nemotron-Labs-Cascade-3-30B-A3B.i1-IQ4_XS.gguf") },
   # (its DFlash2 drafter from its authors' repository, put beside the model, where the server finds it)
   [pscustomobject]@{ key = "nb3b"; name = "Nanbeige4.3 3B (small and new; text only; drafter)"
     repo = "Xylolabs/Nanbeige4.3-3B-GGUF"; gb = 4.4; ram = 16

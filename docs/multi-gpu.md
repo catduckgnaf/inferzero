@@ -45,7 +45,13 @@ Environment variables, read once per process (the one-GPU switches: [xe2-tuning.
 | `ARC_TP_PARALLEL_LOAD=1`, `ARC_TP_LINKS_SIM=1` | off | the shards loaded together; the links timed under `ARC_TP_SIM` (tests) |
 | `ARC_TP_HANG`, `ARC_TP_OOM`, `ARC_TP_F16_LIMIT`, `ARC_FAKE_OOM` | off | failsafe tests ("When a GPU hangs") |
 
-## Choosing the cards (`--main-gpu`, `--gpus a,b`)
+## Choosing the cards
+
+**In the launchers' list** (2026-12-25): with two or more GPUs, the window and the Linux menu list them by name with
+their free memory, PCIe speed and where the model would be. Tick one, or several and mark the main one, then Tensor or
+Layer split; [USAGE.md](../USAGE.md) section 3 has the details. A split over unlike cards needs Layer.
+
+**On the command line** (`--main-gpu`, `--gpus a,b`), which wins over what the list saved:
 
 The launchers write the choice of cards into `--gpus` and `ARC_GPU_ORDER` (first = main = GPU 0 of the split, then the
 rest in the order given), so you can pick the main card and tick the others in any order. The cards are numbered as
@@ -64,7 +70,7 @@ rest in the order given), so you can pick the main card and tick the others in a
 - `--main-gpu` / `--gpus a,b` and `--gpu-order` together are refused: they set the same order. `--gpus N` (a count) and
   `--gpu-order` work as before.
 - Windows: `zero-server start -MainGpu 1 -Gpus 0,2` (the launcher window's own GPU order field, Advanced, is the same
-  `-GpuOrder`). Checked in Windows PowerShell 5.1 and PowerShell 7 on a computer with one GPU, not yet on several.
+  `-GpuOrder`: the list follows it). Checked in Windows PowerShell 5.1 and PowerShell 7 on a computer with one GPU, not yet on several.
 
 ## Two ways to split: by tensors or by layers (`--split`, 2026-11-21)
 

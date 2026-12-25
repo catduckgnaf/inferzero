@@ -1432,6 +1432,9 @@ static int run_main(int argc, char** argv) {
             "       runz model.gguf --bench-pp N [--n N] prompt processing of N tokens, then generation speed\n"
             "                             (with --text-file / --tokens-file: the text's first N tokens, not\n"
             "                             made-up ones, which use few of a MoE model's experts)\n"
+            "                             (a MoE model that does not fit the GPU: the runs that measure or check read\n"
+            "                             the saved list of cached experts, its .lru file, and never write it;\n"
+            "                             a plain prompt, a chat and the server do)\n"
             "       runz --clear-hang     delete the GPU hang marker (after a GPU hang, GPU programs refuse to start until the\n"
             "                             computer restarts; docs/gpu-failsafe.md)\n"
             "       runz --host-usm-check  check that the driver tells host USM from other memory (ARC_XCPU_KCOPY's\n"
@@ -1790,6 +1793,11 @@ static int run_main(int argc, char** argv) {
   eo.ctx = std::max(ctx, spill_scan ? std::max(need, spill_depth + 8192 + 64) : need);
   if (kernel_kit) eo.ctx = std::max(eo.ctx, 4096 + 64);  // (a chunk of up to 4,096 tokens and the token after it)
   eo.chunk = chunk;
+  // (a run that measures or checks starts from the experts the last chat used and leaves their list as it was: the next
+  //  run starts alike, and a benchmark does not cost the next chat's first prompt its experts)
+  eo.expert_list_fixed = bench_pp > 0 || bench_batch > 1 || !kl_ref.empty() || !dump_logits.empty() ||
+                         !ppl_file.empty() || spill_scan || kernel_kit || ckpt_check || slots_check || sample_check ||
+                         snap_test || ring_snap_test;
   std::vector<std::string> scan_dropped;  // (--spill-scan: what the memory plan left out, said as "not reached")
   bool scan_slots = false;
   if (spill_scan) {

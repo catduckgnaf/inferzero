@@ -24,7 +24,7 @@ $rows = @(foreach ($l in $lines[1..($lines.Count - 1)]) {
 $bad = New-Object System.Collections.Generic.List[string]
 foreach ($c in "id", "tip", "relates", "applies", "variant") { if ($cols -notcontains $c) { $bad.Add("no column '$c'") } }
 $ids = @($rows | ForEach-Object { $_.id })
-$modelWords = @("dense", "moe", "moe_std", "qsa", "flashnext", "mtp", "h8")
+$modelWords = @("dense", "moe", "moe_std", "qsa", "flashnext", "mtp", "h8", "by_layers")
 $pcWords = @("b-series", "alchemist", "igpu-140t", "igpu-xe2", "igpu-xe-lpg", "igpu-xe-lp", "multi-gpu")
 $rel = @{}  # "kind|from|to" -> $true
 $suffixes = @{}

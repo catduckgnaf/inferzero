@@ -189,6 +189,56 @@ class PpEngine {
     if (!sim() && !zrt::integrated() && xram_iso_on()) ClRt::isolate_devices(n);
   }
 
+  // the RAM tier's budget of all the stages together, and the most one stage takes of it (0: no cap); the load's, and
+  // the plan's of a layer split (tools/server_plan.h)
+  struct RamBudget {
+    uint64_t total = 0, stage_cap = 0;
+  };
+  static RamBudget ram_budget(int n, const EngineOptions& o, const std::vector<double>& host_gb, bool iso) {
+    RamBudget r;
+    const double GiB = 1073741824.0;
+    const uint64_t keep = 16ull << 30, avail = plat::ram_available();
+    const uint64_t avail_half = avail > keep ? (avail - keep) / 2 : 0;
+    // (Windows: what it lets the GPUs map of RAM (the non-local budget), measured once here for all the stages,
+    //  not by each against the whole: together they could pass it; the audit of 2026-11-23. And divided by the
+    //  GPUs, since 2026-11-26: the stages' engines pin their tiers in the one context of the driver, which every
+    //  GPU counts against the budget in full, as a tensor split's shards do (manoreken2's PR #100: the failures at
+    //  205.45 GiB mapped against an ~818 GiB budget over 4 GPUs, engine_stream.h). In return no fixed 128 / 32 GiB
+    //  caps there: zero/xram_plan.h room, budget / n less what is in use and a margin of max(8 GiB, 5 %). Linux, no
+    //  budget known: the caps below, 32 GiB a stage and 128 in all, until a Linux run measures the limit)
+    uint64_t nb = 0, nu = 0;
+    if (iso) {
+      // (#219 Part A: the stages' engines pin host memory in their GPU's own context, so Windows counts it once
+      //  against that GPU's non-local budget, not once a GPU of the shared context: the smallest budget a card
+      //  has, with the sum of what every GPU maps against it (video_budget_nonlocal_sum), is the whole tier
+      //  budget, no / n. Beside it the physical ceiling: the free RAM less 512 MiB a GPU of staging and the
+      //  stages' host weights (extra_keep; the checkpoints stay open_experts' ckpt_cap, once, not here). Linux, no
+      //  budget known: the old caps, 32 GiB a stage and 128 in all)
+      uint64_t extra_keep = (uint64_t)n * (512ull << 20);  // (every GPU's staging and its pinned buffers)
+      for (int k = 0; k < n; ++k) {
+        const double hg = (k < (int)host_gb.size() && host_gb[k] >= 0) ? host_gb[k] : o.host_weights_gb;
+        if (hg > 0) extra_keep += (uint64_t)(hg * GiB);  // (this stage's weights in host memory)
+      }
+      const uint64_t avail_cap = xram::avail_tier_cap(avail, extra_keep);
+      if (zrt::video_budget_nonlocal_sum(nb, nu) && nb > 0) {
+        const uint64_t room = xram::room(nb, nu, (uint64_t)n * (512ull << 20), 1, false).total;
+        r.total = std::min(avail_cap, room);
+        r.stage_cap = 0;
+      } else {
+        r.total = std::min<uint64_t>(avail_cap, 128ull << 30);
+        r.stage_cap = 32ull << 30;
+      }
+    } else if (zrt::video_budget(nb, nu, true) && nb > 0) {
+      const uint64_t room = xram::room(nb, nu, 0, n, true).total;
+      r.total = std::min(avail_half, room);
+      r.stage_cap = 0;
+    } else {
+      r.total = std::min<uint64_t>(avail_half, 128ull << 30);
+      r.stage_cap = 32ull << 30;
+    }
+    return r;
+  }
+
   // host_gb: stage r's weights in host memory (EngineOptions::host_weights_gb; the server's --ctx auto probes; empty or
   // < 0: the options')
   PpEngine(const std::string& path, EngineOptions o, int n, const std::vector<double>& shares = {},
@@ -242,45 +292,8 @@ class PpEngine {
     uint64_t xram_total_b = 0, xram_rem_b = 0, xram_stage_cap = 0;
     if (auto_xram) {
       const double GiB = 1073741824.0;
-      const uint64_t keep = 16ull << 30, avail = plat::ram_available();
-      const uint64_t avail_half = avail > keep ? (avail - keep) / 2 : 0;
-      // (Windows: what it lets the GPUs map of RAM (the non-local budget), measured once here for all the stages,
-      //  not by each against the whole: together they could pass it; the audit of 2026-11-23. And divided by the
-      //  GPUs, since 2026-11-26: the stages' engines pin their tiers in the one context of the driver, which every
-      //  GPU counts against the budget in full, as a tensor split's shards do (manoreken2's PR #100: the failures at
-      //  205.45 GiB mapped against an ~818 GiB budget over 4 GPUs, engine_stream.h). In return no fixed 128 / 32 GiB
-      //  caps there: zero/xram_plan.h room, budget / n less what is in use and a margin of max(8 GiB, 5 %). Linux, no
-      //  budget known: the caps below, 32 GiB a stage and 128 in all, until a Linux run measures the limit)
-      uint64_t nb = 0, nu = 0;
-      if (use_xram_iso) {
-        // (#219 Part A: the stages' engines pin host memory in their GPU's own context, so Windows counts it once
-        //  against that GPU's non-local budget, not once a GPU of the shared context: the smallest budget a card
-        //  has, with the sum of what every GPU maps against it (video_budget_nonlocal_sum), is the whole tier
-        //  budget, no / n. Beside it the physical ceiling: the free RAM less 512 MiB a GPU of staging and the
-        //  stages' host weights (extra_keep; the checkpoints stay open_experts' ckpt_cap, once, not here). Linux, no
-        //  budget known: the old caps, 32 GiB a stage and 128 in all)
-        uint64_t extra_keep = (uint64_t)n * (512ull << 20);  // (every GPU's staging and its pinned buffers)
-        for (int r = 0; r < n; ++r) {
-          const double hg = (r < (int)host_gb.size() && host_gb[r] >= 0) ? host_gb[r] : o.host_weights_gb;
-          if (hg > 0) extra_keep += (uint64_t)(hg * GiB);  // (this stage's weights in host memory)
-        }
-        const uint64_t avail_cap = xram::avail_tier_cap(avail, extra_keep);
-        if (zrt::video_budget_nonlocal_sum(nb, nu) && nb > 0) {
-          const uint64_t room = xram::room(nb, nu, (uint64_t)n * (512ull << 20), 1, false).total;
-          xram_total_b = std::min(avail_cap, room);
-          xram_stage_cap = 0;
-        } else {
-          xram_total_b = std::min<uint64_t>(avail_cap, 128ull << 30);
-          xram_stage_cap = 32ull << 30;
-        }
-      } else if (zrt::video_budget(nb, nu, true) && nb > 0) {
-        const uint64_t room = xram::room(nb, nu, 0, n, true).total;
-        xram_total_b = std::min(avail_half, room);
-        xram_stage_cap = 0;
-      } else {
-        xram_total_b = std::min<uint64_t>(avail_half, 128ull << 30);
-        xram_stage_cap = 32ull << 30;
-      }
+      const RamBudget rb = ram_budget(n, o, host_gb, use_xram_iso);
+      xram_total_b = rb.total, xram_stage_cap = rb.stage_cap;
       xram_rem_b = xram_total_b;
       // (the dry probes take these shares of the whole budget: the load below hands each stage what is still free)
       const int nl = std::max(1, c[n] - c[0]);

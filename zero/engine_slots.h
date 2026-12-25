@@ -162,7 +162,13 @@
       sysman_read_ = true;
       return;
     }
-    if (opt.pp_size > 1) return;
+    // (a layer split's stage: its GPU's free memory read here, before it allocates anything. Read at the first use,
+    //  after the weights and the context were on the GPU, it left them out, and the expert cache's size took them off a
+    //  second time: Qwen4 over a B580 and an A770, ~3 GiB a card at 32K, 7 at 1M. Until 2026-12-25)
+    if (opt.pp_size > 1) {
+      (void)device_mem();
+      return;
+    }
 #ifndef _WIN32
     if (zrt::integrated() || tp_on() || !sysman_vram::enabled() || zrt::plan_as.on) return;  // (a plan: its own memory)
     std::vector<sysman_vram::Sample> xs(1);

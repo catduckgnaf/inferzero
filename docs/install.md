@@ -135,7 +135,7 @@ From the sources: once the graphics driver, Visual Studio Build Tools (C++) and 
 
 ```powershell
 .\setup.cmd                    # checks, builds, asks which models to download, connects Pi
-.\setup.cmd -Models 27b,4b     # download these without asking (27b 35b 35b-gsq qwen4 inkling glimmer nemochonk nb3b spark flash 9b 4b g12 g31 e4b, whisper asr: speech to text; all, none)
+.\setup.cmd -Models 27b,4b     # download these without asking (27b 35b 35b-gsq qwen4 inkling glimmer nemochonk nemotron nb3b spark flash 9b 4b g12 g31 e4b, whisper asr: speech to text; all, none)
 .\setup.cmd -Tests             # also build the test tools and run the regression tests (needs the 4B)
 ```
 
@@ -272,7 +272,7 @@ Transcripts use Qwen3-ASR (the default), Whisper large-v3 (turbo only when large
 (its projector maps raw 40-ms waveform frames straight into the model), and on noisy recordings of mixed Indonesian
 and English it made up sentences or repeated a word where E4B's conformer transcribed them.
 
-Shortcuts (`zero-pi <shortcut>`, `zero-server start -Model <shortcut>`): `27b`, `35b`, `35b-s`, `35b-mtp`, `qwen4`, `inkling`, `flash`,
+Shortcuts (`zero-pi <shortcut>`, `zero-server start -Model <shortcut>`): `27b`, `35b`, `35b-s`, `35b-mtp`, `qwen4`, `inkling`, `glimmer`, `nemotron`, `flash`,
 `9b`, `4b`, `g12`, `e4b`, `g26`. Other GGUFs of these architectures get an id from their file name (`zero-pi --pick`
 lists them). `35b` is the UD-IQ4_XS file above, or UD-Q3_K_M / the GSQ file when that is the one
 downloaded (with several, the first found keeps the shortcut); `35b-s` is Unsloth's UD-Q3_K_S. Variant suffixes:
@@ -305,7 +305,7 @@ speculative decoding. `zero-server` / `zero-pi` find the converted file in `%USE
 ## 8. First run
 
 ```powershell
-.\scripts\zero-server.ps1 start -Model e4b      # or 27b, 35b, qwen4, inkling, flash, 9b, 4b, g12, g26
+.\scripts\zero-server.ps1 start -Model e4b      # or 27b, 35b, qwen4, inkling, glimmer, nemotron, flash, 9b, 4b, g12, g26
 ```
 
 This starts inferzero. The first start of each model compiles its GPU

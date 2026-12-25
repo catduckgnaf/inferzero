@@ -507,7 +507,14 @@
       if (a < 0 || b > K || a >= b || a % blk || b % blk) throw std::runtime_error("tensor parallel: bad columns of " + t.name);
       k2 += b - a;
     }
-    tp_keep_.emplace_back((size_t)n2 * (size_t)(k2 / blk) * bytes);
+    GgufTensor c = t;
+    c.dims[0] = (uint64_t)k2;
+    if (c.dims.size() > 1) c.dims[1] = (uint64_t)n2;
+    c.nbytes = (size_t)n2 * (size_t)(k2 / blk) * bytes;
+    // (a load on paper needs the part's size only: nothing copied, the data the whole tensor's. The copies took ~5 s a
+    //  dry load of a 27B over 2 GPUs, and --ctx auto makes several)
+    if (opt.dry) return tp_cut_[t.name] = c;
+    tp_keep_.emplace_back(c.nbytes);
     uint8_t* o = tp_keep_.back().data();
     for (auto [a, b] : R)
       for (int64_t n = a; n < b; ++n)
@@ -516,11 +523,7 @@
           memcpy(o, t.data + (size_t)n * rb + (size_t)(c0 / blk) * bytes, len);
           o += len;
         }
-    GgufTensor c = t;
-    c.dims[0] = (uint64_t)k2;
-    if (c.dims.size() > 1) c.dims[1] = (uint64_t)n2;
     c.data = tp_keep_.back().data();
-    c.nbytes = tp_keep_.back().size();
     return tp_cut_[t.name] = c;
   }
   // the first of the model's q-heads this shard holds

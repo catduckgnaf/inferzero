@@ -23,7 +23,7 @@ jobs:
             tests\test_hc.cpp tests\test_fa.cpp tests\test_route.cpp tests\test_chat_store.cpp tests\test_doc_read.cpp `
             tests\test_office.cpp tests\test_pdf_scan.cpp tests\test_audio.cpp tests\test_pbkdf2.cpp `
             tests\test_expert_layout.cpp tests\test_logits_scan.cpp tests\test_mtp_generation.cpp tools\convert_gsq.cpp `
-            tests\test_find_dir.cpp tests\test_app_dir.cpp tests\test_sysman_vram.cpp
+            tests\test_find_dir.cpp tests\test_app_dir.cpp tests\test_sysman_vram.cpp tests\test_pcie_link.cpp
       - name: Unit tests
         shell: powershell
         run: |
@@ -48,6 +48,7 @@ jobs:
             'test_find_dir'     = 'ALL OK'
             'test_app_dir'      = 'test_app_dir: all passed'
             'test_sysman_vram'  = 'test_sysman_vram: all passed'
+            'test_pcie_link'    = 'ALL OK'
           }
           $failed = 0
           foreach ($t in $tests.Keys) {
@@ -99,7 +100,7 @@ jobs:
           bash tests/test_zero_launcher.sh
           bash tests/test_launcher_options.sh
           bash tests/test_launcher_gpus.sh
-          for s in zero-launcher.sh bench/website_bench.sh bench/gpu_sweep.sh tests/test_launcher_gpus.sh; do
+          for s in zero-launcher.sh scripts/launcher-gpus.sh bench/website_bench.sh bench/gpu_sweep.sh tests/test_launcher_gpus.sh; do
             bash -n "$s"
           done
           "$pkg/zero-launcher.sh" --list

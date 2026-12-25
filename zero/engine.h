@@ -212,6 +212,7 @@ struct EngineOptions {
   int h8_q2 = -1;      // ARC_H8_Q2: 0 / 1; -1: ARC_H8_Q2
   int fn_precise = -1;  // Qwen4 / Flash Next's mode: 0 fast, 1 precise f16 KV, 2 precise int8 KV,
                         // Engine::kFnPreciseOwn precise with the model's own KV; -1: ARC_FN_PRECISE
+  bool expert_list_fixed = false;  // a MoE model's saved expert list (.lru) read, never written (runz measuring)
   int ctx = 8192;
   int chunk = 0;              // prompt tokens per forward step; 0 = auto
   int min_chunk = 0;          // at least this many (Gemma 4 images: one non-causal block of up to the image limit)

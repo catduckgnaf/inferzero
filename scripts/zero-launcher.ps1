@@ -22,10 +22,97 @@ public static class ArcWin {
   [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int val, int size);
   [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)] public static extern int SetWindowTheme(IntPtr h, string app, string id);
   [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
+  [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint flags);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
+  // (uxtheme's call without a name, Windows 10 1809 and later: this program's scroll bars and menus may be dark)
+  [DllImport("uxtheme.dll", EntryPoint = "#135")] static extern int SetPreferredAppMode(int mode);
+  public static void AllowDark() {
+    if (Environment.OSVersion.Version.Build >= 17763) { try { SetPreferredAppMode(1); } catch {} }
+  }
   public static int Dwm(IntPtr h, int attr, int v) { try { return DwmSetWindowAttribute(h, attr, ref v, 4); } catch { return -1; } }
 }
 "@
+}
+# a combo box whose border and arrow are the window's colours: Windows draws a flat one's in white
+# (against the assemblies loaded: Windows PowerShell 5.1 and 7 name theirs differently; a plain one if it does not
+#  compile)
+if (-not ("ArcUi.ComboBox" -as [type])) {
+  try {
+    $asm = @([AppDomain]::CurrentDomain.GetAssemblies() | Where-Object { -not $_.IsDynamic -and $_.Location } |
+      ForEach-Object { $_.Location } | Select-Object -Unique)
+    Add-Type -ReferencedAssemblies $asm -TypeDefinition @"
+using System;
+using System.Drawing;
+using System.Windows.Forms;
+using System.Runtime.InteropServices;
+namespace ArcUi {  // (its class named ComboBox: the fields are told apart by that name)
+public class ComboBox : System.Windows.Forms.ComboBox {
+  public Color Line = Color.Gray;
+  [StructLayout(LayoutKind.Sequential)] struct Rect { public int l, t, r, b; }
+  [StructLayout(LayoutKind.Sequential)] struct PaintRc {
+    public IntPtr hdc; public int erase; public Rect rc; public int restore, update;
+    [MarshalAs(UnmanagedType.ByValArray, SizeConst = 32)] public byte[] rest;
+  }
+  [DllImport("user32.dll")] static extern IntPtr BeginPaint(IntPtr h, out PaintRc p);
+  [DllImport("user32.dll")] static extern bool EndPaint(IntPtr h, ref PaintRc p);
+  [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint cmd);
+  [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out Rect r);
+  protected override void WndProc(ref Message m) {
+    // (painted into a bitmap, Windows' own form first, then ours over it, and shown in one piece: drawn one after the
+    //  other on the window, Windows' white button could stay on the screen)
+    if (m.Msg == 0x000F && m.WParam == IntPtr.Zero && Width > 0 && Height > 0) {
+      PaintRc p;
+      IntPtr dc = BeginPaint(Handle, out p);
+      try {
+        using (Bitmap b = new Bitmap(Width, Height)) {
+          using (Graphics g = Graphics.FromImage(b)) {
+            g.Clear(BackColor);
+            IntPtr mem = g.GetHdc();
+            try { Message o = Message.Create(Handle, 0x000F, mem, IntPtr.Zero); DefWndProc(ref o); }
+            finally { g.ReleaseHdc(mem); }
+            Frame(g);
+          }
+          using (Graphics g = Graphics.FromHdc(dc)) {
+            IntPtr edit = GetWindow(Handle, 5);  // (the text field of a box one can type in paints itself)
+            Rect e;
+            if (edit != IntPtr.Zero && GetWindowRect(edit, out e)) {
+              Point at = PointToClient(new Point(e.l, e.t));
+              g.ExcludeClip(new Rectangle(at.X, at.Y, e.r - e.l, e.b - e.t));
+            }
+            g.DrawImageUnscaled(b, 0, 0);
+          }
+        }
+      } finally { EndPaint(Handle, ref p); }
+      return;
+    }
+    base.WndProc(ref m);
+    if ((m.Msg == 0x0317 || m.Msg == 0x0318) && m.WParam != IntPtr.Zero)
+      using (Graphics g = Graphics.FromHdc(m.WParam)) Frame(g);
+  }
+  void Frame(Graphics g) {
+    int bw = SystemInformation.VerticalScrollBarWidth + 4, w = Width, h = Height, cx = bw / 2 + 1, cy = h / 2 - 1;
+    int a = Math.Max(3, h / 9);
+    using (Pen p = new Pen(BackColor)) {
+      g.DrawRectangle(p, 1, 1, w - 3, h - 3); g.DrawRectangle(p, 2, 2, w - 5, h - 5);
+    }
+    using (Pen p = new Pen(Line)) g.DrawRectangle(p, 0, 0, w - 1, h - 1);
+    if (h < 5) return;
+    // (the button in one piece: cleared and then drawn on the window itself, the screen could show it
+    //  without its arrow)
+    using (Bitmap b = new Bitmap(bw, h - 2)) {
+      using (Graphics o = Graphics.FromImage(b))
+      using (Pen p = new Pen(Enabled ? ForeColor : Line, Math.Max(1f, h / 18f))) {
+        o.Clear(BackColor);
+        o.DrawLines(p, new Point[] { new Point(cx - a, cy - a / 2), new Point(cx, cy + a / 2),
+          new Point(cx + a, cy - a / 2) });
+      }
+      g.DrawImageUnscaled(b, w - bw - 1, 1);
+    }
+  }
+}
+}
+"@
+  } catch {}
 }
 # (the window started by zero-launcher.cmd: its console is not needed; a terminal the user opened is left alone)
 if ($HideConsole) { try { $cw = [ArcWin]::GetConsoleWindow(); if ($cw -ne [IntPtr]::Zero) { [void][ArcWin]::ShowWindow($cw, 0) } } catch {} }
@@ -244,7 +331,8 @@ function New-Text($w = 80) {
   $t.BorderStyle = "FixedSingle"; $t.BackColor = $Pal.input; $t.ForeColor = $Pal.text; $t
 }
 function New-Combo($items, $w = 90) {
-  $c = New-Object System.Windows.Forms.ComboBox; $c.DropDownStyle = "DropDownList"; $c.Width = S $w
+  $c = $(if ("ArcUi.ComboBox" -as [type]) { New-Object ArcUi.ComboBox -Property @{ Line = $Pal.line } } else {
+    New-Object System.Windows.Forms.ComboBox }); $c.DropDownStyle = "DropDownList"; $c.Width = S $w
   $c.Margin = New-Object System.Windows.Forms.Padding((S 3)); $c.FlatStyle = "Flat"; $c.BackColor = $Pal.input; $c.ForeColor = $Pal.text
   [void]$c.Items.AddRange($items); if ($c.Items.Count) { $c.SelectedIndex = 0 }; $c
 }
@@ -299,6 +387,7 @@ $bar.Controls.Add($barText, 0, 0); $bar.Controls.Add($barAct, 1, 0); $bar.Contro
 $script:barDetails = ""; $script:barAction = $null
 # Show-Bar "text" error|warn|info [-Details "..."] [-Action "Button text" { ... }]
 function Show-Bar([string]$text, [string]$kind = "info", [string]$Details = "", [string]$ActionText = "", [scriptblock]$Action = $null) {
+  if ($script:planning) { return }  # (a plan in the background: an option half typed is Start's to refuse)
   $bar.BackColor = switch ($kind) { "error" { $Pal.barErr } "warn" { $Pal.barWarn } default { $Pal.barInfo } }
   $barText.ForeColor = $Pal.text
   $barText.Text = ($text -replace "\s*`r?`n\s*", "  ")
@@ -336,12 +425,18 @@ foreach ($c in @(
   $col.Name = $c[0]; $col.HeaderText = $c[1]; $col.FillWeight = $c[2]
   [void]$grid.Columns.Add($col)
 }
+# (a table that was laid out narrow keeps changed weights: set again once the window has its size)
+$script:gridWeights = @{}
+foreach ($col in $grid.Columns) { $script:gridWeights[$col.Name] = $col.FillWeight }
+function Fit-Grid { foreach ($col in $grid.Columns) { $col.FillWeight = $script:gridWeights[$col.Name] } }
+$grid.Add_SizeChanged({ Fit-Grid })
 
 # ---- options (every server option zero-server.ps1 passes on). Each field shows what the server picks for the
 # selected model; a field you change turns yellow and is passed on (the others are left to the server)
 $portBox = New-Num 1024 65535 $Port 0 70
-$ctxBox = New-Text 80
-$chunkBox = New-Combo @("auto", "512", "1024", "2048", "4096", "8192", "16384")  # (auto: the server's choice, the launcher spec A2)
+$ctxBox = New-EditCombo @("Automatic", "32768", "65536", "131072", "262144") 110
+# (Automatic: the server's choice, the launcher spec A2)
+$chunkBox = New-EditCombo @("Automatic", "512", "1024", "2048", "4096", "8192", "16384") 110
 $draftBox = New-Combo @("1", "2", "3", "4", "5", "6", "7") 60
 $thinkBox = New-Num -1 262144 8192 0 80  # (-1: no limit, serverz's own default)
 $imgMinBox = New-Num 0 16384 0 0 70
@@ -361,7 +456,7 @@ $f32Chk = New-Check "f32 attention (tests)"
 $noMtpChk = New-Check "no speculative decoding"
 $visionBox = New-Combo @("on", "off") 60
 $slotsBox = New-Num 1 8 1 0 60
-$gpusBox = New-Num 1 8 1 0 60
+$gpusBox = New-Num 1 64 1 0 60  # (no row of its own: the list of GPUs sets it, scripts\launcher-gpus.ps1)
 $gpuOrderBox = New-Text 90  # (-GpuOrder: ARC_GPU_ORDER, #120; empty: measured from the links)
 $tsplitBox = New-Text 90    # (-TensorSplit: each GPU's share of the layers, with Split by layers)
 $npuBox = New-Combo @("off", "on") 60
@@ -388,6 +483,9 @@ $noTermChk = New-Check "no terminal in the web UI"
 
 $opt = New-Object System.Windows.Forms.TableLayoutPanel
 $opt.Dock = "Fill"; $opt.ColumnCount = 2; $opt.AutoScroll = $true
+# (room kept for the scroll bar: without it the panel, once it had one, scrolled sideways too)
+$opt.Padding = New-Object System.Windows.Forms.Padding(0, 0,
+  [System.Windows.Forms.SystemInformation]::VerticalScrollBarWidth, 0)
 [void]$opt.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle("AutoSize")))
 [void]$opt.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle("Percent", 100)))
 $script:wrapRows = New-Object System.Collections.ArrayList  # (@(control, spans both columns))
@@ -399,6 +497,7 @@ function Fit-Rows {
     $r[0].MaximumSize = New-Object System.Drawing.Size($w, 0)
     if (-not $r[0].AutoSize) { $r[0].Width = $w }  # (the tip box: a fixed height, the column's width)
   }
+  Fit-GpuBox $cw
 }
 function Add-Opt($label, $ctl, $hint = "", [switch]$Advanced) {
   $p = New-Object System.Windows.Forms.FlowLayoutPanel; $p.AutoSize = $true; $p.WrapContents = $true
@@ -446,39 +545,15 @@ $script:bestRows = @(); try { $script:bestRows = @(Read-BestSetups (Join-Path $P
 $script:autoOn = $true; $script:autoSet = @(); $script:autoWhy = @{}
 $script:optChoice = Read-OptChoice  # (the switches' choices: options.json's, changed here; Start passes the difference)
 $script:swFilling = $false
+$script:optChoice0 = Read-OptChoice  # (as the window opened: the split a start used last)
+. (Join-Path $PSScriptRoot "launcher-gpus.ps1")
 
 $modelHead = New-Label "Select a model" $true
 $modelHead.Font = Font 11 "Regular" $uiHead; $modelHead.Margin = New-Object System.Windows.Forms.Padding((S 3), (S 4), (S 3), (S 6))
 Add-Span $modelHead
-# ---- two levels (the user, 2026-12-03, plan item 3): the main path asks only for the model and picks the rest; this
-# plain summary says what Start will do (the GPU, the context, the memory and the RAM kept for faster prompts), and
-# once the server runs, where to open the chat and the API's address. Every other choice is under Advanced, closed
-$sumLbl = New-Label ""; $sumLbl.Margin = New-Object System.Windows.Forms.Padding((S 3), (S 2), (S 3), (S 4))
-$sumLbl.AccessibleName = "What Start will do"
-Add-Span $sumLbl
-$runLbl = New-Label ""; $runLbl.ForeColor = $Pal.ok; $runLbl.Visible = $false
-$runLbl.Margin = New-Object System.Windows.Forms.Padding((S 3), (S 2), (S 3), (S 4))
-Add-Span $runLbl
-$script:gpuNames = @(); try { $script:gpuNames = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.Name -match "Intel" } | ForEach-Object { ("$($_.Name)" -replace '\((R|TM)\)', '').Trim() }) } catch {}
-$advChk = New-Check "Advanced: every other option"
-$tips.SetToolTip($advChk, "Drafting, images, speed and accuracy, the context and memory, decoded weights kept, port, network, API only, GPUs and split, presets, speech to text, logging")
-$advChk.Margin = New-Object System.Windows.Forms.Padding((S 3), (S 10), (S 3), (S 4))
-Add-Span $advChk
-# the tip of the switch under the mouse or with the keyboard focus, under the switches (the tooltip has it too)
-# (a fixed three lines, cut with an ellipsis: a long tip pushed the rest of the panel down; the tooltip has it all)
-$tipLbl = New-Label ""; $tipLbl.ForeColor = $Pal.sub; $tipLbl.AutoSize = $false; $tipLbl.AutoEllipsis = $true
-$tipLbl.Height = [int]($tipLbl.Font.GetHeight() * 3.4 * $script:dpiK) + (S 4); $tipLbl.Width = S 420
-function Show-Tip([string]$t) { $tipLbl.Text = $t }
-# (the info mark: Windows' own Info glyph, a circled i (U+E946 in Segoe Fluent Icons on Windows 11, Segoe MDL2 Assets
-#  on Windows 10), as Windows Settings draws it; "(i)" where neither font is there)
-$infoFont = if ($fams -contains "Segoe Fluent Icons") { "Segoe Fluent Icons" } elseif ($fams -contains "Segoe MDL2 Assets") { "Segoe MDL2 Assets" } else { "" }
-function New-InfoMark([string]$t) {
-  $i = New-Label $(if ($infoFont) { [string][char]0xE946 } else { "(i)" })
-  if ($infoFont) { $i.Font = New-Object System.Drawing.Font($infoFont, 10); $i.Margin = New-Object System.Windows.Forms.Padding((S 3), (S 8), (S 3), 0) }
-  $i.ForeColor = $Pal.accent; $tips.SetToolTip($i, $t); $i.Tag = $t; $i.AccessibleName = "About this option"; $i.AccessibleDescription = $t
-  $i.Cursor = [System.Windows.Forms.Cursors]::Help
-  $i.Add_MouseEnter({ param($s) Show-Tip $s.Tag }); $i
-}
+# ---- the context, the prompt chunk and the GPUs, in this order: the first two decide how much memory the model takes,
+# so the cards are judged for them (the user, 2026-12-25; docs/launcher-design.md "Choosing the GPUs from a list").
+# The cards and the split show with two GPUs or more
 function Hook-Tip($ctl, [string]$t) {
   $tips.SetToolTip($ctl, $t); $ctl.AccessibleDescription = $t
   $ctl.Add_MouseEnter({ param($s) Show-Tip $s.AccessibleDescription })
@@ -516,6 +591,56 @@ function Set-Choices($panel, $items, [string]$sel, [bool]$enabled, [string]$tip)
   } finally { $script:swFilling = $false }
 }
 function New-Reason { $r = New-Label ""; $r.ForeColor = $Pal.sub; $r }
+$topBox = New-GpuPanel 2  # (a table of its own: Advanced's long labels do not move or squeeze it)
+$ctxRow = New-GpuPanel 3
+$chunkLbl = New-Label "Prompt chunk"
+Add-GpuCell $ctxRow $ctxBox 0 0; Add-GpuCell $ctxRow $chunkLbl 1 0 14; Add-GpuCell $ctxRow $chunkBox 2 0
+$gpuBox = New-GpuPanel 4
+$gpuNoteLbl = New-Label ""; $gpuNoteLbl.ForeColor = $Pal.warn; $gpuNoteLbl.Visible = $false
+$splitPanel = New-Choice "Split"; $splitWhy = New-Reason
+$splitBox = New-GpuPanel 1
+Add-GpuCell $splitBox $splitPanel 0 0 0; Add-GpuCell $splitBox $splitWhy 0 1
+$gpuLbl = New-Label "Run on"; $splitLbl = New-Label "Split"
+$row = 0
+foreach ($x in @(@((New-Label "Context"), $ctxRow), @($gpuLbl, $gpuBox), @($null, $gpuNoteLbl),
+  @($splitLbl, $splitBox))) {
+  if ($x[0]) { $x[0].Margin = New-Object System.Windows.Forms.Padding(0,
+    (S $(if ($x[0] -eq $splitLbl) { 11 } else { 7 })), (S 10), 0); $topBox.Controls.Add($x[0], 0, $row) }
+  $x[1].Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, (S 6)); $topBox.Controls.Add($x[1], 1, $row); $row++
+}
+$script:gpuParts = @($gpuLbl, $gpuBox); $script:splitParts = @($splitLbl, $splitBox)
+foreach ($c in $script:gpuParts + $script:splitParts) { $c.Visible = $false }
+$topBox.Margin = New-Object System.Windows.Forms.Padding((S 3), (S 3), 0, (S 2))
+$opt.Controls.Add($topBox); $opt.SetColumnSpan($topBox, 2)
+# ---- two levels (the user, 2026-12-03, plan item 3): the main path asks only for the model and picks the rest; this
+# plain summary says what Start will do (the GPU, the context, the memory and the RAM kept for faster prompts), and
+# once the server runs, where to open the chat and the API's address. Every other choice is under Advanced, closed
+$sumLbl = New-Label ""; $sumLbl.Margin = New-Object System.Windows.Forms.Padding((S 3), (S 2), (S 3), (S 4))
+$sumLbl.AccessibleName = "What Start will do"
+Add-Span $sumLbl
+$runLbl = New-Label ""; $runLbl.ForeColor = $Pal.ok; $runLbl.Visible = $false
+$runLbl.Margin = New-Object System.Windows.Forms.Padding((S 3), (S 2), (S 3), (S 4))
+Add-Span $runLbl
+$script:gpuNames = @(); try { $script:gpuNames = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.Name -match "Intel" } | ForEach-Object { ("$($_.Name)" -replace '\((R|TM)\)', '').Trim() }) } catch {}
+$advChk = New-Check "Advanced: every other option"
+$tips.SetToolTip($advChk, "Drafting, images, speed and accuracy, the context and memory, decoded weights kept, port, network, API only, GPUs and split, presets, speech to text, logging")
+$advChk.Margin = New-Object System.Windows.Forms.Padding((S 3), (S 10), (S 3), (S 4))
+Add-Span $advChk
+# the tip of the switch under the mouse or with the keyboard focus, under the switches (the tooltip has it too)
+# (a fixed three lines, cut with an ellipsis: a long tip pushed the rest of the panel down; the tooltip has it all)
+$tipLbl = New-Label ""; $tipLbl.ForeColor = $Pal.sub; $tipLbl.AutoSize = $false; $tipLbl.AutoEllipsis = $true
+$tipLbl.Height = [int]($tipLbl.Font.GetHeight() * 3.4 * $script:dpiK) + (S 4); $tipLbl.Width = S 420
+function Show-Tip([string]$t) { $tipLbl.Text = $t }
+# (the info mark: Windows' own Info glyph, a circled i (U+E946 in Segoe Fluent Icons on Windows 11, Segoe MDL2 Assets
+#  on Windows 10), as Windows Settings draws it; "(i)" where neither font is there)
+$infoFont = if ($fams -contains "Segoe Fluent Icons") { "Segoe Fluent Icons" } elseif ($fams -contains "Segoe MDL2 Assets") { "Segoe MDL2 Assets" } else { "" }
+function New-InfoMark([string]$t) {
+  $i = New-Label $(if ($infoFont) { [string][char]0xE946 } else { "(i)" })
+  if ($infoFont) { $i.Font = New-Object System.Drawing.Font($infoFont, 10); $i.Margin = New-Object System.Windows.Forms.Padding((S 3), (S 8), (S 3), 0) }
+  $i.ForeColor = $Pal.accent; $tips.SetToolTip($i, $t); $i.Tag = $t; $i.AccessibleName = "About this option"; $i.AccessibleDescription = $t
+  $i.Cursor = [System.Windows.Forms.Cursors]::Help
+  $i.Add_MouseEnter({ param($s) Show-Tip $s.Tag }); $i
+}
 $draftPanel = New-Choice "Drafting"; $draftWhy = New-Reason
 $draftRow = Add-Opt "Drafting" $draftPanel -Advanced; [void]$draftRow.Controls.Add($draftWhy)
 [void]$draftRow.Controls.Add((New-InfoMark "Drafting: small, fast guesses of the next tokens, each checked by the model itself, so the text stays the same and comes faster. MTP: the model's own draft block (a Gemma drafter on Gemma). DFlash2: a separate drafter, found next to the model. MTP + DFlash2: both, picked per step. DSpark: Inkling 2's drafter (dspark-*.gguf, found next to the model), for answers at temperature 0."))
@@ -524,9 +649,6 @@ $imgRow = Add-Opt "Images" $imgChk -Advanced; [void]$imgRow.Controls.Add($imgWhy
 [void]$imgRow.Controls.Add((New-InfoMark "Images (and audio on Gemma E4B): the model's image encoder is loaded, which takes GPU memory from the context. Off: a longer context."))
 $attnPanel = New-Choice "Attention"; $attnWhy = New-Reason
 $attnRow = Add-Opt "Attention" $attnPanel -Advanced; [void]$attnRow.Controls.Add($attnWhy)
-$mgPanel = New-Choice "Multi-GPU"; $mgWhy = New-Reason
-$mgRow = Add-Opt "Multi-GPU" $mgPanel -Advanced; [void]$mgRow.Controls.Add($mgWhy)
-[void]$mgRow.Controls.Add((New-InfoMark "Multi-GPU: one model over several cards. Split by tensors: each GPU holds a share of every layer (the default). Split by layers: each GPU holds a range of the layers, for cards of different kinds or slow links."))
 Add-Span (New-Head "Speed and accuracy") -Advanced
 # one row a switch: its check box (three states when the engine picks the default: the square is "automatic"),
 # the reason when it does not apply, and (i)
@@ -560,7 +682,8 @@ $naChk.Add_CheckedChanged({ Update-Switches })
 Add-Span $naChk
 Add-Span $tipLbl -Advanced
 $opt.Add_Resize({ Fit-Rows })
-[void](Add-Opt "Context (tokens)" $ctxBox "auto: the largest that fits; a larger number keeps the weights in RAM or decodes them just in time to make room (the start line says which)" -Advanced)
+Hook-Tip $ctxBox ("How many tokens the model can read at once. Automatic: the largest that fits. A larger number " +
+  "keeps the weights in RAM or decodes them just in time to make room (the start line says which)")
 # the fit bar: weights, context and buffers against this GPU's memory (amber above 90 %, red when it will not fit),
 # with the parts or the reason under it
 $fitBar = New-Object System.Windows.Forms.Panel
@@ -625,17 +748,18 @@ $apiCopy.Add_Click({ Update-Api; [System.Windows.Forms.Clipboard]::SetText($apiB
 Update-Api
 [void](Add-Opt "API address" $apiPanel "for other apps; API key: anything; model: the id in the list" -Advanced)
 [void](Add-Opt "Conversations at once" $slotsBox "-Slots: each its own KV cache; the context is shared out (auto)" -Advanced)
-[void](Add-Opt "GPUs (one model split)" $gpusBox "-Gpus: the cards a split model uses (Multi-GPU above sets it)" -Advanced)
-[void](Add-Opt "GPU order" $gpuOrderBox ("one GPU: the card to use (e.g. 1); a split: its cards, the main one " +
-  "first (e.g. 1,0). Empty = the best-linked of alike cards") -Advanced)
-[void](Add-Opt "Layer shares" $tsplitBox "with Split by layers: each GPU's share of the layers, GPU 0 first (e.g. 3,1); empty = equal" -Advanced)
+[void](Add-Opt "GPU order" $gpuOrderBox ("the cards of Run on by number, the main one first (e.g. 1,0); typed here, " +
+  "it ticks them") -Advanced)
+[void](Add-Opt "Layer shares" $tsplitBox ("with a layer split: each GPU's share of the " +
+    "layers, the main one first (e.g. 3,1); empty = equal") -Advanced)
 foreach ($id in $script:advSw) { $o = Get-SwRow $script:catalog $id; if ($o) { Add-SwRow $o -Advanced } }
 [void](Add-Opt "Decoded weights kept (GB)" $budgetBox "automatic: as much as fits beside the context; off: none kept (less RAM, slower prompts); or a number of GB" -Advanced)
 [void](Add-Opt "MTP drafts per step" $draftBox -Advanced)
 [void](Add-Opt "Thinking budget (tokens)" $thinkBox "-1 = no limit" -Advanced)
 [void](Add-Opt "Session cache (GB on disk)" $sessBox "whole conversations, kept when switching sessions; all models together (default 8); 0 = off" -Advanced)
 [void](Add-Opt "NPU" $npuBox "part of each prompt chunk on the NPU (27B, Gemma 12B); kept on a restart" -Advanced)
-[void](Add-Opt "Prompt chunk" $chunkBox "auto: the server's choice (Inkling 2 on an integrated GPU: 4,096, the start line says it; 512 = the old per-tile path); smaller = more context, slower prompts" -Advanced)
+Hook-Tip $chunkBox ("How many tokens of a prompt are read at a time. Automatic: the server's choice (Inkling 2 on an " +
+  "integrated GPU: 4,096, the start line says it; 512 = the old per-tile path). Smaller: more context, slower prompts")
 [void](Add-Opt "Image tokens min / max" $imgMinBox -Advanced)
 [void](Add-Opt "" $imgMaxBox -Advanced)
 [void](Add-Opt "Session cache folder" $sessDirBox "empty = %USERPROFILE%\.inferzero\zero\sessions" -Advanced)
@@ -718,6 +842,8 @@ $fields = [ordered]@{
 }
 function Get-Field($k) {
   $c = $fields[$k]
+  if ($k -in "ctx", "chunk") { $t = "$($c.Text)".Trim()
+    return $(if ($t -in "", "auto", "automatic") { "auto" } else { $t }) }
   switch ($c.GetType().Name) {
     "TextBox" { return $c.Text.Trim() }
     "NumericUpDown" { return [double]$c.Value }
@@ -727,6 +853,7 @@ function Get-Field($k) {
 }
 function Put-Field($k, $v) {
   $c = $fields[$k]
+  if ($k -in "ctx", "chunk" -and "$v" -in "", "auto") { $v = "Automatic" }
   $script:filling = $true
   try {
     switch ($c.GetType().Name) {
@@ -862,6 +989,7 @@ function Refresh-Model {
   try { $imgChk.Checked = $imgHere -and $g.img; $imgChk.Enabled = $imgHere } finally { $script:swFilling = $false }
   $imgWhy.Text = $(if (-not $hasImg) { "this model reads no images" } elseif (-not $imgHere) { "not with " + (Get-DraftLabel $g.draft $e0) + " drafting for this model" } else { "" })
   $imgChk.AccessibleName = "Images, " + $(if ($imgChk.Checked) { "on" } else { "off" }) + $(if ($imgWhy.Text) { ", " + $imgWhy.Text } else { "" })
+  Load-GpuChoice
   Update-Switches
 }
 $imgChk.Add_CheckedChanged({
@@ -901,15 +1029,7 @@ function Update-Switches {
     Update-Choices $attnPanel $items "$($script:optChoice['qsa'])" { param($v) -not $qwhy } ((Get-SwTip $script:catalog $qo) + "`r`nDefault: $($qo.default).")
     $attnWhy.Text = $qwhy
   }
-  # Multi-GPU: one GPU, or the model split over the cards by tensors or by layers (split_layer)
-  $lo = Get-SwRow $script:catalog "split_layer"
-  $mgSel = $(if ($st.gpus -lt 2) { "one" } elseif ($script:optChoice["split_layer"] -eq "on") { "layer" } else { "tensor" })
-  $st2 = Get-SwState; $st2.gpus = [math]::Max(2, $st.gpus)
-  $lwhy = $(if ($lo) { Get-SwReason $script:catalog $lo $st2 } else { "not in the catalog" })
-  $mgItems = @([pscustomobject]@{ value = "one"; label = "One GPU" }, [pscustomobject]@{ value = "tensor"; label = "Split by tensors" }, [pscustomobject]@{ value = "layer"; label = "Split by layers" })
-  $multi = $script:gpuCount -ge 2
-  Update-Choices $mgPanel $mgItems $mgSel { param($v) $multi -and ($v -ne "layer" -or -not $lwhy) } $(if ($lo) { (Get-SwTip $script:catalog $lo) } else { "" })
-  $mgWhy.Text = $(if (-not $multi) { "needs 2 or more GPUs" } elseif ($lwhy) { "Split by layers: $lwhy" } else { "" })
+  Update-GpuRows
   Update-Changed
 }
 # a switch clicked: on / off, or back to the default when that is what it shows now (three states: the square is
@@ -931,12 +1051,8 @@ function Set-GroupChoice([string]$name, $value) {
   $g = Sel-Group
   switch ($name) {
     "Drafting" { if ($g) { $g.draft = $value; Refresh-Model; Show-Detail; Fill-Defaults } ; return }
+    "Split" { Set-GpuChoice $script:gpuSel $value; return }
     "Attention" { if ($value) { $script:optChoice["qsa"] = $value } else { $script:optChoice.Remove("qsa") } }
-    "Multi-GPU" {
-      if ($value -eq "one") { $script:over["gpus"] = [double]1 } else { $script:over["gpus"] = [double][math]::Max(2, $script:gpuCount) }
-      if ($value -eq "layer") { $script:optChoice["split_layer"] = "on" } else { $script:optChoice.Remove("split_layer") }
-      Put-Field "gpus" $(if ($script:over.ContainsKey("gpus")) { $script:over["gpus"] } else { 1 }); Show-Mark "gpus"
-    }
   }
   Update-Switches; Update-Fit
 }
@@ -952,7 +1068,7 @@ function Undo-Auto {
       "draft" { if ($a.group -and $a.group.draft -eq "off") { $a.group.draft = $a.group.draft0 } }
     }
   }
-  $script:autoSet = @(); $script:autoWhy = @{}
+  $script:autoSet = @(); $script:autoWhy = @{}; $script:gpuAuto = 1
 }
 function Apply-Auto {
   Undo-Auto
@@ -976,8 +1092,10 @@ function Apply-Auto {
           $script:autoWhy["npu"] = $r.why
         }
         "Gpus" {
-          if ($script:over.ContainsKey("gpus") -or $script:gpuCount -lt 2) { continue }
+          if ($script:gpuCount -lt 2) { continue }
           $n = $(if ($s.value -eq "all") { [double]$script:gpuCount } else { [double]$s.value })
+          if (Test-GpuList) { $script:gpuAuto = [int]$n; continue }  # (the cards ticked the first time, Load-GpuChoice)
+          if ($script:over.ContainsKey("gpus")) { continue }
           $script:over["gpus"] = $n; $script:autoSet += @{ kind = "field"; key = "gpus"; value = $n }
           $script:autoWhy["gpus"] = $r.why
         }
@@ -998,8 +1116,11 @@ function Update-Changed {
     if ($g.img -ne $g.img0) { $x += "Images: " + $(if ($g.img) { "on" } else { "off" }) }
   }
   if (-not (Test-Precise)) { $x += "Fast mode" }
-  if ($script:over.ContainsKey("gpus") -and [int]$script:over["gpus"] -gt 1) { $x += "$([int]$script:over['gpus']) GPUs" }
-  $x += @(Get-SwChanged @($script:catalog | Where-Object { $_.id -ne "fn_precise" -and -not (Test-SwValue $_) }) $script:optChoice)
+  if (-not (Test-GpuList) -and $script:over.ContainsKey("gpus") -and [int]$script:over["gpus"] -gt 1) {
+    $x += "$([int]$script:over['gpus']) GPUs" }
+  $x += @(Get-SwChanged @($script:catalog |
+    Where-Object { $_.id -ne "fn_precise" -and -not ($_.id -eq "split_layer" -and (Test-GpuList)) -and
+    -not (Test-SwValue $_) }) $script:optChoice)
   if ($script:autoWhy.Count) { $x += "(Automatic, best measured: " + (@($script:autoWhy.Values | Select-Object -Unique) -join "; ") + ")" }
   $chgLbl.Text = $(if ($x.Count) { $x -join "; " } else { "nothing" })
   $resetBtn.Enabled = $x.Count -gt 0
@@ -1018,6 +1139,7 @@ function Reset-Switches {
     Apply-Auto
     if (-not $script:over.ContainsKey("gpus")) { $script:over["gpus"] = [double]1 }
   }
+  Sync-GpuFields  # (the ticked cards stay: they are a choice, not a switch)
   Refresh-Model; Show-Detail; Fill-Defaults
 }
 $resetBtn.Add_Click({ Reset-Switches; $msg.Text = "The switches are back to the defaults (Start keeps it that way)." })
@@ -1027,9 +1149,8 @@ function Fill-Defaults {
   $m = Sel-Entry
   $d = $null
   if ($m) { $d = $m.defaults }
-  $actx = Get-AutoCtx $m
   $v = [ordered]@{
-    port = $Port; ctx = $(if ($m -and $actx) { "$actx" } else { "auto" })
+    port = $Port; ctx = "auto"
     chunk = "auto"; drafts = $(if ($d -and $d.mtp_drafts) { $d.mtp_drafts } else { 2 })
     think = 8192; img_min = $(if ($d) { $d.image_min } else { 0 }); img_max = $(if ($d) { $d.image_max } else { 0 })
     budget = "automatic"; prompt_cache = 8; prompt_cache_dir = ""; prefix_cache = 8; no_prefix = $false; no_swap = $false
@@ -1052,7 +1173,7 @@ function Fill-Defaults {
 # snapshots, encoders) + the KV cache of the context asked (per slot) + speech to text, against the GPU memory less
 # the driver's share. The same estimate as zero-server start -DryRun; with auto the server makes it fit itself.
 # Drawn as the fit bar (weights | context | buffers) with the parts under it; then the plain summary from it.
-function Update-Fit { Update-FitBar; Update-Summary }
+function Update-Fit { Update-FitBar; Update-Summary; $script:planDue = $true }
 # the main path's summary (two levels, 2026-12-03): the GPU, the context, the memory with the RAM kept for faster
 # prompts, what was picked, and what was changed by hand, in plain words; every figure is the fit bar's
 function Update-Summary {
@@ -1062,10 +1183,17 @@ function Update-Summary {
   $L = New-Object System.Collections.Generic.List[string]
   $gp = [math]::Max(1, [int](Get-Field "gpus"))
   $gn = $(if ($script:gpuNames.Count) { $script:gpuNames[0] } else { "Intel GPU" })
-  $L.Add("GPU: " + $(if ($gp -gt 1) { "the model split over $gp GPUs" } else { $gn }) + $(if ($mm -and $mm.integrated) { " (its memory is shared with the system RAM)" } else { "" }))
+  # (the list's cards: the memory figures below are the first card's a start uses, so they stay out for others)
+  $other = Test-GpuOther
+  if (Test-GpuList) { $L.Add((Get-GpuSumText)) }
+  else { $L.Add("GPU: " + $(if ($gp -gt 1) { "the model split over $gp GPUs" } else {
+    $gn }) + $(if ($mm -and $mm.integrated) { " (its memory is shared with the system RAM)" } else { "" })) }
   $ctx = Get-Field "ctx"
-  if ($script:over.ContainsKey("ctx") -and $ctx -match '^\d+$') { $L.Add(("Context: {0:N0} tokens (set in Advanced)" -f [int]$ctx)) }
-  else { $ac = Get-AutoCtx $m; $L.Add($(if ($ac) { "Context: {0:N0} tokens, the largest that fits" -f $ac } else { "Context: the largest that fits" })) }
+  $gp0 = $(if ($script:gpuPlanOld) { $null } else { $script:gpuPlan["all"] })
+  if ($script:over.ContainsKey("ctx") -and $ctx -match '^\d+$') { $L.Add(("Context: {0:N0} tokens" -f [int]$ctx)) }
+  else { $ac = $(if ($gp0 -and $gp0.ctx) { [int]$gp0.ctx } elseif ($other) { 0 } else { Get-AutoCtx $m })
+    $L.Add($(if ($ac) { "Context: {0:N0} tokens, the largest that fits" -f $ac } else {
+    "Context: the largest that fits" })) }
   $fp = $script:fitParts
   if ($fp -and $fp.free -gt 0) {
     $t = "Memory: {0:N1} of {1:N1} GiB" -f ($fp.need / 1GB), ($fp.free / 1GB)
@@ -1073,13 +1201,13 @@ function Update-Summary {
     elseif ($script:fitState -eq "tight") { $t += " - more than the GPU holds: the server tries part of the weights in RAM (slower), else refuses; a smaller context or auto is safer" }
     $L.Add($t)
   }
-  if ($mm) {
+  if ($mm -and -not $other) {
     $w8Off = "$(Get-Field 'budget')".Trim().ToLower() -in "off", "0"
     if ($w8Off) { $L.Add("Decoded weights kept: off (less memory, slower prompts; change in Advanced)") }
     elseif ($mm.w8_resident -and [double]$mm.w8_resident -gt 0 -and $script:fitState -eq "fits") { $L.Add(("Uses {0:N1} GiB of {1} to make prompts faster (change in Advanced)" -f ([double]$mm.w8_resident / 1GB), $(if ($mm.integrated) { "RAM" } else { "GPU memory" }))) }
     if ($mm.host_weights -and [double]$mm.host_weights -gt 0) { $L.Add(("{0:N1} GiB of the weights stay in RAM (slower answers)" -f ([double]$mm.host_weights / 1GB))) }
   }
-  if (Test-NeedsSsd $m) {
+  if (-not $other -and (Test-NeedsSsd $m)) {
     $L.Add("Slow on this PC: the model is larger than its memory, so a part is read from the SSD for every answer. " +
            "A smaller model is much faster (Get models)")
   }
@@ -1098,7 +1226,8 @@ function Update-Summary {
   $mine = @(); if ($chgLbl.Text -and $chgLbl.Text -ne "nothing") { $mine = @($chgLbl.Text -replace '\s*\(Automatic, best measured:.*\)$', '') | Where-Object { $_ } }
   # (the fields set by hand or by launcher.json, not by the automatic preset: counted, their names are Advanced's)
   $autoKeys = @($script:autoSet | Where-Object { $_.kind -eq "field" } | ForEach-Object { $_.key })
-  $ov = @($script:over.Keys | Where-Object { $_ -notin "gpus", "precise", "ctx" -and $autoKeys -notcontains $_ })
+  $ov = @($script:over.Keys | Where-Object {
+    $_ -notin "gpus", "gpu_order", "precise", "ctx" -and $autoKeys -notcontains $_ })
   if ($ov.Count) { $mine += $(if ($ov.Count -eq 1) { "1 more option" } else { "$($ov.Count) more options" }) }
   if ($mine.Count) { $L.Add("Changed by you: " + ($mine -join "; ") + " (see Advanced; Reset there)") }
   $sumLbl.Text = $L -join "`r`n"
@@ -1109,6 +1238,7 @@ function Update-FitBar {
   $mm = if ($m) { $m.memory } else { $null }
   $script:fitParts = $null; $script:fitState = "fits"; $fitBar.Invalidate()
   if (-not $mm -or -not $mm.device) { $fitLbl.Text = $(if ($m) { "no estimate yet (Refresh list)" } else { "" }); $fitLbl.ForeColor = $Pal.sub; return }
+  if (Test-GpuOther) { $fitLbl.Text = "see the cards under Run on"; $fitLbl.ForeColor = $Pal.sub; return }
   $free = [double]$mm.device - $mm.keep_free
   $gp = [math]::Max(1, [int](Get-Field "gpus"))  # (split: about 1 / N of the weights, snapshots and context per GPU)
   $w = [double]$mm.weights / $gp
@@ -1368,7 +1498,7 @@ function Update-Status {
   if ($runLbl.Text -ne $runTxt) { $runLbl.Text = $runTxt; $runLbl.Visible = [bool]$id; Fit-Rows }
   $webBtn.Enabled = -not $apiOnlyRun
   $stopBtn.Enabled = [bool]$id -and -not $busyAct
-  $startBtn.Enabled = -not $busyAct -and $grid.SelectedRows.Count -gt 0
+  Update-StartButton
   $script:speechItem.Enabled = -not $busyAct
   Update-Tray $id $busyAct
   # monitoring text
@@ -1493,6 +1623,7 @@ function Show-NoExe {
   }
 }
 function Start-List {
+  Start-GpuList; $script:planLines = @{}
   if ($script:listProc -and -not $script:listProc.HasExited) { return }
   $script:exe = Exe
   if (-not (Test-Path $script:exe)) { Show-NoExe; return }
@@ -1705,7 +1836,8 @@ function Find-Row([string]$v) {
   return $null
 }
 # zero-server's arguments for the selected model and the options as set (without -Port; $null when an option is wrong)
-function Get-StartArgs([switch]$Speech) {
+# (-ForPlan: without the choice of the cards, for the GPU list's plans, and without messages)
+function Get-StartArgs([switch]$Speech, [switch]$ForPlan) {
   if ($Speech) {
     $m = [pscustomobject]@{ alias = "none" }  # (no model's own options apply)
   } else {
@@ -1713,6 +1845,8 @@ function Get-StartArgs([switch]$Speech) {
     $m = $grid.SelectedRows[0].Tag
     if (-not $m.supported) { Show-Bar $(if ($m.note) { "$($m.file): $($m.note)" } else { "inferzero does not support this model yet (architecture $($m.arch))." }) "warn"; return $null }
   }
+  $gw = $(if ($Speech -or $ForPlan) { "" } else { Get-GpuStartReason })
+  if ($gw) { Show-Bar "$gw." "warn"; return $null }
   $a = @("start", "-Model", $m.alias)
   # (the file's Drafting and Images: the row Resolve-Entry picked, and when that row has images or another drafter
   #  than asked, -Vision off and -Drafter; zero-server takes the file's row without images then)
@@ -1729,6 +1863,7 @@ function Get-StartArgs([switch]$Speech) {
     elseif ($g.draft -ne "off" -and -not $g.img -and $m.vision -and $g.draft -ne "both") { $a += @("-Drafter", $g.draft) }
   }
   foreach ($k in @($script:over.Keys)) {
+    if ($ForPlan -and $k -in "gpus", "gpu_order") { continue }
     $v = $script:over[$k]
     switch ($k) {
       "ctx" {
@@ -1782,6 +1917,7 @@ function Get-StartArgs([switch]$Speech) {
         if ("$v".Trim() -and $script:optChoice["split_layer"] -eq "on") {
           if ("$v".Trim() -notmatch '^[0-9.]+(,[0-9.]+)+$') { Show-Bar "Layer shares: one number per GPU, GPU 0 first (e.g. 3,1), or empty." "warn"; return $null }
           $a += @("-TensorSplit", "$v".Trim())
+          if ($ForPlan) { $a += "-SplitLayer" }
         }
       }
       "npu" { $a += @("-Npu", $v) }  # (off too: a running server's on is kept otherwise)
@@ -1797,7 +1933,7 @@ function Get-StartArgs([switch]$Speech) {
   foreach ($k in $script:extraArgs.Keys) {
     # (one already given by a field above, -ListenHost by Network or -Drafter by Drafting: the field's, once;
     #  PowerShell refuses a parameter given twice, the launcher spec A5)
-    if ($a -contains "-$k") { continue }
+    if ($a -contains "-$k" -or ($ForPlan -and $k -in "Gpus", "GpuOrder", "MainGpu")) { continue }
     if ($k -eq "DSpark" -and $g -and $g.draft -eq "off") { continue }  # (a preset's drafter file, Drafting switched off)
     $v = $script:extraArgs[$k]
     if ($v -is [bool]) { if ($v) { $a += "-$k" } } else { $a += @("-$k", $(if ("$v" -match '[\s\\/]') { "`"$v`"" } else { "$v" })) }
@@ -1811,7 +1947,7 @@ function Get-StartArgs([switch]$Speech) {
   $st = $(if ($Speech) { $null } else { Get-SwState })
   foreach ($o in $script:catalog) {
     $id = $o.id
-    if ($id -eq "fn_precise" -or (Test-SwValue $o)) { continue }
+    if ($id -eq "fn_precise" -or (Test-SwValue $o) -or ($ForPlan -and $id -eq "split_layer")) { continue }
     if ($st -and (Get-SwReason $script:catalog $o $st)) { continue }
     $want = $(if ($script:optChoice.ContainsKey($id)) { "$($script:optChoice[$id])" } else { "default" })
     $have = $(if ($saved.ContainsKey($id)) { "$($saved[$id])" } else { "default" })
@@ -1832,6 +1968,7 @@ function Start-Selected([switch]$Speech) {
   }
   $a = Get-StartArgs -Speech:$Speech
   if ($null -eq $a) { return }
+  if (-not $Speech) { Save-CurrentGpus }
   $wh = if ((Get-Field "whisper") -notin "", "off") { " and Whisper" } else { "" }
   $msg.Text = if ($Speech) { "Starting speech to text only (Qwen3-ASR$wh)..." } else { "Starting $($a[2])... (loading takes 5-40 s; 35B up to 1-3 min)" }
   Start-Action $a
@@ -1930,6 +2067,7 @@ function Apply-Preset([string]$name) {
     elseif ($ink -and $ds -and @($g.entries | Where-Object { (Get-DraftMode $_) -eq "dspark" }).Count) { $g.draft = "dspark" }
   }
   $script:over.Remove("vision"); $script:over.Remove("no_mtp")
+  Use-GpuFields
   Refresh-Model
   Fill-Defaults
   $ex = if ($script:extraArgs.Count) { "; also " + (($script:extraArgs.Keys | ForEach-Object { "-$_ $($script:extraArgs[$_])" }) -join " ") } else { "" }
@@ -2009,9 +2147,15 @@ if (Test-Path $settingsFile) {
 # (Advanced stays collapsed, the user's choice of 2026-11-22 for docs/launcher-design.md; the old No MTP and Images
 #  fields are the Drafting and Images switches now, per model)
 $script:over.Remove("vision"); $script:over.Remove("no_mtp")
+# (the GPUs set there before the list, 2026-12-25: the cards ticked where a model has no choice of its own yet)
+$script:gpuText = @{ order = "$($script:over['gpu_order'])"; count = [int]$script:over["gpus"] }
+$script:over.Remove("gpus"); $script:over.Remove("gpu_order")
 function Set-AsDefault {
-  $script:over | ConvertTo-Json | Set-Content $settingsFile -Encoding utf8
-  $n = $script:over.Count
+  Save-CurrentGpus  # (the GPUs: kept per model, not here)
+  $keep = @{}; foreach ($k in @($script:over.Keys)) {
+    if ($k -notin "gpus", "gpu_order") { $keep[$k] = $script:over[$k] } }
+  $keep | ConvertTo-Json | Set-Content $settingsFile -Encoding utf8
+  $n = $keep.Count
   $t = $(if ($n) { "$n changed option(s) saved as default." } else { "No changed options: every model uses its best values." })
   if ($grid.SelectedRows.Count -gt 0 -and $grid.SelectedRows[0].Tag.supported) {
     $m = $grid.SelectedRows[0].Tag
@@ -2242,7 +2386,8 @@ $updItem.Checked = [bool]$script:upd.enabled
 $startBtn.Add_Click({ Start-Selected })
 $webBtn.Add_Click({ Start-Process "$(Base)/" })
 $grid.Add_CellDoubleClick({ param($s, $e) if ($e.RowIndex -ge 0) { Start-Selected } })
-$grid.Add_SelectionChanged({ if ($script:listing) { return }; Apply-Auto; Refresh-Model; Show-Detail; Fill-Defaults; $startBtn.Enabled = -not ($script:actProc -and -not $script:actProc.HasExited) -and $grid.SelectedRows.Count -gt 0 })
+$grid.Add_SelectionChanged({ if ($script:listing) { return }; Apply-Auto; Refresh-Model; Show-Detail; Fill-Defaults
+  Request-GpuPlan; Update-StartButton })
 $stopBtn.Add_Click({
     if ([System.Windows.Forms.MessageBox]::Show("Stop the server ($($script:running))? Its GPU memory is freed.", "inferzero", "YesNo") -eq "Yes") {
       $msg.Text = "Stopping the server..."
@@ -2252,6 +2397,7 @@ $stopBtn.Add_Click({
 
 # ---- Windows 11 styling: a dark or light title bar as the window, rounded corners, Mica behind the title bar
 # (DwmSetWindowAttribute; older Windows ignore what they do not know), dark scroll bars on a dark window
+if ($dark) { [ArcWin]::AllowDark() }
 function Set-WindowStyle($f) {
   $f.Add_HandleCreated({
       param($s)
@@ -2269,7 +2415,11 @@ function Set-DarkScroll($ctl) {
     if ($c -is [System.Windows.Forms.UpDownBase] -or $c -is [System.Windows.Forms.ComboBox]) { continue }
     if (($c -is [System.Windows.Forms.TextBox] -and $c.Multiline) -or $c -is [System.Windows.Forms.DataGridView] -or
       ($c -is [System.Windows.Forms.ScrollableControl] -and $c.AutoScroll)) {
-      try { [void][ArcWin]::SetWindowTheme($c.Handle, "DarkMode_Explorer", $null) } catch {}
+      try { [void][ArcWin]::SetWindowTheme($c.Handle, "DarkMode_Explorer", [NullString]::Value) } catch {}
+    }
+    # (a grid's scroll bars are controls of their own)
+    foreach ($b in @($c.Controls | Where-Object { $_ -is [System.Windows.Forms.ScrollBar] })) {
+      try { [void][ArcWin]::SetWindowTheme($b.Handle, "DarkMode_Explorer", [NullString]::Value) } catch {}
     }
     if ($c.Controls.Count -and $c -isnot [System.Windows.Forms.DataGridView]) { Set-DarkScroll $c }
   }
@@ -2367,6 +2517,7 @@ $timer.Add_Tick({
           Update-Status
         }
       }
+      Check-GpuList; Check-GpuPlan
       Check-Jobs
       if (($script:tick++ % 2) -eq 0) { Update-Status }
       if (($script:tick % 4) -eq 0) { Update-Log }
@@ -2426,20 +2577,54 @@ if ($SelfTest) {
         foreach ($kv in @("$env:ARC_SELFTEST_OPTS" -split ',' | Where-Object { $_ })) {
           $id, $v = $kv -split '=', 2
           if ($script:swRows.Contains($id)) { $script:swRows[$id].box.CheckState = $(switch ($v) { "on" { "Checked" } "off" { "Unchecked" } default { "Indeterminate" } }) }
-          elseif ($id -in "Attention", "Multi-GPU") { Set-GroupChoice $id $v }
+          elseif ($id -eq "Attention") { Set-GroupChoice $id $v }
         }
         $sw = @(foreach ($id in $script:swRows.Keys) { $r = $script:swRows[$id]; "$id=$($r.box.CheckState)" + $(if ($r.why.Text) { "($($r.why.Text))" } else { "" }) })
         [Console]::Out.WriteLine("selftest model: " + $modelHead.Text + "; row " + (Sel-Entry).alias + "; drafting " + (Sel-Group).draft + "; images " + $imgChk.Checked + "; " + $draftWhy.Text + $imgWhy.Text)
-        [Console]::Out.WriteLine("selftest switches: pc " + ($script:pcKinds -join ",") + "; " + ($sw -join " ") + "; attention: " + $attnWhy.Text + "; multi-gpu: " + $mgWhy.Text)
+        [Console]::Out.WriteLine("selftest switches: pc " + ($script:pcKinds -join ",") + "; " + ($sw -join " ") +
+          "; attention: " + $attnWhy.Text)
         [Console]::Out.WriteLine("selftest changed: " + $chgLbl.Text + "  |  fit: " + $fitLbl.Text)
+        [Console]::Out.WriteLine("selftest start: " + ((Get-StartArgs) -join " "))
+      }
+      # ($env:ARC_SELFTEST_GPUS = a file with what serverz --list-gpus --json would print; ARC_SELFTEST_GPU_SEL =
+      #  addresses, main first, "none" for nothing ticked; ARC_SELFTEST_GPU_SPLIT = tensor / layer;
+      #  ARC_SELFTEST_PLAN = a
+      #  file with the cards' lines, {"<address>": {"where": "ram", "ram_bytes": 1}, "all": {...}})
+      if ($env:ARC_SELFTEST_GPUS) {
+        if ($env:ARC_SELFTEST_GPU_SEL) {
+          Set-GpuChoice @($env:ARC_SELFTEST_GPU_SEL -split ',' |
+          Where-Object { $_ -ne "none" }) $(if ($env:ARC_SELFTEST_GPU_SPLIT) { $env:ARC_SELFTEST_GPU_SPLIT } else {
+          "tensor" }) }
+        # (without ARC_SELFTEST_PLAN: the plans themselves, for the simulated cards)
+        $t0 = Get-Date
+        while ((Test-GpuList) -and -not $env:ARC_SELFTEST_PLAN -and ((Get-Date) - $t0).TotalSeconds -lt 90) {
+          Check-GpuPlan
+          if (-not $script:planProc -and -not $script:planDue) { break }
+          Start-Sleep -Milliseconds 100; [System.Windows.Forms.Application]::DoEvents()
+        }
+        if (-not $env:ARC_SELFTEST_PLAN) {
+          [Console]::Out.WriteLine(("selftest plan: {0:N1} s" -f ((Get-Date) - $t0).TotalSeconds)) }
+        foreach ($g in $script:gpus) {
+          $r = $script:gpuRows[$g.pci]
+          [Console]::Out.WriteLine("selftest gpu: $($r.box.Checked) $($r.box.Enabled) $($r.box.AccessibleName)") }
+        [Console]::Out.WriteLine("selftest split: " + (@("tensor", "layer" |
+          ForEach-Object { $t = $_; $b = @($splitPanel.Controls | Where-Object { $_.Tag -eq $t })[0]
+          "$t=$($b.Checked)/$($b.Enabled)" }) -join " ") + " ($($splitWhy.Text)); " +
+          "the block $($topBox.PreferredSize.Width) of $($opt.ClientSize.Width) wide; " +
+          "start button '$($startBtn.Text)' $($startBtn.Enabled); note '$($script:gpuNote)'")
         [Console]::Out.WriteLine("selftest start: " + ((Get-StartArgs) -join " "))
       }
       # ($env:ARC_SELFTEST_ADVANCED = 1: Advanced opened for the picture; the summary of the main path printed either way)
       if ($env:ARC_SELFTEST_ADVANCED -eq "1") { $advChk.Checked = $true }
       [Console]::Out.WriteLine("selftest summary: " + ($modelHead.Text) + " | " + ($sumLbl.Text -replace "`r`n", " | ") + " | advanced " + $advChk.Checked + ", rows shown " + @($opt.Controls | Where-Object { $_.Visible }).Count + ", scroll max " + $opt.VerticalScroll.Maximum + " of " + $opt.ClientSize.Height + ", rows " + $opt.RowCount + " styles " + $opt.RowStyles.Count)
+      # (the window drawn by Windows into the picture, PrintWindow: its own scroll bars and frame, and only this window,
+      #  whatever lies over it; DrawToBitmap where that fails)
       $form.Refresh(); [System.Windows.Forms.Application]::DoEvents()
       $bmp = New-Object System.Drawing.Bitmap($form.Width, $form.Height)
-      $form.DrawToBitmap($bmp, (New-Object System.Drawing.Rectangle(0, 0, $form.Width, $form.Height)))
+      $gr = [System.Drawing.Graphics]::FromImage($bmp); $hdc = $gr.GetHdc()
+      try { $drawn = [ArcWin]::PrintWindow($form.Handle, $hdc, 2) } finally { $gr.ReleaseHdc($hdc); $gr.Dispose() }
+      if (-not $drawn) { $form.DrawToBitmap($bmp,
+        (New-Object System.Drawing.Rectangle(0, 0, $form.Width, $form.Height))) }
       $bmp.Save($SelfTest, [System.Drawing.Imaging.ImageFormat]::Png); $bmp.Dispose()
       # (the -f in its own parentheses: inside a method call its commas split the arguments, GitHub #5)
       [Console]::Out.WriteLine(("selftest: rows {0}, status '{1}', message '{2}', bar '{3}', errors: {4}" -f $grid.Rows.Count, $status.Text, $msg.Text, $(if ($bar.Visible) { $barText.Text } else { "" }), ($script:selfErrors -join " | ")))

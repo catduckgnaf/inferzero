@@ -10,6 +10,30 @@
   rest the whole context. Thinking at two strengths, tool calls, every weight type, one GPU or several. Text only. Its
   DSpark drafter drafts up to 7 tokens a step with `--mtp`, found next to the model or given with `--dflash FILE`. The
   launchers offer the Q4_K_M file with the drafter (`spark`, 4.8 GB).
+- **A benchmark no longer changes which experts the next start loads.** A MoE model that does not fit the GPU starts
+  with the experts used last (its `.lru` file). runz's measuring and checking modes (`--bench-pp`, `--kl-ref`,
+  `--dump-logits`, `--perplexity` and the others) now read that list and leave it as it was, so repeated benchmarks
+  start alike and the first prompt of your next chat keeps its experts. Plain prompts, chats and the server save it as
+  before.
+- **A model split by layers over several GPUs no longer counts its own memory twice.** Each part's expert cache was too
+  small, the more so the longer the context. Qwen4 over a B580 and an A770 (Linux): the prompt at 32K 1,114 to about
+  1,420 tok/s, generation 50 to 54; at 262K about 690 to 1,420 and 40 to 54; at 1M 334 to about 730 and 9 to 33-42. The
+  same answers. Models without an expert cache run as before. Not measured on Windows.
+- **Short prompts of MoE models faster on the A770 and on a 245K's iGPU:** 7-22 % at 512 and 1,024 tokens on the
+  A770, 11-25 % on the iGPU (Qwen3.6 and Qwen4 35B, Linux), the same results bit for bit. Chunks of 4,096 tokens as
+  before. Other Alchemist cards and Meteor Lake iGPUs get the same form, not measured there.
+- **The launchers let you choose the GPUs from a list by name** (the window and the Linux menu, with two or more GPUs):
+  each card with its free memory, PCIe speed and where the model would be with the context and prompt chunk above the
+  list. Tick one card, or several and mark the main one, then Tensor or Layer split. The choice is kept for each model.
+  Context and prompt chunk now stand in the open instead of under Advanced. `serverz --list-gpus` and `--plan-gpus` give
+  the same list and plans ([docs/plan-for.md](docs/plan-for.md)).
+  A card that is only busy now (another program holds its memory) says "not now" and leaves Start on.
+- **`ARC_GPU_ORDER` and `--gpu-order` reach every card when the driver lists each one apart** (Linux with an unlike pair
+  of cards): a number past the first driver's cards was ignored. A number that no card has is now said.
+- **The launchers offer the layer split for every model the engine splits by layers,** Gemma 4 included
+  (every model but DeepSeek).
+- **Planning a split without loading it no longer copies the weights:** the 27B over two GPUs in 1 s instead of 33 s
+  on a laptop. `zero-server` commands answer 2 s sooner while no server runs.
 - **First step of NemoChonk (Mistral 5 Nano) on the GPU: the text path, on one GPU or split over several.** The
   shared layers gained what it needs: three linear residual streams, a DeltaNet with three updates a token, latent
   experts without a gate, and the sparse attention without rotation. The real UD-IQ2_XXS file on a B580, 480 tokens
@@ -42,12 +66,15 @@
 - **First step of Nemotron-H MoE on the GPU (#245): the text path, checked on small random models and on 30B files.**
   Mamba-2 has kernels of its own (`ops_mamba.cl`); attention, the shared expert and the experts are the shared layers.
   Its width of 2,688 is padded with zeros to 2,816, which leaves the results unchanged. Q8_0, Q4_0, Q4_K, IQ4_XS and
-  IQ2_XXS models are within KL 0.00001 of the f32 reference in precise mode. The real 30B file has not run in the
-  server yet, nor split over several GPUs, and the model is not in the catalog. On the small models (Q8_0, IQ4_NL) a
+  IQ2_XXS models are within KL 0.00001 of the f32 reference in precise mode. Not split over several GPUs yet with the
+  real 30B file. On the small models (Q8_0, IQ4_NL) a
   generated token takes 75 kernel launches, from 83, with the same results bit for bit; `ARC_MOE_ROUTE_EPI=1` makes it
   71. The model has the precise mode only, with its attention in float (the shared form of Qwen3 and Gemma 4, f16 K /
   V): the 30B IQ4_XS file on a B580 is within KL 0.001 of the f32 reference on four texts, where int8 attention gave
   up to 0.0099. `--fast` is ignored with a message: one int8 pass gave KL 0.0405 on code.
+- **Nemotron-Labs Cascade 3 30B-A3B is in the catalog and both launchers** (`nemotron`: mradermacher's i1-IQ4_XS, 18 GB,
+  text only; #245). The real file ran in the server on a B580 and an A770: thinking on and off, tool calls, a
+  conversation loaded from disk after a restart, two conversations at once.
 - **The server writes Nemotron-H's chat format** (thinking, tools, its text split, llama.cpp's `tekken`). Checked with
   the published file's header: the prompts equal its own template's, and 28,847 tokens of prose, code and mixed
   scripts are llama.cpp's. Its splits (`--gpus N`, `--split layer`) give one GPU's

@@ -323,7 +323,7 @@ ARC_MOE_RG_KQ	the experts	yes	kind	the default on Xe-LPG, Alchemist, the B-serie
 ARC_MOE_RG_MAX	the experts	yes	kind	catalog + tuner
 ARC_MOE_RG_MIN	the experts	yes	kind,test	catalog + tuner
 ARC_MOE_RG_NY	the experts	yes	docs	catalog + tuner
-ARC_MOE_RG_TH	the experts	yes	kind	opt-in (=8; bit for bit; removes the 32-byte-register kinds' spills with ocloc 26.40, but the laptop 18 % slower): the 140T / A770 owners to measure, then the default where it wins
+ARC_MOE_RG_TH	the experts	yes	kind	by kind (=8 halves, =16 whole though it spills; bit for bit): whole on Xe-LPG, Alchemist
 ARC_MOE_RG_TM	the experts	yes	kind	opt-in (=32 / =64; 16-lane XMX, bit for bit, 0 scratch messages with ocloc 26.40): the B60 / B70 / B580 / B390 to measure, then the default where it wins
 ARC_MOE_RG_XEMU	tests	no	kind	stays hidden: test / log / profile
 ARC_MOE_RG_XMX	the experts	yes	sweep,kind	the default on the B-series since 2026-12-08 and the B390 since 2026-12-16 where moe_rg runs anyway (bit for bit; precise pp4096: a B60 +4.5 %, a B390 +15 %), =0 off; in place of decode + GEMM only with =1 (a B70 slower so, 2026-11-17)
@@ -406,10 +406,14 @@ ARC_SELF_CHECK	tests	no	docs	stays: the failsafe
 ARC_SELFTEST_ADVANCED	tests	no	none	stays hidden: test / log / profile
 ARC_SELFTEST_DRAFT	tests	no	none	stays hidden: test / log / profile
 ARC_SELFTEST_FIELDS	tests	no	none	stays hidden: test / log / profile
+ARC_SELFTEST_GPU_SEL	tests	no	none	stays hidden: test / log / profile
+ARC_SELFTEST_GPU_SPLIT	tests	no	none	stays hidden: test / log / profile
+ARC_SELFTEST_GPUS	tests	no	none	stays hidden: test / log / profile
 ARC_SELFTEST_IMAGES	tests	no	none	stays hidden: test / log / profile
 ARC_SELFTEST_KEEP	tests	no	none	stays hidden: test / log / profile
 ARC_SELFTEST_MODEL	tests	no	docs	stays hidden: test / log / profile
 ARC_SELFTEST_OPTS	tests	no	none	stays hidden: test / log / profile
+ARC_SELFTEST_PLAN	tests	no	none	stays hidden: test / log / profile
 ARC_SELFTEST_PRESET	tests	no	none	stays hidden: test / log / profile
 ARC_SELFTEST_START	tests	no	docs	stays hidden: test / log / profile
 ARC_SLOT_BYTES	memory and the memory plan	no	docs	stays hidden: test / log / profile
