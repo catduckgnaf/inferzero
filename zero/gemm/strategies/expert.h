@@ -1092,21 +1092,59 @@ void decode_w8_one(Layer& L, int i, int e0, int G, int N, int K) {
   int NN = G * N, KK = K, nsb = K / 256;
   const bool res = moe_one_res(i);
   cl_mem wr = res ? moe1_wr_ : moe_wq_;
+  const int wf = w8_fast_mode(), gl = moe_one_8() ? 8 : 16;
+  const size_t sb_b = raw_padded_sb_bytes(t);
+  const bool one_sl_t = t == GGML_Q4_K || t == GGML_Q5_K || t == GGML_IQ4_XS || t == GGML_IQ2_XXS ||
+                        t == GGML_IQ2_XS || t == GGML_IQ2_S || t == GGML_IQ3_XXS || t == GGML_IQ3_S;
+  const bool use_sl =
+      (wf & 1) != 0 && one_sl_t && nsb <= 16 && N % gl == 0 && (size_t)gl * nsb * sb_b <= 32768;
+  const bool skip_e = (wf & 2) != 0 && mtstart_ != nullptr && N % gl == 0;
+  if (wf > 0) w8_fast_log(wf);
+  const uint64_t dec_bytes =
+      (uint64_t)NN * nsb * (sb_b + 256 + (res ? 128 : 0)) + (uint64_t)NN * 4;
+  if (use_sl) {
+    int sl_ng = 1;
+    while (sl_ng < 4 && (size_t)(sl_ng * 2) * gl * nsb <= 256 && N % (sl_ng * 2 * gl) == 0 &&
+           (size_t)(sl_ng * 2) * gl * nsb * sb_b <= 24576)
+      sl_ng *= 2;
+    const std::string defs = (moe_one_8() ? std::string("-DONE_GL=8 ") : std::string()) +
+                             "-DW8_ONE -DW8_ONE_SL -DQT=" + std::to_string(t) +
+                             " -DSL_NSB=" + std::to_string(nsb) + " -DSL_NG=" + std::to_string(sl_ng) +
+                             (xc_ ? " -DXCACHE" : "") + (skip_e ? " -DW8_TSTART" : "") +
+                             (res ? cl_.xmx ? " -DWRES" : " -DWRES -DWRES_DP4A" : "");
+    cl_kernel k = kernel("decode", defs, "decode_w8_one_sl");
+    if (xc_) {
+      cl_mem tab = xc_->xtab[L.il];
+      if (skip_e) set_args(k, 0, tab, NN, KK, tabs_, moe_wq_, moe_wh_, wr, tab, e0, N, xoff(L, i), mtstart_);
+      else set_args(k, 0, tab, NN, KK, tabs_, moe_wq_, moe_wh_, wr, tab, e0, N, xoff(L, i));
+    } else {
+      if (skip_e) set_args(k, 0, L.ex_sub[i][e0 / G], NN, KK, tabs_, moe_wq_, moe_wh_, wr, mtstart_, e0, N);
+      else set_args(k, 0, L.ex_sub[i][e0 / G], NN, KK, tabs_, moe_wq_, moe_wh_, wr);
+    }
+    size_t gws[1] = {(size_t)NN * nsb}, lws[1] = {(size_t)sl_ng * gl * nsb};
+    launch_bytes(dec_bytes);
+    launch_tag(t, i == 2 ? "down" : i == 1 ? "up" : "gate");
+    run("decode_w8", k, 1, gws, lws);
+    return;
+  }
   size_t lx = 512 / nsb;  // (whole rows a work-group: 512 superblocks, or fewer)
-  while (lx > 1 && NN % lx) lx /= 2;
+  while (lx > 1 && N % lx) lx /= 2;
   // (ocloc 26.40 bmg-g21: the codebook types spill nothing at 128 registers, those with mins 173 there, 47 at 256)
   const bool cb = !w8_requant(t) && w8_variant(t) < 2;
   const std::string grf = std::string(cb ? "" : kGrf256) + (moe_one_8() ? "-DONE_GL=8 " : "");
   cl_kernel k = kernel("decode", grf + "-DW8_ONE -DQT=" + std::to_string(t) + " -DTOPS_N=" + std::to_string(lx * nsb) +
-                                     (xc_ ? " -DXCACHE" : "") +
+                                     (xc_ ? " -DXCACHE" : "") + (skip_e ? " -DW8_TSTART" : "") +
                                      (res ? cl_.xmx ? " -DWRES" : " -DWRES -DWRES_DP4A" : ""), "decode_w8_one");
   if (xc_) {
     cl_mem tab = xc_->xtab[L.il];
-    set_args(k, 0, tab, NN, KK, tabs_, moe_wq_, moe_wh_, wr, tab, e0, N, xoff(L, i));
+    if (skip_e) set_args(k, 0, tab, NN, KK, tabs_, moe_wq_, moe_wh_, wr, tab, e0, N, xoff(L, i), mtstart_);
+    else set_args(k, 0, tab, NN, KK, tabs_, moe_wq_, moe_wh_, wr, tab, e0, N, xoff(L, i));
   } else {
-    set_args(k, 0, L.ex_sub[i][e0 / G], NN, KK, tabs_, moe_wq_, moe_wh_, wr);
+    if (skip_e) set_args(k, 0, L.ex_sub[i][e0 / G], NN, KK, tabs_, moe_wq_, moe_wh_, wr, mtstart_, e0, N);
+    else set_args(k, 0, L.ex_sub[i][e0 / G], NN, KK, tabs_, moe_wq_, moe_wh_, wr);
   }
   size_t gws[2] = {(size_t)NN, (size_t)nsb}, lws[2] = {lx, (size_t)nsb};
+  launch_bytes(dec_bytes);
   launch_tag(t, i == 2 ? "down" : i == 1 ? "up" : "gate");
   run("decode_w8", k, 2, gws, lws);
 }

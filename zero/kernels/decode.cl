@@ -1175,8 +1175,15 @@ __kernel void h8r_decode(__global const uchar* raw, int N, int K, __global const
 // words kept over the barrier (64 registers) spilled with 256 registers, ocloc 26.40 bmg-g21. grid (N, K / 256), local
 // (LSZ, K / 256), LSZ dividing N. -DWRES: what that rounding leaves out, in wr, 4 bits a value in steps of 1/14 of the
 // row's scale: a word holds 8 values in order (the DPAS's), -DWRES_DP4A: byte j values j and j + 4
+#ifndef W8_ONE_SL
 __kernel void decode_w8_one(__global const uchar* raw, int N, int K, __global const uint* tabs, __global uint* wq,
-                            __global uint* wh, __global uint* wr XARGS_W8) {
+                            __global uint* wh, __global uint* wr XARGS_W8 TARGS_W8) {
+#ifdef W8_TSTART
+  {
+    const int ex_id = xe0 + get_global_id(0) / xn;
+    if (tstart[ex_id + 1] == tstart[ex_id]) return;
+  }
+#endif
   __local float tops[TOPS_N];  // (a work-group's superblocks)
   const int wgs = get_local_size(0) * get_local_size(1);
 #ifdef GRID_OFF
@@ -1266,6 +1273,290 @@ __kernel void decode_w8_one(__global const uchar* raw, int N, int K, __global co
     }
   }
 }
+#else  // W8_ONE_SL
+// Coalesced SLM decode_w8_one (ARC_W8_FAST bit 1, optional -DW8_TSTART bit 2): stages SL_NG * ONE_GL whole rows
+// (SL_NSB superblocks each) via 16-byte coalesced reads, computes Q4_K / Q5_K directly from SLM with 0 spills at
+// 128 GRF, and skips decode32 in pass 1 for ONE_TOPQ types. Bit for bit with decode_w8_one.
+__attribute__((intel_reqd_sub_group_size(ONE_GL)))
+__kernel void decode_w8_one_sl(__global const uchar* raw, int N, int K, __global const uint* tabs, __global uint* wq,
+                               __global uint* wh, __global uint* wr XARGS_W8 TARGS_W8) {
+#ifdef W8_TSTART
+  {
+    const int ex_id = xe0 + (get_group_id(0) * (SL_NG * ONE_GL)) / xn;
+    if (tstart[ex_id + 1] == tstart[ex_id]) return;
+  }
+#endif
+  const int lid = get_local_id(0), nsb = SL_NSB, wgs = SL_NG * ONE_GL * SL_NSB;
+  const int g0 = get_group_id(0) * SL_NG, n0 = g0 * ONE_GL;
+#ifdef GRID_OFF
+  __local uint lgrid[GRID_N];
+  for (int i = lid; i < GRID_N; i += wgs) lgrid[i] = tabs[GRID_OFF + i];
+  const uint* grid = lgrid;
+#else
+  const uint* grid = tabs;
+#endif
+#ifdef AUX_OFF
+  __local uint laux[AUX_N];
+  for (int i = lid; i < AUX_N; i += wgs) laux[i] = tabs[AUX_OFF + i];
+  const uint* aux = laux;
+#else
+  const uint* aux = tabs;
+#endif
+  __local uint sl[SL_NG * ONE_GL * SL_NSB * (BBP / 4)];
+  __local float tops[SL_NG * ONE_GL * SL_NSB];
+  {
+#ifdef XCACHE
+    __global const uint* src = (__global const uint*)XROW(raw, xoff, xe0 + n0 / xn, 0, n0 % xn, 0);
+#else
+    __global const uint* src = (__global const uint*)(raw + (size_t)n0 * nsb * BBP);
+#endif
+    const int n_u4 = (SL_NG * ONE_GL * SL_NSB * BBP) / 16;
+    for (int i = lid; i < n_u4; i += wgs) vstore4(vload4(i, src), i, sl);
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const int lane = lid & (ONE_GL - 1), sg = lid / ONE_GL;
+  const int lg = sg / nsb, s = sg % nsb, g = g0 + lg, n = g * ONE_GL + lane;
+  __local const uint* ps = sl + ((lg * ONE_GL + lane) * nsb + s) * (BBP / 4);
+  const size_t at = ((size_t)g * nsb + s) * 64 * ONE_GL + lane;
+  __global uint* dst = wq + at;
+#if QT == Q4_K || QT == Q5_K
+  const uint4 hv = vload4(0, ps);
+  const float d = f16(hv.s0 & 0xFFFFu), dmin = f16(hv.s0 >> 16);
+  uchar scb[12];
+  scb[0] = hv.s1 & 0xFFu; scb[1] = (hv.s1 >> 8) & 0xFFu;
+  scb[2] = (hv.s1 >> 16) & 0xFFu; scb[3] = (hv.s1 >> 24) & 0xFFu;
+  scb[4] = hv.s2 & 0xFFu; scb[5] = (hv.s2 >> 8) & 0xFFu;
+  scb[6] = (hv.s2 >> 16) & 0xFFu; scb[7] = (hv.s2 >> 24) & 0xFFu;
+  scb[8] = hv.s3 & 0xFFu; scb[9] = (hv.s3 >> 8) & 0xFFu;
+  scb[10] = (hv.s3 >> 16) & 0xFFu; scb[11] = (hv.s3 >> 24) & 0xFFu;
+  float fs[8], fm[8];
+#pragma unroll
+  for (int ib = 0; ib < 8; ++ib) {
+    int sc, mn;
+    if (ib < 4) { sc = scb[ib] & 63; mn = scb[ib + 4] & 63; }
+    else { sc = (scb[ib + 4] & 0xF) | ((scb[ib - 4] >> 6) << 4); mn = (scb[ib + 4] >> 4) | ((scb[ib] >> 6) << 4); }
+    fs[ib] = d * (float)sc;
+    fm[ib] = dmin * (float)mn;
+  }
+#if QT == Q5_K
+  const uint4 qh0 = vload4(0, ps + 4), qh1 = vload4(0, ps + 8);
+  const uint qhw[8] = {qh0.s0, qh0.s1, qh0.s2, qh0.s3, qh1.s0, qh1.s1, qh1.s2, qh1.s3};
+  const int qbase = 12;
+#else
+  const int qbase = 4;
+#endif
+  float top = 0.0f;
+  for (int j = 0; j < 4; ++j) {
+    const uint4 q0 = vload4(0, ps + qbase + 8 * j);
+    const uint4 q1 = vload4(0, ps + qbase + 4 + 8 * j);
+    const uint qw[8] = {q0.s0, q0.s1, q0.s2, q0.s3, q1.s0, q1.s1, q1.s2, q1.s3};
+    const int ib0 = 2 * j, ib1 = 2 * j + 1;
+#if QT == Q5_K
+    char4 hi0 = as_char4((qw[0] & 0x0F0F0F0Fu) | (((qhw[0] >> ib0) & 0x01010101u) << 4)), lo0 = hi0;
+    char4 hi1 = as_char4(((qw[0] >> 4) & 0x0F0F0F0Fu) | (((qhw[0] >> ib1) & 0x01010101u) << 4)), lo1 = hi1;
+#else
+    char4 hi0 = as_char4(qw[0] & 0x0F0F0F0Fu), lo0 = hi0;
+    char4 hi1 = as_char4((qw[0] >> 4) & 0x0F0F0F0Fu), lo1 = hi1;
+#endif
+#pragma unroll
+    for (int k = 1; k < 8; ++k) {
+#if QT == Q5_K
+      const char4 c0 = as_char4((qw[k] & 0x0F0F0F0Fu) | (((qhw[k] >> ib0) & 0x01010101u) << 4));
+      const char4 c1 = as_char4(((qw[k] >> 4) & 0x0F0F0F0Fu) | (((qhw[k] >> ib1) & 0x01010101u) << 4));
+#else
+      const char4 c0 = as_char4(qw[k] & 0x0F0F0F0Fu);
+      const char4 c1 = as_char4((qw[k] >> 4) & 0x0F0F0F0Fu);
+#endif
+      hi0 = max(hi0, c0); lo0 = min(lo0, c0);
+      hi1 = max(hi1, c1); lo1 = min(lo1, c1);
+    }
+    const char2 h0 = max(hi0.xy, hi0.zw), l0 = min(lo0.xy, lo0.zw);
+    const char2 h1 = max(hi1.xy, hi1.zw), l1 = min(lo1.xy, lo1.zw);
+    const float a0 = fs[ib0], b0 = fm[ib0], a1 = fs[ib1], b1 = fm[ib1];
+    top = fmax(top, fmax(fabs(a0 * (float)max(h0.x, h0.y) - b0), fabs(a0 * (float)min(l0.x, l0.y) - b0)));
+    top = fmax(top, fmax(fabs(a1 * (float)max(h1.x, h1.y) - b1), fabs(a1 * (float)min(l1.x, l1.y) - b1)));
+  }
+  tops[(lg * nsb + s) * ONE_GL + lane] = top;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (int i = 0; i < nsb; ++i) top = fmax(top, tops[(lg * nsb + i) * ONE_GL + lane]);
+  const float inv = top > 0.0f ? 127.0f / top : 0.0f;
+  if (s == 0) wh[n] = as_uint(top / 127.0f);
+  for (int j = 0; j < 4; ++j) {
+    const uint4 q0 = vload4(0, ps + qbase + 8 * j);
+    const uint4 q1 = vload4(0, ps + qbase + 4 + 8 * j);
+    const uint qw[8] = {q0.s0, q0.s1, q0.s2, q0.s3, q1.s0, q1.s1, q1.s2, q1.s3};
+    const int ib0 = 2 * j, ib1 = 2 * j + 1;
+    const float a0 = fs[ib0] * inv, b0 = fm[ib0] * inv;
+    const float a1 = fs[ib1] * inv, b1 = fm[ib1] * inv;
+#ifdef WRES
+    uint res0 = 0, res1 = 0;
+#endif
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+#if QT == Q5_K
+      const char4 c0 = as_char4((qw[k] & 0x0F0F0F0Fu) | (((qhw[k] >> ib0) & 0x01010101u) << 4));
+      const char4 c1 = as_char4(((qw[k] >> 4) & 0x0F0F0F0Fu) | (((qhw[k] >> ib1) & 0x01010101u) << 4));
+#else
+      const char4 c0 = as_char4(qw[k] & 0x0F0F0F0Fu);
+      const char4 c1 = as_char4((qw[k] >> 4) & 0x0F0F0F0Fu);
+#endif
+      const float4 v0 = convert_float4(c0) * a0 - b0;
+      const int4 qi0 = clamp(convert_int4_rte(v0), -127, 127);
+      dst[(8 * ib0 + k) * ONE_GL] = as_uint(convert_char4(qi0));
+      const float4 v1 = convert_float4(c1) * a1 - b1;
+      const int4 qi1 = clamp(convert_int4_rte(v1), -127, 127);
+      dst[(8 * ib1 + k) * ONE_GL] = as_uint(convert_char4(qi1));
+#ifdef WRES
+      const uint4 r0 = as_uint4(clamp(convert_int4_rte((v0 - convert_float4(qi0)) * 14.0f), -7, 7)) & 15u;
+      const uint4 r1 = as_uint4(clamp(convert_int4_rte((v1 - convert_float4(qi1)) * 14.0f), -7, 7)) & 15u;
+#ifdef WRES_DP4A
+      const uint r40 = (r0.x | (r0.y << 8) | (r0.z << 16) | (r0.w << 24)) << (4 * (k & 1));
+      const uint r41 = (r1.x | (r1.y << 8) | (r1.z << 16) | (r1.w << 24)) << (4 * (k & 1));
+#else
+      const uint r40 = (r0.x | (r0.y << 4) | (r0.z << 8) | (r0.w << 12)) << (16 * (k & 1));
+      const uint r41 = (r1.x | (r1.y << 4) | (r1.z << 8) | (r1.w << 12)) << (16 * (k & 1));
+#endif
+      res0 = k & 1 ? res0 | r40 : r40;
+      res1 = k & 1 ? res1 | r41 : r41;
+      if (k & 1) {
+        wr[((size_t)g * nsb + s) * 32 * ONE_GL + lane + (4 * ib0 + k / 2) * ONE_GL] = res0;
+        wr[((size_t)g * nsb + s) * 32 * ONE_GL + lane + (4 * ib1 + k / 2) * ONE_GL] = res1;
+      }
+#endif
+    }
+  }
+#elif QT == IQ4_XS
+  const uint2 hdr = vload2(0, ps);
+  const float d = f16(hdr.x & 0xFFFFu);
+  const uint sh = hdr.x >> 16, slw = hdr.y;
+  float top = 0.0f;
+#pragma unroll
+  for (int ib = 0; ib < 8; ++ib) {
+    const int sc = (int)(((slw >> (4 * ib)) & 0xFu) | (((sh >> (2 * ib)) & 3u) << 4)) - 32;
+    top = fmax(top, fabs(d * (float)sc) * ONE_TOPQ);
+  }
+  tops[(lg * nsb + s) * ONE_GL + lane] = top;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (int i = 0; i < nsb; ++i) top = fmax(top, tops[(lg * nsb + i) * ONE_GL + lane]);
+  const float inv = top > 0.0f ? 127.0f / top : 0.0f, z0 = 0.0f * inv;
+  if (s == 0) wh[n] = as_uint(top / 127.0f);
+  const uchar* kv = (const uchar*)aux;
+  for (int ib = 0; ib < 8; ++ib) {
+    const int sc = (int)(((slw >> (4 * ib)) & 0xFu) | (((sh >> (2 * ib)) & 3u) << 4)) - 32;
+    const float a = d * (float)sc * inv;
+    const uint4 b4 = vload4(0, ps + 2 + 4 * ib);
+    const uint bw[4] = {b4.s0, b4.s1, b4.s2, b4.s3};
+    uint wv[8];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const uint b = bw[k];
+      wv[k] = kv[b & 0xF] | ((uint)kv[(b >> 8) & 0xF] << 8) | ((uint)kv[(b >> 16) & 0xF] << 16) |
+              ((uint)kv[(b >> 24) & 0xF] << 24);
+      wv[4 + k] = kv[(b >> 4) & 0xF] | ((uint)kv[(b >> 12) & 0xF] << 8) | ((uint)kv[(b >> 20) & 0xF] << 16) |
+                  ((uint)kv[(b >> 28) & 0xF] << 24);
+    }
+#ifdef WRES
+    uint res = 0;
+#endif
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const float4 v = convert_float4(as_char4(wv[k])) * a - z0;
+      const int4 q = clamp(convert_int4_rte(v), -127, 127);
+      dst[(8 * ib + k) * ONE_GL] = as_uint(convert_char4(q));
+#ifdef WRES
+      const uint4 r = as_uint4(clamp(convert_int4_rte((v - convert_float4(q)) * 14.0f), -7, 7)) & 15u;
+#ifdef WRES_DP4A
+      const uint r4 = (r.x | (r.y << 8) | (r.z << 16) | (r.w << 24)) << (4 * (k & 1));
+#else
+      const uint r4 = (r.x | (r.y << 4) | (r.z << 8) | (r.w << 12)) << (16 * (k & 1));
+#endif
+      res = k & 1 ? res | r4 : r4;
+      if (k & 1) wr[((size_t)g * nsb + s) * 32 * ONE_GL + lane + (4 * ib + k / 2) * ONE_GL] = res;
+#endif
+    }
+  }
+#elif defined(ONE_TOPQ)
+  float top = 0.0f;
+#if QT == IQ2_XXS
+  {
+    const float d0 = f16(ps[16] & 0xFFFFu) * 0.125f;
+#pragma unroll
+    for (int ib = 0; ib < 8; ++ib)
+      top = fmax(top, fabs(d0 * (float)(1 + 2 * (int)(ps[2 * ib + 1] >> 28))) * ONE_TOPQ);
+  }
+#elif QT == IQ2_XS
+  {
+    const float d0 = f16(ps[18] & 0xFFFFu) * 0.125f;
+#pragma unroll
+    for (int ib = 0; ib < 8; ++ib) {
+      const uint scb = (ps[16 + (ib >> 2)] >> (8 * (ib & 3))) & 0xFFu;
+      top = fmax(top, fabs(d0 * (float)(1 + 2 * (int)(scb & 0xFu))) * ONE_TOPQ);
+      top = fmax(top, fabs(d0 * (float)(1 + 2 * (int)(scb >> 4))) * ONE_TOPQ);
+    }
+  }
+#elif QT == IQ2_S
+  {
+    const float d0 = f16(ps[20] & 0xFFFFu) * 0.125f;
+#pragma unroll
+    for (int ib = 0; ib < 8; ++ib) {
+      const uint scb = (ps[18 + (ib >> 2)] >> (8 * (ib & 3))) & 0xFFu;
+      top = fmax(top, fabs(d0 * (float)(1 + 2 * (int)(scb & 0xFu))) * ONE_TOPQ);
+      top = fmax(top, fabs(d0 * (float)(1 + 2 * (int)(scb >> 4))) * ONE_TOPQ);
+    }
+  }
+#elif QT == IQ3_XXS
+  {
+    const float d0 = f16(ps[24] & 0xFFFFu) * 0.25f;
+#pragma unroll
+    for (int ib = 0; ib < 8; ++ib)
+      top = fmax(top, fabs(d0 * (float)(1 + 2 * (int)(ps[16 + ib] >> 28))) * ONE_TOPQ);
+  }
+#elif QT == IQ3_S
+  {
+    const float d0 = f16(ps[27] & 0xFFFFu);
+    const uint scw = ps[26];
+#pragma unroll
+    for (int ib = 0; ib < 8; ++ib)
+      top = fmax(top, fabs(d0 * (float)(1 + 2 * (int)((scw >> (4 * ib)) & 0xFu))) * ONE_TOPQ);
+  }
+#endif
+  tops[(lg * nsb + s) * ONE_GL + lane] = top;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  for (int i = 0; i < nsb; ++i) top = fmax(top, tops[(lg * nsb + i) * ONE_GL + lane]);
+  const float inv = top > 0.0f ? 127.0f / top : 0.0f;
+  if (s == 0) wh[n] = as_uint(top / 127.0f);
+  const uchar* p = (const uchar*)ps;
+  for (int ib = 0; ib < 8; ++ib) {
+    uint wv[8];
+    int sc0, sc1, mn0, mn1;
+    float d, dmin;
+    decode32(p, ib, grid, aux, wv, &sc0, &sc1, &mn0, &mn1, &d, &dmin);
+#ifdef WRES
+    uint res = 0;
+#endif
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const float a = d * (k < 4 ? sc0 : sc1) * inv, b = dmin * (k < 4 ? mn0 : mn1) * inv;
+      const float4 v = convert_float4(as_char4(wv[k])) * a - b;
+      const int4 q = clamp(convert_int4_rte(v), -127, 127);
+      dst[(8 * ib + k) * ONE_GL] = as_uint(convert_char4(q));
+#ifdef WRES
+      const uint4 r = as_uint4(clamp(convert_int4_rte((v - convert_float4(q)) * 14.0f), -7, 7)) & 15u;
+#ifdef WRES_DP4A
+      const uint r4 = (r.x | (r.y << 8) | (r.z << 16) | (r.w << 24)) << (4 * (k & 1));
+#else
+      const uint r4 = (r.x | (r.y << 4) | (r.z << 8) | (r.w << 12)) << (16 * (k & 1));
+#endif
+      res = k & 1 ? res | r4 : r4;
+      if (k & 1) wr[((size_t)g * nsb + s) * 32 * ONE_GL + lane + (4 * ib + k / 2) * ONE_GL] = res;
+#endif
+    }
+  }
+#else
+#error "W8_ONE_SL: unsupported QT"
+#endif
+}
+#endif  // W8_ONE_SL
 #endif  // W8_ONE
 
 // Same conversion for 16 rows of SL_NSB superblocks (the whole rows: K = 256 * SL_NSB) per work-group of

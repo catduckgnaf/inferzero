@@ -458,7 +458,7 @@ ARC_VIT_F32	the encoders (vision, audio, speech)	yes	docs	registry row
 ARC_VIT_Q2	the encoders (vision, audio, speech)	yes	kind	registry row
 ARC_VIT_XMX	the encoders (vision, audio, speech)	yes	kind	B-series on (Qwen images, 2026-12-18), the 140T and Alchemist since 2026-12-22 (the encoder -27 % / -15 %, #127 / #125); others to measure (KindEntry::vit_xmx)
 ARC_VIT_XMX_LANES	the encoders (vision, audio, speech)	yes	kind	stays hidden: test / log / profile
-ARC_W8_FAST	the prompt GEMMs	yes	kind	opt-in everywhere (bit for bit, the W8 decode of Q4_K / Q5_K / Q2_K with its header first, none for experts without tokens; a Pro B70 +2.6-4.5 %, #304): the other kinds to measure, then the default where it wins
+ARC_W8_FAST	the prompt GEMMs	yes	kind	opt-in everywhere (bit for bit, coalesced SLM header-first decode for decode_w8_sl and decode_w8_one, skipping experts without tokens; #304): the other kinds to measure, then the default where it wins
 ARC_W8_MINS	the prompt GEMMs	yes	docs	registry row
 ARC_W8_PARTIAL_GB	the prompt GEMMs	yes	sweep,kind	registry row
 ARC_W8_RESIDENT	the prompt GEMMs	yes	kind	registry row
