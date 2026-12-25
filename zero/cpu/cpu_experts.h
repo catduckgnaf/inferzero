@@ -293,8 +293,9 @@ template <bool G> struct BlkIq2xs {
 // (IQ1: 8 * grid + delta, the grid -1 / 0 / 1, the delta +-1 a block of 32 (IQ1_S) or of 8 (IQ1_M))
 inline __m256i iq1_w8(const int idx[4], __m256i delta) {
   const __m256i g = _mm256_set_epi64x(iq1s_grid[idx[3]], iq1s_grid[idx[2]], iq1s_grid[idx[1]], iq1s_grid[idx[0]]);
-  const __m256i g2 = _mm256_add_epi8(g, g), g4 = _mm256_add_epi8(g2, g2);
-  return _mm256_add_epi8(_mm256_add_epi8(g4, g4), delta);
+  // (8 g as a masked shift: MSVC 19 /O2 makes three byte doublings one wider shift without the mask, bits of one byte
+  //  landing in the next, 2026-12-25)
+  return _mm256_add_epi8(_mm256_and_si256(_mm256_slli_epi16(g, 3), _mm256_set1_epi8(-8)), delta);
 }
 template <bool G> struct BlkIq1s {
   static constexpr size_t SB = G ? 56 : 50;

@@ -115,7 +115,8 @@ int main() {
   // (2026-12-25) every other type an expert can have: the codebook types and the small blocks, whole superblocks in
   // both layouts, and rows of an odd count of blocks where a block is less than a superblock
   for (uint32_t t : {GGML_IQ1_S, GGML_IQ1_M, GGML_IQ2_XXS, GGML_IQ2_XS, GGML_IQ2_S, GGML_IQ3_XXS, GGML_IQ3_S,
-                     GGML_IQ4_XS, GGML_IQ4_NL, GGML_Q2_0, GGML_Q4_0, GGML_Q4_1, GGML_Q8_0, GGML_Q8_1, GGML_MXFP4, GGML_NVFP4}) {
+                     GGML_IQ4_XS, GGML_IQ4_NL, GGML_Q2_0, GGML_Q4_0, GGML_Q4_1, GGML_Q8_0, GGML_Q8_1,
+                     GGML_MXFP4, GGML_NVFP4}) {
     int blk = 0, bytes = 0;
     ggml_block_info(t, blk, bytes);
     const size_t bb = gguf_sb_bytes(t), bp = raw_padded_sb_bytes(t);
