@@ -176,7 +176,7 @@ static bool vit_part(ClRt& cl, bool emu, bool sg8) {
   }
 
   // ---- the attention: 16 heads, every patch sees every patch
-  for (const int hd : {64, 72}) {
+  for (const int hd : {64, 72, 128}) {  // (128: NemoChonk's)
     const int nh = emu ? 2 : 16;
     const std::string d = " -DHD=" + std::to_string(hd);
     std::vector<cl_kernel> ks, kp;

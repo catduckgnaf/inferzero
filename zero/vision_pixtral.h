@@ -168,7 +168,8 @@ class VisionPixtral : public ImageGridEncoder {
   }
 
  private:
-  // (the XMX forms are not compared with this encoder yet: heads of 128 have no vit_attn_x form)
+  // (the XMX attention has a form for its heads of 128, not timed or compared with the reference on a card yet:
+  //  ARC_VIT_ATTN_XMX=1 asks for it. The products are int8, on XMX through the shared GEMM layer)
   bool kind_xmx() const override { return false; }
   bool loaded_ = false;
   float mean_[3] = {0.5f, 0.5f, 0.5f}, std_[3] = {0.5f, 0.5f, 0.5f};

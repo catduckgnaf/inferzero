@@ -67,7 +67,7 @@ void run_vit_attn(const char* name, const gemm::VitAttnIn& a, const gemm::VitAtt
 // rows with soft and sharp scores against vit_attn_rows, the valid rows not a whole number of groups or key spans and
 // NaNs after them
 bool vit_attn_x_ok(int hd) {
-  if (hd != 64 && hd != 72) return false;
+  if (hd != 64 && hd != 72 && hd != 128) return false;
   static std::mutex mu;
   static std::map<std::string, bool> known;
   std::lock_guard<std::mutex> g(mu);
