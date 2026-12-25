@@ -7,7 +7,7 @@ On Windows: `zero-server start -Opt <id>` turns one on (kept for later starts), 
 ## CPU experts (`ARC_XCPU=1`)
 
 - **What it does:** A MoE model's experts that are not on the card are computed by the CPU from RAM instead of being copied over PCIe.
-- **Default:** on: Flash Next on discrete 16-lane cards (B-series, Max); off: other models, Alchemist, iGPUs; no effect on Nemotron-H and NemoChonk (experts without a gate matrix).
+- **Default:** on: Flash Next on discrete 16-lane cards (B-series, Max); off: other models, Alchemist, iGPUs.
 - **Best for:** b-series, multi-gpu, moe.
 - **Cost:** none (RAM the expert tier already uses).
 - **Output:** slightly different, checked against f32 (KL).

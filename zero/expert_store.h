@@ -4,8 +4,9 @@
 // Every (layer, expert) is one record: its gate, up and down rows one after the other in the GPU raw form inferzero
 // uploads (src/quants.h gpu_raw_sb: regrouped / padded superblocks), the record padded to a multiple of 4 KB, so one
 // unbuffered read (FILE_FLAG_NO_BUFFERING: no Windows file cache in RAM) brings a whole expert, ready for the GPU.
-// The file is made from the GGUF when missing or when it does not match the GGUF (size, time, name: the fingerprint),
-// and reused otherwise (a layer more than this run reads is no mismatch: layers_fit); it can be deleted at any time.
+// The file is made from the GGUF when missing or when it does not match the GGUF (size, time, name: the fingerprint;
+// a split GGUF's later parts by their time alone, newer_part), and reused otherwise (a layer more than this run reads
+// is no mismatch: layers_fit); it can be deleted at any time.
 #pragma once
 #include <atomic>
 #include <condition_variable>
@@ -501,7 +502,14 @@ struct ExpertStore {
       }
       path = fixed_path;
     }
-    if (!valid(fp, package)) {
+    // (the fingerprint is part 1's, a few MB of keys in unsloth's splits: a part with the experts, replaced or
+    //  downloaded to its end after the expert file was written, left the old experts in use; 2026-12-25)
+    const bool there = valid(fp, package);
+    const std::string newer = there && !package ? newer_part(f, path) : std::string();
+    if (!newer.empty())
+      zlog::eprintf("inferzero: %s changed after the expert file was made from it: writing the expert file again\n",
+                    newer.c_str());
+    if (!there || !newer.empty()) {
       if (package)
         throw std::runtime_error("the package's expert file is missing or does not match: " + path +
                                  " (make the package again from the original GGUF: serverz --pack <gguf>)");
@@ -879,6 +887,18 @@ struct ExpertStore {
     uint32_t magic, version;
     uint64_t fingerprint, layers, experts, bytes;
   };
+  // a split GGUF's later part written after `file` was (its path; empty: none, or no such file)
+  static std::string newer_part(const GgufFile& f, const std::string& file) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const auto made = fs::last_write_time(file, ec);
+    if (ec) return {};
+    for (const std::string& p : f.part_paths()) {
+      const auto t = fs::last_write_time(p, ec);
+      if (!ec && t > made) return p;
+    }
+    return {};
+  }
   bool valid(uint64_t fp, bool any_fp = false) {
     std::error_code ec;
     if (!std::filesystem::exists(path, ec)) return false;
@@ -1026,7 +1046,7 @@ struct ExpertStore {
     // same bytes are written either way, so the file is the same. Anything else: the .tmp removed as before (S7)
     size_t start_l = 0;
     uint64_t pos = 0;
-    const bool resume = resume_point(tmp, rs, fp, hb, first, start_l, pos);
+    const bool resume = newer_part(f, rs).empty() && resume_point(tmp, rs, fp, hb, first, start_l, pos);
     if (!resume) {
       plat::remove_file(rs.c_str());
       drop_stale_tmp(tmp, lock);  // (S7)
@@ -1236,6 +1256,13 @@ struct ExpertStore {
       throw std::runtime_error("cannot rename " + tmp + " (" + std::to_string(plat::last_error()) + ")");
     out.done = true;
     plat::remove_file(rs.c_str());
+    // (a part dated after now, by a clock that was wrong: the file takes its date, or every start would write it again)
+    for (std::string p = newer_part(f, path); !p.empty();) {
+      std::error_code ec;
+      std::filesystem::last_write_time(path, std::filesystem::last_write_time(p, ec), ec);
+      const std::string q = newer_part(f, path);
+      p = q == p ? std::string() : q;
+    }
     build_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     built = true;
   }

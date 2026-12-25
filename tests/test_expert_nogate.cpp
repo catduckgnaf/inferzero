@@ -4,7 +4,8 @@
 //   GPU raw form (a block with a gate in the same model: gate, up, down, as ever);
 // - down_rows, a model kept at a padded width: zero rows after the file's down rows, and a file name of its own;
 // - float experts written as Q8_0 records;
-// - a second open takes the same file instead of writing it again, and so does the package made from it.
+// - a second open takes the same file instead of writing it again, and so does the package made from it;
+// - a split model whose second part (its experts) is replaced: the file is written again from the new part.
 // Build: .\build.ps1 tests\test_expert_nogate.cpp      Linux: ./build.sh test_expert_nogate
 // Run:   .\bin\test_expert_nogate.exe EMPTY_FOLDER     (its GGUFs and data folder go there; prints ALL OK)
 #include "../tools/tiny_gguf.h"
@@ -46,9 +47,11 @@ static std::vector<uint8_t> want_part(const GgufTensor& t, int e, uint32_t ty, u
 }
 
 // block 0 has no experts, block 2 a gate too, blocks 1 and 3 up and down alone
-static void write_model(const std::string& path, uint32_t type, int ff) {
-  Rng rng(7);
+// (part 2 of a split model with split.no 1: the seed gives other weights of the same sizes)
+static void write_model(const std::string& path, uint32_t type, int ff, bool part2 = false, int seed = 7) {
+  Rng rng(seed);
   Model m;
+  if (part2) m.u32("split.no", 1), m.u32("split.count", 2);
   m.str("general.architecture", "nogate");
   m.u32("nogate.block_count", kLayers);
   m.u32("nogate.expert_count", kExperts);
@@ -164,6 +167,35 @@ int main(int argc, char** argv) {
     st.open_or_build(pk, r.gguf, pre, kExperts);
     CHECK(!st.built && fs::equivalent(st.path, r.experts));
     check_records(what, f, st, pre, 0);
+  }
+  {
+    const std::string what = "split";
+    const std::string a = (dir / "s-00001-of-00002.gguf").string(), b = (dir / "s-00002-of-00002.gguf").string();
+    {
+      Model m;
+      m.str("general.architecture", "nogate");
+      m.u32("nogate.block_count", kLayers);
+      m.u32("nogate.expert_count", kExperts);
+      m.u32("split.no", 0), m.u32("split.count", 2);
+      m.tensor("output_norm.weight", F(kWidth, 1.0f), GGML_F32, {(uint64_t)kWidth});
+      m.write(a);
+    }
+    std::vector<std::string> pre(kLayers + 1);
+    for (int il = 1; il < kLayers; ++il) pre[il] = "blk." + std::to_string(il) + ".";
+    // (part 2 at each step: the first, the same again, other weights, the same again; the even steps write the file)
+    for (int step = 0; step < 4; ++step) {
+      if (step % 2 == 0) {
+        write_model(b, GGML_Q8_0, 64, true, 7 + step);
+        // (the file systems' clocks tick coarsely: the new part's time set past the expert file's by hand; a time after
+        //  now, which the new expert file takes over, so step 3 does not write it again)
+        if (step) fs::last_write_time(b, fs::file_time_type::clock::now() + std::chrono::seconds(2));
+      }
+      GgufFile f(a);
+      ExpertStore st;
+      st.open_or_build(f, a, pre, kExperts);
+      CHECK(st.built == (step % 2 == 0));
+      check_records(what, f, st, pre, 0);
+    }
   }
   if (!fails) printf("ALL OK (%d models)\n", (int)(sizeof cases / sizeof cases[0]));
   return fails ? 1 : 0;

@@ -111,6 +111,10 @@
   (Alchemist, the Arc 140T; `gdn_ahead8.cl`), there for Qwen3.5 / 3.6 / 3.8 and Qwen4 too. Not run on a GPU yet: the
   kernels' text run on the CPU is within 0.00001 of the rule computed token by token in f64, and it compiles for these
   GPUs without spills. Off by default until its speed and KL are measured; the B-series default for Qwen is unchanged.
+- **A MoE model in several GGUF files no longer runs on old experts after one of its files changed.** The expert file
+  was matched to the first part alone. When a later part, where the experts are, was replaced or finished downloading
+  after the first start, the old expert file stayed in use and the text could be garbage. It is written again now, with
+  a line that names the part.
 
 ## 2026-12-24: released as 2026.12.24.01
 

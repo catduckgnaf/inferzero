@@ -236,6 +236,13 @@ class GgufFile {
     return false;
   }
 
+  // (the paths of a split model's other parts, 2 to N)
+  std::vector<std::string> part_paths() const {
+    std::vector<std::string> r;
+    for (const auto& f : parts_) r.push_back(f->path);
+    return r;
+  }
+
   // (the file and the byte offset in it of mapped bytes [p, p + n), this file's or a part's: S4's read again, without
   //  the mapping, after a page could not be read)
   bool locate(const void* p, size_t n, std::string& file, uint64_t& off) const {
