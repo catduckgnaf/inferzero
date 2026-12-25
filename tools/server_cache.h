@@ -409,7 +409,9 @@
     const auto t0 = clk::now();
     // the snapshot at the end of the last prompt is a few tokens after the one at its assistant turn start: not worth
     // its space (Qwen3.8 27B: 157 MB); the request being served diverges before both anyway
-    eng_.drop_snapshot(1);
+    // (NemoChonk: its turn starts at the prompt's end, so slot 1 is the only one: kept, or a client that sends the
+    //  answer back without its reasoning finds no point to resume from after a reload)
+    if (eng_.snapshot_pos(0) >= 0) eng_.drop_snapshot(1);
     const std::string file = sess_dir_ + "/" + std::to_string((uint64_t)time(nullptr)) + "-" +
                              std::to_string(plat::process_id()) + "-" + std::to_string(++use_clock_) + ".arcs";
     const std::vector<int> res = current_resume();
