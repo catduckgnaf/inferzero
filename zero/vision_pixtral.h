@@ -168,9 +168,11 @@ class VisionPixtral : public ImageGridEncoder {
   }
 
  private:
-  // (the XMX attention has a form for its heads of 128, not timed or compared with the reference on a card yet:
-  //  ARC_VIT_ATTN_XMX=1 asks for it. The products are int8, on XMX through the shared GEMM layer)
-  bool kind_xmx() const override { return false; }
+  // the GPU kind's defaults for the XMX forms, on 16-lane cards only: the B-series since 2026-12-26 (a Pro B60, a
+  // 924 x 924 picture, two-pass mode: 4,622 -> 821 ms with both, catduckgnaf, #283). On 8 lanes (the A770, the 140T)
+  // the switches ask for them until they are timed there. The products are f16 only where the engine runs two passes
+  // itself or with ARC_VIT_Q2=0 (int8() below); else int8, on XMX through the shared GEMM layer
+  bool kind_xmx() const override { return e_.f16x_lanes() == 16; }
   bool loaded_ = false;
   float mean_[3] = {0.5f, 0.5f, 0.5f}, std_[3] = {0.5f, 0.5f, 0.5f};
   FW patch_w_, merge_, mm1_, mm2_;

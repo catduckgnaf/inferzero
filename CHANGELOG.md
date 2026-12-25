@@ -44,8 +44,9 @@
   - Its drafter (`mtp-NemoChonk-*.gguf` next to the model, or `--mtp-model FILE`) drafts up to 3 tokens a step, also
     in splits. `ref_forward` prints the drafts an f32 computation gives (`REF_MTP=FILE`).
   - Images through its own projector (`mmproj-*.gguf`, Pixtral's encoder): up to 2,048 tokens an image, on the shared
-    encoder layers. `tools/pixtral_vit_ref` is its f32 reference. On GPUs with XMX its attention has a form for them
-    (heads of 128), opt-in until it is measured: `ARC_VIT_ATTN_XMX=1`.
+    encoder layers. `tools/pixtral_vit_ref` is its f32 reference. On the B-series the encoder runs on XMX by default: a
+    924 x 924 picture takes 821 ms instead of 4,622 on a Pro B60 (catduckgnaf, #283). `ARC_VIT_ATTN_XMX=0` and
+    `ARC_VIT_XMX=0` bring the old form back; other GPUs with XMX need `=1`.
   - Its drafts can come from the most common tokens only, opt-in (`ARC_MTP_VOCAB=65536`), with a token list of its own.
   - The launchers download UD-IQ2_XXS with both (key `nemochonk`, 33.7 GB, ~58 GB of disk). Its licence is Mistral's
     own: [docs/models.md](docs/models.md).

@@ -81,6 +81,19 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-26, NemoChonk's image encoder on XMX by default on the B-series** (`VisionPixtral::kind_xmx`; the form for
+  heads of 128 is from 2026-12-25). One Pro B60, UD-IQ2_XXS with the BF16 projector, two int8 passes, `serverz`, build
+  399004bd, 924 x 924 pictures of text (1,121 tokens), the order off, on, on, off, a new server each (catduckgnaf,
+  #283). Pictures 2 / 3 / 4 of each start, the first is a warm-up; both runs of each:
+
+  | `ARC_VIT_XMX` and `ARC_VIT_ATTN_XMX` | Encoder, ms | Whole answer, s |
+  |---|---|---|
+  | both 0 (the default before) | 4,759 / 4,602 / 4,622, 4,595 / 4,667 / 4,625 | 15.0 / 15.7 / 14.2, 15.8 / 16.6 / 14.4 |
+  | both 1 (the default now) | 840 / 817 / 821, 839 / 817 / 823 | 11.9 / 11.2 / 10.4, 12.0 / 11.3 / 10.9 |
+
+  The five lines of each picture were read right in all 16 answers. The start checks against the old forms: within
+  8.0e-04 (products) and 5.7e-04 (attention) of a row's size. Not bit for bit. In fast mode the products are int8, so
+  only the attention changes there: not timed. Not on 8-lane cards. Way back: both switches `=0`.
 - **2026-12-26, three of NemoChonk's opt-in switches measured on a card: no default changes** (feat/nemochonk-features,
   no code change). One Pro B60, Xeon E5-2697A v4, UD-IQ2_XXS, two int8 passes (that build's default), build 399004bd,
   the order off, on, on, off with the same `.lru` file (catduckgnaf, #283). tok/s, both runs of each:

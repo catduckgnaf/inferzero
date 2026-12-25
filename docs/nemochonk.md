@@ -32,7 +32,7 @@ GGUF architecture `nemochonk`; the graph is llama.cpp's `src/models/nemochonk.cp
 |---|---|
 | `ARC_XCPU=1` | the experts the card misses computed by the CPU. A Pro B60 with a Xeon E5-2697A v4: 32.5 -> 31.3 tok/s, stays off |
 | `ARC_GDN_AHEAD=1` | the DeltaNet's small products made ahead on XMX, for prompt passes of 256 tokens and more. A Pro B60: no gain (337 -> 336 tok/s), stays off |
-| `ARC_VIT_ATTN_XMX=1` | the image encoder's attention on XMX |
+| `ARC_VIT_ATTN_XMX=1`, `ARC_VIT_XMX=1` | the image encoder's attention and f16 products on XMX: on by default on the B-series (a Pro B60, a 924 x 924 picture: 4,622 -> 821 ms with both; `=0` off), to be asked for on 8-lane cards, not timed there |
 | `ARC_MTP_VOCAB=65536` | drafts from the most common tokens only. A Pro B60: drafting 850 -> 456 ms, the whole not settled (27.6 -> 27.3 / 28.8 tok/s) |
 
 ## Checked and not
@@ -41,7 +41,9 @@ GGUF architecture `nemochonk`; the graph is llama.cpp's `src/models/nemochonk.cp
   fast.
 - **Checked on the CPU:** the new kernels' text, the encoder's and drafter's f32 references, the CPU experts' row sums in
   every type, the chat format.
-- **Not run on a GPU yet:** the drafter, images, saved chats in precise mode, both on splits, the opt-in switches; the KL
+- **The image encoder's products** are f16 in the two-pass modes and int8 in fast mode, so `ARC_VIT_XMX` changes the
+  first only; its attention is the same in both.
+- **Not run on our cards yet:** the drafter, images (read right on a Pro B60 by catduckgnaf, #283), saved chats in precise mode, both on splits, the opt-in switches; the KL
   of UD-Q4_K_XL; speeds.
 - **Tests:** `tests/test_tiny_nemochonk.sh` (every type and form), `tests/test_split_features.sh` (drafts and pictures on
   splits), both on small random models from `tools/make_tiny_nemochonk`.

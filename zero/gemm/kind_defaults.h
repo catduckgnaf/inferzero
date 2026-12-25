@@ -285,7 +285,8 @@ struct KindEntry {
   bool vit_xmx = false;
   // (their attention on XMX, vit_x.cl vit_attn_x: zero/gemm/strategies/vit_attn.h, ARC_VIT_ATTN_XMX;
   //  VitAttnIn::kind_xmx, as above. The B-series since 2026-12-18: with the products a B60 727 -> 260 ms (#121),
-  //  a B580 640 -> 226 (#123), KL at most 0.0007; slower on 8 lanes, the 140T and the A770)
+  //  a B580 640 -> 226 (#123), KL at most 0.0007; slower on 8 lanes, the 140T and the A770. NemoChonk's encoder takes
+  //  both defaults on 16 lanes only, since 2026-12-26: VisionPixtral::kind_xmx)
   bool vit_attn_xmx = false;
   // (the lean expert tile on 16-lane XMX, zero/gemm/strategies/expert.h moe_lean_form, ARC_MOE_LEAN; the same bits as
   //  today's tile, the start check its guard. The B-series since 2026-12-18: a Pro B70, Qwen4 fast pp4096 3,863 ->
