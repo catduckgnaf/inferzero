@@ -7,6 +7,19 @@
   default on the Pro B50. On UD-IQ2_XXS (every expert on the GPU, Linux 26.44, 4K code prompt): default mode
   933 -> 1,552 tok/s (+66 %, 1.13 GiB less VRAM, KL 0.01476 vs 0.01482 on UD-IQ4_XS code), fast mode
   2,055 -> 2,323 tok/s (+13 %), generation level. Other B-series cards unchanged.
+- **Choose Fast, Balanced or Precise.** Qwen4 and Qwen3.8 Flash Next can run in three modes, speed against accuracy, and
+  they now have names. Both launchers ask which one you want, once for each model, and keep it; the web UI's model menu
+  has the modes under the model's name; every program takes `--mode fast`, `balanced` or `precise` (`zero-server start
+  -Mode fast`), and an API client adds `-fast`, `-balanced` or `-precise` to the model's id. Pi starts in Balanced.
+  **The old switches are gone:** `--fast`, `--precise`, `--faster-precise`, `--precise-f16`, zero-server's `-Fast`,
+  `-Precise`, `-FasterPrecise`, `-PreciseF16` and the option `fn_precise`; a program given one says what to write
+  instead. Saved presets still work. Without a choice nothing changes: Qwen4 runs in Balanced, Flash Next in Precise.
+  Flash Next's accuracy in Balanced is not measured yet.
+- **zero-server restarts a server when another mode is asked for**, and leaves one alone whose mode was picked in the
+  web UI. Before, `-Model flash-fast` with Flash Next already running in precise did nothing.
+- **The launchers say what a larger or smaller prompt chunk does.** Every size could be chosen before (`--chunk N`,
+  **Prompt chunk**), without a word on when. The default is unchanged: with Qwen4 in fast mode 4,096 reads prompts
+  faster, 2,048 generates 2-3 % faster (`docs/before-after.md`).
 - **Whisper transcribes faster on a B580 and on a desktop iGPU:** a 58-second recording at 27.3x real time instead of 24.2x
   on a B580 (its encoder now on XMX) and at 5.7x instead of 5.4x on a 245K's iGPU; an A770 as before (19.5x). It runs on
   the engine the chat models use, and takes its choices for each GPU. The text is the same on the A770 and the iGPU. On
@@ -73,7 +86,7 @@
   generated token takes 75 kernel launches, from 83, with the same results bit for bit; `ARC_MOE_ROUTE_EPI=1` makes it
   71. The model has the precise mode only, with its attention in float (the shared form of Qwen3 and Gemma 4, f16 K /
   V): the 30B IQ4_XS file on a B580 is within KL 0.001 of the f32 reference on four texts, where int8 attention gave
-  up to 0.0099. `--fast` is ignored with a message: one int8 pass gave KL 0.0405 on code.
+  up to 0.0099. `--mode fast` is ignored with a message: one int8 pass gave KL 0.0405 on code.
 - **Nemotron-Labs Cascade 3 30B-A3B is in the catalog and both launchers** (`nemotron`: mradermacher's i1-IQ4_XS, 18 GB,
   text only; #245). The real file ran in the server on a B580 and an A770: thinking on and off, tool calls, a
   conversation loaded from disk after a restart, two conversations at once.
@@ -105,6 +118,12 @@
   was matched to the first part alone. When a later part, where the experts are, was replaced or finished downloading
   after the first start, the old expert file stayed in use and the text could be garbage. It is written again now, with
   a line that names the part.
+- **For testers: `pp_kit narrow` times new forms of the expert tile (catduckgnaf).** On cards with 16-lane XMX
+  (B-series, Lunar Lake, Panther Lake) it runs the tile with 4- and 2-bit weights and with one scale for a whole
+  column and token, against today's tile on the same values. On a B50 the one-scale form ran the tile about twice as
+  fast. Nothing in the engine uses these forms yet: their accuracy on long prompts is not measured.
+  `bench/dpas_narrow` (built from the sources) checks the narrow products themselves, and `ref_forward` takes
+  `REF_EXPW` to measure what such weights cost in accuracy.
 
 ## 2026-12-24: released as 2026.12.24.01
 

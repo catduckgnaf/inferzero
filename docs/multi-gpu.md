@@ -1,11 +1,12 @@
 # Multi-GPU: one model split over several GPUs
 
 `runz --gpus N` splits a dense Qwen3.5 / 3.6 / 3.8 model (the 27B, the 9B, the 4B), the Qwen3.6 35B-A3B MoE
-(and fine-tunes of it such as Ornith 1.5 35B), Qwen3.8 Flash Next or DeepSeek-V4.1-Flash over N GPUs with tensor
-parallelism, Inkling 2 and Muse Glimmer 1.5 too; see "Mixture of experts", "Flash Next",
-"DeepSeek-V4.1-Flash", "Inkling 2" and "Muse Glimmer" below. Each GPU reads 1/N of the weights per token, so token generation can get up to N times faster.
-Generation is bound by memory bandwidth, so this is the only kind of split that speeds it up; a layer split only adds
-capacity. The server uses it too: `serverz --gpus N` (see "The server" below).
+(and fine-tunes of it such as Ornith 1.5 35B), Qwen4 35B-A3B, Qwen3.8 Flash Next or DeepSeek-V4.1-Flash over N GPUs with
+tensor parallelism, Inkling 2 and Muse Glimmer 1.5 too; see "Mixture of experts", "Flash Next", "DeepSeek-V4.1-Flash",
+"Inkling 2" and "Muse Glimmer" below. Each GPU reads 1/N of the weights per token, so token generation can get up to N
+times faster. Generation is bound by memory bandwidth, so this is the only kind of split that speeds it up; a layer
+split (`--split layer`) only adds capacity. It takes every model but DeepSeek-V4.1, and it is the only one for Gemma 4.
+The server uses both: `serverz --gpus N` (see "The server" below).
 
 ```
 .\bin\runz C:\hf\Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf --bench-pp 512 --n 64 --gpus 2
@@ -1247,14 +1248,13 @@ and 2: the parts of a sum are added in another order, and the second token is a 
 
 ## Not yet
 
-- **A layer split for slow links.** Each GPU would hold whole layers (GPU 0 the first half, GPU 1 the rest) and pass
-  the activations along once per chunk: ~84 MB per 4K prompt of the 27B, against ~5.4 GB of sums with the tensor
-  split (MaineTim's second card on a chipset x4 link at 1.3-3.1 GB/s, issue #19). The chunks would be pipelined, so
-  both GPUs work at once. Generation would run the GPUs one after the other: about one GPU's speed, against the tensor
-  split's two. So the engine would choose it at load, from the links timed above, only when the link is too slow.
+(Built since this list was begun: the layer split, "Two ways to split" above; the launchers' choice of GPUs, "Choosing
+the cards".)
 
-- The launcher (a choice of which GPUs), and with `serverz --gpus`: the prompt and session caches on disk.
-- MoE models: Gemma 4 26B; the 35B and Flash Next are split and measured over B60s (above).
+- With `serverz --gpus`: the prompt and session caches on disk.
+- By tensors: Gemma 4 (it splits by layers). By layers: DeepSeek-V4.1.
+- Inkling 2's pictures on a split model.
+- By layers: prompts pipelined, so that both GPUs work at once, and the split chosen at load from the links' speed.
 - Fewer host round trips per sum: **built 2026-11-18 for generation's sums, opt-in `ARC_TP_EVSUM=1`** (each GPU
   waits on every GPU's copy event, no host wait or barrier per sum; bit-identical under `ARC_TP_SIM`; two real GPUs to
   measure: two Arc A770s under Windows spent 73.5 ms of an 81 ms token in 128 sums, issue #35). Measured 2026-11-18 on two A770s under Windows (hansong80, issue #35): the host wait per token 72.7 -> 0.00 ms, the logits bit-identical, but generation 12.33 -> 11.98 tok/s (2.7 % slower, two rounds): the host round trips overlapped the GPUs' work, and each GPU waiting on both GPUs' events over an x4 link costs more. So it stays off; a layer split (#44) is the next try for slow links. Its failsafe: a
@@ -1262,6 +1262,5 @@ and 2: the parts of a sum are added in another order, and the second token is a 
   GPU 0's included (its waits have no abort), stays on a failed shard's event; a pass after such a release is never
   taken as in step, the model is loaded again. Slots: a PC's slots
   differ (x8 / x8, x16 / x4, x8 / x4, PCIe 4.0 or 5.0; the second card often on the chipset); the engine times every
-  GPU's link at load ("links:"), so a layer split would choose from those, and GPU 0, which the logits gather to,
-  belongs on the fastest. The f16
+  GPU's link at load ("links:"), and GPU 0, which the logits gather to, belongs on the fastest. The f16
   reduce-scatter for prompts (2026-11-02) took the 35B's 4K prompt over 4 B60s from 2,040 to 4,264 tok/s (issue #4).

@@ -98,39 +98,57 @@ src/        shared code: quants.h + iq_tables.h (GGUF decoding / repacking), tok
 zero/       the engine: engine.h (the forward passes, dispatch) with its parts, included inside class Engine:
             engine_setup.h, engine_load.h, engine_load_gemma.h, engine_alloc.h, engine_stream.h (setup, weights,
             memory, expert streaming), engine_slots.h, engine_sessions.h, engine_rings.h, engine_prompt.h (slots,
-            batched decoding, saved conversations, the shared attention's rings, the server's long prompts), engine_gemma.h, engine_qwen.h, engine_flashnext.h, engine_moe.h, engine_drafters.h,
-            engine_ds41.h (DeepSeek-V4.1), engine_nemochonk.h (NemoChonk: its hyperparameters),
+            batched decoding, saved conversations, the shared attention's rings, the server's long prompts),
+            engine_compact.h (the sampled token's logits compacted on the GPU), engine_gemma.h, engine_qwen.h,
+            engine_flashnext.h, engine_moe.h, engine_moe_seg.h (the experts decoded once a prompt segment, opt-in),
+            engine_outch.h (the residual's outlier channel kept exact, opt-in), engine_drafters.h, mtp_generation.h +
+            mtp_vocab_tier.h (runz's MTP acceptance, the drafts' vocabulary), engine_ds41.h (DeepSeek-V4.1),
+            engine_inkling.h + engine_dspark.h (Inkling 2 and its DSpark drafter),
+            engine_nemochonk.h (NemoChonk: its hyperparameters),
             engine_nemotron.h (Nemotron-H: its hyperparameters, Mamba-2, one mixer a layer), engine_streams.h
             (NemoChonk's residual streams and latent experts), engine_glimmer.h (Muse Glimmer: its hyperparameters only; the shared
             layers run it), engine_h8.h (the H8 prompt GEMMs), clrt.h (OpenCL-style calls on Level
-            Zero) + ze_min.h, xcache.h + expert_store.h + io_beat.h (MoE experts on the SSD, in RAM, GPU cache; xtrace_replay.h replays a route trace through the cache),
+            Zero) + ze_min.h, xcache.h + expert_store.h + io_beat.h (MoE experts on the SSD, in RAM, GPU cache;
+            xtrace_replay.h replays a route trace through the cache; tier_free.h and xram_plan.h: the RAM tier's free
+            space and its room on Windows), hc_rows.h (how Flash Next's and Qwen4's mixers are stored),
+            kernel_kit.h (runz --kernel-kit: each kernel's forms timed alone), gemm_check.h + gemm_plan.h (the
+            products' checks, the log of which kernel each takes),
             gguf_pack.h (MoE model packages), serverz.cpp / runz.cpp / transcribez.cpp, vision_gemma4v.h /
-            vision_qwen3vl.h / audio_gemma4a.h / audio_qwen3a.h (encoders; encoder.h: their layers), asr_qwen3.h + whisper_engine.h (speech
-            to text), kernels/ (gemm.cl DP4a / int8 XMX GEMM, gemm_x8.cl its 8-lane XMX form, gemm_xw.cl /
+            vision_qwen3vl.h / vision_glimmer.h / vision_inkling2.h / audio_gemma4a.h / audio_qwen3a.h (encoders;
+            encoder.h: their layers, encoder_bytes.h: their memory), asr_qwen3.h + whisper_engine.h (speech
+            to text; Whisper on the engine's shared products),
+            kernels/ (gemm.cl DP4a / int8 XMX GEMM, gemm_x8.cl its 8-lane XMX form, gemm_xw.cl /
             gemm_xw8.cl the wide-tile H8 GEMM on 16 / 8 lanes, h8.cl + rot.cl H8's rotation, gemm_x16.cl f16 XMX
             GEMM (ARC_X16), decode.cl JIT decode + GEMV (decode_moe.cl: MoE experts), ops*.cl norms / DeltaNet /
             attention / quantization / encoders / Flash Next / DFlash2 / DeepSeek in parts (a kernel builds from its
-            part and the ones before it: KernelParts in clrt.h), attn_x.cl / attn_fx.cl / attn_fxq.cl / gdn_x.cl
-            attention and DeltaNet on XMX, moe.cl expert routing and GEMMs, tp.cl the multi-GPU sums,
-            whisper.cl / asr.cl speech),
+            part and the ones before it: KernelParts in clrt.h; ops_inkling.cl + ink_conv.h.cl Inkling 2,
+            ops_mamba.cl Mamba-2), gemm/tile.h.cl the shared tile functions, attn_x.cl / attn_fx.cl / attn_fxq.cl /
+            attn_fx16.cl / gdn_x.cl / gdn_ahead.cl attention and DeltaNet on XMX, ink_attn_x.cl / ink_attn_x8.cl
+            Inkling's attention on XMX, hc_x.cl Qwen4's mixers, f32_x.cl the f32 products on XMX, vit_x.cl the encoders
+            on XMX, moe.cl expert routing and GEMMs, moe_one.cl the experts with one scale a column, moe_xw8.cl their
+            wide tile on 8 lanes, tp.cl the multi-GPU sums, whisper.cl / asr.cl speech),
             npu/ (the NPU next to the GPU: engine_npu.h, npu_rt.h graph runtime, npu_ir.h OpenVINO IR writer,
             probes), gemm/ (the shared GEMM layer: gemm_op.h the products and plans, kind.h / kind_defaults.h the GPU
-            kinds and their defaults, catalog.h, layer.h the calls and the planner, strategies/ gemv.h / tile.h /
-            f32.h / expert.h the GEMV, prompt tile, f32 and MoE expert strategies with their switches and route
-            functions), xe2/ (other
+            kinds and their defaults, catalog.h, accuracy.h the int8 passes a model needs, attn_plan.h / float_attn.h
+            / moe_plan.h / expert_types.h the plans of the attention and the experts, layer.h the calls and the
+            planner, strategies/ gemv.h / tile.h / f32.h / f16.h / expert.h / mixer.h / attn.h / attn_float.h /
+            vit_attn.h: the GEMV, prompt tile, f32, encoder, MoE expert, mixer and attention strategies with their
+            switches and route functions), xe2/ (other
             switches and defaults of GPUs with XMX: engine_xe2.h the defaults per GPU kind, the Arc
             140T preset, attention on XMX, the f16 GEMM; engine_xw.h the wide-tile H8 GEMM; engine_moe_xw.h the MoE
             expert GEMM on XMX; engine_ink_x.h Inkling's prompt attention on XMX),
             mgpu/ (one model over several GPUs: engine_tp.h TpEngine and the sums,
             engine_tp_shard.h what a shard holds, tp_rules.h the split rules by block kind,
-            pp_cut.h where a layer split may not cut a model,
-            engine_tp_draft.h a split model's MTP draft step,
-           tp_mirror.h the server's mirrored calls), cpu/ (the CPU's shares:
+            engine_pp.h the layer split, pp_cut.h where it may not cut a model,
+            engine_tp_draft.h a split model's MTP draft step, tp_sysman.h the cards' free memory in the plans,
+            tp_mirror.h the server's mirrored calls), cpu/ (the CPU's shares:
             engine_hostcpu.h one token's GEMV of a matrix kept in RAM, engine_xcpu.h the expert cache's misses,
             cpu_experts.h the dot products on an expert's GGUF blocks), mgpu_probe.cpp /
             event_probe.cpp (what syncing GPUs costs), grf_probe.cpp, ze_probe.cpp, page_probe.cpp, ssd_bench.cpp
 tools/      server.cpp (the HTTP API, built by zero/serverz.cpp) with server_cache.h / server_chat.h /
-            server_catalog.h / server_load.h / server_startup.h / server_metrics.h, api_compat.h (Anthropic / Ollama /
+            server_catalog.h / server_load.h / server_startup.h / server_metrics.h, server_plan.h (--plan-for,
+            --plan-gpus), server_gpus.h (--list-gpus), server_live_chats.h (one chat on several devices),
+            server_download.h (web_download), server_chat_media.h, api_compat.h (Anthropic / Ollama /
             Responses formats), sampler.h, tool_constraint.h + json_constraint.h (tool calls), web_tools.h +
             web_view.h + web_github.h (web search / page fetch), server_files.h + server_file_tools.h (the web UI's
             chat folders), server_memory.h (MEMORY.md, remember / forget), server_projects.h (projects: a folder, its

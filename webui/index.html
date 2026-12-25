@@ -217,6 +217,10 @@ svg { width: 22px; height: 22px; fill: currentColor; display: block; }
 .menu button small { display: block; color: var(--muted); font-size: 12px; }
 .menu button.cur { color: var(--accent); }
 .menu .hd { padding: 6px 16px; font-size: 12px; color: var(--muted); }
+.menu .modes { display: flex; gap: 6px; padding: 0 16px 8px; }
+.menu .modes button { width: auto; padding: 3px 10px; border: 1px solid var(--line); border-radius: 12px;
+  font-size: 12.5px; }
+.menu .modes button.cur { border-color: var(--accent); }
 
 main { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 6% 10px; }
 .thread { max-width: 980px; margin: 0 auto; display: flex; flex-direction: column; gap: 6px; }
@@ -1186,9 +1190,9 @@ async function refreshModel() {
       if (speech) pickedId = pickedId || modelId;
       else if (loadedId && cur.id !== loadedId && pickedId === loadedId) pickedId = "";
       loadedId = loaded ? cur.id : "";
-      if (pickedId && !models.some((m) => m.id === pickedId)) pickedId = "";
+      if (pickedId && !modelOf(pickedId)) pickedId = "";
       // (none loaded: the page's own model stays, not the catalog's first)
-      if (!jobs.size) modelId = pickedId || (!loaded && models.some((m) => m.id === modelId) ? modelId : cur.id);
+      if (!jobs.size) modelId = pickedId || (!loaded && modelOf(modelId) ? modelId : cur.id);
       ctxLen = cur.context_length || ctxLen;
     }
   } catch (e) { $("model").textContent = "server not reachable"; return; }
@@ -1251,14 +1255,29 @@ async function refreshModel() {
   trCaps();
 }
 let models = [];
+// A model's modes (fast, balanced, precise: serverz --mode) each have an id, in its entry's "modes"; one loaded by such
+// an id is an entry of its own that names the model's in "variant_of".
+const MODE_TIPS = { fast: "The fastest; less exact, most of all on code and tables",
+  balanced: "Faster than Precise and nearly as exact, with less memory",
+  precise: "The closest to full precision, and the slowest; saves no conversations on the server" };
+const modeLabel = (s) => s[0].toUpperCase() + s.slice(1);
+const modesOf = (m) => m && Array.isArray(m.modes) ? m.modes : [];
+// the entry an id belongs to: its own, or the model's whose mode it is
+const modelOf = (id) => models.find((m) => m.id === id) || models.find((m) => modesOf(m).some((x) => x.id === id));
+// the model's own entry (a loaded mode's: the model it is a mode of)
+const baseOf = (m) => m && m.variant_of ? models.find((x) => x.id === m.variant_of) || m : m;
+const modeOf = (id) => {
+  const m = modelOf(id), x = modesOf(baseOf(m)).find((x) => x.id === id);
+  return x ? x.mode : m && m.id === id && m.mode || "";
+};
 // (a catalog name is "org/repo": the repository part reads better; the id says the variant)
 const nameOf = (m) => {
-  const v = String(m.id).match(/-(mtp|std|nodf|df|vision)$/);  // (the variants of one file: server_catalog.h)
+  const v = String(baseOf(m).id).match(/-(mtp|std|nodf|df|vision)$/);  // (the variants of one file: server_catalog.h)
   return String(m.name || m.id).split("/").pop().replace(/-GGUF$/i, "") + (v ? " · " + v[1] : "");
 };
 function showModel() {
-  const m = models.find((x) => x.id === modelId);
-  $("model").textContent = m ? nameOf(m) : modelId || "no model";
+  const m = modelOf(modelId), mode = modesOf(baseOf(m)).length ? modeOf(modelId) : "";
+  $("model").textContent = m ? nameOf(m) + (mode ? " · " + modeLabel(mode) : "") : modelId || "no model";
   showUse();
 }
 $("modelbtn").addEventListener("click", (e) => {
@@ -1270,15 +1289,34 @@ $("modelbtn").addEventListener("click", (e) => {
   hd.className = "hd";
   hd.textContent = models.length > 1 ? "Model (switching loads it on the next message: 5-40 s)" : "Model";
   menu.appendChild(hd);
+  const pick = (id) => { modelId = pickedId = id; menu.hidden = true; showModel(); };
   for (const m of models) {
+    if (baseOf(m) !== m) continue;  // (a loaded mode: shown on its model)
+    const on = models.find((x) => x.loaded && baseOf(x) === m), here = baseOf(modelOf(modelId)) === m;
     const b = document.createElement("button");
-    b.className = m.id === modelId ? "cur" : "";
+    b.className = here ? "cur" : "";
     b.textContent = nameOf(m);
     const s = document.createElement("small");
-    s.textContent = m.id + (m.loaded ? " · loaded" + (m.context_length ? ", context " + k1(m.context_length) : "") : "");
+    s.textContent = m.id + (on ? " · loaded" + (on.context_length ? ", context " + k1(on.context_length) : "") : "");
     b.appendChild(s);
-    b.addEventListener("click", () => { modelId = pickedId = m.id; menu.hidden = true; showModel(); });
+    // (the name keeps the mode it is in: the chosen one, or the loaded one)
+    b.addEventListener("click", () => pick(here ? modelId : on ? on.id : m.id));
     menu.appendChild(b);
+    if (!modesOf(m).length) continue;
+    const row = document.createElement("div"), now = here ? modeOf(modelId) : on ? modeOf(on.id) : "";
+    row.className = "modes";
+    row.setAttribute("role", "group");
+    row.setAttribute("aria-label", "Mode of " + nameOf(m));
+    for (const x of m.modes) {
+      const c = document.createElement("button");
+      c.textContent = modeLabel(x.mode);
+      c.title = MODE_TIPS[x.mode] || "";
+      c.className = x.mode === now ? "cur" : "";
+      c.setAttribute("aria-pressed", String(x.mode === now));
+      c.addEventListener("click", () => pick(x.id));
+      row.appendChild(c);
+    }
+    menu.appendChild(row);
   }
   menu.hidden = false;
 });
@@ -3593,7 +3631,7 @@ async function send() {
     if (!mcpCache.has(projectOf(job.id))) { el.querySelector(".stats").textContent = "starting MCP servers…"; await mcpTools(job.id); }
     // nearly full (the chat so far + this message + room for the answer), in the context of the model it goes to:
     // compact first (a chat opened again, another model, or more slots: each chat's context gets smaller)
-    const ctxOf = switching ? (models.find((m) => m.id === modelId)?.context_length || 0) : ctxLen;
+    const ctxOf = switching ? (modelOf(modelId)?.context_length || 0) : ctxLen;
     const need = job.used + Math.ceil(text.length / 3) + 300 * media.length + ANSWER_RESERVE;
     // (not for an OCR model: it reads only the last turn, tools/server_ocr.h, and a summary of its pages would lose them)
     if (ctxOf && need > 0.9 * ctxOf && !(caps.ocr && !switching)) await compact(2, signal, el.querySelector(".stats"), job);

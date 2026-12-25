@@ -7,7 +7,8 @@
 <meta name="description" content="How to help inferzero, the free open-source LLM engine for Intel GPUs: measure your hardware, report a problem, or improve the code.">
 <meta name="color-scheme" content="light">
 <meta property="og:title" content="inferzero: free, open-source AI on your Intel PC">
-<meta property="og:description" content="Run Qwen3.8, Qwen4, Gemma 4, Inkling 2 and DeepSeek-V4.1-Flash on Intel Core Ultra graphics and Arc cards. Free, open source, no cloud.">
+<meta property="og:description"
+  content="Run Qwen3.8, Qwen4, Gemma 4, Muse Glimmer, Inkling 2 and DeepSeek-V4.1 on Intel GPUs. Free, open source.">
 <meta property="og:type" content="website">
 <meta property="og:image" content="https://rizagp.github.io/inferzero/banner.png">
 <meta property="og:image:width" content="2560">
@@ -68,9 +69,9 @@
       <ul>
         <li>Arc A580 and B570 cards, the laptop A-series (A370M), and Iris Xe / UHD laptops, which have no complete run yet.</li>
         <li>Core Ultra laptops and mini PCs not on the <a href="results.html">results page</a> yet: Meteor Lake, Lunar Lake, Arrow Lake H, Panther Lake.</li>
-        <li>Qwen4's precise mode, now with an 8-bit KV cache by default, against <code>--precise-f16</code> on your
-          card: so far only the author of pull request <a
-          href="https://github.com/rizagp/inferzero/pull/233">#233</a> has timed it, on an A750.</li>
+        <li>Qwen4's Balanced mode against Precise on your card (<code>--mode balanced</code>, <code>--mode
+          precise</code>): so far the author of pull request <a
+          href="https://github.com/rizagp/inferzero/pull/233">#233</a> has timed both, on an A750.</li>
         <li>Two or more Arc cards, above all on Windows and on Linux distributions not yet tried (<a href="multi-gpu.html">several GPUs</a>).</li>
       </ul>
     </div>
@@ -90,7 +91,8 @@
     <p>The engine is C++ on Intel's Level Zero, with its GPU kernels in OpenCL C, for Windows and Linux. Places where help moves it most:</p>
     <div class="grid">
       <div class="card"><h3>GPU kernels</h3><p>The prompt and generation kernels on XMX and DP4a: each card's table on the <a href="results.html">results page</a> shows how far from its peak it still is.</p></div>
-      <div class="card"><h3>Several GPUs</h3><p>Faster sums between cards on Windows, and DFlash2 drafting and saved prompts on split models.</p></div>
+      <div class="card"><h3>Several GPUs</h3><p>Faster sums between cards on Windows, and saved prompts on split
+        models.</p></div>
       <div class="card"><h3>Linux and the web UI</h3><p>Packages for Nix, Arch and Fedora, the Docker files, and the chat in the browser (one file, <code>webui/index.html</code>).</p></div>
     </div>
     <p style="margin-top:18px">Start with the issues labelled <a href="https://github.com/rizagp/inferzero/labels/good%20first%20issue">good first issue</a> and <a href="https://github.com/rizagp/inferzero/labels/help%20wanted">help wanted</a>. <a href="https://github.com/rizagp/inferzero/blob/main/CONTRIBUTING.md">CONTRIBUTING.md</a> says how to build it and how every change is checked: answers compared with an exact reference, and the same results bit for bit where a change promises them.</p>
@@ -100,7 +102,11 @@
 <section id="sponsor">
   <div class="wrap">
     <h2>Sponsor</h2>
-    <p><strong>Support this project so the code can run on real hardware, to make development faster and more accurate.</strong> inferzero is built by one person on one laptop with an Intel Core Ultra iGPU. Every speed change for the discrete Arc cards (Pro B60, Pro B70, A770) and the iGPUs with XMX (Arc B390, 140V, 140T) is measured today only by the users who own them, so each change waits for someone's run before it can be checked and released.</p>
+    <p><strong>Support this project so the code can run on real hardware, to make development faster and more
+      accurate.</strong> inferzero is built by one person on one laptop with an Intel Core Ultra iGPU, and since
+      December 2026 on a test machine a user lends us (a B580 and an A770). Speed changes for the Pro cards (B50, B60,
+      B70) and the iGPUs with XMX (Arc B390, 140V, 140T) are still measured only by the users who own them, so each of
+      those waits for someone's run.</p>
     <div class="grid">
       <div class="card"><h3>Faster development</h3><p>With the cards here, a change is built, measured and fixed the same day, instead of waiting for a user's run on GitHub.</p></div>
       <div class="card"><h3>More accurate</h3><p>Every change is checked against an exact reference (KL) and bit for bit where it promises the same results. On real hardware those checks run before a release, not after.</p></div>
@@ -140,7 +146,7 @@
 
 <footer>
   <div class="wrap">
-    <div>inferzero · Apache 2.0 · <span class="mono">release 2026.12.21.03</span><br>An independent project, not made or
+    <div>inferzero · Apache 2.0 · <span class="mono">release 2026.12.24.01</span><br>An independent project, not made or
       endorsed by Intel. Intel and Arc are trademarks of Intel Corporation or its subsidiaries.</div>
     <div><a href="https://github.com/rizagp/inferzero">GitHub</a> · <a href="https://github.com/rizagp/inferzero/releases">Releases</a> · <a href="https://github.com/rizagp/inferzero/blob/main/USAGE.md">Usage guide</a> · <a href="https://github.com/rizagp/inferzero/blob/main/CHANGELOG.md">Changelog</a> · <a href="help.html#sponsor">Sponsor</a></div>
   </div>

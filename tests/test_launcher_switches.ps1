@@ -86,13 +86,6 @@ try {
   }
 } finally { [IO.File]::Delete($tmp) }
 
-# --faster-precise is not --fast: the whole-word state tests keep the two modes apart
-$fastRe = '(^|\s)--fast(\s|\||$)'
-$fpRe = '(^|\s)--faster-precise(\s|\||$)'
-if ("--faster-precise" -match $fastRe) { $bad.Add("--faster-precise matches the --fast state test") }
-if ("--faster-precise" -notmatch $fpRe) { $bad.Add("--faster-precise misses its state test") }
-if ("--fast" -match $fpRe) { $bad.Add("--fast matches the --faster-precise state test") }
-
 if ($bad.Count) {
   $bad | ForEach-Object { Write-Output "test_launcher_switches: $_" }
   exit 1

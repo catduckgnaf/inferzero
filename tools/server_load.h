@@ -55,11 +55,13 @@ struct ServeOpts {
   std::vector<double> shares;
   std::string vopt, vval;  // the catalog option selected for this load, if any
   void select_variant(const ModelInfo& m) {
-    eo.mtp = m.mtp;
-    dflash_auto = m.draft != 1;
-    eo.mtp_block = m.draft != 2;
-    if (m.draft == 1) eo.dflash.clear();
-    mmproj = m.vision ? "" : "-";
+    if (!m.as_started) {  // (else the start's own drafter and image options)
+      eo.mtp = m.mtp;
+      dflash_auto = m.draft != 1;
+      eo.mtp_block = m.draft != 2;
+      if (m.draft == 1) eo.dflash.clear();
+      mmproj = m.vision ? "" : "-";
+    }
     vopt = m.vopt;
     vval = m.vval;
     if (!vopt.empty()) apply_variant(eo, vopt, vval);

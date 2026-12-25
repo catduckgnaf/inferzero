@@ -7,7 +7,8 @@
 <meta name="description" content="How to split one model over several Intel Arc GPUs with inferzero, when it is faster, and how to turn on direct GPU-to-GPU copies (P2PDMA) on Linux for the best speed.">
 <meta name="color-scheme" content="light">
 <meta property="og:title" content="inferzero: free, open-source AI on your Intel PC">
-<meta property="og:description" content="Run Qwen3.8, Qwen4, Gemma 4, Inkling 2 and DeepSeek-V4.1-Flash on Intel Core Ultra graphics and Arc cards. Free, open source, no cloud.">
+<meta property="og:description"
+  content="Run Qwen3.8, Qwen4, Gemma 4, Muse Glimmer, Inkling 2 and DeepSeek-V4.1 on Intel GPUs. Free, open source.">
 <meta property="og:type" content="website">
 <meta property="og:image" content="https://rizagp.github.io/inferzero/banner.png">
 <meta property="og:image:width" content="2560">
@@ -63,6 +64,9 @@
         <tr><td>2 × Arc Pro B50, Linux <small>Qwen3.6 35B-A3B, tg</small></td><td class="n">46.8</td><td class="n">63-67</td><td>the same: the model fits only when split</td></tr>
         <tr><td>2 × Arc Pro B60, Windows <small>Qwen4 35B-A3B, tg (December)</small></td><td class="n">45.5</td><td class="n">48.7-49.1</td><td>a MoE model reads little per token, so the sums weigh more; its 4K prompt gains more (471 -> 702 tok/s)</td></tr>
         <tr><td>2 × Arc A770, Linux <small>Qwen4 35B-A3B, tg (December)</small></td><td class="n">38.6</td><td class="n">41.8</td><td>the same; the 4K prompt 704 -> 1,219 tok/s</td></tr>
+        <tr><td>2 × Arc Pro B50, Linux <small>Gemma 4 31B split by layers, tg (December)</small></td><td
+          class="n">1.1</td><td class="n">9.7-9.9</td><td>the model does not fit one 16 GB card; 22.6 with its
+          drafter</td></tr>
       </tbody>
     </table></div>
     <p class="note">The B70 rows: Chief-Parrott's two cards (<a
@@ -70,7 +74,9 @@
       The Qwen4 rows: manoreken2's four B60s (<a
       href="https://github.com/rizagp/inferzero/issues/131#issuecomment-7431377155">#131</a>, release 2026.12.05.01) and
       zchef2k's two A770s (<a href="https://github.com/rizagp/inferzero/issues/131#issuecomment-7561520661">#131</a>,
-      2026.12.09.09), both with the sums through host memory. Two A770s with one card in a PCIe 3.0 x4 slot: Qwen4
+      2026.12.09.09), both with the sums through host memory. The Gemma 4 row: catduckgnaf's B50s (<a
+      href="https://github.com/rizagp/inferzero/pull/285">#285</a>, in release 2026.12.24.01). Two A770s with one card
+      in a PCIe 3.0 x4 slot: Qwen4
       generated 16.9 tok/s split by tensors and 42.0 split by layers (lact-lab, <a
       href="https://github.com/rizagp/inferzero/issues/151">#151</a>). Tokens per second. tg = generation, how fast the
       answer is written; pp = prompt processing, how fast the prompt is read. Every number, with its release and who
@@ -91,9 +97,10 @@
       <li><b>Linux launcher:</b> <code>./zero-launcher.sh --gpus 2</code>. To pick the cards by number: <code>--gpus 0,2</code>, and <code>--main-gpu 1</code> for the main one.</li>
       <li><b>Server or benchmark</b> (from the package folder; <code>bin\</code> on Windows): <code>./bin/serverz -m &lt;model.gguf&gt; --gpus 2</code>, or <code>./bin/runz &lt;model.gguf&gt; --gpus 2 --bench-pp 4096 --n 128</code>.</li>
     </ul>
-    <p>Qwen models (dense, the Qwen3.6 35B-A3B, Qwen4 35B-A3B, Flash Next), Inkling 2 Mini (both ways since
-      2026.12.18.06 / .07, text only) and DeepSeek-V4.1-Flash split; a model that cannot be split (Gemma 4) loads on one
-      GPU. Several conversations at once (<code>--slots</code>) work split too, and so do Qwen's pictures. If one GPU of
+    <p>Qwen models (dense, the Qwen3.6 35B-A3B, Qwen4 35B-A3B, Flash Next), Muse Glimmer and Inkling 2 Mini (since
+      2026.12.18.06 / .07, text only) split both ways, DeepSeek-V4.1-Flash by tensors, and Gemma 4 by layers since
+      2026.12.24.01 (<code>--split layer</code>, every size). Asked for the other way, a model loads on one GPU. Several
+      conversations at once (<code>--slots</code>) work split too, and so do Qwen's pictures. If one GPU of
       a split fails, the server answers new requests with an error (503) at once instead of starting an answer it cannot
       finish (since 2026.12.20.02). MTP drafting (<code>--gpus N --mtp</code>) works on both kinds of split. By tensors:
       on three Pro B50s the 27B generates 40-44 % faster with 3 drafts, the same text as without drafting; MoE models
@@ -104,8 +111,8 @@
       by layers, fast mode, 64.8 -> 80.3 tok/s on code and 49.5 -> 63.7 on a story (lact-lab, <a
       href="https://github.com/rizagp/inferzero/pull/223">#223</a>). Inkling 2's DSpark drafter works on both splits: on
       two Pro B70s a short chat answer ran at 105.5 tok/s split by tensors against 95.5 on one card (<a
-      href="https://github.com/rizagp/inferzero/issues/122#issuecomment-7849501511">#122</a>). DFlash2 drafting stays
-      off on a split model.</p>
+      href="https://github.com/rizagp/inferzero/issues/122#issuecomment-7849501511">#122</a>). DFlash2 drafting works
+      on both splits since 2026.12.21.04.</p>
     <p><b>Long prompts.</b> Two Pro B70s split by tensors read a 1,047,915-token text with Qwen4 in fast mode in 737.9 s
       and found all 10 facts hidden in it (<code>tests/needle.ps1</code>, release 2026.12.20.01, Chief-Parrott, <a
       href="https://github.com/rizagp/inferzero/issues/122#issuecomment-7881892441">#122</a>); see <a
@@ -194,7 +201,7 @@ ARC_TP_P2P=0 ./bin/runz &lt;model.gguf&gt; --gpus 2 --bench-pp 4096 --n 128   # 
 
 <footer>
   <div class="wrap">
-    <div>inferzero · Apache 2.0 · <span class="mono">release 2026.12.21.03</span><br>An independent project, not made or
+    <div>inferzero · Apache 2.0 · <span class="mono">release 2026.12.24.01</span><br>An independent project, not made or
       endorsed by Intel. Intel and Arc are trademarks of Intel Corporation or its subsidiaries.</div>
     <div><a href="https://github.com/rizagp/inferzero">GitHub</a> · <a href="https://github.com/rizagp/inferzero/releases">Releases</a> · <a href="https://github.com/rizagp/inferzero/blob/main/USAGE.md">Usage guide</a> · <a href="https://github.com/rizagp/inferzero/blob/main/CHANGELOG.md">Changelog</a> · <a href="help.html#sponsor">Sponsor</a></div>
   </div>

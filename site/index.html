@@ -7,7 +7,8 @@
 <meta name="description" content="inferzero is a free, open-source program that runs large language models on the graphics built into Intel Core Ultra laptops and mini PCs and on Arc graphics cards, on Windows and Linux. A chat in your browser, an API for your tools, speech to text. No cloud, no account, no Python.">
 <meta name="color-scheme" content="light">
 <meta property="og:title" content="inferzero: free, open-source AI on your Intel PC">
-<meta property="og:description" content="Run Qwen3.8, Qwen4, Gemma 4, Inkling 2 and DeepSeek-V4.1-Flash on Intel Core Ultra graphics and Arc cards. Free, open source, no cloud.">
+<meta property="og:description"
+  content="Run Qwen3.8, Qwen4, Gemma 4, Muse Glimmer, Inkling 2 and DeepSeek-V4.1 on Intel GPUs. Free, open source.">
 <meta property="og:type" content="website">
 <meta property="og:image" content="https://rizagp.github.io/inferzero/banner.png">
 <meta property="og:image:width" content="2560">
@@ -47,7 +48,10 @@
     <span class="tag">No cloud, no account</span>
   </div>
   <h1>Run AI models on your own Intel PC.</h1>
-  <p class="lead">inferzero is a free, open-source program that runs large language models (Qwen3.5 to Qwen3.8, Qwen4, Gemma 4, Inkling 2, DeepSeek-V4.1-Flash) on the graphics built into Intel's Core Ultra laptops and mini PCs, and on Arc graphics cards. Chat with them in your browser, connect your own tools to them, and turn speech into text, all on your computer.</p>
+  <p class="lead">inferzero is a free, open-source program that runs large language models (Qwen3.5 to Qwen3.8, Qwen4,
+    Gemma 4, Muse Glimmer, Inkling 2, DeepSeek-V4.1-Flash) on the graphics built into Intel's Core Ultra laptops and
+    mini PCs, and on Arc graphics cards. Chat with them in your browser, connect your own tools to them, and turn speech
+    into text, all on your computer.</p>
   <div class="btns">
     <a class="btn p" href="https://github.com/rizagp/inferzero/releases/latest">Download for Windows <kbd>9 MB</kbd></a>
     <a class="btn s" href="https://github.com/rizagp/inferzero/releases/latest">Download for Linux <kbd>8 MB</kbd></a>
@@ -89,7 +93,9 @@
       <dt>Intel graphics</dt>
       <dd>A laptop, mini PC or desktop with <b>Core Ultra and Arc graphics</b> (Meteor Lake, Lunar Lake, Arrow Lake H, Panther Lake), or an <b>Arc graphics card</b>: A-series (A770, A750, A580, A380) or B-series (B580, Pro B50, Pro B60, Pro B65, Pro B70); it has also run on Intel's Data Center GPU Max. One model can also be split over <a href="multi-gpu.html">several cards</a>.</dd>
       <dt>Memory</dt>
-      <dd>16 GB of RAM for the small models (Qwen3.5 4B and 9B, Gemma 4 E4B); 32 GB for the 12B to 35B ones (Qwen4 35B-A3B among them), Inkling 2 Mini and Qwen3.8 Flash Next; DeepSeek-V4.1-Flash needs a discrete card and a very large RAM. A graphics card's own memory counts too.</dd>
+      <dd>16 GB of RAM for the small models (Qwen3.5 4B and 9B, Gemma 4 E4B); 32 GB for the 12B to 35B ones (Qwen4
+        35B-A3B and Muse Glimmer 30B among them), Inkling 2 Mini and Qwen3.8 Flash Next; DeepSeek-V4.1-Flash needs a
+        discrete card and a very large RAM. A graphics card's own memory counts too.</dd>
       <dt>Disk</dt>
       <dd>4 to 20 GB per model. Mixture-of-experts models also write a file of their own at the first start, so count about 51 GB for Qwen4 35B-A3B, 31 GB for Inkling 2 Mini and 141 GB for Flash Next. DeepSeek-V4.1-Flash is about 231 GB. Use an SSD for the mixture-of-experts models.</dd>
       <dt>Driver</dt>
@@ -146,10 +152,13 @@
     </div>
     <p class="note">Prompts of 4,000 tokens (8,000 on the 125H). Rows marked December were measured on releases of 3 to
       16 December 2026; the others on November releases. Smaller models are several times faster: the Qwen3.5 4B reads
-      7,900 tokens a second on an Arc B580. Qwen4 35B-A3B (experimental, December), in its default precise mode: a 4K
+      7,900 tokens a second on an Arc B580. Qwen4 35B-A3B (experimental, December), in its default mode: a 4K
       prompt at 2,093-2,125 tokens a second and answers at 89.1-89.4 on an Arc Pro B70, 900-904 and 36.7-36.9 on an
-      A770, 334 and 21.7-23.4 on a Core Ultra 7 258V; its fast mode (<code>--fast</code>) reads the prompt at
-      4,419-4,421 on the B70, and with MTP drafting two B70 owners saw code written at 153-184 tokens a second. Inkling
+      A770, 334 and 21.7-23.4 on a Core Ultra 7 258V; its fast mode (<code>--mode fast</code>) reads the prompt at
+      4,419-4,421 on the B70, and with MTP drafting two B70 owners saw code written at 153-184 tokens a second. Release
+      2026.12.24.01 made Qwen4's prompts faster on the B580, the B60 and the A770 16 GB: on our test machine, with room
+      in the RAM for every expert, a 4K prompt at 2,862-2,864 on a B580 (3,896-3,926 in fast mode) and 1,296-1,301 on an
+      A770. Inkling
       2 Mini (December): 2,611-2,691 and 64-65 on an Arc Pro B70, 2,048 and 53 on a Pro B60.</p>
     <p class="more"><a href="results.html">Every setup's results, model by model →</a></p>
   </div>
@@ -178,7 +187,7 @@
 
 <footer>
   <div class="wrap">
-    <div>inferzero · Apache 2.0 · <span class="mono">release 2026.12.21.03</span><br>An independent project, not made or
+    <div>inferzero · Apache 2.0 · <span class="mono">release 2026.12.24.01</span><br>An independent project, not made or
       endorsed by Intel. Intel and Arc are trademarks of Intel Corporation or its subsidiaries.</div>
     <div><a href="https://github.com/rizagp/inferzero">GitHub</a> · <a href="https://github.com/rizagp/inferzero/releases">Releases</a> · <a href="https://github.com/rizagp/inferzero/blob/main/USAGE.md">Usage guide</a> · <a href="https://github.com/rizagp/inferzero/blob/main/CHANGELOG.md">Changelog</a> · <a href="help.html#sponsor">Sponsor</a></div>
   </div>

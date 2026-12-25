@@ -111,6 +111,11 @@ VRAM by default.
 **Done when** each idea has its count and its probe's numbers, and the winners are pull requests. A negative result
 with its reason is worth posting too.
 
+**State (2026-12-24):** the probes of ideas 1, 2 and 4 from PR #297 are on main (`pp_kit narrow`,
+`bench/dpas_narrow.cpp`, `ref_forward` `REF_EXPW`), with their numbers in `docs/before-after.md`. Idea 4 with int8
+weights is the one to take further: about 2x on the tile on a B50, prose inside the KL limit at 256 positions. Open:
+its KL on code and at 480 / 2,048 positions, UD-IQ4_XS, and the engine form, which we write.
+
 ## 2. Muse Glimmer 1.5 30B on two B50s ⏳
 
 Glimmer is a dense 28B (UD-IQ4_XS 15.7 GB), so on 16 GB cards it runs split by tensors

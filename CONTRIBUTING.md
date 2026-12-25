@@ -89,7 +89,7 @@ the engine or the kernels.
 
 **The rules a change is held to:**
 - **Accuracy.** Every model's next-token KL against the f32 reference (`tools/ref_forward.cpp`, `runz --kl-ref`) stays
-  at or below 0.015 (speech models below 0.01). The opt-in fast mode of Flash Next and Qwen4 (`--fast`) may reach
+  at or below 0.015 (speech models below 0.01). The opt-in fast mode of Flash Next and Qwen4 (`--mode fast`) may reach
   about 0.05 on markdown and code. A change meant to give the same results is checked bit for bit: `runz --dump-logits`
   before and after, the files identical.
 - **The shared design comes first** ([docs/design-shared-gemm.md](docs/design-shared-gemm.md)). Matrix products,

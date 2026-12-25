@@ -28,6 +28,17 @@ function Update-PiModels([string]$ServerExe, [string]$Base, [string]$RunningId =
   # several files of one repository (e.g. Qwen3.6 35B UD-Q3_K_M and UD-Q3_K_S): the file name tells them apart in /model
   # (every variant of a file shares its name: count distinct files)
   $shared = @($all | Group-Object name | Where-Object { @($_.Group | Select-Object -ExpandProperty path -Unique).Count -gt 1 } | ForEach-Object { $_.Name })
+  # (a model's modes, qwen4-fast and qwen4-precise next to its own id: on the file's main entry, or the one running)
+  $all = @(foreach ($m in $all) {
+    $m
+    foreach ($v in @($m.variants | Where-Object { $_ -and $_.option -eq "fn_precise" })) {
+      if ($v.alias -ne $RunningId -and ($m.alias -ne $m.base -or $v.suffix -eq "-balanced")) { continue }
+      $x = $m | Select-Object *
+      $x.alias = $v.alias; $x.ctx = $v.ctx
+      $x.tags = (@($m.tags, $v.suffix.TrimStart("-")) | Where-Object { $_ }) -join " + "
+      $x
+    }
+  })
   foreach ($m in $all) {
     $n = if ($RunningId -and $m.alias -eq $RunningId -and $RunningCtx -gt 0) { $RunningCtx } elseif ($m.ctx -gt 0) { [int]$m.ctx } else { [int][Math]::Min(32768, $m.ctx_train) }
     $list.Add([pscustomobject][ordered]@{

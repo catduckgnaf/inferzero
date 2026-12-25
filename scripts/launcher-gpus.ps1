@@ -454,8 +454,9 @@ $gpuOrderBox.Add_Leave({
     Set-GpuChoice (Get-GpusByOrder $script:gpus $gpuOrderBox.Text $n $script:gpuStart)
   })
 function Update-StartButton {
-  $why = Get-GpuStartReason
-  $startBtn.Text = $(if ($why -eq "Choose a GPU") { $why } else { "Start" })
+  $why = Get-ModeStartReason
+  if (-not $why) { $why = Get-GpuStartReason }
+  $startBtn.Text = $(if ($why -like "Choose a*") { $why } else { "Start" })
   $startBtn.Enabled = -not $why -and -not ($script:actProc -and -not $script:actProc.HasExited) -and
     $grid.SelectedRows.Count -gt 0
 }

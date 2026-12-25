@@ -252,6 +252,7 @@ gl_cmd() {  # KEY DRAFT IMG: the environment and command of a start on one GPU, 
   local path
   path=$(model_path "$1") || return 1
   MTP=0; SEL_DRAFT=$2; SEL_IMG=$3; GPUS=0
+  [ -n "${MODE:-}" ] || MODE=${TUI_MODE[$1]:-}
   best_auto "$1" > /dev/null
   [ "$SEL_DRAFT" != off ] || DSPARK=off
   dspark_pick "$path" > /dev/null || return 1

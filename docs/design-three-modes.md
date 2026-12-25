@@ -20,9 +20,9 @@ code; the top token without the reference's near-ties (top-2 margin under 0.08):
 
 | Mode | Option | The rule that picks its form | KL | Same top token |
 |---|---|---|---|---|
-| 0, fast | `--fast` | the fastest form, with the highest KL of the three | about 0.05 | no floor; stated |
-| 1, precise | `--precise-f16` | the fastest form inside its two limits | 0.015 | 98 % |
-| 2, the default | none | the fastest form inside its two limits; between forms about as fast, the better top token | 0.015 | looser: about 97 % |
+| 0, Fast | `--mode fast` | the fastest form, with the highest KL of the three | about 0.05 | no floor; stated |
+| 1, Precise | `--mode precise` | the fastest form inside its two limits | 0.015 | 98 % |
+| 2, Balanced, the default | `--mode balanced`, or none | the fastest form inside its two limits; between forms about as fast, the better top token | 0.015 | looser: about 97 % |
 
 The limits are Qwen4's and Flash Next's, for every model (the user, 2026-12-25). What Qwen4 UD-IQ4_XS reads in them, a
 B580 and an A770, prose and code: mode 0 KL 0.021-0.028 and 94.8-95.5 %; mode 1 0.007-0.012 and 97.0-98.4 %; mode 2

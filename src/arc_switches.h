@@ -409,6 +409,7 @@ inline constexpr std::string_view kArcSwitches[] = {
     "ARC_SELFTEST_GPU_SPLIT",
     "ARC_SELFTEST_IMAGES",
     "ARC_SELFTEST_KEEP",
+    "ARC_SELFTEST_MODE",
     "ARC_SELFTEST_MODEL",
     "ARC_SELFTEST_OPTS",
     "ARC_SELFTEST_PLAN",

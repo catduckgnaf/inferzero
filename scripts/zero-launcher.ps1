@@ -461,7 +461,6 @@ $gpuOrderBox = New-Text 90  # (-GpuOrder: ARC_GPU_ORDER, #120; empty: measured f
 $tsplitBox = New-Text 90    # (-TensorSplit: each GPU's share of the layers, with Split by layers)
 $npuBox = New-Combo @("off", "on") 60
 $noStreamChk = New-Check "every expert on the GPU (no SSD reads, smaller context)"
-$preciseChk = New-Check "precise mode (Flash Next, on by default; off: the fast mode, prompts ~1.7x as fast, less exact)"
 $keepThinkChk = New-Check "earlier turns keep their reasoning"
 $whisperBox = New-EditCombo @("off", "auto") 170
 $asrBox = New-EditCombo @("auto", "off") 170
@@ -547,6 +546,8 @@ $script:optChoice = Read-OptChoice  # (the switches' choices: options.json's, ch
 $script:swFilling = $false
 $script:optChoice0 = Read-OptChoice  # (as the window opened: the split a start used last)
 . (Join-Path $PSScriptRoot "launcher-gpus.ps1")
+. (Join-Path $PSScriptRoot "modes.ps1")
+. (Join-Path $PSScriptRoot "launcher-modes.ps1")
 
 $modelHead = New-Label "Select a model" $true
 $modelHead.Font = Font 11 "Regular" $uiHead; $modelHead.Margin = New-Object System.Windows.Forms.Padding((S 3), (S 4), (S 3), (S 6))
@@ -601,15 +602,21 @@ $splitPanel = New-Choice "Split"; $splitWhy = New-Reason
 $splitBox = New-GpuPanel 1
 Add-GpuCell $splitBox $splitPanel 0 0 0; Add-GpuCell $splitBox $splitWhy 0 1
 $gpuLbl = New-Label "Run on"; $splitLbl = New-Label "Split"
+$modePanel = New-Choice "Mode"; $modeWhy = New-Reason; $modeLbl = New-Label "Mode"
+$modeTip = "Speed against accuracy. " +
+  ((@($ModeNames | ForEach-Object { "$(Get-ModeLabel $_): $(Get-ModeText $_)" })) -join " ")
+$modeBox = New-GpuPanel 1
+Add-GpuCell $modeBox $modePanel 0 0 0; Add-GpuCell $modeBox $modeWhy 0 1
 $row = 0
-foreach ($x in @(@((New-Label "Context"), $ctxRow), @($gpuLbl, $gpuBox), @($null, $gpuNoteLbl),
+foreach ($x in @(@($modeLbl, $modeBox), @((New-Label "Context"), $ctxRow), @($gpuLbl, $gpuBox), @($null, $gpuNoteLbl),
   @($splitLbl, $splitBox))) {
   if ($x[0]) { $x[0].Margin = New-Object System.Windows.Forms.Padding(0,
-    (S $(if ($x[0] -eq $splitLbl) { 11 } else { 7 })), (S 10), 0); $topBox.Controls.Add($x[0], 0, $row) }
+    (S $(if ($x[0] -in $splitLbl, $modeLbl) { 11 } else { 7 })), (S 10), 0); $topBox.Controls.Add($x[0], 0, $row) }
   $x[1].Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, (S 6)); $topBox.Controls.Add($x[1], 1, $row); $row++
 }
 $script:gpuParts = @($gpuLbl, $gpuBox); $script:splitParts = @($splitLbl, $splitBox)
-foreach ($c in $script:gpuParts + $script:splitParts) { $c.Visible = $false }
+$script:modeParts = @($modeLbl, $modeBox)
+foreach ($c in $script:gpuParts + $script:splitParts + $script:modeParts) { $c.Visible = $false }
 $topBox.Margin = New-Object System.Windows.Forms.Padding((S 3), (S 3), 0, (S 2))
 $opt.Controls.Add($topBox); $opt.SetColumnSpan($topBox, 2)
 # ---- two levels (the user, 2026-12-03, plan item 3): the main path asks only for the model and picks the rest; this
@@ -759,7 +766,9 @@ foreach ($id in $script:advSw) { $o = Get-SwRow $script:catalog $id; if ($o) { A
 [void](Add-Opt "Session cache (GB on disk)" $sessBox "whole conversations, kept when switching sessions; all models together (default 8); 0 = off" -Advanced)
 [void](Add-Opt "NPU" $npuBox "part of each prompt chunk on the NPU (27B, Gemma 12B); kept on a restart" -Advanced)
 Hook-Tip $chunkBox ("How many tokens of a prompt are read at a time. Automatic: the server's choice (Inkling 2 on an " +
-  "integrated GPU: 4,096, the start line says it; 512 = the old per-tile path). Smaller: more context, slower prompts")
+  "integrated GPU: 4,096, the start line says it; 512 = the old per-tile path). Larger: long prompts faster, more " +
+  "GPU memory. Smaller: slower prompts, more room for context and a mixture-of-experts model's experts (Qwen4, " +
+  "2,048 instead of 4,096: generation 2-3 % faster, prompts 12-18 % slower). Any number can be typed")
 [void](Add-Opt "Image tokens min / max" $imgMinBox -Advanced)
 [void](Add-Opt "" $imgMaxBox -Advanced)
 [void](Add-Opt "Session cache folder" $sessDirBox "empty = %USERPROFILE%\.inferzero\zero\sessions" -Advanced)
@@ -787,7 +796,7 @@ Add-Span (New-Head "Speech to text") -Advanced
 [void](Add-Opt "Longest clip (minutes)" $whMaxBox "uploads and chat clips; the library takes up to 6 h" -Advanced)
 [void](Add-Opt "Speech requests at once" $asrSlotsBox -Advanced)
 # (f32 attention: a test switch, out of the window since 2026-11-19 (launcher review); a preset that sets it still does.
-#  No MTP, Images and Precise mode are the Drafting, Images and Precise mode switches above)
+#  No MTP and Images are the Drafting and Images switches above)
 foreach ($tp in @(@($noSwapChk, "zero-server -NoSwap (serverz --no-swap)"), @($noStreamChk, "zero-server -NoStream (serverz --no-stream)"),
     @($keepThinkChk, "zero-server -PreserveThinking"), @($netChk, "zero-server -ListenHost 0.0.0.0 (serverz --host 0.0.0.0)"),
     @($whisperBox, "zero-server -Whisper"), @($asrBox, "zero-server -Asr"), @($draftBox, "zero-server -MtpDrafts (serverz --mtp-drafts)"),
@@ -834,7 +843,7 @@ $fields = [ordered]@{
   port = $portBox; ctx = $ctxBox; chunk = $chunkBox; drafts = $draftBox; think = $thinkBox; img_min = $imgMinBox
   img_max = $imgMaxBox; budget = $budgetBox; prompt_cache = $sessBox; prompt_cache_dir = $sessDirBox
   prefix_cache = $prefixBox; no_prefix = $noPrefixChk; no_swap = $noSwapChk; network = $netChk; attn_f32 = $f32Chk
-  no_mtp = $noMtpChk; vision = $visionBox; slots = $slotsBox; gpus = $gpusBox; npu = $npuBox; no_stream = $noStreamChk; precise = $preciseChk
+  no_mtp = $noMtpChk; vision = $visionBox; slots = $slotsBox; gpus = $gpusBox; npu = $npuBox; no_stream = $noStreamChk
   preserve_think = $keepThinkChk; whisper = $whisperBox; asr = $asrBox; whisper_device = $whDevBox; whisper_max = $whMaxBox
   host = $hostBox; expert_ram = $xramBox; expert_cache = $xcacheBox; driver_reserve = $drvBox; asr_slots = $asrSlotsBox
   mtp_model = $mtpModelBox; mmproj = $mmprojBox; alias = $aliasBox; log_file = $logFileBox; log_v = $logVBox
@@ -919,17 +928,16 @@ function Resolve-Entry($g) {
 }
 function Sel-Group { if ($grid.SelectedRows.Count) { $grid.SelectedRows[0].Cells["model"].Tag } else { $null } }
 function Sel-Entry { if ($grid.SelectedRows.Count) { $grid.SelectedRows[0].Tag } else { $null } }
-# Flash Next's precise mode: on unless switched off (the fast mode; its default since 2026-11-22)
-function Test-Precise { return (-not $script:over.ContainsKey("precise")) -or [bool]$script:over["precise"] }
 # the auto context of the row, or of its variant when a switch with one is on (serverz --list-models "variants")
 function Get-AutoCtx($m) {
   if (-not $m) { return 0 }
+  # (a mode other than the one the list was made with: its own; none chosen yet: not known)
+  if (@($m.modes | Where-Object { $_ }).Count -and $script:modeSel -ne "$($m.mode)") {
+    $mv = @($m.variants | Where-Object { $_ -and $_.option -eq "fn_precise" -and $_.suffix -eq "-$($script:modeSel)" })
+    return $(if ($mv.Count -and $mv[0].ctx) { [int]$mv[0].ctx } else { 0 })
+  }
   foreach ($v in @($m.variants)) {
-    if (-not $v) { continue }
-    if ($v.option -eq "fn_precise") {  # (its variant -fast: the fast mode, when precise mode is switched off)
-      if (-not (Test-Precise) -and "$($v.value)" -eq "0" -and $v.ctx) { return [int]$v.ctx }
-      continue
-    }
+    if (-not $v -or $v.option -eq "fn_precise") { continue }
     $o = Get-SwRow $script:catalog $v.option
     if (-not $o) { continue }
     $c = "$($script:optChoice[$v.option])"
@@ -943,8 +951,7 @@ function Get-SwState {
   $g = Sel-Group; $m = Sel-Entry
   $words = @()
   if ($g) { foreach ($e in $g.entries) { if ($e.opts) { $words += @($e.opts.PSObject.Properties | Where-Object { $_.Value -eq $true } | ForEach-Object { $_.Name }) } } }
-  $ch = @{}; foreach ($k in $script:optChoice.Keys) { if ($k -ne "fn_precise") { $ch[$k] = $script:optChoice[$k] } }
-  $ch["fn_precise"] = $(if (Test-Precise) { "on" } else { "off" })
+  $ch = @{}; foreach ($k in $script:optChoice.Keys) { $ch[$k] = $script:optChoice[$k] }
   $gp = $(if ($script:over.ContainsKey("gpus")) { [int]$script:over["gpus"] } else { 1 })
   return @{ words = @($words | Select-Object -Unique); pc = $script:pcKinds; gpus = $gp; drafting = [bool]($g -and $g.draft -ne "off"); choice = $ch }
 }
@@ -990,7 +997,9 @@ function Refresh-Model {
   $imgWhy.Text = $(if (-not $hasImg) { "this model reads no images" } elseif (-not $imgHere) { "not with " + (Get-DraftLabel $g.draft $e0) + " drafting for this model" } else { "" })
   $imgChk.AccessibleName = "Images, " + $(if ($imgChk.Checked) { "on" } else { "off" }) + $(if ($imgWhy.Text) { ", " + $imgWhy.Text } else { "" })
   Load-GpuChoice
+  Load-ModeChoice; Update-ModeRow
   Update-Switches
+  Update-StartButton
 }
 $imgChk.Add_CheckedChanged({
     if ($script:swFilling) { return }
@@ -1004,8 +1013,9 @@ function Update-Switches {
     foreach ($id in $script:swRows.Keys) {
       $r = $script:swRows[$id]; $o = $r.row; $cb = $r.box
       $why = Get-SwReason $script:catalog $o $st
-      if ($id -eq "fn_precise") { $cb.CheckState = $(if ($st.choice["fn_precise"] -eq "on") { "Checked" } else { "Unchecked" }) }
-      elseif ($script:optChoice.ContainsKey($id)) { $cb.CheckState = $(if ($script:optChoice[$id] -eq "off") { "Unchecked" } else { "Checked" }) }
+      if ($script:optChoice.ContainsKey($id)) {
+        $cb.CheckState = $(if ($script:optChoice[$id] -eq "off") { "Unchecked" } else { "Checked" })
+      }
       elseif ($r.auto) { $cb.CheckState = "Indeterminate" }
       else { $cb.CheckState = $(if ((Get-OptDefault $o) -eq "on") { "Checked" } else { "Unchecked" }) }
       $cb.Enabled = -not $why
@@ -1014,7 +1024,7 @@ function Update-Switches {
       $r.why.Text = $(if ($why) { $why } elseif ($script:autoWhy[$id]) { "best measured: " + $script:autoWhy[$id] } elseif ($cb.CheckState -eq "Indeterminate") { "automatic" } else { "" })
       $state = switch ("$($cb.CheckState)") { "Checked" { "on" } "Unchecked" { "off" } default { "automatic" } }
       $cb.AccessibleName = "$($o.title), $state" + $(if ($why) { ", $why" } else { "" })
-      $changed = $(if ($id -eq "fn_precise") { -not (Test-Precise) } else { $script:optChoice.ContainsKey($id) })
+      $changed = $script:optChoice.ContainsKey($id)
       $cb.ForeColor = $(if ($changed -and -not $why) { $Pal.warn } else { $Pal.text })
     }
     $naChk.Text = $(if ($naChk.Checked) { "Hide the $na that don't apply to this model or PC" } else { "Show the $na that don't apply to this model or PC" })
@@ -1035,14 +1045,10 @@ function Update-Switches {
 # a switch clicked: on / off, or back to the default when that is what it shows now (three states: the square is
 # the engine's own choice)
 function Set-Switch([string]$id, $state) {
-  if ($id -eq "fn_precise") {
-    $script:over["precise"] = ("$state" -eq "Checked")  # (on too: -Precise, else a running server keeps its -Fast)
-  } else {
-    $r = $script:swRows[$id]
-    $v = switch ("$state") { "Checked" { "on" } "Unchecked" { "off" } default { "" } }
-    if (-not $r.auto -and $v -eq (Get-OptDefault $r.row)) { $v = "" }
-    if ($v) { $script:optChoice[$id] = $v } else { $script:optChoice.Remove($id) }
-  }
+  $r = $script:swRows[$id]
+  $v = switch ("$state") { "Checked" { "on" } "Unchecked" { "off" } default { "" } }
+  if (-not $r.auto -and $v -eq (Get-OptDefault $r.row)) { $v = "" }
+  if ($v) { $script:optChoice[$id] = $v } else { $script:optChoice.Remove($id) }
   Update-Switches; Update-Fit
   $script:swRows[$id].box.Focus() | Out-Null
 }
@@ -1052,6 +1058,7 @@ function Set-GroupChoice([string]$name, $value) {
   switch ($name) {
     "Drafting" { if ($g) { $g.draft = $value; Refresh-Model; Show-Detail; Fill-Defaults } ; return }
     "Split" { Set-GpuChoice $script:gpuSel $value; return }
+    "Mode" { Set-ModeChoice $value; return }
     "Attention" { if ($value) { $script:optChoice["qsa"] = $value } else { $script:optChoice.Remove("qsa") } }
   }
   Update-Switches; Update-Fit
@@ -1108,28 +1115,27 @@ function Apply-Auto {
     }
   }
 }
-# what was changed from the defaults: the file's Drafting and Images, Precise mode, the GPUs and the switches
+# what was changed from the defaults: the file's Drafting and Images, the GPUs and the switches
 function Update-Changed {
   $g = Sel-Group; $x = @()
   if ($g) {
     if ($g.draft -ne $g.draft0) { $x += "Drafting: " + (Get-DraftLabel $g.draft $g.entries[0]) }
     if ($g.img -ne $g.img0) { $x += "Images: " + $(if ($g.img) { "on" } else { "off" }) }
   }
-  if (-not (Test-Precise)) { $x += "Fast mode" }
   if (-not (Test-GpuList) -and $script:over.ContainsKey("gpus") -and [int]$script:over["gpus"] -gt 1) {
     $x += "$([int]$script:over['gpus']) GPUs" }
   $x += @(Get-SwChanged @($script:catalog |
-    Where-Object { $_.id -ne "fn_precise" -and -not ($_.id -eq "split_layer" -and (Test-GpuList)) -and
+    Where-Object { -not ($_.id -eq "split_layer" -and (Test-GpuList)) -and
     -not (Test-SwValue $_) }) $script:optChoice)
   if ($script:autoWhy.Count) { $x += "(Automatic, best measured: " + (@($script:autoWhy.Values | Select-Object -Unique) -join "; ") + ")" }
   $chgLbl.Text = $(if ($x.Count) { $x -join "; " } else { "nothing" })
   $resetBtn.Enabled = $x.Count -gt 0
 }
-# Reset: the switches, Drafting, Images, Precise mode and the GPUs back to the defaults (Start then passes
+# Reset: the switches, Drafting, Images and the GPUs back to the defaults (Start then passes
 # -DefaultOpt for the switches options.json had). Value options (a budget) stay: they have fields of their own
 function Reset-Switches {
   foreach ($o in $script:catalog) { if (-not (Test-SwValue $o)) { $script:optChoice.Remove($o.id) } }
-  $script:over["precise"] = $true; $script:over["gpus"] = [double]1  # (precise and one GPU: also for a running server)
+  $script:over["gpus"] = [double]1  # (one GPU: also for a running server)
   $g = Sel-Group
   if ($g) { $g.draft = $g.draft0; $g.img = $g.img0; $g.imgWant = $g.img0 }
   # (then the automatic preset again, when it is the one chosen: its GPUs first, else one GPU as above)
@@ -1154,7 +1160,8 @@ function Fill-Defaults {
     chunk = "auto"; drafts = $(if ($d -and $d.mtp_drafts) { $d.mtp_drafts } else { 2 })
     think = 8192; img_min = $(if ($d) { $d.image_min } else { 0 }); img_max = $(if ($d) { $d.image_max } else { 0 })
     budget = "automatic"; prompt_cache = 8; prompt_cache_dir = ""; prefix_cache = 8; no_prefix = $false; no_swap = $false
-    network = $false; attn_f32 = $false; no_mtp = $false; vision = "on"; slots = 1; gpus = 1; npu = "off"; no_stream = $false; precise = $true
+    network = $false; attn_f32 = $false; no_mtp = $false; vision = "on"; slots = 1; gpus = 1; npu = "off"
+    no_stream = $false
     preserve_think = $false; whisper = "off"; asr = "auto"; whisper_device = "gpu"; whisper_max = 180
     host = ""; expert_ram = -1; expert_cache = 0; driver_reserve = 0.5; asr_slots = 1; mtp_model = ""; mmproj = ""; alias = ""
     log_file = ""; log_v = "info"; no_web = $false; no_term = $false; api_only = $false; gpu_order = ""; tensor_split = ""
@@ -1181,6 +1188,10 @@ function Update-Summary {
   if (-not $m) { $sumLbl.Text = "Select a model in the list, then press Start: everything else is picked for you."; $sumLbl.ForeColor = $Pal.sub; return }
   $mm = $m.memory
   $L = New-Object System.Collections.Generic.List[string]
+  if (@($m.modes | Where-Object { $_ }).Count) {
+    $L.Add("Mode: " +
+      $(if ($script:modeSel) { Get-ModeLabel $script:modeSel } else { "choose one above, then press Start" }))
+  }
   $gp = [math]::Max(1, [int](Get-Field "gpus"))
   $gn = $(if ($script:gpuNames.Count) { $script:gpuNames[0] } else { "Intel GPU" })
   # (the list's cards: the memory figures below are the first card's a start uses, so they stay out for others)
@@ -1227,7 +1238,7 @@ function Update-Summary {
   # (the fields set by hand or by launcher.json, not by the automatic preset: counted, their names are Advanced's)
   $autoKeys = @($script:autoSet | Where-Object { $_.kind -eq "field" } | ForEach-Object { $_.key })
   $ov = @($script:over.Keys | Where-Object {
-    $_ -notin "gpus", "gpu_order", "precise", "ctx" -and $autoKeys -notcontains $_ })
+    $_ -notin "gpus", "gpu_order", "ctx" -and $autoKeys -notcontains $_ })
   if ($ov.Count) { $mine += $(if ($ov.Count -eq 1) { "1 more option" } else { "$($ov.Count) more options" }) }
   if ($mine.Count) { $L.Add("Changed by you: " + ($mine -join "; ") + " (see Advanced; Reset there)") }
   $sumLbl.Text = $L -join "`r`n"
@@ -1848,6 +1859,10 @@ function Get-StartArgs([switch]$Speech, [switch]$ForPlan) {
   $gw = $(if ($Speech -or $ForPlan) { "" } else { Get-GpuStartReason })
   if ($gw) { Show-Bar "$gw." "warn"; return $null }
   $a = @("start", "-Model", $m.alias)
+  if (-not $Speech -and (Get-ModelModes).Count) {
+    if ($script:modeSel) { $a += @("-Mode", $script:modeSel) }
+    elseif (-not $ForPlan) { Show-Bar "Choose a mode: Fast, Balanced or Precise." "warn"; return $null }
+  }
   # (the file's Drafting and Images: the row Resolve-Entry picked, and when that row has images or another drafter
   #  than asked, -Vision off and -Drafter; zero-server takes the file's row without images then)
   $g = $(if ($Speech) { $null } else { Sel-Group })
@@ -1921,7 +1936,6 @@ function Get-StartArgs([switch]$Speech, [switch]$ForPlan) {
         }
       }
       "npu" { $a += @("-Npu", $v) }  # (off too: a running server's on is kept otherwise)
-      "precise" { if ($m.opts.flashnext) { $a += $(if ($v) { "-Precise" } else { "-Fast" }) } }  # (on too, as -Npu: a running server keeps -Fast otherwise; Flash Next only)
       "no_stream" { if ($v -and $m.moe) { $a += "-NoStream" } }
       "preserve_think" { if ($v) { $a += "-PreserveThinking" } }
       "whisper" { if ($v) { $a += @("-Whisper", $(if ($v -in "auto", "off") { $v } else { "`"$v`"" })) } }
@@ -1939,7 +1953,7 @@ function Get-StartArgs([switch]$Speech, [switch]$ForPlan) {
     if ($v -is [bool]) { if ($v) { $a += "-$k" } } else { $a += @("-$k", $(if ("$v" -match '[\s\\/]') { "`"$v`"" } else { "$v" })) }
   }
   # (the switches whose choice differs from the one zero-server keeps in options.json: on / off / back to the
-  #  default; Precise mode goes as -Precise above, a value option has its own field)
+  #  default; a value option has its own field)
   $saved = Read-OptChoice
   $on = @(); $off = @(); $def = @()
   # (a greyed switch is left as options.json has it: Copy drafting on, then Drafting off, sent -Opt copy_draft while
@@ -1947,7 +1961,7 @@ function Get-StartArgs([switch]$Speech, [switch]$ForPlan) {
   $st = $(if ($Speech) { $null } else { Get-SwState })
   foreach ($o in $script:catalog) {
     $id = $o.id
-    if ($id -eq "fn_precise" -or (Test-SwValue $o) -or ($ForPlan -and $id -eq "split_layer")) { continue }
+    if ((Test-SwValue $o) -or ($ForPlan -and $id -eq "split_layer")) { continue }
     if ($st -and (Get-SwReason $script:catalog $o $st)) { continue }
     $want = $(if ($script:optChoice.ContainsKey($id)) { "$($script:optChoice[$id])" } else { "default" })
     $have = $(if ($saved.ContainsKey($id)) { "$($saved[$id])" } else { "default" })
@@ -2020,8 +2034,7 @@ function Apply-Preset([string]$name) {
     $k = $p.Name; $v = $p.Value
     if ($k -eq "Model") { $model = "$v"; continue }
     if ($k -eq "ListenHost") { if ("$v" -eq "0.0.0.0") { $script:over["network"] = $true } else { $script:over["host"] = "$v" }; continue }
-    if ($k -eq "Precise") { $script:over["precise"] = [bool]$v; continue }
-    if ($k -in "NoPrecise", "Fast") { if ($v) { $script:over["precise"] = $false }; continue }
+    if ($k -in "Mode", "Precise", "NoPrecise", "Fast", "FasterPrecise", "PreciseF16") { continue }  # (below)
     $fk = $null; foreach ($pk in $paramToField.Keys) { if ($pk -eq $k) { $fk = $paramToField[$pk] } }
     if ($fk) {
       $c = $fields[$fk]
@@ -2069,6 +2082,8 @@ function Apply-Preset([string]$name) {
   $script:over.Remove("vision"); $script:over.Remove("no_mtp")
   Use-GpuFields
   Refresh-Model
+  $pm = Get-PresetMode $o  # (none: the model's own choice stays, or Start asks)
+  if ($pm) { Set-ModeChoice $pm -Session }
   Fill-Defaults
   $ex = if ($script:extraArgs.Count) { "; also " + (($script:extraArgs.Keys | ForEach-Object { "-$_ $($script:extraArgs[$_])" }) -join " ") } else { "" }
   if ($unknown.Count) { Show-Bar "Preset '$name': options the launcher does not know were left out: $($unknown -join ', ')" "warn" }
@@ -2277,6 +2292,7 @@ $trayStart.Add_Click({
     if (Test-Path $lastFile) { $r = Find-Row ((Get-Content -Encoding UTF8 $lastFile -Raw).Trim()) }
     if (-not $r) { Show-Window; $msg.Text = "No default model yet: select one and press Start."; return }
     $grid.ClearSelection(); $r.Selected = $true
+    if ((Get-ModeStartReason) -or (Get-GpuStartReason)) { Show-Window }  # (something to choose first)
     Start-Selected
   })
 $script:trayWas = $null
@@ -2559,7 +2575,8 @@ if ($SelfTest) {
       }
       # ($env:ARC_SELFTEST_MODEL = an id: that model selected (its row's Drafting and Images); ARC_SELFTEST_DRAFT =
       #  off / mtp / both / dflash / dspark and ARC_SELFTEST_IMAGES = on / off: those set; ARC_SELFTEST_OPTS =
-      #  "copy_draft=on,xcpu=off": those switches set (on / off / auto). Then each switch's state and reason, the
+      #  "copy_draft=on,xcpu=off": those switches set (on / off / auto); ARC_SELFTEST_MODE = fast /
+      #  balanced / precise. Then each switch's state and reason, the
       #  changes and what Start would pass, printed)
       if ($env:ARC_SELFTEST_MODEL -or $env:ARC_SELFTEST_OPTS -or $env:ARC_SELFTEST_DRAFT -or $env:ARC_SELFTEST_IMAGES -or $env:ARC_SELFTEST_FIELDS) {
         if ($env:ARC_SELFTEST_MODEL) { $r = Find-Row $env:ARC_SELFTEST_MODEL; if ($r) { $grid.ClearSelection(); $r.Selected = $true } }
@@ -2572,6 +2589,7 @@ if ($SelfTest) {
           Put-Field $k $val; $script:over[$k] = Get-Field $k; Show-Mark $k
         }
         if ($env:ARC_SELFTEST_FIELDS) { Update-Fit }
+        if ($env:ARC_SELFTEST_MODE) { Set-ModeChoice $env:ARC_SELFTEST_MODE -Session }
         if ($env:ARC_SELFTEST_DRAFT) { Set-GroupChoice "Drafting" $env:ARC_SELFTEST_DRAFT }
         if ($env:ARC_SELFTEST_IMAGES) { $imgChk.Checked = $env:ARC_SELFTEST_IMAGES -eq "on" }
         foreach ($kv in @("$env:ARC_SELFTEST_OPTS" -split ',' | Where-Object { $_ })) {
@@ -2583,6 +2601,8 @@ if ($SelfTest) {
         [Console]::Out.WriteLine("selftest model: " + $modelHead.Text + "; row " + (Sel-Entry).alias + "; drafting " + (Sel-Group).draft + "; images " + $imgChk.Checked + "; " + $draftWhy.Text + $imgWhy.Text)
         [Console]::Out.WriteLine("selftest switches: pc " + ($script:pcKinds -join ",") + "; " + ($sw -join " ") +
           "; attention: " + $attnWhy.Text)
+        [Console]::Out.WriteLine("selftest mode: of $((Get-ModelModes) -join ', ') '$($script:modeSel)'; " +
+          "start button '$($startBtn.Text)' $($startBtn.Enabled)")
         [Console]::Out.WriteLine("selftest changed: " + $chgLbl.Text + "  |  fit: " + $fitLbl.Text)
         [Console]::Out.WriteLine("selftest start: " + ((Get-StartArgs) -join " "))
       }

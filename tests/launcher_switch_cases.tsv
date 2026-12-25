@@ -24,13 +24,9 @@ moe;mtp	b-series;multi-gpu	2	1	-	split_layer	for models other than DeepSeek only
 moe;moe_std;mtp;by_layers	b-series;multi-gpu	2	1	-	split_layer	-
 moe;qsa;flashnext;by_layers	b-series;multi-gpu	2	0	-	split_layer	-
 moe;qsa;flashnext	b-series	1	0	-	xcpu_q2	-
-moe;qsa;flashnext	b-series	1	0	fn_precise=on	xcpu_q2	-
-moe;qsa;flashnext	b-series	1	0	fn_precise=on,xcpu=off	xcpu_q2	turn CPU experts on first
-moe;qsa;flashnext	b-series	1	0	fn_precise=off	xcpu_q2	turn Precise mode on first
+moe;qsa;flashnext	b-series	1	0	xcpu=off	xcpu_q2	turn CPU experts on first
 dense;mtp;h8	b-series	1	1	-	xcpu	for MoE models only
 moe;mtp	b-series	1	1	-	xcpu	-
-dense;mtp;h8	b-series	1	1	-	fn_precise	for Flash Next only
-moe;qsa;flashnext	b-series	1	0	-	fn_precise	-
 moe;mtp	alchemist	1	1	-	gemv_gu	for dense models only
 dense;mtp;h8	igpu-xe-lpg	1	1	-	gemv_gu	-
 dense;mtp;h8	igpu-xe-lpg	1	1	-	batch	-

@@ -19,12 +19,19 @@
 #
 # (No param() block on purpose: PowerShell would otherwise try to bind Pi's own options such as -p or --tools.)
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "modes.ps1")
 $shortcuts = @("27b", "35b", "35b-s", "35b-m", "35b-mtp", "qwen4", "inkling", "glimmer", "nemotron",
   "flash", "9b", "4b", "g12", "e4b", "g26", "g31")
 # (a shortcut with a variant suffix: 27b-std, 9b-vision, 35b-mtp-std, g12-mtp, ...; an option variant last: flash-fast,
 #  27b-precise-prompt (scripts/options.tsv's variant column))
-function Test-Shortcut([string]$s) { $s = $s.ToLower(); return ($shortcuts | Where-Object { $s -match "^$([regex]::Escape($_))(-mtp|-vision|-std)?(-df|-nodf)?(-fast|-full|-sparse|-precise-prompt|-fastdraft)?$" }).Count -gt 0 }
-$gpus = 0; $precise = ""; $model = ""; $pick = $false; $thinking = "low"; $noMtp = $false; $ctx = ""; $chunk = 0; $sessGb = $null; $vision = ""; $noStream = $false; $preserve = $false; $slots = 0; $npu = ""; $port = 0
+function Test-Shortcut([string]$s) {
+  $s = $s.ToLower()
+  $tail = "(-mtp|-vision|-std)?(-df|-nodf)?(-fast|-balanced|-precise|-full|-sparse|-precise-prompt|-fastdraft)?$"
+  return @($shortcuts | Where-Object { $s -match "^$([regex]::Escape($_))$tail" }).Count -gt 0
+}
+$gpus = 0; $mode = ""; $model = ""; $pick = $false; $thinking = "low"; $noMtp = $false
+$ctx = ""; $chunk = 0; $sessGb = $null; $vision = ""; $noStream = $false
+$preserve = $false; $slots = 0; $npu = ""; $port = 0
 $whisper = ""; $asr = ""; $whDev = ""; $whMax = 0
 $piArgs = New-Object System.Collections.Generic.List[string]
 # an option's value: there, and not the next option ("--think" at the end gave Pi an empty level); numbers checked
@@ -154,11 +161,14 @@ LAUNCHER OPTIONS
   --npu on|off, -Npu             the NPU (Intel AI Boost) computes part of each prompt chunk next to the GPU
                                  (Qwen3.8 27B +15 %, Gemma 4 12B +10 %; other models stay off). Kept when you switch
                                  models (/model, zero-pi on another model) and on a restart; off after zero-server stop
-  --fast, -Fast                  Qwen4 / Qwen3.8 Flash Next's fast mode: prompts about 1.7x as fast, less exact (KL
-                                 on Flash Next's markdown 0.0033 -> 0.0415); its default is the precise mode. Kept like
-                                 --npu (--precise: back to precise; --no-precise: --fast)
-  --precise-f16, -PreciseF16     Qwen4 / Flash Next's precise mode with the f16 KV cache (Flash Next's default;
-                                 Qwen4's is the int8 one since 2026-12-22). Kept like --fast; --precise goes back
+  --mode <name>, -Mode           speed against accuracy, for the models with more than one mode (Qwen4 and Flash Next;
+                                 NemoChonk: fast or precise). Kept when you switch models and on a restart; /model
+                                 changes it for one model (its id with -fast or -precise)
+                                   fast      about 1.7x the prompt speed, less exact on code and tables
+                                   balanced  Pi's default: nearly as exact as precise, faster, with less memory (on
+                                             Flash Next its accuracy is not measured yet)
+                                   precise   the closest to full precision; no saved conversations
+                                 Not given: a running server keeps the mode it was started or switched to
   --gpus <N>, -Gpus              one model split over N GPUs (1-64; tensor parallel: Qwen3.5 / 3.6 / 3.8, Qwen4,
                                  Flash Next, Inkling 2, DeepSeek-V4.1; by layers, zero-server -Opt split_layer: Qwen
                                  dense, the 35B-A3B, Qwen4, Flash Next and Inkling 2; Gemma 4 on neither; a split has
@@ -213,8 +223,8 @@ SERVER COMMANDS (zero-server)
   zero-server start ... -DryRun   check the options, print the serverz.exe command and a GPU memory estimate
   zero-server help [options|writing|errors|all]   its own help; its options:
     -Model <shortcut|text|path>  -Ctx <N|auto>  -Chunk <N>  -SessionCacheGb <N>  -NoMtp  -Vision on|off  -NoStream
-    -Slots <N>  -Npu on|off  -Fast / -Precise  -PreciseF16  -Whisper auto|on|off|<folder>  -WhisperDevice gpu|npu
-    -Asr auto|off|<file>
+    -Slots <N>  -Npu on|off  -Mode fast|balanced|precise  -Whisper auto|on|off|<folder>
+    -WhisperDevice gpu|npu  -Asr auto|off|<file>
     -WhisperMaxMinutes <N>  (speech to text: Qwen3-ASR by default, Whisper large-v3, Gemma 4 E4B; for the web
     UI's Transcripts / Meetings tabs, voice messages and /v1/audio/transcriptions; kept until stop)
     -Port <N> (default 8090)  -MtpDrafts <2..7>  -ThinkBudget <N>  -ImageMinTokens / -ImageMaxTokens <N>
@@ -250,7 +260,7 @@ bin\serverz.exe --help all)
   --slots <N>                    hold N conversations at once, taking turns step by step
   --gpus <N>                     one model split over N GPUs (Qwen3.5 / 3.6 / 3.8, Qwen4, Flash Next, Inkling 2,
                                  DeepSeek-V4.1)
-  --fast / --precise-f16         Qwen4 / Flash Next's fast mode / their precise mode with the f16 KV cache
+  --mode fast|balanced|precise   speed against accuracy (Qwen4, Flash Next; NemoChonk: fast or precise)
   --npu on|off|force             the NPU next to the GPU for prompt chunks (on: 27B, Gemma 4 12B; force: all)
   --whisper auto|on|<dir>|off    speech to text (Whisper large-v3; turbo when large-v3 is not cached; <dir>: the
                                  folder that holds model.bin)
@@ -320,6 +330,8 @@ zero-pi: the Pi coding agent on the local inferzero server (Intel Arc iGPU).
   zero-pi 35b                     start on a model: 35b, 27b, flash (Qwen3.8 Flash Next), 9b, 4b, g12, e4b, g26
   zero-pi 35b-nodf / 35b-df       drafting with the MTP block only (prose, Indonesian) / DFlash2 only (code)
   zero-pi --pick                  choose from the list of every model on disk
+  zero-pi --mode fast             speed against accuracy on Qwen4, Flash Next and NemoChonk: fast (the fastest, less
+                                 exact on code), balanced (Pi's default) or precise; /model has them too
   zero-pi --think off             no reasoning (fastest answers); minimal / low (default) / medium / high
   zero-pi -p "summarize x.md"     answer one message and exit (any other Pi option works too)
   zero-server stop                stop the background server (frees the GPU memory)
@@ -363,9 +375,15 @@ shortens a long conversation (the details it drops are gone for the model).
   elseif ($a -in "--slots", "-Slots") { $slots = [int](Need-Number $a (Need-Value $args $i $a "1..8") "1..8"); $i++ }  # (conversations at once)
   elseif ($a -in "--port", "-Port") { $port = [int](Need-Number $a (Need-Value $args $i $a "1..65535") "1..65535"); $i++ }  # (the server's port; zero-server keeps one per port)
   elseif ($a -in "--gpus", "-Gpus") { $gpus = [int](Need-Number $a (Need-Value $args $i $a "1..64") "1..64"); $i++ }  # (one model over N GPUs)
-  elseif ($a -in "--precise", "-Precise") { $precise = "on" }  # (Flash Next's precise mode, its default; kept by zero-server)
-  elseif ($a -in "--fast", "-Fast", "--no-precise", "-NoPrecise") { $precise = "off" }  # (its fast mode)
-  elseif ($a -in "--precise-f16", "-PreciseF16") { $precise = "f16" }  # (their precise mode with the f16 KV cache)
+  elseif ($a -in "--mode", "-Mode") {  # (kept by zero-server; without it Pi's own default is balanced)
+    $mode = (Need-Value $args $i $a "fast, balanced or precise").ToLower(); $i++
+    if ($mode -notin $ModeNames) {
+      Write-Host "zero-pi: $a takes fast, balanced or precise (got '$mode')" -ForegroundColor Red; exit 1
+    }
+  }
+  elseif ($old = Get-OldModeHint $a) {
+    Write-Host "zero-pi: $a is now $($old -replace '-Mode', '--mode')" -ForegroundColor Red; exit 1
+  }
   elseif ($a -in "--npu", "-Npu") { $npu = Need-Value $args $i $a "on or off"; $i++ }  # (the NPU next to the GPU; zero-server checks it)
   # speech to text, passed to zero-server (which checks the values and paths): before, these went to Pi
   elseif ($a -in "--whisper", "-Whisper") { $whisper = Need-Value $args $i $a "auto, on, off, or the folder that holds model.bin"; $i++ }
@@ -401,8 +419,8 @@ if ($slots -gt 0) { $sessArg.Slots = $slots }  # (only when given, as above)
 if ($port -gt 0) { $sessArg.Port = $port }  # (the server on that port; Pi's model list points there, pi-models.ps1)
 if ($gpus -gt 0) { $sessArg.Gpus = $gpus }  # (only when given: a running split server keeps its GPUs)
 if ($npu) { $sessArg.Npu = $npu }  # (not given: a running server keeps its setting, also on another model)
-if ($precise -eq "on") { $sessArg.Precise = $true } elseif ($precise -eq "off") { $sessArg.Fast = $true }
-elseif ($precise -eq "f16") { $sessArg.PreciseF16 = $true }
+# (Pi's default is balanced; not for a running server whose mode was chosen, which stays)
+if ($mode) { $sessArg.Mode = $mode } else { $sessArg.ModeDefault = "balanced" }
 if ($whisper) { $sessArg.Whisper = $whisper }  # (not given: a running server keeps its speech setting)
 if ($asr) { $sessArg.Asr = $asr }
 if ($whDev) { $sessArg.WhisperDevice = $whDev }

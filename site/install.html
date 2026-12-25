@@ -7,7 +7,8 @@
 <meta name="description" content="How to install inferzero on Windows and Linux in about five minutes, how to remove it cleanly, and how to use it from your own apps.">
 <meta name="color-scheme" content="light">
 <meta property="og:title" content="inferzero: free, open-source AI on your Intel PC">
-<meta property="og:description" content="Run Qwen3.8, Qwen4, Gemma 4, Inkling 2 and DeepSeek-V4.1-Flash on Intel Core Ultra graphics and Arc cards. Free, open source, no cloud.">
+<meta property="og:description"
+  content="Run Qwen3.8, Qwen4, Gemma 4, Muse Glimmer, Inkling 2 and DeepSeek-V4.1 on Intel GPUs. Free, open source.">
 <meta property="og:type" content="website">
 <meta property="og:image" content="https://rizagp.github.io/inferzero/banner.png">
 <meta property="og:image:width" content="2560">
@@ -43,7 +44,7 @@
   <h1>Install and uninstall</h1>
   <p class="lead">Installing takes about five minutes, plus the model's download. Nothing is installed into Windows itself: removing inferzero is deleting its folders. Check <a href="index.html#need">what you need</a> first.</p>
   <nav class="jump" aria-label="On this page">
-    <a href="#install">Install</a><a href="#modes">Qwen4 modes</a><a href="#trouble">Troubleshooting</a><a
+    <a href="#install">Install</a><a href="#modes">Modes</a><a href="#trouble">Troubleshooting</a><a
       href="#docker">Docker, Unraid and Nix</a><a href="#uninstall">Uninstall</a><a href="#apps">From your own apps</a>
   </nav>
 </div>
@@ -61,7 +62,9 @@
           <li>Double-click <code>zero-launcher.cmd</code>. (Windows may ask once: "More info", then "Run anyway".)</li>
           <li>Pick a model (the one that suits your RAM is ticked) and press <b>Download and start</b>. The chat opens in your browser.</li>
         </ol>
-        <p class="note">Later: select a model and press <b>Start</b>; the rest is picked for you, and every other option is under <b>Advanced</b>. <b>Get models</b> adds more models (Qwen4 and Inkling 2 among them), also from a Hugging Face link.</p>
+        <p class="note">Later: select a model and press <b>Start</b>; the rest is picked for you, and every other option
+          is under <b>Advanced</b>. <b>Get models</b> adds more models (Qwen4, Inkling 2 and Muse Glimmer among them),
+          also from a Hugging Face link.</p>
       </div>
       <div class="card">
         <h3>Linux</h3>
@@ -86,14 +89,18 @@
       </div>
     </div>
     <div class="card" style="margin-top:16px" id="modes">
-      <h3>Qwen4's three modes</h3>
-      <p>Qwen4 35B-A3B starts in its <b>precise</b> mode, the closest to the full-precision model. The <b>fast</b> mode
-        reads prompts about twice as fast and writes a little faster, a little less exact on markdown and code:
-        <code>zero-server start -Fast</code> on Windows, <code>./zero-launcher.sh --no-opt fn_precise</code> on Linux,
-        <code>serverz --fast</code>. Qwen3.8 Flash Next has the same two. Since 2026-12-22 Qwen4's precise mode
-        stores the conversation's keys and values in 8 bits, about half the memory, which leaves more room for the
-        experts. The 16-bit cache of before: <code>zero-server start -PreciseF16</code>,
-        <code>./zero-launcher.sh --precise-f16</code>, <code>serverz --precise-f16</code> (Qwen4 only).</p>
+      <h3>Fast, Balanced or Precise</h3>
+      <p>Qwen4 35B-A3B and Qwen3.8 Flash Next can run in three modes. The launcher asks which one you want, once for
+        each model, and the web UI's model menu changes it later.</p>
+      <ul>
+        <li><b>Fast</b> reads prompts about 1.7 times as fast. Less exact on code and tables.</li>
+        <li><b>Balanced</b> is nearly as exact as Precise, faster, and takes less memory. Pi uses it by default. Its
+          accuracy on Flash Next is not measured yet.</li>
+        <li><b>Precise</b> is the closest to the full-precision model, and the slowest.</li>
+      </ul>
+      <p>On the command line: <code>--mode fast</code>, <code>--mode balanced</code> or <code>--mode precise</code>
+        (<code>zero-server start -Mode fast</code> on Windows). It replaces <code>--fast</code>,
+        <code>--faster-precise</code> and <code>--precise-f16</code>.</p>
     </div>
     <div class="card" style="margin-top:16px" id="trouble">
       <h3>If the first start is slow, or the GPU stops</h3>
@@ -185,7 +192,7 @@ docker compose logs -f</pre>
 
 <footer>
   <div class="wrap">
-    <div>inferzero · Apache 2.0 · <span class="mono">release 2026.12.21.03</span><br>An independent project, not made or
+    <div>inferzero · Apache 2.0 · <span class="mono">release 2026.12.24.01</span><br>An independent project, not made or
       endorsed by Intel. Intel and Arc are trademarks of Intel Corporation or its subsidiaries.</div>
     <div><a href="https://github.com/rizagp/inferzero">GitHub</a> · <a href="https://github.com/rizagp/inferzero/releases">Releases</a> · <a href="https://github.com/rizagp/inferzero/blob/main/USAGE.md">Usage guide</a> · <a href="https://github.com/rizagp/inferzero/blob/main/CHANGELOG.md">Changelog</a> · <a href="help.html#sponsor">Sponsor</a></div>
   </div>

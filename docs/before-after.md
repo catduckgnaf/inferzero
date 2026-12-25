@@ -94,6 +94,16 @@ That property is what every speed change is held to:
   KL on UD-IQ4_XS (2,048 positions of the maintainer's code text against f32, #300): 0.01476 on against 0.01482 off.
   4,096-token chunks alone on the same card (#262, UD-IQ2_XXS): +8.4 % default (824 -> 893) and +15 % fast
   (1,689 -> 1,945), level generation, identical logits.
+- **2026-12-25, prompt chunks of 2,048 against 4,096 where the RAM holds every expert (no default changed).** Qwen4
+  UD-IQ4_XS, fast mode, 8,192 tokens of code, 128 generated, 245K with 45 GiB of RAM, Linux; two runs each, forward then
+  backward, warm passes, all three GPUs held:
+
+  | | Prompt, 4,096 / 2,048 | Generation, 4,096 / 2,048 |
+  |---|---|---|
+  | B580 | 4,001-4,003 / 3,271-3,273 tok/s | 64.7-64.8 / 66.2-66.3 tok/s |
+  | A770 | 2,099-2,112 / 1,856-1,858 tok/s | 50.7-51.1 / 52.2-52.5 tok/s |
+
+  4,096 stays the default. The launchers and USAGE.md now say what a smaller chunk gives.
 - **2026-12-25, Whisper on the shared engine** (`zero/whisper_engine.h`, an `Engine` without a language model). Its
   products go through `linear`, its encoder's attention through `vit_attention`. arc-dev (Linux), whisper from
   `models/whisper`, a 58.1 s recording, beam 5 with word times, in the order old, new, new, old on a quiet box:
@@ -197,6 +207,33 @@ That property is what every speed change is held to:
   `opt.dry`). Planning copied each matrix's part for GPU 0, four times over for `--ctx auto`. The plan of Qwen3.8 27B
   GSQ-RCO IQ3_S over two simulated B60s (`serverz --plan-gpus "1,2"`, the laptop, nothing loaded): 33 s -> 1.0 s, the
   same plan text. A load that is not dry takes the code it took.
+- **2026-12-24, probes, no engine route: the expert tile with narrow weights and with one scale a column and a token**
+  (catduckgnaf, `queue_catduckgnaf.md` item 1b; `bench/pp_kit_narrow.h` / `.cl`: `pp_kit narrow`;
+  `bench/dpas_narrow.cpp`; `tools/ref_forward.cpp` `REF_EXPW=snap` or `one2` to `one8`). The engine's tile takes a
+  scale per 32 values, so its sums leave the DPAS accumulators every 32 values. With one scale a column and a token
+  they stay there. 16-lane XMX only; the engine is unchanged.
+  - A B50 (Linux, driver 26.44.40734.8), the tile alone: no `decode_w8`, and nothing that would make the one-scale
+    weights. 64 experts, 128 tokens an expert, the median of four runs, ms a call:
+
+    | tile | gate / up 512 x 2,048 | down 2,048 x 512 |
+    |---|---|---|
+    | the engine's: int8, a scale per 32 | 2.66 | 3.01 |
+    | 4-bit weights, a scale per 32, 16 x 32 columns | 1.84 (1.45x) | 2.23 (1.35x) |
+    | int8, one scale, 16 x 32 columns | 1.28 (2.09x) | 1.85 (1.63x) |
+    | int8, one scale, 16 x 64 columns | 1.12 (2.38x) | 1.80 (1.67x) |
+    | 4-bit weights, one scale, 16 x 64 columns | 0.72 (3.69x) | 1.38 (2.18x) |
+
+  - Compiled for the B-series (ocloc 2026.1, bmg-g21), instructions / DPAS / spill messages at 128 registers: a scale
+    per 32, 4-bit, 16 x 16: 1,173 / 16 / 49 (none at 256); one scale, int8, 16 x 16: 722 / 16 / 0; 16 x 32:
+    876 / 32 / 0; 16 x 64: 1,765 / 64 / 243 (1,202 and none at 256); one scale, 4-bit, 16 x 64: 1,278 / 64 / 66.
+  - KL against f32 with only the experts changed (the CPU reference, Qwen4 UD-IQ2_XXS, 256 positions): prose 0.0053
+    unchanged, 0.0075 with int8 weights and activations on one scale, 0.0519 with 4-bit weights on one scale. On code
+    every form is above the limit, the unchanged one too (0.0885, one position of 13 nats), so 256 positions do not
+    answer it.
+  - Checked here: the reference without `REF_EXPW` writes the same bytes before and after (Qwen4 UD-IQ4_XS, 12
+    tokens, every position). `REF_EXPW=one8` on that file gives 0.071 at the last of 12 random tokens: one position,
+    no verdict, but UD-IQ4_XS needs its own KL run before an engine form.
+  - Not measured: any card but the B50, 8-lane XMX, the engine, more than 256 positions.
 - **2026-12-24, Q4_1 and Q5_1 weights exact in the two-pass modes** (`-DPMIN` in `zero/kernels/decode.cl` and
   `decode_moe.cl`, QTYPE 7 in `gemm.cl`; `Engine::w8_mins_on`, `ARC_W8_MINS=0` off). A block of 32 is w = d q + m;
   it was requantized to int8 with one scale. Now q, d and m are kept and m times the block's activation sum is added.

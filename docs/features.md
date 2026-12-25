@@ -32,7 +32,10 @@ runs on a 32 GB laptop; Gemma 4 26B-A4B, Qwen4 35B-A3B (experimental) and Inklin
   tier): on an Arc B580 12 GB with Qwen3.6 35B-A3B Q3_K_M, the SSD read over 35 requests fell from 815 to 215 GB and
   generation went from 23.5 to 41.0 tok/s (median). Its automatic size starts from half the free RAM and
   grows towards those experts where at least 4 GiB stays free (one GPU). In a layer split, RAM one GPU leaves free
-  goes to the next one's experts (2026-12-18).
+  goes to the next one's experts (2026-12-18). Since 2026.12.24.01 an expert copied to the card for a prompt keeps its
+  place in RAM while there is room (`ARC_XTIER_KEEP`: an A770 with a 6.1 GiB tier, a 4K Qwen4 prompt 817-819 ->
+  1,028-1,030 tok/s, a B580 +4 %), and the tier is filled while the model loads, not by the first requests
+  (`ARC_XTIER_FILL`: a B580's first prompt in 1.2 s instead of 2.7).
 - **Experts read in place from RAM** (bit for bit): `ARC_XHOST=2` (2026.12.21.03; lact-lab, #237 / #247; the default
   since 2026-12-21 on discrete cards whose RAM tier holds every expert the card's cache lacks: a B70 +34 % with one
   conversation, #122; not on Alchemist under Windows since 2026-12-22, where an A770 lost the GPU, #125) reads a
@@ -43,7 +46,8 @@ runs on a 32 GB laptop; Gemma 4 26B-A4B, Qwen4 35B-A3B (experimental) and Inklin
   with Inkling 2 Mini 34.4 -> 38.9 tok/s, #182). Discrete cards only.
 - **Planning for another card**: `serverz --plan-for 8,12,16,24 [--kind b70] [--ram GB] [--plan-ram GB]` prints what
   `--ctx auto` would load on cards of those sizes, part by part, with nothing loaded (2026-12-20,
-  [plan-for.md](plan-for.md)).
+  [plan-for.md](plan-for.md)). For the cards in this PC (on main since 2026-12-25): `serverz --list-gpus` names them
+  with their free memory and PCIe link, `--plan-gpus` says how the model would fit on each choice of them.
 - **The CPU can compute the experts the card misses** (`ARC_XCPU`): on by default for Flash Next on B-series cards
   (a Pro B60 on PCIe 3.0 x8: 22.66 -> 26.33 tok/s, 2026-11-20), off for other models since 2026-12-10, where the
   GPU waited on it (`--opt xcpu` turns it on).
@@ -67,14 +71,16 @@ DFlash2, and the text is identical to plain decoding.
 - **The server drafts only while it is faster** (`ARC_MTP_AUTO`, on by default since 2026-12-10; `=0` drafts at
   every step). On the laptop, Qwen3.6 35B-A3B at temperature 1.3: 10.0-11.6 tok/s drafting at every step, 14.8-15.0
   plain, 13.5-14.2 with the guard; greedy answers within 1 % of before.
-- **On a model split over GPUs** with `--gpus N --mtp` since 2026-12-10 (the tensor split): on three Pro B50s the
+- **On a model split over GPUs** DFlash2 drafts on both splits since 2026.12.21.04 (the answers are one GPU's), and MTP
+  with `--gpus N --mtp` since 2026-12-10 (the tensor split): on three Pro B50s the
   27B's code edit +43.7 %, the same text as without drafting. Flash Next too since 2026-12-16: on four Pro B50s, code
   37.2 -> 50.6 tok/s. **On a layer split** since 2026-12-16 (`--split layer --mtp`): on two A770s the 27B goes from
   22.6 to 40.8 tok/s on code; Qwen4 and Flash Next lose speed there.
 - **Qwen4's DFlash2 drafter** is found in the Hugging Face cache and used on request (`--draft dflash`, the model
   `<id>-df`).
 - **DFlash2 drafters as GGUF files**: besides the safetensors folders of Qwen's drafters, `--dflash FILE` reads a
-  drafter in the GGUF form llama.cpp uses (`dflash.*` keys, Q8_0 weights; 2026.12.21.03). A drafter that cannot be
+  drafter in the GGUF form llama.cpp uses (`dflash.*` keys; 2026.12.21.03), Muse Glimmer's among them. With `--mtp` the
+  server finds one next to the model or in a `dflash` folder beside it. A drafter that cannot be
   read logs one line and the model runs without it. The drafter's own attention is split over the keys and its
   16-row products run as 8-row GEMVs (after 2026.12.21.03): on the laptop Qwen3.6 35B-A3B drafts +48 % faster and the
   27B +7 % on code, flat on prose (`ARC_DFL_ATTN=0` / `ARC_DFL_GEMV=0` bring the old forms back).
@@ -92,14 +98,13 @@ DFlash2, and the text is identical to plain decoding.
 
 - Every model is compared with an independent f32 CPU implementation: KL of the next-token distributions under
   0.015 (speech models under 0.01); perplexity at or below llama.cpp's on the same files (Qwen3.5 4B 6.056 against
-  6.141). Flash Next runs its precise mode by default since 2026-11-22 (KL 0.0033 on 480 tokens of markdown); its
-  fast mode (`--fast`) reads prompts about 1.7x as fast at 0.0415. Qwen4 35B-A3B has three modes: precise by default,
-  with an int8 KV cache since 2026-12-22 (PR #233's faster precise mode, `--faster-precise`): about 0.6 GiB less at
-  64K than f16, KL 0.00908 on the prompt and 0.00651 token by token on the laptop (480 tokens of USAGE.md; at 2,048
-  positions 0.012-0.015, docs/before-after.md 2026-12-23), up to
-  ~35 % faster generation on an 8 GB A750 at 64K; `--precise-f16`, the f16 KV cache of before (0.00560 / 0.00293);
-  and `--fast`, opt-in (0.032; on an Arc 130T 0.02377 against
-  precise 0.01400, PR #256). Flash Next takes the same three; its int8 cache is opt-in, its KL not measured yet.
+  6.141). Qwen4 35B-A3B and Flash Next have three modes to choose from (`--mode`, the launchers, the web UI's model
+  menu; [USAGE.md](../USAGE.md)). Precise, Flash Next's default: KL 0.0033 on 480 tokens of markdown, Qwen4 0.00560 on
+  the prompt and 0.00293 token by token. Balanced, Qwen4's default since 2026-12-22, with an int8 KV cache: about
+  0.6 GiB less at 64K, KL 0.00908 / 0.00651 on the laptop (480 tokens of USAGE.md; at 2,048 positions 0.012-0.015,
+  docs/before-after.md 2026-12-23), up to ~35 % faster generation on an 8 GB A750 at 64K; not measured yet on Flash
+  Next. Fast reads prompts about 1.7x as fast: Flash Next 0.0415 on the markdown, Qwen4 0.032 (on an Arc 130T 0.02377
+  against Precise's 0.01400, PR #256).
 - The same prompt gives the same logits bit for bit, run after run, whatever the expert cache size; every speed
   change is held to that (56 of 56 regression runs bit-identical).
 
@@ -204,7 +209,9 @@ the user), chats search.
 - **Queue and Steer** (2026-11-09): messages typed while the model answers wait and go in order when it ends;
   Steer puts one into the answer under way (before its next tool step, or the answer stops and it goes at once).
 - **Speech to text only**: `serverz -m none` runs Qwen3-ASR / Whisper without a chat model (a 2:43 voice message in
-  25 s); a chat model loads later on request.
+  25 s); a chat model loads later on request. On main since 2026-12-25 Whisper runs on the engine's shared matrix
+  products, on XMX where the card has it: a 58-second recording at 27.3x real time on a B580 (24.2x before), 5.7x on a
+  Core Ultra 5 245K's iGPU (5.4x).
 - **From a phone, anywhere** (2026-11-05): through a Cloudflare Tunnel with a password, as an app on the home screen
   ([docs/remote-access.md](remote-access.md)). The terminal and folders stay off remotely unless you allow them.
 - **API only** (`serverz --no-webui`, 2026-11-27): no web UI, for use behind a reverse proxy
@@ -218,14 +225,16 @@ the user), chats search.
 
 ## 9a. Pictures
 
-Qwen3.5 / 3.6 / 3.8, Qwen4, Flash Next, Gemma 4 and Inkling 2 (since 2026-12-18, one GPU) read pictures with their
-projector (`mmproj`) next to the model. The
-encoder runs on the GPU, also when the model is split over several.
+Qwen3.5 / 3.6 / 3.8, Qwen4, Flash Next, Gemma 4, Muse Glimmer and Inkling 2 (since 2026-12-18, one GPU) read pictures
+with their projector (`mmproj`) next to the model. The encoder runs on the GPU, also when the model is split over
+several.
 
 - **On the B-series the Qwen4 and Qwen3.6 35B encoders run their matrix products on XMX** by default since 2026-12-18:
   a 1,200 x 900 picture (1,064 tokens) takes 420 ms instead of 727 on a Pro B60, 360 instead of 626 on a B580.
 - **Their attention runs on XMX too** (`ARC_VIT_ATTN_XMX`), the default on the B-series for the Qwen models since
   2026.12.18.03: 260 ms on that B60 with both, 226 on a B580 (#121, #123).
+- **On the Arc 140T and Alchemist** the Qwen encoders' matrix products run on XMX since 2026-12-22 (`ARC_VIT_XMX`): a
+  140T 5,360 -> 3,901 ms (#127), an A770 1,427 -> 1,219 ms (#125).
 - A picture is refused, with both sizes named, when the GPU has no room for the encoder's work.
 - DeepSeek-V4.1 reads text only here; Inkling 2 reads pictures on one GPU, not on a split yet.
 
@@ -243,15 +252,17 @@ encoder runs on the GPU, also when the model is split over several.
   ([npu-experiment.md](npu-experiment.md)).
 - **Several GPUs** for one model (`runz` / `serverz --gpus N`):
   - `--split tensor` (the default) cuts every layer over the GPUs: Qwen dense, the 35B-A3B, Flash Next, Qwen4,
-    DeepSeek-V4.1-Flash and Inkling 2 (2026-12-18). Each GPU reads 1/N of the weights per token, and the KL on 2-4
-    shards matches one GPU's.
+    DeepSeek-V4.1-Flash, Inkling 2 (2026-12-18) and Muse Glimmer (2026-12-20). Each GPU reads 1/N of the weights per
+    token, and the KL on 2-4 shards matches one GPU's.
   - `--split layer` (since 2026-11-21) gives each GPU a range of layers, for slow links, unlike cards and models one
-    card cannot hold: Qwen dense, standard MoE, Flash Next, Qwen4 and Inkling 2 (2026-12-18). Without
+    card cannot hold: every model but DeepSeek-V4.1, Gemma 4 since 2026.12.24.01 (its 31B on Pro B50s: 1.1 tok/s on one
+    card, 9.9 on two, 22.6 with its drafter, #285). Without
     `--tensor-split a,b,...` the shares follow each GPU's free memory (2026-12-10). On two A770s, one in a PCIe 3.0
     x4 slot, Qwen4 generated 42.0 tok/s by layers against 16.9 on the tensor split.
   - batched slots, images (2026-12-15) and MTP drafting (`--mtp`, 2026-12-10 by tensors, 2026-12-16 by layers) work
-    over both splits; DFlash2 and saved conversations do not yet;
-  - the launchers choose the cards by number (`--main-gpu 1`, `--gpus 0,2`);
+    over both splits, and DFlash2 since 2026.12.21.04; saved conversations do not yet;
+  - the launchers choose the cards by number (`--main-gpu 1`, `--gpus 0,2`), and on main since 2026-12-25 from a list of
+    them by name, with the free memory, the PCIe speed and where the model would be;
   - Inkling 2 drafts with DSpark on both splits (2026-12-18; checked on simulated GPUs, its speed there not measured
     yet);
   - failsafes cover a GPU that hangs.
@@ -282,7 +293,16 @@ encoder runs on the GPU, also when the model is split over several.
   - the Arc B390: Qwen4's precise experts on XMX (2026.12.16.02, 514 -> 616 tok/s at 4K) and the lean expert tile
     for long MoE prompts (2026.12.20.02, each expert matrix 23-43 % faster in the kit, #126);
   - Core Ultra 100 iGPUs (the laptop): Qwen4's mixers and expert products in faster forms (2026.12.19.01-.03:
-    a 4.5K prompt +8.6 % in fast mode, generation +1.0 to +1.8 % per step).
+    a 4.5K prompt +8.6 % in fast mode, generation +1.0 to +1.8 % per step);
+  - the B580, the B60 and the A770 16 GB in 2026.12.24.01: Qwen4's prompt experts with one scale a column and a token
+    (`ARC_MOE_ONE`), read 4,096 tokens a step on the B580 and the A770. A 4K code prompt of UD-IQ4_XS on our test
+    machine, with every expert in RAM: 2,862-2,864 tok/s on the B580 and 3,896-3,926 with `--mode fast`, 1,296-1,301 on the
+    A770. The B60 has the B580's chip and is not measured yet;
+  - Alchemist in 2026.12.24.01: MoE models write 7-9 % faster (two launches fewer a layer, an A770), and Qwen4's mixers
+    run on XMX (prompts +2.6 to +5.6 %, lact-lab, #284 / #289);
+  - the Pro B50 in 2026.12.24.01: Qwen4 writes up to 3 % faster (catduckgnaf, #303);
+  - every Intel GPU on Linux's `i915` driver: the kernels go to the GPU in batches (`ARC_BATCH=64`, 2026.12.24.01): a
+    Core Ultra 5 125H from 10.7 to 20.7 tok/s (#129).
 - Xe2 / Xe3 iGPUs (Lunar Lake, Panther Lake) build the 8-lane kernels with 16 lanes; XMX engines are used after a
   start-up check where the GPU has them. Panther Lake's Arc B390 takes the discrete cards' H8 prompt path by default:
   the 27B's 4K prompt at 634-637 tok/s (issue #1, release 2026.11.18.06). Arrow Lake-H's Arc 140T reached 469.9 tok/s
@@ -296,7 +316,8 @@ laptop's RAM, and the web UI opens. The launcher shows each model's memory plan,
 presets and the running server's state and log, in Windows' light or dark mode with a tray icon (minimized, it waits in
 the tray); `zero-server` does the same from a terminal (`list`, `start -Preset`, `-DryRun`, `logs`, `doctor`, `pull`);
 one command connects the [Pi](https://pi.dev) coding agent. Since 2026-12-03 the launcher's main panel asks only for the
-model; the rest sits under Advanced. The switches worth trying are one list, [options.md](options.md) (`zero-server
+model (on main since 2026-12-25 the context, the prompt chunk and the GPUs are there too, each with a default); the rest
+sits under Advanced. The switches worth trying are one list, [options.md](options.md) (`zero-server
 start -Opt <id>`, `./zero-launcher.sh --opt <id>`, `OPTIONS` in Docker), and the default preset is the best setup
 measured for your GPU. On Linux, `./zero-launcher.sh` is a terminal menu that downloads a model and starts the headless
 server, with nothing but bash and curl, and [docker/](../docker) holds Docker files (run on Unraid with a B580 and with

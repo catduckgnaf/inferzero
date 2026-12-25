@@ -22,10 +22,15 @@ struct ModelInfo {
   bool audio = false;  // the image projector also holds a Gemma 4 audio encoder (loaded with it: vision variants only)
   bool flashnext = false, qsa = false;  // (Qwen3.8 Flash Next; a trained QSA attention indexer: the catalog's applies words)
   std::string projector;  // the file behind the vision variant, for comparison with --mmproj
+  bool qwen4 = false;  // (Qwen4-35B-A3B: its own default mode is balanced, Flash Next's precise)
   std::string vopt, vval;  // (an option variant, with_variant: the catalog option and its value; empty: none)
+  std::string vbase;       // (and the alias of the entry it was made from)
   // inferzero, a file with a DFlash2 drafter: 0 both drafters, picked per step (the file's id); 1 the MTP block
   // only (-nodf); 2 DFlash2 only, the MTP block not loaded (-df)
   int draft = 0;
+  // (the model the server was started with (-m FILE) under a name the catalog does not give it: loaded again with the
+  //  options of the start, only its mode changes)
+  bool as_started = false;
   std::string base, tags;
   std::string note;  // (why it cannot load, when the file says: a package or GSQ conversion from before 2026-11-10)
   // (the id this variant had until release 2026.11.22.24, for a file whose id ends in "-mtp": still accepted as a
@@ -331,9 +336,10 @@ static bool qwen4_file(const GgufFile& g) {
   return a == "qwen4exp" && g.get_int(a + ".embedding_length", 0) == 2048 &&
          g.get_int(a + ".block_count", 0) - g.get_int(a + ".nextn_predict_layers", 0) == 40;
 }
-static std::vector<ModelInfo> scan_models() {
+// only: that one file, wherever it is, in place of the folders' files
+static std::vector<ModelInfo> scan_models(const std::string& only = "") {
   namespace fs = std::filesystem;
-  const std::string hub = hf_hub_dir();
+  const std::string hub = only.empty() ? hf_hub_dir() : std::string();
   // (prio: 0 the Hugging Face cache and inferzero's own folders, 1+ the extra model folders in their order, so a model
   //  kept in both places loads from the first)
   struct Cand { std::string name, file; fs::path path; fs::file_time_type t; int prio = 0; };
@@ -373,7 +379,10 @@ static std::vector<ModelInfo> scan_models() {
     }
   };
   if (!hub.empty()) scan_hub(hub, 0);
-  {
+  if (!only.empty()) {
+    const fs::path p(only);
+    cands.push_back({"local/" + p.stem().string(), p.filename().string(), p, fs::last_write_time(p, ec)});
+  } else {
     int prio = 1;
     for (const auto& d : extra_model_dirs()) {
       const int r = folder_reachable(fs::path(d));
@@ -382,10 +391,10 @@ static std::vector<ModelInfo> scan_models() {
       ++prio;
     }
   }
-  for (const auto& e : dir_list(fs::path(app_dir()) / "models"))
+  for (const auto& e : only.empty() ? dir_list(fs::path(app_dir()) / "models") : decltype(dir_list(fs::path())){})
     if (is_model(e.path())) cands.push_back({"inferzero/" + e.path().stem().string(), e.path().filename().string(), e.path(), e.last_write_time(ec)});
   // inferzero packages (zero/gguf_pack.h): %USERPROFILE%\.inferzero\zero\models\<name>\<name>.gguf
-  for (const auto& d : dir_list(zpack::packages_dir())) {
+  for (const auto& d : only.empty() ? dir_list(zpack::packages_dir()) : decltype(dir_list(fs::path())){}) {
     const fs::path g = d.path() / (d.path().filename().string() + ".gguf");
     if (d.is_directory(ec) && fs::exists(g, ec))
       cands.push_back({"inferzero/" + d.path().filename().string(), g.filename().string(), g, fs::last_write_time(g, ec)});
@@ -480,7 +489,7 @@ static std::vector<ModelInfo> scan_models() {
       gsq = g.get_str("inferzero.expert_format", "") == "gsq2-v1";
       m.ctx_train = g.get_int(m.arch + ".context_length", 0);
       nextn = g.get_int(m.arch + ".nextn_predict_layers", 0);
-      qwen4 = qwen4_file(g);
+      qwen4 = m.qwen4 = qwen4_file(g);
       m.moe = g.get_int(m.arch + ".expert_count", 0) > 0;
       m.flashnext = m.arch == "qwen4exp";
       m.qsa = g.get_int(m.arch + ".attention.indexer.head_count", 0) > 0;  // (a trained attention indexer: the QSA 27B, Flash Next)
@@ -902,7 +911,7 @@ static std::string ctx_cache_file() {
   return plat::path_narrow(app_dir()) + ARC_DATA "ctx-auto.txt";
 }
 // (Flash Next's precise mode, whose f16 K/V rows take about twice the bytes of int8 ones: its default since 2026-11-22
-//  (ARC_FN_PRECISE=0 / --fast: the fast mode); in the context key, so a size
+//  (ARC_FN_PRECISE=0 / --mode fast); in the context key, so a size
 //  worked out in one mode is not reused in the other. Audit 2026-11-14. Only Flash Next files: the mode is theirs, and
 //  the other models' keys stay as they were now that it is on by default)
 static bool precise_model(const std::string& model, int opt_precise = -1) {  // (opt_precise: EngineOptions::fn_precise)
@@ -1615,6 +1624,21 @@ static std::map<std::string, bool> model_words(const ModelInfo& m) {
           {"flashnext", m.flashnext}, {"mtp", m.mtp && !glim}, {"dflash", m.mtp && glim},
           {"h8", !m.moe && m.arch == "qwen35"}, {"by_layers", m.supported && m.arch != "deepseek41"}};
 }
+// The modes a model really has, by Engine::mode_name's names (docs/design-three-modes.md): Qwen4 and Flash Next all
+// three; NemoChonk one int8 pass (fast) or two (precise: its K/V cache is int8 in both); the others one form, so none
+static std::vector<int> model_modes(const ModelInfo& m) {
+  if (!m.supported) return {};
+  if (m.flashnext) return {0, 2, 1};
+  if (m.arch == "nemochonk") return {0, 1};
+  return {};
+}
+// the mode an entry loads in: `opt` (EngineOptions::fn_precise), else the server's --mode, else the model's own
+// (Engine::fn_mode's rule)
+static int model_mode(const ModelInfo& m, int opt = -1) {
+  const int v = opt >= 0 ? opt : Engine::fn_mode_env();
+  const int r = v >= 0 && v != Engine::kFnPreciseOwn ? v : m.qwen4 || Engine::fn_qwen4_env() ? 2 : 1;
+  return m.flashnext ? r : r == 0 ? 0 : 1;
+}
 static std::vector<ModelVariant> variants_of(const ModelInfo& m, const srvstart::OptionCatalog& cat) {
   std::vector<ModelVariant> out;
   if (!m.supported || !m.vopt.empty() || !cat.has("id") || !cat.has("applies") || !cat.has("variant")) return out;
@@ -1653,6 +1677,9 @@ static std::vector<ModelVariant> variants_of(const ModelInfo& m, const srvstart:
       out.push_back(v);
     }
   }
+  // (-fast, -balanced, -precise: the web UI's and Pi's way to a mode, by the model's name)
+  for (const int k : model_modes(m))
+    out.push_back({std::string("-") + Engine::mode_name(k), "fn_precise", std::to_string(k)});
   return out;
 }
 // A variant's option into the engine's options (EngineOptions' fields for them, zero/engine.h): false for an option
@@ -1662,7 +1689,7 @@ static bool apply_variant(EngineOptions& eo, const std::string& option, const st
   if (option == "qsa") eo.qsa = v != 0 ? 1 : 0;
   else if (option == "mtp_vocab") eo.mtp_vocab = std::max(0, v);
   else if (option == "h8_q2") eo.h8_q2 = v != 0 ? 1 : 0;
-  else if (option == "fn_precise")  // (-fast:0, the fast mode; 1 f16 KV, 2 int8 KV, else the model's own)
+  else if (option == "fn_precise")  // (the mode: 0 fast, 1 precise, 2 balanced, else the model's own)
     eo.fn_precise = value == "0" || value == "off" ? 0 : value == "1" ? 1 : value == "2" ? 2 : Engine::kFnPreciseOwn;
   else return false;
   return true;
@@ -1673,7 +1700,7 @@ static ModelInfo with_variant(const ModelInfo& m, const ModelVariant& v) {
   x.alias = m.alias + v.suffix;
   if (!m.shortcut.empty()) x.shortcut = m.shortcut + v.suffix;
   x.name = m.name + v.suffix;
-  x.vopt = v.option, x.vval = v.value;
+  x.vopt = v.option, x.vval = v.value, x.vbase = m.alias;
   x.tags = (m.tags.empty() ? std::string() : m.tags + ", ") + v.option + "=" + v.value;
   return x;
 }
@@ -1761,6 +1788,11 @@ static int list_models(size_t speech = 0, int gpus = 1, const std::filesystem::p
       vs.push(x);
     }
     j.set("variants", vs);
+    // (the modes to choose from, and the one a start without --mode takes: the launchers' Mode)
+    Json md = Json::array();
+    for (const int k : model_modes(m)) md.push(std::string(Engine::mode_name(k)));
+    j.set("modes", md);
+    if (md.size()) j.set("mode", std::string(Engine::mode_name(model_mode(m))));
     if (m.supported) {  // the values the server picks for this variant when not given (the launcher fills them in)
       Json d = Json::object();
       bool moe = m.arch == "qwen35moe" || m.arch == "qwen4exp";

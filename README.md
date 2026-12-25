@@ -53,8 +53,8 @@ You need:
 - 16 GB of RAM for the 4B / E4B models, 32 GB for the 12B-35B ones and Inkling 2 Mini.
 
 Discrete Arc cards work too, experimentally: the B-series (Xe2: B580, B570, Pro B50 / B60 / B65 / B70), the
-A-series (Alchemist: A770, A750, A580, A380) and the Data Center GPU Max. A user runs 1-4 Arc Pro B60s, another two A770s, and one model can be split over
-several cards (`--gpus N`). See [Discrete GPUs](#discrete-arc-gpus-experimental).
+A-series (Alchemist: A770, A750, A580, A380) and the Data Center GPU Max. Users run one to four of them in a PC, and
+one model can be split over several cards (`--gpus N`). See [Discrete GPUs](#discrete-arc-gpus-experimental).
 
 **Linux** (Ubuntu 24.04 or newer): download `inferzero-<version>-linux-x64.tar.gz` from the same release, unpack it, and
 run `./zero-launcher.sh` (a terminal menu that downloads a model and starts the headless server). It needs Intel's GPU
@@ -100,8 +100,8 @@ apart with the same program; the cause is not known.
 
 | Model | pp 8K (wait) | pp 32K (wait) | pp 131K (wait)* | tg | tg with drafting | KL vs f32* |
 |---|---|---|---|---|---|---|
-| Qwen4 35B-A3B UD-IQ4_XS, `--fast` (MoE, experimental) | 426-510 (16-19 s) | 353-452 (72-93 s) | – | 16.9-19.4 | 30.0-30.3 (MTP) | – |
-| Qwen4 35B-A3B UD-IQ4_XS, precise (the default) | 251-252 (33 s) | 172-197 (2.8-3.2 min) | – | 16.8-17.7 | 22.8-23.4 (MTP) | – |
+| Qwen4 35B-A3B UD-IQ4_XS, `--mode fast` (MoE, experimental) | 426-510 (16-19 s) | 353-452 (72-93 s) | – | 16.9-19.4 | 30.0-30.3 (MTP) | – |
+| Qwen4 35B-A3B UD-IQ4_XS, its default mode | 251-252 (33 s) | 172-197 (2.8-3.2 min) | – | 16.8-17.7 | 22.8-23.4 (MTP) | – |
 | Qwen3.6 35B-A3B (MoE, experts on the SSD) | 737-875 (9.4-11 s) | 590-679 (48-56 s) | 324 (6.7 min) | 21.2-22.0 | 36.0-39.7 (DFlash2) | 0.0040 |
 | Qwen3.8 Flash Next (MoE, 52 GB of experts on the SSD) | 205 (40 s)* | 174 (3.1 min)* | 146 (15 min) | 6.3* | 7.6 (DFlash2)* | 0.0117 |
 | Qwen3.8 27B (dense) | 134-137 (60-61 s) | 117-123 (4.4-4.7 min) | 81 (27 min) | 4.9-5.3 | 14.0-14.2 (DFlash2) | 0.0005 |
@@ -110,7 +110,7 @@ apart with the same program; the cause is not known.
 | Gemma 4 E4B | 707 (12 s)* | 494 (66 s)* | 222 (9.8 min) | 19.1* | 41.8 (drafter)* | 0.0027 |
 | Qwen3.5 4B | 772-883 (9.3-11 s) | 619-734 (45-53 s) | 366 (6.0 min) | 18.8-21.0 | 33.2-34.5 (MTP) | 0.0010 |
 
-Flash Next's row is its fast mode. Its default since 2026-11-22 is the precise mode (KL 0.0033), whose prompts ran at
+Flash Next's row is its Fast mode. Its default since 2026-11-22 is Precise (KL 0.0033), whose prompts ran at
 about 60 % of that speed then (74.8 tok/s at 3.5K); later speedups of that mode are not measured on this laptop.
 
 </details>
@@ -138,10 +138,10 @@ A 4,096-token prompt and generation, default settings, measured by each card's o
 | Card | Prompt 4K | Generation | Release |
 |---|---|---|---|
 | Arc Pro B70, Windows (Q5_K_P file, chipset x4 slot) | 2,940 | 23.2-23.5 | 2026.12.11.01 |
-| Arc Pro B60, Linux | 2,011-2,015 | 24.5 | 2026.12.09.07 |
+| Arc Pro B60, Linux | 2,017-2,019 | 24.9-25.1 | 2026.12.16.05 |
 | Arc B580 12 GB, Linux (part of the model in RAM) | 1,984-1,990 | 11.6 | 2026.12.09.07 |
-| Arc A770 16 GB, Windows | 1,936-1,965 | 22.8 | 2026.12.11.02 |
-| Arc A770 16 GB, Linux (PCIe 3.0) | 1,857-1,883 | 22.5 | 2026.12.11.02 |
+| Arc A770 16 GB, Windows | 1,974 | 23.6 | 2026.12.13.02 |
+| Arc A770 16 GB, Linux (PCIe 3.0) | 1,865-1,874 | 22.8 | 2026.12.12.02 |
 | Arc Pro B50 16 GB, Linux | 1,089-1,093 | 13.7 | main, 12-09 |
 | Arc 140T (Core Ultra 9 285H), Linux | 399-405 | 5.3-5.4 | 2026.12.11 |
 
@@ -150,25 +150,28 @@ A 4,096-token prompt and generation, default settings, measured by each card's o
 <details>
 <summary><b>Qwen4 35B-A3B on Arc cards</b> (December 2026, experimental)</summary>
 
-Precise mode (the default) / fast mode (`--fast`). Generation after a 512-token prompt where the run gives it.
+The default mode (Balanced; before 2026-12-22 Precise) / Fast (`--mode fast`). Generation after a 512-token prompt where the run gives it.
 
 | Card, file | Prompt 4K | Generation | Release |
 |---|---|---|---|
-| Arc Pro B70, Windows, UD-Q4_K_XL | 2,093-2,125 / 3,914-3,928 | 89.1-89.4 / 94.4 | prompts 2026.12.16.05 / .04 |
+| Arc B580 12 GB, Linux, UD-IQ4_XS (our test machine) | 2,862-2,864 / 3,896-3,926 | 57.6-59.5 / 64.6 | 2026.12.24.01 |
+| Arc A770 16 GB, Linux, UD-IQ4_XS (our test machine) | 1,296-1,301 / – | 42.6-49.6 / – | 2026.12.24.01 |
+| Arc Pro B70, Windows, UD-Q4_K_XL | 2,093-2,125 / 4,419-4,421 | 89.1-89.4 / 97.7-98.0 | 2026.12.18.07 |
 | Arc Pro B70, Windows, UD-IQ4_XS | – | 93.6 / 99.7-99.8 | 2026.12.11.01 |
-| Arc Pro B70, Linux, UD-IQ4_XS | 1,870 / – | 88.6 / – | 2026.12.17.01 |
+| Arc Pro B70, Linux, UD-IQ4_XS | 1,870 / 4,132-4,173 | 88.6 / – | 2026.12.21.02 |
 | Arc Pro B60, Linux, UD-IQ4_XS | 1,153-1,156 / – | – | main, 12-08 |
-| Arc Pro B60, Linux, GSQ-RCO Q2_K_XL | 1,042 / 2,621 | 67.2 / 82.6 | prompts main, 12-15 / 12-16; generation 2026.12.13.02 |
-| Arc B580 12 GB, Windows, GSQ-RCO IQ3_S | 1,386 / 2,506 | – | 2026.12.16.06 / 2026.12.15.01 |
-| Arc B580 12 GB, Linux, GSQ-RCO IQ3_S | – | 57.6 / – | main, 12-11 |
-| Arc Pro B50 16 GB, Linux, UD-IQ4_XS | 742 / 1,226 | 40.9-43.0 / 43.3-43.6 | main, 12-09 |
+| Arc Pro B60, Linux, GSQ-RCO Q2_K_XL | 1,042 / 2,964-2,978 | 66.0 / 81.7-81.8 | 2026.12.18.05 |
+| Arc B580 12 GB, Windows, GSQ-RCO IQ3_S | 1,386 / 2,722 | – / 74.4 | 2026.12.18.06 |
+| Arc Pro B50 16 GB, Linux, UD-IQ4_XS | 742 / 1,322-1,324 | 40.9-43.0 / 43.3-43.6 | 2026.12.15.01 |
 | Arc A770 16 GB, Windows, UD-IQ4_XS | 900-904 / – | 36.7-36.9 / – | 2026.12.11.02 |
 | Arc B390 (Core Ultra X7 358H), Windows, UD-IQ3_XXS | 462-470 / – | 21.4 / – | 2026.12.05.02 |
-| Arc B390, Windows, UD-IQ4_XS | 616 / – | – | 2026.12.16.02's defaults |
-| Arc 140V (Core Ultra 7 258V), Windows, UD-IQ4_XS | 277-283 / 559-583 | 21.7-23.4 / 24.9-26.1 | 2026.12.09.08 |
-| Arc 140V, Windows, UD-IQ4_XS | 333.6 / – | – | 2026.12.20.02's default (#128) |
-| Arc 140T (Core Ultra 9 285H), Linux, UD-Q4_K_XL | 291-296 / 562-567 | 16.3-16.7 / 18.4 | 2026.12.09.08 / 12-11 |
+| Arc B390, Windows, UD-IQ4_XS | 616 / 1,043 | – | 2026.12.16.01; precise with .02's defaults |
+| Arc 140V (Core Ultra 7 258V), Windows, UD-IQ4_XS | 333.6 / 541.7 | 21.7-23.4 / 25.4-27.0 | 2026.12.20.01; precise with .02's defaults |
+| Arc 140T (Core Ultra 9 285H), Linux, UD-Q4_K_XL | 312.5-314.5 / 640-650 | 18.1 / 19.2 | 2026.12.20.02 |
 | Core Ultra 5 125H, Windows, UD-IQ4_XS | 228-291 / 508-518 | 16.8-17.7 / 16.9-19.4 | 2026.12.13.02 |
+
+The two rows of 2026.12.24.01 read a real code text, with room in the RAM for every expert the card does not hold; they
+are repeat passes, the first prompt after loading is slower. With little free RAM the A770 read 957-958.
 
 </details>
 
@@ -201,6 +204,7 @@ The B-series rows ran the XMX attention (`ARC_ATTN_PLAN=tile=3`), a switch in 20
 | 2 × Arc Pro B70, Linux, Qwen3.8 27B Q6_K_L | 2,770 / 20.3 | by tensors 3,329 / 35.0-35.1 | 2026.12.16.06 |
 | 2 × Arc Pro B70, Linux, Qwen3.6 35B-A3B UD-Q6_K | 2,001 / 111.5-115.5 | by tensors 4,630 / 137.2-138.2 | 2026.12.16.06 |
 | 2 × Arc Pro B70, Linux, Qwen4 UD-IQ4_XS | 1,992 / 88.0-88.6 | by tensors 2,591 / 89.2-90.0 | 2026.12.16.06 |
+| 2 × Arc Pro B50, Linux, Gemma 4 31B (on one card part of it in RAM) | – / 1.1 | by layers 154-155 / 9.7-9.9, 22.6 with its drafter | in 2026.12.24.01 |
 
 On a slow link, split by layers (`--split layer`): two A770s, one in a PCIe 3.0 x4 slot, generate Qwen4 at 42.0 tok/s
 by layers against 16.9 by tensors. MTP drafting runs on both kinds of split (`--mtp`): by layers on two
@@ -215,11 +219,12 @@ How each number was measured, and every change with its before and after: **[doc
 | Family | Models | Input | Drafts tokens with |
 |---|---|---|---|
 | Qwen3.5 / 3.6 / 3.8 | 0.8B-27B dense, 35B-A3B MoE, Flash Next (512 experts) | text, images (`mmproj`) | MTP block, DFlash2 |
-| Qwen4 (experimental) | 35B-A3B MoE (unsloth's UD-IQ4_XS), on Flash Next's path: precise mode by default (an int8 KV cache since 2026-12-22; `--precise-f16` the f16 one), `--fast` opt-in | text, images (`mmproj-BF16`) | MTP block, DFlash2 on request |
+| Qwen4 (experimental) | 35B-A3B MoE (unsloth's UD-IQ4_XS), on Flash Next's path; three modes: Fast, Balanced (the default), Precise | text, images (`mmproj-BF16`) | MTP block, DFlash2 on request |
 | DeepSeek-V4.1 | Flash (384 experts: ISTA's GSQ-RCO IQ2_XS, Unsloth's UD-Q8_K_XL), one GPU or several | text | |
 | Gemma 4 | E4B, 12B, 26B-A4B MoE, 31B (Google's QAT Q4_0) | text, images, audio | Gemma 4 assistant drafters |
 | Inkling 2 | Mini (26B looped MoE, 128 experts; every quant type, NVFP4 UD files included) | text, images (`mmproj`, one GPU) | DSpark drafter (both file layouts) |
-| Nemotron-H (new) | Nemotron-Labs Cascade 3 30B-A3B: Mamba-2 and MoE layers, 128 experts | text | DFlash2 |
+| Muse Glimmer | 1.5 30B, a dense 28B | text, images (`mmproj`, one GPU or several) | DFlash2 (its `.gguf` drafter) |
+| Nemotron-H (on main, not in a release yet) | Nemotron-Labs Cascade 3 30B-A3B: Mamba-2 and MoE layers, 128 experts | text | DFlash2 |
 | OCR | Xiaomi-OCR-0 | images, PDFs | |
 | Speech to text | Qwen3-ASR, Whisper large-v3 | audio, video | |
 
@@ -249,12 +254,13 @@ One model can be split over several GPUs (`runz` / `serverz --gpus N`):
 - by tensors (the default): each GPU holds a share of every layer;
 - by layers (`--split layer`): each GPU holds a range of layers, for slow links or cards of different kinds.
 
-Both launchers list the GPUs by name to choose from, with their free memory, PCIe speed and whether the model fits.
+The launchers take the cards by number (`--main-gpu 1 --gpus 0,2`). On main, not in a release yet, both also list them
+by name to choose from, with their free memory, PCIe speed and whether the model fits.
 
 A GPU that hangs makes the request fail and `/health` answer 503 with `"status": "error"`; the server itself stays
-up, and new chat requests get a 503 at once, before anything streams (2026.12.20.02, #242). Gemma 4 splits
-by layers only (with the tensor split it loads on one GPU); Inkling 2 splits both ways.
-Images and MTP drafting work on a split model; DFlash2 drafting is off there.
+up, and new chat requests get a 503 at once, before anything streams (2026.12.20.02, #242). Qwen, Inkling 2 and Muse
+Glimmer split both ways, Gemma 4 by layers only, DeepSeek-V4.1 by tensors only. Images work on a split model (but
+Inkling 2's), and so does drafting with MTP, DFlash2 or the model's own drafter.
 
 How to measure on such a card, and every switch: [docs/xe2-tuning.md](docs/xe2-tuning.md). The split model and
 its failsafes: [docs/multi-gpu.md](docs/multi-gpu.md).
@@ -267,6 +273,8 @@ its failsafes: [docs/multi-gpu.md](docs/multi-gpu.md).
 | [USAGE.md](USAGE.md) | step by step: the launcher, the web UI, Pi, the server's options, troubleshooting |
 | [docs/install.md](docs/install.md) | the package, building from source, downloading models, checking the install |
 | [docs/server.md](docs/server.md) | running the server by hand (its API, caches, options), Pi, the `runz` CLI |
+| [docs/options.md](docs/options.md) | the switches worth trying, one list for the launchers, `zero-server` and Docker |
+| [docs/plan-for.md](docs/plan-for.md) | what a model would load on a card you do not have |
 | [docs/models.md](docs/models.md) | supported architectures and weight types, notes on the results |
 | [docs/architecture.md](docs/architecture.md) | how it works, the source layout, how it is validated |
 | [docs/before-after.md](docs/before-after.md) | every speed and accuracy change with its numbers |
@@ -281,9 +289,10 @@ its failsafes: [docs/multi-gpu.md](docs/multi-gpu.md).
 ## Support the project
 
 **Support this project so the code can run on real hardware, to make development faster and more accurate.**
-inferzero is built by one person on one laptop; today the speed work on discrete cards (B60, B70, A770) and the
-iGPUs with XMX (B390, 140V, 140T) is measured only by the users who own them, so every change waits for someone's
-run. Sponsorship buys test hardware, so each change can be measured and checked before it reaches you.
+inferzero is built by one person on one laptop, with a borrowed test machine since December 2026 (a B580 and an
+A770, lent by a user). The Pro cards (B50, B60, B70) and the iGPUs with XMX (B390, 140V, 140T) are still measured
+only by the users who own them, so a change for those waits for someone's run. Sponsorship buys test hardware, so
+each change can be measured and checked before it reaches you.
 
 > ### 🎯 Goal 1: a discrete Arc test bench ($350 a month)
 >
