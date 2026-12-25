@@ -30,7 +30,12 @@ __kernel void rope_table(__global float2* rt, int hd, int pos0, float theta_base
 // is, no norm. theta_base <= 0: no RoPE. int8 copies with a per-row scale:
 // q -> qi/qsc, K/V -> the 16-key-block cache (slot = pos % cap). Lane l holds dims [VPL*l, VPL*l + VPL).
 // qkv rows: [q nh*HD | k nkv*HD | v nkv*HD]. With rt (rope_table of these rows) the angles come from the table.
+// -DNO_QKNORM: q and k as projected, the positions kept; -DROPE_NORM: RoPE on consecutive pairs (2i, 2i + 1), angle i
+// (Nanbeige4.3's; the names and the rotation of attn_prep's sized forms, ops_attn.cl).
 // grid (16*(nh+nkv), M), local (16, 1).
+#if defined(ROPE_NORM) && defined(HD) && HD < 128
+#error "attn_prep_g: -DROPE_NORM reads 4 pairs a lane or more, heads of 128 dims on"
+#endif
 #define VPL (HD / 16)
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void attn_prep_g(__global const float* qkv, int ldq, int nh, int nkv, int has_v, __global const float* qn,
@@ -51,13 +56,16 @@ __kernel void attn_prep_g(__global const float* qkv, int ldq, int nh, int nkv, i
 #ifdef PREP_PLAIN  // (-DPREP_PLAIN: q, k and v as projected, no norms and no positions: Nemotron-H)
   float r = 1.0f;
 #else
+  // (norm weights, RoPE pairs and table in pieces of 8: whole-row copies spilled 4.6 KB per thread at HD 512)
+#define PRP (VPL < 8 ? VPL : 8)
+#ifdef NO_QKNORM
+  float r = 1.0f;
+#else
 #pragma unroll
   for (int i = 0; i < VPL; ++i) ss += v[i] * v[i];
   ss = sub_group_reduce_add(ss);
   float r = rsqrt(ss / HD + eps);
   __global const float* nw = isq ? qn : kn;
-  // (norm weights, RoPE pairs and table in pieces of 8: whole-row copies spilled 4.6 KB per thread at HD 512)
-#define PRP (VPL < 8 ? VPL : 8)
 #pragma unroll
   for (int c0 = 0; c0 < VPL; c0 += PRP) {
     float nwv[PRP];
@@ -65,6 +73,32 @@ __kernel void attn_prep_g(__global const float* qkv, int ldq, int nh, int nkv, i
 #pragma unroll
     for (int i = 0; i < PRP; ++i) v[c0 + i] *= r * nwv[i];
   }
+#endif
+#ifdef ROPE_NORM
+  if (theta_base > 0.0f) {  // (uniform; dims 2i and 2i + 1 are both in this lane, the table's row as wide as the head)
+  __global const float* rtl = (__global const float*)(rt + (size_t)m * (HD / 2)) + VPL * lane;
+#pragma unroll
+  for (int c0 = 0; c0 < VPL; c0 += PRP) {
+#ifdef RT_TABLE
+    float rtv[PRP];
+    LOADF(rtv, rtl + c0, PRP)
+#endif
+#pragma unroll
+    for (int i = 0; i < PRP; i += 2) {
+      const float a = v[c0 + i], b = v[c0 + i + 1];
+#ifdef RT_TABLE
+      const float c = rtv[i], sn = rtv[i + 1];
+#else
+      const int fi = (VPL * lane + c0 + i) / 2;
+      const float theta = (float)pos * pow(theta_base, -2.0f * (float)fi / (float)HD) / (use_ff ? ff[fi] : 1.0f);
+      const float c = cos(theta), sn = sin(theta);
+#endif
+      v[c0 + i] = a * c - b * sn;
+      v[c0 + i + 1] = a * sn + b * c;
+    }
+  }
+  }
+#else
   // NEOX RoPE: element e pairs with e +- HD/2, which lives in lane l ^ 8
   if (theta_base > 0.0f) {  // (uniform)
   __global const float* rtl = (__global const float*)(rt + (size_t)m * (HD / 2) + (VPL * lane) % (HD / 2));
@@ -102,6 +136,7 @@ __kernel void attn_prep_g(__global const float* qkv, int ldq, int nh, int nkv, i
     }
   }
   }
+#endif
 #undef PRP
 #endif
   float amax = 0.0f;

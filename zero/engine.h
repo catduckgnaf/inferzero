@@ -116,6 +116,7 @@ struct Hparams {
   // (rope_halves: NEOX's halves over any 32 x 2^k dims, each layer's own count and base, AttnLayer::n_rot / rope_base;
   //  without it the prep is built for the 64 dims of Qwen3.5's)
   bool rope_norm = false, rope_halves = false, qk_norm = true;
+  bool float_attn = false;  // (the float attention in place of the int8 one, Engine::float_attn_model)
   gemm::AttnGate attn_gate = gemm::AttnGate::Joined;
   std::vector<gemm::AttnLayer> attn_layers;
   // (the shared layers' norms past Qwen's, Muse Glimmer's: the embeddings RMS-normed without weights before the first
@@ -2365,7 +2366,14 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   size_t q2_aq_ = 0, q2_sc_ = 0, q2_ab_ = 0;  // bytes
   std::string q2_defs_;
   gemm::Accuracy acc_need_ = gemm::Accuracy::OnePass;  // (what matmul1 holds every route to: q2_init)
-  gemm::AccuracyModel accuracy_model() const { return {hp.gemma, hp.gemma && hp.n_ple > 0, hp.qwen3}; }
+  gemm::AccuracyModel accuracy_model() const {
+    return {hp.gemma, hp.gemma && hp.n_ple > 0, hp.qwen3, hp.arch == "nanbeige"};
+  }
+  // (a test switch of 0 / 1; -1: not set)
+  static int env01(const char* n) { return getenv(n) ? (atoi(getenv(n)) != 0 ? 1 : 0) : -1; }
+  static gemm::AccuracyEnv accuracy_env() {
+    return {env01("ARC_G4_ONE"), env01("ARC_G4_Q2MM"), env01("ARC_Q3_Q2"), env01("ARC_NB_Q2")};
+  }
   void q2_init() {
     q2_ = hp.gemma;  // (Gemma 4's only mode since 2026-10-22: KL < 0.01 against f32, the one-pass mode removed)
     if (two_pass_model() && fn_precise()) q2_ = true;  // (Flash Next's precise mode: two passes, the experts too)
@@ -2379,11 +2387,10 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     //  two passes < 0.00001; 2048-token prompt 1376 -> 901 tok/s, generation 24.5 -> 22.2 tok/s)
     // (the model's accuracy class decides, zero/gemm/accuracy.h; ARC_G4_ONE=1 and ARC_Q3_Q2=0, one pass on a model that
     //  needs two, are test switches for a KL bisect)
-    const auto env = [](const char* n) { return getenv(n) ? (atoi(getenv(n)) != 0 ? 1 : 0) : -1; };
-    const gemm::AccuracyEnv ae{env("ARC_G4_ONE"), env("ARC_G4_Q2MM"), env("ARC_Q3_Q2")};
+    const gemm::AccuracyEnv ae = accuracy_env();
     const bool two = gemm::accuracy_run(accuracy_model(), ae) == gemm::Accuracy::TwoPass;
     const char* test = gemm::accuracy_test(accuracy_model(), ae);
-    acc_need_ = test ? gemm::Accuracy::OnePass : gemm::accuracy_of(accuracy_model());
+    acc_need_ = gemm::accuracy_run(accuracy_model(), ae);  // (its class, two where a switch asks, one under a test's)
     if (test && !opt.dry && first_for_device("accuracy"))
       LOG_WRN("inferzero: %s, a test switch: one int8 pass, too coarse for this model (KL)\n", test);
     q2mm_ = two || (two_pass_model() && (fn_precise() || (getenv("ARC_FN_Q2") && atoi(getenv("ARC_FN_Q2")) > 0)));
@@ -2402,7 +2409,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   //  Qwen3 dense and Nemotron-H. Nemotron-H 30B IQ4_XS, 480 tokens of code: with int8 attention KL 0.0099 and 96.9 %
   //  the same top token (the f32 reference with only q, K and V rounded per row: 0.0098, 97.5 %), in float 0.00045 and
   //  100 %; 2026-12-24)
-  bool float_attn_model() const { return hp.qwen3 || hp.one_mixer; }
+  //  Nanbeige4.3 with ARC_NB_FLOAT=1 (Hparams::float_attn), a test switch until it is measured
+  bool float_attn_model() const { return hp.qwen3 || hp.one_mixer || hp.float_attn; }
   // (the models whose precise mode, ARC_FN_PRECISE, gives every product a second pass on what int8 rounds off)
   bool two_pass_model() const { return hp.streams() || hp.one_mixer; }
   // the longest row written into aq_ (the shared expert's input, and the MTP head's 2 * n_embd, count too)

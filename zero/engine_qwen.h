@@ -545,12 +545,14 @@
   }
 
   // Qwen3 dense's (qwen3 / qwen3vl): NEOX RoPE over the whole 128-dim head, V as projected, q scaled by 1/sqrt(d);
-  // Nemotron-H's the same without positions and norms
+  // Nemotron-H's the same without positions and norms; Nanbeige4.3's without norms, RoPE on consecutive pairs
   FloatAttnLayer qwen3_attn() const {
     FloatAttnLayer d;
     d.a = {hp.n_head, hp.n_head_kv, hp.head_dim, ctx, 0, kf16_};
     d.v_mode = 2;
-    d.plain = !hp.qk_norm;
+    d.qk_norm = hp.qk_norm;
+    d.plain = !hp.qk_norm && hp.n_rot == 0;
+    d.rope_norm = hp.rope_norm;
     d.rope_base = d.plain ? 0.0f : hp.rope_base;
     d.q_scale = 1.0f / std::sqrt((float)hp.head_dim);
     return d;

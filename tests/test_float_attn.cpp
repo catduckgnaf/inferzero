@@ -139,7 +139,8 @@ int main() {
             }
   // (Qwen3 0.6B to 32B, and Qwen3-ASR's text model: heads of 128)
   for (const Shape& q : {Shape{16, 8, 128, 0}, Shape{12, 2, 128, 0}, Shape{20, 8, 128, 0}, Shape{32, 8, 128, 0},
-                         Shape{40, 8, 128, 0}, Shape{64, 8, 128, 0}, Shape{16, 2, 128, 0}, Shape{16, 1, 128, 0}}) {
+                         Shape{40, 8, 128, 0}, Shape{64, 8, 128, 0}, Shape{16, 2, 128, 0}, Shape{16, 1, 128, 0},
+                         Shape{48, 8, 128, 0}, Shape{24, 4, 128, 0}}) {  // (the last two: Nanbeige4.3's, real and tiny)
     if (q.nh % q.nkv) continue;
     for (bool f16 : {true, false})
       for (int n : rows)
