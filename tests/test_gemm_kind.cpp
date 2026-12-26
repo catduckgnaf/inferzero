@@ -88,19 +88,26 @@ int main() {
   def("Qwen4's fast mode: the experts with one scale a column and a token on a B50, B580 and B60 only",
       d(K::Xe2HPG, 1024).moe_one_fast && d(K::Xe2HPG, 1280).moe_one_fast && !one_rest);
   bool prec_rest = gemm::defaults_for(K::Xe2HPG, false, 1024, true).precise_one ||
-                   gemm::defaults_for(K::Xe2HPG, false, 1280, true).precise_one ||
-                   gemm::defaults_for(K::XeHPG, false, 4096, true).precise_one;
+                   gemm::defaults_for(K::Xe2HPG, false, 1280, true).precise_one;
   for (int k = 0; k < (int)K::Count; ++k)
-    prec_rest = prec_rest || ((K)k != K::Xe2HPG && (K)k != K::XeHPG && d((K)k, 1280).precise_one);
+    if ((K)k != K::Xe2HPG && (K)k != K::XeHPG)
+      prec_rest = prec_rest || d((K)k, 1280).precise_one || d((K)k, 4096).precise_one;
   for (int th : {0, 1152, 2048}) prec_rest = prec_rest || d(K::Xe2HPG, th).precise_one;
-  for (int th : {0, 1024, 1280, 3584}) prec_rest = prec_rest || d(K::XeHPG, th).precise_one;
-  def("Qwen4's precise mode with one-scale experts and two weight planes: B50, B580, B60 and A770, on XMX",
-      d(K::Xe2HPG, 1024).precise_one && d(K::Xe2HPG, 1280).precise_one && d(K::XeHPG, 4096).precise_one && !prec_rest);
+  bool prec_alch = true;
+  for (int th : {0, 1024, 1280, 3584, 4096}) prec_alch = prec_alch && d(K::XeHPG, th).precise_one;
+  def("Qwen4's precise mode with one-scale experts and two weight planes: B50, B580, B60 "
+      "and every Alchemist card with DPAS",
+      d(K::Xe2HPG, 1024).precise_one && d(K::Xe2HPG, 1280).precise_one && prec_alch && !prec_rest &&
+          !gemm::defaults_for(K::XeHPG, false, 4096, false).precise_one &&
+          !gemm::defaults_for(K::XeHPG, false, 1024, false).precise_one);
   bool one_dn = false;
-  for (int k = 0; k < (int)K::Count; ++k) one_dn = one_dn || ((K)k != K::XeHPG && d((K)k, 4096).hc_w8_one);
-  def("Qwen4's fast mode: the mixers' down projection in one pass on an A770 only (2026-12-25)",
-      d(K::XeHPG, 4096).hc_w8_one && !d(K::XeHPG, 3584).hc_w8_one && !one_dn &&
-          !gemm::defaults_for(K::XeHPG, false, 4096, true).hc_w8_one);
+  for (int k = 0; k < (int)K::Count; ++k)
+    if ((K)k != K::XeHPG) one_dn = one_dn || d((K)k, 4096).hc_w8_one || d((K)k, 1280).hc_w8_one;
+  bool one_alch = true;
+  for (int th : {0, 1024, 1280, 3584, 4096}) one_alch = one_alch && d(K::XeHPG, th).hc_w8_one;
+  def("Qwen4's fast mode: the mixers' down projection in one pass on every Alchemist card with DPAS (2026-12-25)",
+      one_alch && !one_dn && !gemm::defaults_for(K::XeHPG, false, 4096, true).hc_w8_one &&
+          !gemm::defaults_for(K::XeHPG, false, 1024, false).hc_w8_one);
   bool others = false;
   for (int k = 0; k < (int)K::Count; ++k)
     if ((K)k != K::Xe2HPG)

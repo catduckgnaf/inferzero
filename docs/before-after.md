@@ -81,6 +81,24 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-26, Qwen4's one-scale experts, two-plane H8 products and one-pass down projection on every Alchemist card**
+  (`precise_one`, `hc_w8_one`, `zero/gemm/kind_defaults.h`; Antiquete, #321). Both defaults asked for the A770's 4,096
+  threads, although every Alchemist card runs the same 8-lane DPAS kernels. Now they follow the kind and DPAS. The
+  arithmetic is the A770's, so its KL rows hold (2026-12-24 and 25 below); no KL run on an A750 itself. Memory: the
+  second plane takes 0.13 GiB from the expert cache.
+
+  | A750, Linux, driver 26.44, Qwen4 IQ3 precise, chunk 2,048, 3 runs each, tok/s | Before | After |
+  |---|---|---|
+  | 30,121-token prompt | 757.5 | 1,014.9 (+34.0 %) |
+  | Generation after a 64-token request | 41.85 | 40.50 (-3.2 %) |
+  | Generation after the long prompt | 31.80 | 29.93 (-5.9 %) |
+  | Expert cache | 1.60 GiB | 1.47 GiB |
+
+  Not in turns: all runs of one build, then the other's. The same card held to an A380's 1,024 threads and 5.5 GiB:
+  prompt 762.9 -> 1,030.4 (+35.1 %), generation 25.84 -> 23.51 (-9.0 %) and 24.90 -> 23.31 (-6.4 %), cache 0.60 -> 0.47
+  GiB. That is not an A380, which has a quarter of the A750's cores: a real one, an A580 and the fast mode's part are
+  not measured.
+
 - **2026-12-26, the MTP block's upkeep ends at its keys and values** (`kv_only_`, `zero/engine_drafters.h`). With a
   drafter loaded, every token and prompt chunk of the main model also runs through the MTP block, so that its cache is
   ready when drafting starts. Nobody reads that pass's output, but its attention and experts were computed; now the
@@ -758,7 +776,8 @@ That property is what every speed change is held to:
 - **2026-12-24, Qwen4's prompt experts with one scale a column and a token, and the precise modes' dense products with
   the weights in two planes** (`ARC_MOE_ONE`, `ARC_MOE_ONE_RES`, `moe_one.cl`; `ARC_H8_DENSE=1` with `ARC_H8_W2=2`, from
   catduckgnaf's PR #300, its three products in one launch). On by default at 1,280 threads of Xe2 (the B580, the B60) in
-  every mode, and at 4,096 threads of Alchemist (the A770) in the default and precise modes; opt-in elsewhere. Qwen4
+  every mode, and at 4,096 threads of Alchemist (the A770; every Alchemist card since 2026-12-26) in the default and
+  precise modes; opt-in elsewhere. Qwen4
   UD-IQ4_XS, code prompt of 4,096 tokens, 4,096-token chunks, Linux, 26.44, warm passes.
   - B580, default mode, every expert in the RAM, A B B A: 1,650-1,652 -> 2,862-2,864 tok/s (+73 %); the first pass after
     the load 1,006-1,073 -> 1,067-1,076. tg128 after it 52.5-54.1 -> 57.6-59.5 tok/s, on another text: not a gain.

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Qwen4's faster prompts on every Alchemist card, not on the A770 alone.** In the default and precise modes the A750,
+  A580, A380 and the smaller cards now take the experts with one scale and the wide H8 products, and in fast mode the
+  mixers' down projection in one pass, as the A770 does since 2026-12-24 and 25. On Antiquete's A750 a 30,121-token
+  prompt in precise mode went from 758 to 1,015 tok/s; generation is 3-6 % slower there, since the second weight plane
+  takes 0.13 GiB from the expert cache. `ARC_MOE_ONE=0 ARC_H8_W2=0 ARC_H8_DENSE=0` goes back (#321).
 - **Gemma 4's code is taken out, to be written anew.** This version does not run Gemma 4: runz, the server and the model
   list say so for such a file, in one line, and a chat request that names a Gemma 4 model gets a 400 instead of another
   model's answer. With it go its drafter, its image and audio encoders, its chat format, its entries in the launchers
