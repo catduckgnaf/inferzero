@@ -40,6 +40,7 @@
     ops_.load(dir, KernelParts::kOps);
     dec_.load(dir, KernelParts::kDecode);
     if (hp.moe) moe_src_ = read_file(dir + "/moe.cl");
+    compile_ahead();  // (after an update: the kernels this model used before, on several threads, zero/kernel_ahead.h)
     if (bare_) {  // (no language model: the others are built as they are used)
       if (gemm_src_.empty() || ops_.all().empty() || dec_.all().empty())
         throw std::runtime_error("kernel files not found in " + dir);

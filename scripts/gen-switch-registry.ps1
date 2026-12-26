@@ -112,7 +112,9 @@ $rules = @(
   @('^SYSMAN_VRAM$', 'memory and the memory plan', 'no'),
   @('^PLE_WARM$', 'memory and the memory plan', 'no'),  # (the PLE table into the page cache)
   @('^(BATCH|NO_BATCH|ECOQOS|REPLAY|LOGITS_FULL|ZE_UNORDERED)', 'command submission', 'no'),
-  @('^(NO_KCACHE|KCACHE_GB|VCVARS|ZE_KPROPS|GRF$|SPILL_REBUILD$)', 'the kernels'' build and cache', 'no'),  # (GRF: the register-file sweep's test)  # (KCACHE_GB: the kernel cache on disk)
+  @('^(NO_KCACHE|KCACHE_GB|KERNEL_THREADS|VCVARS|ZE_KPROPS|GRF$|SPILL_REBUILD$)',
+    'the kernels'' build and cache', 'no'),
+  # (above: GRF is the register-file sweep's test, KCACHE_GB the kernel cache on disk)
   @('^(DATA_DIR|MODEL_DIRS|JSON_PREFIX|JSON_FREE|JSON_FIRST|TOOL_CONSTRAINT)', 'the server and its files', 'no'),
   @('^(TOOL_PREFIX|HF_RATE|PROMPT_CKPT_GB|PROMPT_LAYERS)', 'the server and its files', 'no')  # (HF_RATE: downloads)
 )

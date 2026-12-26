@@ -597,6 +597,16 @@
     const std::string key = which + defs + "|" + name;
     auto it = kcache_.find(key);
     if (it != kcache_.end()) return it->second;
+    std::string opts;
+    auto p = cl_.build(kernel_source(which, defs, name, opts), opts);
+    progs_.push_back(p);
+    cl_kernel k = cl_.kernel(p, name);
+    if (zrt::kit) kit_meta_[k] = {which, defs, name};  // (runz --kernel-kit: its other forms built from these)
+    ahead_note(which, defs, name, opts, k->opts);  // (the list a start after an update compiles, zero/kernel_ahead.h)
+    return kcache_[key] = k;
+  }
+  // The source and the build options (opts) of a kernel: its file, read when first used, and what goes in front of it
+  std::string kernel_source(const std::string& which, const std::string& defs, const char* name, std::string& opts) {
     if (which == "asr" && asr_src_.empty()) {  // (the Qwen3-ASR encoder's kernels, zero/kernels/asr.cl: read when first used)
       asr_src_ = read_file(opt.kernel_dir + "/asr.cl");
       if (asr_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/asr.cl");
@@ -728,18 +738,13 @@
     // (ARC_MOE_XEMU: the expert tiles' XMX form with the DPAS emulated, gemm.cl -DTILE_EMU: the shared tile functions
     //  in front, as bench/pp_kit_moe.h builds it; its own cache key, defs holding -DTILE_EMU)
     const bool temu = (which == "gemm" || which == "gemmw8i") && defs.find("-DTILE_EMU") != std::string::npos;
-    auto p = cl_.build(rot     ? rot_src_ + "\n" + src
-                       : gconv ? gdn_conv_src() + "\n" + src
-                       : gswq  ? swq_src() + "\n" + src
-                       : mrt   ? mroute_src() + "\n" + src
-                       : temu  ? tile_src() + src
-                               : src,
-                       "-cl-std=CL3.0 -cl-mad-enable " + defs + q2d +
-                            (cl_.sg8 ? "" : " -DNO_SG8"));
-    progs_.push_back(p);
-    cl_kernel k = cl_.kernel(p, name);
-    if (zrt::kit) kit_meta_[k] = {which, defs, name};  // (runz --kernel-kit: its other forms built from these)
-    return kcache_[key] = k;
+    opts = "-cl-std=CL3.0 -cl-mad-enable " + defs + q2d + (cl_.sg8 ? "" : " -DNO_SG8");
+    return rot     ? rot_src_ + "\n" + src
+           : gconv ? gdn_conv_src() + "\n" + src
+           : gswq  ? swq_src() + "\n" + src
+           : mrt   ? mroute_src() + "\n" + src
+           : temu  ? tile_src() + src
+                   : src;
   }
   // (experiments: ARC_GEMM_DEFS adds build options, ARC_GEMM_TM sets the tokens per sub-group)
   static const std::string& gemm_extra() {

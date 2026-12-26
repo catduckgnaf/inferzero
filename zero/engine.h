@@ -809,6 +809,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     ple_warm_join();  // (ARC_PLE_WARM's thread reads the model's mapping: stopped within one 64 MB range)
     if (ple_ahead_.valid()) ple_ahead_.wait();  // (it reads the model's mapping)
     plan_summary();  // (ARC_GEMM_PLAN=1: the model's routes and fused forms, zero/gemm_plan.h)
+    ahead_save();
     release_all();
   }
   Engine(const Engine&) = delete;
@@ -1706,7 +1707,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
 #endif
     std::vector<std::string> arc;
     for (char** e = env; e && *e; ++e)
-      if (std::strncmp(*e, "ARC_", 4) == 0) arc.emplace_back(*e);
+      if (std::strncmp(*e, "ARC_", 4) == 0 && std::strncmp(*e, "ARC_KERNEL_THREADS=", 19) != 0)  // (it picks no kernel)
+        arc.emplace_back(*e);
     std::sort(arc.begin(), arc.end());
     std::string s = "|head=" + (mtp_file_ ? mtp_file_->path : opt.mtp_model);
     for (const auto& kv : arc) s += "|" + kv;
@@ -1863,6 +1865,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       reset();
       warm_batch();
       dsp_stats_reset();
+      ahead_warm_ = true;
+      ahead_save();  // (the kernels made so far, for the next start after an update: zero/kernel_ahead.h)
       return false;
     }
     std::vector<int> t(std::max(nwarm, 8), tok);  // (the 2-8 row passes below read up to 8: a context under 20 made nwarm < 8)
@@ -1894,6 +1898,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       std::filesystem::create_directories(dir, ec);
       if (FILE* f = plat::fopen_path(marker, "wb")) fclose(f);
     }
+    ahead_warm_ = true;
+    ahead_save();
     return true;
   }
 
@@ -2121,6 +2127,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     lb_xmx_ = false, lb_kind_ = 0;
   }
 #include "gemm_plan.h"  // (ARC_GEMM_PLAN=1: the log of each launch's kernel and options)
+#include "kernel_ahead.h"  // (a start after an update: its kernels compiled ahead on several threads)
 #include "kernel_kit.h"  // (runz --kernel-kit: each kernel's forms timed alone at its real launch)
 #include "gemm/layer.h"  // (the shared GEMM layer's calls: linear, gemm_run; ARC_GEMM_SHARED, Phase 1)
   void collect_profile() {
