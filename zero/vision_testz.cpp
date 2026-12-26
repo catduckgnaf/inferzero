@@ -60,6 +60,10 @@ static std::chrono::steady_clock::time_point g_prompt_t0 = std::chrono::steady_c
 static double ms_since(std::chrono::steady_clock::time_point t0) {
   return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
+// The launches of the encoder's second run (ARC_LAUNCH_STATS=1; the first one builds the kernels and checks them)
+static void print_encoder_launches(const char* key, uint64_t before, int n_tok) {
+  zrt::print_launches(key, (double)(zrt::launch_n - before), std::to_string(n_tok) + " tokens");
+}
 // The encoder's rows as one hash: a split, another build or a switch with equal rows prints the same
 static void print_rows_hash(const std::vector<float>& emb) {
   uint64_t fnv = 1469598103934665603ull;
@@ -292,7 +296,9 @@ static int qwen_main(Engine& eng, const char* mmproj, const ImageRGB& im, const 
   int n_tok = 0, gw = 0, gh = 0;
   std::vector<float> emb = vis.encode(im, n_tok, gw, gh);
   eng.profile = getenv("ARC_PROF") != nullptr;
+  const uint64_t ln0 = zrt::launch_n;
   emb = vis.encode(im, n_tok, gw, gh);  // (the second run: kernels built)
+  print_encoder_launches("picture", ln0, n_tok);
   printf("image %dx%d -> %d tokens (%d x %d), GPU encoder %.1f ms\n", im.w, im.h, n_tok, gw, gh, vis.encode_ms);
   print_rows_hash(emb);
   if (eng.profile) print_profile(eng);
@@ -427,7 +433,9 @@ static int glimmer_main(Engine& eng, const char* mmproj, const ImageRGB& im, con
   int n_tok, gw, gh, W, H;
   std::vector<float> rows = vis.encode(im, n_tok, gw, gh);
   eng.profile = getenv("ARC_PROF") != nullptr;
+  const uint64_t ln0 = zrt::launch_n;
   rows = vis.encode(im, n_tok, gw, gh);  // (the second run: kernels built)
+  print_encoder_launches("picture", ln0, n_tok);
   vis.plan(im.w, im.h, W, H, gw, gh);
   printf("image %dx%d -> %dx%d, %d x %d = %d tokens, GPU encoder %.1f ms\n", im.w, im.h, W, H, gw, gh, n_tok,
          vis.encode_ms);
@@ -546,7 +554,9 @@ static int inkling_main(Engine& eng, const char* mmproj, const ImageRGB& im, con
   int n_tok, gw, gh, W, H;
   std::vector<float> rows = vis.encode(im, n_tok, gw, gh);
   eng.profile = getenv("ARC_PROF") != nullptr;
+  const uint64_t ln0 = zrt::launch_n;
   rows = vis.encode(im, n_tok, gw, gh);  // (the second run: kernels built)
+  print_encoder_launches("picture", ln0, n_tok);
   vis.plan(im.w, im.h, W, H, gw, gh);
   printf("image %dx%d -> %dx%d, %d x %d = %d tokens, GPU encoder %.1f ms\n", im.w, im.h, W, H, gw, gh, n_tok,
          vis.encode_ms);
@@ -666,7 +676,9 @@ static int audio_main(Engine& eng, const char* mmproj, const std::string& clip) 
     const std::vector<float> s16 = audio::decode_16k_file(clip);
     int n_tok = 0;
     std::vector<float> rows = enc.encode(s16, n_tok);
+    const uint64_t ln0 = zrt::launch_n;
     rows = enc.encode(s16, n_tok);  // (the second run: kernels built)
+    print_encoder_launches("audio", ln0, n_tok);
     printf("audio %.1f s -> %d tokens, GPU encoder %.1f ms\n", s16.size() / 16000.0, n_tok, enc.encode_ms);
     FILE* fo = fopen((clip + ".q3a.bin").c_str(), "wb");
     if (!fo) throw std::runtime_error("cannot write " + clip + ".q3a.bin");
@@ -788,7 +800,9 @@ int main(int argc, char** argv) {
     vis.plan(im.w, im.h, W, H);
     std::vector<float> gpu = vis.encode(im, n_tok);
     eng.profile = getenv("ARC_PROF") != nullptr;  // (ARC_PROF=1: GPU time per kernel of the second run)
+    const uint64_t ln0 = zrt::launch_n;
     gpu = vis.encode(im, n_tok);  // (the second run: kernels built)
+    print_encoder_launches("picture", ln0, n_tok);
     printf("image %dx%d -> %dx%d, %d tokens, GPU encoder %.1f ms\n", im.w, im.h, W, H, n_tok, vis.encode_ms);
     if (eng.profile) {
       print_profile(eng);
