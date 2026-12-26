@@ -867,8 +867,8 @@
     else layer_moe(L, T, Mp);
     return x_;
   }
-  // --stage values: whole experts from the file (the first, middle and last expert of up to three layers of each type and
-  // matrix), decoded by the GPU's decode_w8 and compared value for value with the CPU's dequant_row of the same bytes.
+  // --stage values: whole experts from the file (the first, middle and last expert of up to three layers of each type
+  // and matrix), decoded by the GPU's decode_w8 and compared value for value with the CPU's dequant_row of the same bytes.
   // Any MoE model with one tensor a matrix; the types decode_w8 gives exactly (not the requantized ones)
   std::vector<GcRow> gemm_check_values(const GcOptions& o) {
     std::vector<GcRow> rows;
@@ -913,7 +913,8 @@
           cl_mem dq = buf(w8_bytes_q(N, K)), dh = buf(w8_bytes_h(N, K) + 64);
           decode_w8(raw, type, N, K, dq, dh);
           const std::vector<uint32_t> q = gc_read<uint32_t>(dq, w8_bytes_q(N, K) / 4);
-          const std::vector<uint32_t> h = gc_read<uint32_t>(dh, (per32 ? w8_bytes_h(N, K) / 10 * 8 : w8_bytes_h(N, K)) / 4);
+          const size_t hb = per32 ? w8_bytes_h(N, K) / 10 * 8 : w8_bytes_h(N, K);
+          const std::vector<uint32_t> h = gc_read<uint32_t>(dh, hb / 4);
           free_buf(dq), free_buf(dh), free_buf(raw);
           std::vector<double> got;
           gc_w8_rows(q, h, K, per32, false, cols, got);

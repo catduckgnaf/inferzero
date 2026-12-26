@@ -142,8 +142,8 @@ static int run(int argc, char** argv) {
   if (!weights.empty()) return weights_stats(weights, out);
   if (model.empty()) {
     fprintf(stderr, "usage: gemm_check --model M.gguf [--out results.tsv] [--quick] [--seed N] [--types Q4_K,IQ3_S] [--reps N] [--offsets]\n"
-                    "                  [--stage all|dense|fused|experts|values]   (experts: a MoE model's, the 35B-A3B's; values: whole\n"
-                    "                   experts of the file as the GPU decodes them, against the file's values)\n"
+                    "                  [--stage all|dense|fused|experts|values]   (experts: a MoE model's, the 35B-A3B's;\n"
+                    "                   values: whole experts of the file as the GPU decodes them, against the file's values)\n"
                     "                  [--chunk N]   (the engine's prompt chunk, as a card with less memory gets it)\n"
                     "       gemm_check --weights M.gguf [--weights N.gguf ...] [--out stats.tsv]   (no GPU: the rows' means)\n");
     return 1;
