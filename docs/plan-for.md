@@ -48,7 +48,7 @@ its own size gives what a real load of Qwen4 35B-A3B gives: 131,072 tokens, chun
 | `--plan-ram GB` | the RAM Windows lets the cards map (Task Manager, GPU, "Shared GPU memory"; default: half the RAM). A MoE model's experts kept in RAM and the pinned staging count against it |
 | `--trace FILE` | an expert trace (`ARC_XTRACE=file` on a run) replayed through each size's cache |
 | `--gpus N` | a tensor split over N cards of that size: GPU 0's share, as `--ctx auto`'s probe (`--split layer` is not planned) |
-| others | as for a start: `--mtp`, `--slots`, `--fast`, `--ctx N` (that context, not auto), `--mmproj -`, ... |
+| others | as for a start: `--mtp`, `--slots`, `--mode fast`, `--ctx N` (that context, not auto), `--mmproj -`, ... |
 
 ## This computer's own cards: `--plan-gpus`
 
@@ -74,7 +74,7 @@ One line of JSON, one entry a choice, for the launchers' GPU list. A choice name
   plan says.
 - `--gpu-list FILE` takes the cards from a saved `--list-gpus --json`, to test a list without the cards.
 - A tensor split gives every card the same share, so it is planned as the card with the least memory.
-  Unlike cards say `no`: only the layer split takes them.
+  Cards of different dies say `no`: only the layer split takes them (a Pro B60 with a Pro B50 is one die).
 - Nothing is loaded and no GPU is used. A choice takes about a second.
 
 ## Assumptions of `--plan-for`

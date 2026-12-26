@@ -643,6 +643,43 @@ int main() {
              "(%d draws, %d without the sort, %d differ)", n, wide, bad);
     expect(bad == 0 && wide > n / 3, what);
   }
+  {  // a model's own ban (the GGUF's suppress_tokens, first in the list) holds against a request's bias for that token
+    std::vector<float> l(300, 0.0f);
+    l[3] = 9.0f, l[7] = 8.0f;
+    bool never = true;
+    for (float temp : {0.0f, 1.0f}) {
+      SamplingParams p;
+      p.temperature = temp;
+      p.seed = 11;
+      p.logit_bias = {{3, -100.0f}, {3, 100.0f}};
+      Sampler s(p);
+      for (int i = 0; i < 500; ++i) never = never && s.sample(l, {}) != 3;
+    }
+    expect(never, "logit_bias: a ban holds against a later +100 for the same token");
+  }
+  {  // NaN logits: never drawn while another token is left; a row of nothing else is an error, not a crash
+    int bad = 0;
+    for (int top_k : {-1, 1, 40, 0}) {
+      SamplingParams p;
+      p.temperature = 0.7f;
+      p.top_k = top_k;
+      p.seed = 5;
+      std::vector<float> l(3000, std::numeric_limits<float>::quiet_NaN());
+      for (int i : {7, 1500, 2999}) l[(size_t)i] = 1.0f + i * 1e-4f;
+      Sampler s(p);
+      for (int step = 0; step < 50; ++step) {
+        const int t = s.sample(l, {});
+        bad += t != 7 && t != 1500 && t != 2999;
+      }
+      std::fill(l.begin(), l.end(), std::numeric_limits<float>::quiet_NaN());
+      try {
+        s.sample(l, {});
+        ++bad;
+      } catch (const std::runtime_error&) {
+      }
+    }
+    expect(bad == 0, "sample(): NaN logits are never drawn, a row of them alone is an error");
+  }
   if (fails) {
     printf("%d FAILED\n", fails);
     return 1;

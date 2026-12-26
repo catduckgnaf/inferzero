@@ -107,6 +107,329 @@ That property is what every speed change is held to:
   With `ARC_MTP_VOCAB` the tokens are the same and the time spent drafting falls from 850 to 456 ms. Drafting itself
   loses on this card: a verification pass takes 76 ms against 29 for one token and gives 2.33 tokens, with about 26
   expert misses a pass.
+- **2026-12-26, Q4_K / Q5_K one-token GEMVs of 64 values a lane, by default on Alchemist from 4 rows a sub-group**
+  (`ARC_GEMV_PAIR64`, lact-lab's PR #315; the kernel is iluebbe's, #296). Below 4 rows a sub-group it lost (Gemma 4
+  E4B -1.0 %), so those matrices keep their loop. Not bit for bit: the same integer sums, the float sums grouped
+  otherwise.
+
+  | Generation, tok/s | Before | After | |
+  |---|---|---|---|
+  | lact-lab's A770, Windows (128 tokens, off / on / on / off): 9B UD-Q4_K_XL, code | 55.98, 55.99 | 57.65, 57.67 | +3.0 % |
+  | the same, a story | 56.14, 56.14 | 57.75, 57.72 | +2.8 % |
+  | Qwen4 UD-IQ4_XS fast, one GPU | 44.09, 44.09 | 46.49, 44.69 | +3.4 % |
+  | Qwen4 fast on two A770s, code / story | 60.83 / 61.07 | 61.61 / 61.86 | +1.3 % |
+  | 27B GSQ IQ3_S; Gemma 4 E4B | 25.28; 51.96 | 25.34; 52.10 | +0.2; +0.3 % |
+  | 9B with `--mtp` | 94.05, 94.11 | 93.93, 93.71 | -0.3 % |
+  | our A770, Linux: Qwen4 UD-IQ4_XS fast, 256 tokens after 2,048 of code | 54.37, 53.83 | 55.52, 55.57 | +2.7 % |
+
+  KL through the token path, 480 positions, before -> after: our Qwen4 fast, code 0.0339 -> 0.0326 (same top token,
+  near-ties left out, 94.5 -> 92.9 %), prose 0.0160 -> 0.0176 (95.9 -> 95.3 %); lact-lab's, code 0.0350 -> 0.0347
+  (94.0 -> 94.2 %), prose 0.0157 -> 0.0195 (96.1 -> 95.3 %), the 9B 0.0010 -> 0.0010 and 0.0009 -> 0.0009. Qwen4's
+  default mode does not use it: the same logits.
+  Dense models under Linux do not take it: their 2 rows a sub-group (the row of 2026-12-25 below) are faster. Our A770,
+  128 tokens, two runs each, tok/s:
+
+  | | 4 rows | 4 rows, 64 values | 2 rows (the default) | 2 rows, 64 values (`ARC_GEMV_PAIR64=1`) |
+  |---|---|---|---|---|
+  | 9B UD-Q4_K_XL | 55.56, 55.56 | 56.83, 56.89 | 57.46, 57.54 | 57.82, 57.86 |
+  | 27B GSQ IQ3_S | 24.60, 24.60 | 24.69, 24.66 | 24.90, 24.84 | 24.99, 24.97 |
+  | 4B UD-Q4_K_XL | | | 93.72, 93.92 | 92.20, 92.12 |
+  | Muse Glimmer UD-IQ4_XS | | | 20.39, 20.35 | 20.09, 20.10 |
+
+  Qwen4 fast at 2 rows with computed signs: 54.41, 54.65 tok/s (+0.8 %), less than the 64 values. Prompts and memory:
+  unchanged.
+- **2026-12-25, the sum of a token's experts in vectors at 128 registers, opt-in** (`ARC_MOE_COMBINE=1`; `moe.cl`
+  `moe_combine_vec`, `moe_combine_vec1`, `tp.cl` `tp_moe_combine_vec`; catduckgnaf's PR #313). Before: `moe_combine` at
+  256 registers, one value a work-item. After, with =1: 128 registers, so twice the threads, and four values a
+  work-item in chunks of 8 rows and more. The author's cards, Linux, driver 26.44, Qwen4, 4,096 tokens of code, then 128
+  generated, off / on / on / off:
+
+  | card, file | mode | `moe_combine`, ms a prompt | prompt | generation |
+  |---|---|---|---|---|
+  | Pro B60, UD-IQ4_XS | fast | 42.0 -> 33.7 | level within the runs | +1.5 % |
+  | | balanced | 42.7 -> 33.5 | +0.3 % | +0.2 % |
+  | Pro B50, UD-IQ2_XXS | fast | 75.7 -> 68.0 | +0.6 % | +1.0 % |
+  | | balanced | 77.2 -> 67.7 | +0.3 % | +0.6 % |
+
+  - The logits are the same bit for bit on both, in both modes, and on two B50s with the split form.
+  - `--prof` now gives the kernel's bandwidth too: 88-92 % of the measured one with the new form.
+
+- **2026-12-25, Qwen4's faster one-token mixers and its prompt mixer norm in one loop, the default on the B-series**
+  (`ARC_HC_DEC=3`, `ARC_HC_CNORM_ILP=1`; `zero/gemm/kind_defaults.h` defaults_for). Before: off on every kind. After:
+  both on, but the norm not on a B70, where nobody measured it. A B570 gets both unmeasured. No kernel changed.
+  - CNBFTSDE's B580, Windows 11, driver 9261, Qwen4 35B-A3B UD-IQ4_XS, 4,096 tokens of code, then 128 generated, warm
+    means of off / on / on / off, tok/s (#302):
+
+    | switch | mode | prompt off | prompt on | generation off | generation on |
+    |---|---|---|---|---|---|
+    | `ARC_HC_DEC=3` | fast | 3,798.9 | 3,820.8 | 54.54 | 55.74 (+2.2 %) |
+    | `ARC_HC_DEC=3` | balanced | 2,558.0 | 2,561.1 | 53.10 | 54.05 (+1.8 %) |
+    | `ARC_HC_CNORM_ILP=1` | fast | 3,809.7 | 3,842.6 (+0.9 %) | 54.51 | 54.58 |
+    | `ARC_HC_CNORM_ILP=1` | balanced | 2,558.5 | 2,568.7 (+0.4 %) | 53.08 | 52.94 |
+
+  - catduckgnaf, Linux (#302): generation +2.5-3.5 % on a Pro B60 and +0.6-1.8 % on a Pro B50 with `ARC_HC_DEC=3`; the
+    prompt +1.2 % and +0.4 % with `ARC_HC_CNORM_ILP=1`. A Pro B70: generation +2.0-2.7 % (#299). With MTP our B580
+    measured -0.7 % and the B70 +2.3 % (2026-12-24 below).
+  - `ARC_ZE_UNORDERED=1` in the same runs on the Windows B580: generation -4.2 / -2.6 %, the prompt -1.5 / -1.0 %. It
+    stays off on the B-series.
+
+- **2026-12-25, the faster W8 decode on Alchemist and the B-series, half of the mixers' forms on Alchemist, by default**
+  (`ARC_W8_FAST=3`, `ARC_HC_DEC=2`; `zero/gemm/kind_defaults.h` defaults_for). Before: off. No kernel changed. lact-lab's
+  two A770s, Windows 11, driver 9261, main c4276a48, off / on / on / off, tok/s (#125):
+
+  | switch | case | off | on | gain |
+  |---|---|---|---|---|
+  | `ARC_W8_FAST=3` | Qwen4 fast, 4K prompt, one GPU | 2,738.5 / 2,728.9 | 2,764.4 / 2,768.3 | +1.2 % |
+  | | the same, two GPUs by layers | 2,932.9 / 2,967.9 | 3,015.3 / 3,011.9 | +2.1 % |
+  | | Tiel-Coder, two GPUs by layers | 3,539.3 / 3,491.4 | 3,631.5 / 3,635.7 | +3.4 % |
+  | | Qwen4 balanced | 1,596.9 / 1,594.6 | 1,595.7 / 1,595.0 | level |
+  | | Qwen3.5 9B | 5,626.6 / 5,604.4 | 5,625.8 / 5,604.9 | level |
+  | `ARC_HC_DEC=2` | Qwen4 fast, generation, two GPUs | 59.74 | 60.29 | +0.9 % |
+  | | Qwen4 balanced | 51.17 | 51.27 | +0.2 % |
+  | | Qwen4 fast with MTP | 77.19 | 77.45 | +0.3 % |
+
+  - `ARC_HC_DEC=1`, `hc_down1` with a stream a work-group, spills 160-192 bytes on Alchemist and loses 2.1 %; `=3` loses
+    2.4-2.9 %. So bit 2 alone there.
+  - The B-series for `ARC_W8_FAST=3`: a B70 +2.6-4.4 % (#304), a Windows B580 +1.5 % (#302), our B580 +3.9 % before the
+    one-scale experts (2026-12-24 below).
+  - The logits are the same bit for bit in lact-lab's runs of both.
+- **2026-12-25, a cheaper draft check and cheaper DFlash2 drafts (`ARC_ATTN_DS_ROWS`, `ARC_MOE_ROUTE_ROWS`,
+  `ARC_MOE_RL_GU_S` / `_DN_S`, `ARC_DFL_ONE`, `ARC_DFL_TOPK`, `ARC_DFL_P`).** Qwen4 35B on an A770, Linux, balanced mode
+  (`ARC_FN_PRECISE=2`), `runz` with DFlash2, 300 tokens, all of it off / on / on / off with the expert cache's saved
+  list put back before each run; plain is generation without a drafter on the same build:
+
+  | A770, tok/s | Before | After | Plain | Tokens a check |
+  |---|---|---|---|---|
+  | UD-IQ2_XXS, code | 83.5, 83.5 | 103.1, 103.0 | 65.3, 65.1 | 4.23 -> 4.11 |
+  | UD-IQ2_XXS, prose | 50.6, 50.4 | 62.4, 62.4 | 65.1, 65.6 | 1.89 -> 1.83 |
+  | UD-IQ2_XXS, long prompt | 84.9, 85.9 | 109.8, 109.8 | 54.4, 54.4 | 6.00 -> 5.88 |
+  | UD-IQ4_XS, code | 56.4, 55.7 | 63.6, 65.5 | 51.0, 51.3 | 3.90 -> 3.66 |
+  | UD-IQ4_XS, prose | 44.0, 44.1 | 55.9, 54.8 | 60.0, 60.1 | 1.79 -> 1.75 |
+  | UD-IQ4_XS, long prompt | 42.3, 42.7 | 53.1, 52.9 | 50.3, 50.6 | 2.75 -> 2.68 |
+
+  On prose DFlash2 stays slower than plain generation on this card: the change makes the loss smaller, not a gain.
+  The text of all runs of a case is the same, plain included. Merged with main the UD-IQ2_XXS code case repeats: 84.1,
+  84.4 before, 104.5, 104.3 after, plain 64.6, 64.6. The parts, UD-IQ2_XXS, each off / on / on / off:
+
+  | A770, tok/s | Before | After |
+  |---|---|---|
+  | DFlash2's drafts in one int8 pass, code | 93.5, 71.3 (disturbed) | 98.3, 97.8 |
+  | the same, prose | 55.7, 56.7 | 61.2, 61.2 |
+  | the same, long prompt | 107.1, 107.3 | 112.0, 112.1 |
+  | attention and routing in one launch each, MTP, code | 88.4, 88.7 | 92.3, 92.4 |
+  | the same, MTP, prose | 59.4, 59.7 | 62.1, 62.1 |
+  | the same, MTP, long prompt | 80.9, 80.4 | 93.1, 92.9 |
+  | the same, DFlash2, prose | 58.1, 59.3, 59.4, 59.3 | 61.4, 61.3, 61.4, 61.3 |
+
+  The same on a B580 (Linux, off / on / on / off; the UD-IQ2_XXS code and prose rows are the second round, the first
+  had runs at about half speed, cause not found):
+
+  | B580, tok/s | Before | After | Plain | Tokens a check |
+  |---|---|---|---|---|
+  | UD-IQ2_XXS, code | 92.5, 92.9 | 114.6, 114.7 | 84.8, 84.9 | 3.85 -> 3.66 |
+  | UD-IQ2_XXS, prose | 64.7, 63.9 | 81.1, 80.3 | 86.3, 85.2 | 1.90 -> 1.86 |
+  | UD-IQ2_XXS, long prompt | 83.6, 84.9 | 116.5, 107.0 | 76.2, 70.3 | 4.29 -> 4.11 |
+  | UD-IQ4_XS, code, first round | 39.4, 42.3 | 42.4, 44.0 | 45.7, 42.2 | 3.90 -> 3.70 |
+  | UD-IQ4_XS, code, second round | 56.2, 35.3 | 64.2, 37.0 | 52.6, 46.9 | 3.90 -> 3.70 |
+  | UD-IQ4_XS, prose | 47.7, 41.8 | 60.8, 60.9 | 73.4, 73.6 | 1.81 -> 1.80 |
+  | UD-IQ4_XS, long prompt, first round | 50.8, 50.9 | 63.0, 35.0 (slow) | 61.9, 61.8 | 2.73 -> 2.65 |
+  | UD-IQ4_XS, long prompt, second round | 50.7, 47.1 | 56.4, 57.6 | 61.9, 55.5 | 2.73 -> 2.65 |
+
+  UD-IQ4_XS does not fit this card (7,000-14,000 expert cache misses a run), and its runs spread widely: its code case
+  gives no firm number. With it DFlash2 stays below plain generation on prose and level with it or below on the long
+  prompt; on prose it is below plain with UD-IQ2_XXS too.
+
+  The parts there, UD-IQ2_XXS ("slow": a run at about half speed):
+
+  | B580, tok/s | Before | After |
+  |---|---|---|
+  | DFlash2's drafts in one int8 pass, code | 61.1 (slow), 102.5 | 108.2, 108.1 |
+  | the same, prose | 48.1 (slow), 71.9 | 78.3, 76.9 |
+  | the same, long prompt | 28.4 (slow), 101.0 | 108.2, 108.4 |
+  | the experts' row groups for a check (`ARC_MOE_RL_GU_S` / `_DN_S`), code | 106.7, 76.1 (slow) | 110.2, 107.8 |
+  | the same, prose | 75.9, 76.5 | 79.5, 79.6 |
+  | the same, long prompt | 110.8, 111.1 | 115.1, 115.2 |
+  | the draft's stop at 0.5, not 0.3 (`ARC_DFL_P`), code | 110.2, 107.8 | 117.3, 72.8 (slow) |
+  | the same, prose | 79.5, 79.6 | 81.8, 81.8 |
+  | the same, long prompt | 115.1, 115.2 | 118.5, 118.6 |
+  | attention and routing in one launch each, MTP, code | 86.1, 97.6 | 98.5, 100.4 |
+  | the same, MTP, long prompt | 93.2, 93.7 | 99.2, 107.2 |
+  | the same, DFlash2, prose | 66.7, 74.9, 76.0, 74.7 | 77.2, 77.4, 76.8, 63.9 |
+
+  Launches with UD-IQ4_XS, balanced: 736 a token on the A770, 816 on the B580, a 512 chunk 2,061 and 2,081. The server
+  with two chats at once gives the same four answers with the launches shared or apart, on both cards. The B580's spill
+  scan (282 kernel forms with a drafter) names 8 forms that spill: seven prompt or expert-tile forms and DFlash2's
+  attention, none of the kernels this change adds.
+  The logits with the launches shared or apart are the same bytes (code and prose, DFlash2 and MTP); `test_route`
+  compares the one-launch routing's experts, weights, slots and tiles with the three launches'. No more GPU memory.
+  Not measured: the other B-series cards, which get the same defaults, and the iGPUs, which get the shared launches
+  and the one-pass drafts but keep their row groups and the 0.3 stop.
+
+- **2026-12-25, the first-use checks of the expert kernels on XMX make and free no GPU memory (fix/split-first-use,
+  #131).** Meant to change no result and no speed; no speed is claimed. Qwen4 UD-IQ4_XS, 256 tokens of code,
+  `ARC_MOE_RG_XMX=1`, before and after; the logits' hash is the same in every pair:
+  - one GPU: B580 8562af3d1478, A770 09d03d6bf915 (there XMX forced, `ARC_XMX_FORCE=1`), the check passed each time;
+  - simulated splits (`ARC_TP_SIM=1`): 2 shards on the B580 2295ed0b3770 (two runs each), in fast mode 8e345be1345d;
+    4 shards on the A770 0567acd5b826; every shard's check passed (fast mode has none here);
+  - a wrong kernel on purpose (`ARC_MOE_RG_XEMU=2`, A770): refused by both, DP4a's logits kept;
+  - the launch budget of both cards as before.
+  - 4 shards that fit the B580 (UD-IQ2_XXS, `ARC_XCACHE_GB=0.3`, chunks of 512, `--budget 0`, 2.26 GiB a shard): the
+    defaults twice and `ARC_MOE_RG_XMX=0` once, before and after: all finish, logits 0134b89b3149 every time.
+  - With UD-IQ4_XS four shards do not fit its 12 GB, and neither version finishes (before: out of memory; after: the GPU
+    stops making progress). That stall was seen only with shards that did not fit, so this change is not a fix for it.
+  - Not covered: four real cards, where #131 crashed.
+- **2026-12-25, three defaults for dense models on Alchemist under Linux.** `gemv` at 2 rows a sub-group for one
+  token (as `ARC_GEMV_ROWS=2`), the codebook types' signs computed instead of read (as `ARC_GV_SGNPOP=1`), and the
+  prompt's gate / up GEMMs at 4 x 8 sub-groups (as `ARC_GEMM_XW_SLM_WG_GU=4,8`). An A770 (Linux), Qwen3.8 27B GSQ
+  IQ3_S, one build, there and back; the same logits on a code and a story prompt with each and with all.
+
+  | Setting | tg128, tok/s | Against off |
+  |---|---|---|
+  | off (the runs beside these) | 24.77, 24.63 | |
+  | 2 rows | 24.77, 24.86 | +0.5 % |
+  | signs computed | 25.01, 25.02 | +1.3 % |
+  | both | 25.34, 25.29 | +2.5 % |
+
+  As defaults, with nothing set, against all three off (off, on, on, off), after a 4,096-token prompt: tg128 24.33,
+  24.94, 24.92, 24.24 (+2.7 %), the prompt (second run) 1,921, 1,932, 1,930, 1,919 (+0.6 %). The 4 x 8 alone, in
+  another set: 1,922-1,930 tok/s at 4 x 4, 1,937-1,941 at 4 x 8. With `--mtp`, a code prompt, 300 tokens: 54.02,
+  55.02, 55.06, 54.02 tok/s (+1.9 %), the same text. MoE models and Windows
+  keep what they had (not measured). Memory: unchanged. Tried on the same card and model and not taken, tg128 against
+  24.6-24.8 off: `ARC_GV_SGNMASK=1` 22.6, `ARC_GEMV_GRF=256` 23.3, `ARC_GVROWS=1` 23.4-23.5, `=4` 24.08,
+  `ARC_GEMV_ROWS=1` 24.1, `ARC_GEMV_GU=1` 24.44, `ARC_GV_IQ3S=1` 24.54, `ARC_GEMV_WAVE=0` 24.54-24.61. `gemv_v` in
+  work-groups of 512 and 1,024 items instead of 256 (fewer fills of its codebook table): 24.34, 24.30 and 23.48, 23.51
+  against 24.66, 24.62, the same logits.
+- **2026-12-25, prompt checkpoints with weights decoded just in time, and after the last user message (#239).** The
+  server kept no checkpoint past the system prompt when the weights are decoded just in time, and none after the last
+  user message on any model. Now a prompt decoded just in time is cut where the engine's own segments end (16,384
+  tokens, 8,192 where memory is tight, 8,192 with several slots), so no matrix is decoded more often, and a checkpoint
+  is kept there. Server on an A770, both builds given the same prompts; times are of the prompt.
+
+  | Case (a change at about three quarters) | Tokens | Cached, before / after | Before | After |
+  |---|---|---|---|---|
+  | Muse Glimmer IQ4_XS, chat | 34,261 | 2,798 / 19,182 | 40.2 s | 20.6 s |
+  | Muse Glimmer IQ4_XS, agent (tool results) | 34,261 | 2,816 / 19,200 | 40.8 s | 21.4 s |
+  | Qwen3.5 9B, chat | 40,557 | 3,066 / 19,450 | 10.2 s | 6.7 s |
+  | Qwen3.5 9B, agent | 40,897 | 3,085 / 19,469 | 10.2 s | 6.8 s |
+  | Qwen3.5 9B, two slots, chat | 40,557 | 3,066 / 27,642 | 10.5 s | 4.6 s |
+  | Qwen3.5 4B, weights resident, chat | 40,557 | 27,642 / 27,642 | 6.2 s | 6.2 s |
+  | Qwen3.5 4B, weights resident, agent | 40,897 | 3,085 / 27,661 | 15.6 s | 6.3 s |
+
+  A first read, in the order before, after, after, before: Glimmer 43.4-43.9 s before, 43.5-44.0 after; 4B just in time
+  8.7-8.8 / 8.7-8.9 s; 4B resident, agent 16.5-16.6 / 16.6-16.9 s (+0.7 %: nine checkpoints it did not take before).
+  Two simulated shards of the 9B (one GPU, so no speed claim), the change: 24.0 to 14.4 s by tensors, 10.6 to 6.8 s by
+  layers. With DFlash2 its pass over the prompt runs only in the last call of a stage: after every call, it took Glimmer
+  with its drafter, which does not fit an A770 (`--ctx auto` leaves the drafter out there), from 69-74 to 111-114 s;
+  now 67 s. 9B with DFlash2, which fits: 11.7-11.9 / 11.8-12.0 s. Check: the top-20 log probabilities of 12 generated
+  tokens are equal before and after in every case, and equal between a resumed and a cold read; so are prompts of
+  16,414, 16,684 and 17,384 tokens (just past a segment) on both models.
+- **2026-12-25, prompt chunks of 2,048 against 4,096 where the RAM holds every expert (no default changed).** Qwen4
+  UD-IQ4_XS, fast mode, 8,192 tokens of code, 128 generated, 245K with 45 GiB of RAM, Linux; two runs each, forward then
+  backward, warm passes, all three GPUs held:
+
+  | | Prompt, 4,096 / 2,048 | Generation, 4,096 / 2,048 |
+  |---|---|---|
+  | B580 | 4,001-4,003 / 3,271-3,273 tok/s | 64.7-64.8 / 66.2-66.3 tok/s |
+  | A770 | 2,099-2,112 / 1,856-1,858 tok/s | 50.7-51.1 / 52.2-52.5 tok/s |
+
+  4,096 stays the default. The launchers and USAGE.md now say what a smaller chunk gives.
+- **2026-12-25, Pro B50: Qwen4's one-scale experts and 4,096-token chunks by default** (catduckgnaf, #310, #262, #300;
+  `zero/gemm/kind_defaults.h` at 1,024 threads, `src/prompt_plan.h` `0xE212`). A Pro B50 16 GB, Linux, xe, driver
+  26.44.40734.8, Qwen4 UD-IQ2_XXS (every expert on the GPU), `--ctx 8192 --chunk 4096 --bench-pp 4096 --n 128`, off, on,
+  on, off, on `088146f5`:
+
+  | mode | prompt, off | on | generation, off / on | GPU memory |
+  |---|---|---|---|---|
+  | fast (`ARC_MOE_ONE`) | 2,065 / 2,045 tok/s | 2,328 / 2,317 (+13 %) | 61.4 / 61.6 tok/s | 12.88 → 12.90 GiB |
+  | balanced (`precise_one`) | 938 / 929 | 1,559 / 1,549 (+66 %) | 50.0 / 50.2 | 14.41 → 13.28 GiB |
+
+  - KL on UD-IQ4_XS, 2,048 positions of code against f32, balanced: 0.01482 → 0.01476.
+  - The 4,096-token chunks alone, before the experts' new form: +8.4 % balanced, +15 % fast, the same logits.
+- **2026-12-25, an A770's fast mode: the mixers' down projection in one int8 pass** (`ARC_HC_W8_ONE`, on by default
+  there; after rwbautech-coder's PR #307, #125), activation scales per 32 values instead of two passes with scales per
+  256. The box's A770, Qwen4 UD-IQ4_XS, fast, a chunk of 4,096 tokens, `--prof`:
+
+  | | two passes | down in one | both in one (removed) |
+  |---|---|---|---|
+  | `hc_down` | 152 ms | 55 | 55 |
+  | the up projection, the norm, the mean | 235 ms | 221 | 276 |
+  | GPU time of the chunk | 2,351 ms | 2,241 (-4.7 %) | 2,296 |
+  | KL code / prose, 2,048 positions | 0.0278 / 0.0215 | 0.0262 / 0.0212 | 0.0445 / 0.0366 |
+  | same top token, without near-ties | 95.2 / 94.8 % | 94.6 / 94.5 % | 93.0 / 92.3 % |
+
+  - Speed, both ways in turns (0 / 1 / 1 / 0), a 4,096-token code prompt, warm passes: 1,697-1,700 → 1,771-1,772 tok/s
+    (+4.3 %).
+  - The PR's form with both projections in one pass was left out: `hc_upmix`, an A770's default since 2026-12-23, takes
+    the up projection's two passes in one launch, so one pass of its own was slower as well as less exact.
+  - Balanced and precise: main's logits bit for bit, as with `ARC_HC_W8_ONE=0` in fast mode.
+- **2026-12-25, a tensor split over unlike cards of one chip** (catduckgnaf, #200; `gemm::same_tp_die`). A Pro B60 with
+  four Pro B50s, Ornith 1.5 35B-A3B Q4_K_M, Linux, `ARC_TP_WEIGHTS=2,1,1,1,0.6`; before: an error. KL against f32 over
+  1,317 positions of the prompt path: 0.0180 (`ARC_TP_ATT_QSPLIT=1`), the B60 alone 0.0186. Speed: a 4K prompt 1,755
+  tok/s against 3,340 on the B60 alone, generation 94-97 against 100. Four alike B50s: the same logits as before.
+- **2026-12-25, `ARC_TP_SH_SPLIT=1` with `ARC_TP_WEIGHTS` over more GPUs than shared-expert tiles** (catduckgnaf, #309):
+  an even cut there. Four shards simulated on the box's iGPU, Qwen3.6 35B-A3B UD-IQ4_XS: before "weighted tensor split
+  would leave a GPU without a unit", now it runs; without weights the same logits. On four Pro B50s, weighted, Ornith
+  1.5 35B: KL 0.0172 on the prompt path, one B50 0.0186.
+- **2026-12-25, `ARC_GDN_FAST` (opt-in): the DeltaNet's prompt kernels from local memory** (WitcherWanderer, #306). A Pro
+  B70, Windows, driver 32.0.101.9261, Qwen4 UD-IQ4_XS, 0 / 7 / 7 / 0, bit for bit:
+
+  | | off | `=7` |
+  |---|---|---|
+  | `gdn_state` / `gdn_abt` / `gdn_kq`, 4,096 tokens | 56.1 / 13.9 / 13.1 ms | 24.7 / 12.4 / 9.2 |
+  | fast, pp4096 / pp8192 | 4,925 / 4,867 tok/s | 5,129 / 5,085 (+4.1 / +4.5 %) |
+  | precise 2, pp4096 | 2,551 | 2,613 (+2.4 %) |
+
+  The box's B580, Linux, the same model and order, a 4,096-token prompt: fast 3,947-3,951 → 4,025-4,029 tok/s (+2.0 %),
+  balanced 2,891-2,896 → 2,945-2,951 (+1.9 %), bit for bit. Still opt-in.
+- **2026-12-25, `ARC_MOE_W8_CACHE_GB` (opt-in): decoded experts kept in free GPU memory** (WitcherWanderer, #305). The
+  same B70, Qwen4, 0 / auto / auto / 0, bit for bit: UD-IQ4_XS fast pp4096 4,527 → 4,637 tok/s (+2.5 %, 123 of 480
+  groups, 8.9 GiB), pp8192 +3.1 %; UD-Q4_K_XL fast +1.2 % (4.8 GiB). Taken before `ARC_W8_FAST` and the one-scale
+  experts were on main. With both, on the box's A770 with UD-IQ2_XXS and an 11K prompt: the same logits with and without
+  the cache in each form (13 groups, 0.94 GiB). Balanced and precise keep nothing where the experts have a residual.
+- **2026-12-25, Whisper on the shared engine** (`zero/whisper_engine.h`, an `Engine` without a language model). Its
+  products go through `linear`, its encoder's attention through `vit_attention`. arc-dev (Linux), whisper from
+  `models/whisper`, a 58.1 s recording, beam 5 with word times, in the order old, new, new, old on a quiet box:
+
+  | GPU | before | after | encoder products / attention, before → after |
+  |---|---|---|---|
+  | B580 | 24.2 / 24.2x real time | 27.3 / 27.3x | 223 / 105 → 105 / 44 ms |
+  | A770 | 19.5 / 19.4x | 19.5 / 19.5x | not compared |
+  | 245K iGPU | 5.4 / 5.4x | 5.7 / 5.7x | 1,453 / 799 ms, the same |
+
+  - The iGPU's gain is in the decoder's one-token products (`dec_gemv` 4,036 → 3,588 ms).
+  - The B580 with `ARC_VIT_ATTN_XMX=0` (the attention on `vit_attn_rows`): 26.3x, and the old transcript to the byte.
+  - Transcripts: the A770's and the iGPU's JSON equal to before. The B580's differs in two spellings ("harbour" /
+    "harbor", "Dr" / "Dr."), in scores and in one segment's border, by 0.02 s.
+  - KL against the f32 reference (`ref_whisper`), mean / largest, no top token different; 64 rows of the second window:
+
+    | GPU | first window, before | after | second window, before | after |
+    |---|---|---|---|---|
+    | B580 | 0.000056 / 0.00166 | 0.000105 / 0.00142 | 0.000510 / 0.02024 | 0.000473 / 0.01962 |
+    | A770 | 0.000097 / 0.00261 | the same | 0.000535 / 0.02196 | the same |
+
+  - GPU memory 3.94 → 3.93 GiB. Not run: Whisper on the NPU; the iGPU's KL (its transcript did not change).
+  - The chat models' logits are the same bits before and after the engine's start-up checks moved to `init_xmx()`: the
+    27B and the 4B on the B580, the A770 and the iGPU, Qwen4 on the B580 and the A770.
+- **2026-12-25, the RAM the GPU driver keeps after a run counts for its next buffers** (Linux; `src/platform.h`
+  `ram_available_gpu`, `ram_gpu_takes`). arc-dev: a 245K's iGPU, 45.26 GiB of RAM, kernel 7.3.8, xe; Qwen4 UD-IQ4_XS, a
+  prompt of 2,048 tokens of code and 128 tokens, one process after another, the same expert list before each:
+
+  | run, build | MemAvailable / GPUReclaim before | share | expert cache | prompt | generation |
+  |---|---|---|---|---|---|
+  | 1, before | 21.15 / 22.55 GiB | 15.0 GiB | 9.20 GiB (57 %) | 195.9 tok/s | 13.58 tok/s |
+  | 2, after | 34.40 / 9.05 | 37.5 | 16.25 (100 %) | 201.8 | 15.90 |
+  | 3, after | 21.09 / 22.62 | 38.0 | 16.25 (100 %) | 201.8 | 15.90 |
+  | 4, before | 21.15 / 22.53 | 15.0 | 9.20 (57 %) | 196.1 | 11.39 |
+  | 5, before | 32.53 / 11.14 | 28.0 | 16.25 (100 %) | 201.8 | 15.80 |
+  | 6, after | 21.06 / 22.61 | 37.5 | 16.25 (100 %) | 201.9 | 15.90 |
+
+  - Runs 1 and 4 read 23.32 GB from the SSD, the others 17.45 GB. Run 5 follows a run with a small cache, which left
+    less behind: the old build loses only after a run that used much memory.
+  - The answers are the same in all runs; no device lost, no swap written on the iGPU.
+  - Another GPU's buffers take the kept pages too. An A770 right after an iGPU run (one run of each build): RAM tier 6.1
+    → 16.8 GiB. While it grew, GPUReclaim fell from 22.52 to 8.77 GiB as GPUActive rose to 17.32, free memory stayed at
+    5.8-7.8 GiB and swap in use at 0.93 GiB (a sample every second). Generation 36.1 → 40.8 tok/s; the first prompt 2.9
+    → 5.4 s: a tier for every expert is not filled at load, on a machine with that much free RAM too (QUEUE).
 - **2026-12-25, a layer split's stage reads its GPU's free memory before it allocates** (`init_sysman_cap` in
   `zero/engine_slots.h`). Read at the first use, after the weights and the context were on the GPU, it left them out, and
   the expert cache's size took them off a second time. Linux, xe, a B580 and an A770, `--gpus 2 --split layer`, Qwen4
@@ -126,6 +449,9 @@ That property is what every speed change is held to:
   The server with the fix, a text question, a picture twice and the text again: `--ctx auto` (1,036,288 tokens) and
   `--ctx 131072` both answered all four, the same answers at both sizes. Free at the least, with the encoder loaded
   (1.03 GiB, on the B580): 0.75 GiB on the B580 and 0.70 on the A770 at automatic, 0.85 and 2.50 at 131K.
+  From main (cbeeac8c), `--ctx 262144`: a prompt of 201,314 tokens with a code word at its start, which the answer
+  gave back, then a picture; free at the least 0.84 GiB on the B580 and 1.67 on the A770. With `--slots 2 --ctx 65536`,
+  two chats at once gave the same answers as each alone.
 - **2026-12-25, short prompt chunks of MoE models: `moe_rg`'s DP4a tile kept whole on Alchemist and Xe-LPG iGPUs
   although the driver spills it, bit for bit** (`GpuDefaults::moe_rg_whole`, `zero/gemm/strategies/expert.h`; `ARC_MOE_RG_TH=8`: the
   halves). The rebuild on spill took the tile in two halves, which decodes every weight twice. Warm passes of
@@ -163,6 +489,33 @@ That property is what every speed change is held to:
   `opt.dry`). Planning copied each matrix's part for GPU 0, four times over for `--ctx auto`. The plan of Qwen3.8 27B
   GSQ-RCO IQ3_S over two simulated B60s (`serverz --plan-gpus "1,2"`, the laptop, nothing loaded): 33 s -> 1.0 s, the
   same plan text. A load that is not dry takes the code it took.
+- **2026-12-24, probes, no engine route: the expert tile with narrow weights and with one scale a column and a token**
+  (catduckgnaf, `queue_catduckgnaf.md` item 1b; `bench/pp_kit_narrow.h` / `.cl`: `pp_kit narrow`;
+  `bench/dpas_narrow.cpp`; `tools/ref_forward.cpp` `REF_EXPW=snap` or `one2` to `one8`). The engine's tile takes a
+  scale per 32 values, so its sums leave the DPAS accumulators every 32 values. With one scale a column and a token
+  they stay there. 16-lane XMX only; the engine is unchanged.
+  - A B50 (Linux, driver 26.44.40734.8), the tile alone: no `decode_w8`, and nothing that would make the one-scale
+    weights. 64 experts, 128 tokens an expert, the median of four runs, ms a call:
+
+    | tile | gate / up 512 x 2,048 | down 2,048 x 512 |
+    |---|---|---|
+    | the engine's: int8, a scale per 32 | 2.66 | 3.01 |
+    | 4-bit weights, a scale per 32, 16 x 32 columns | 1.84 (1.45x) | 2.23 (1.35x) |
+    | int8, one scale, 16 x 32 columns | 1.28 (2.09x) | 1.85 (1.63x) |
+    | int8, one scale, 16 x 64 columns | 1.12 (2.38x) | 1.80 (1.67x) |
+    | 4-bit weights, one scale, 16 x 64 columns | 0.72 (3.69x) | 1.38 (2.18x) |
+
+  - Compiled for the B-series (ocloc 2026.1, bmg-g21), instructions / DPAS / spill messages at 128 registers: a scale
+    per 32, 4-bit, 16 x 16: 1,173 / 16 / 49 (none at 256); one scale, int8, 16 x 16: 722 / 16 / 0; 16 x 32:
+    876 / 32 / 0; 16 x 64: 1,765 / 64 / 243 (1,202 and none at 256); one scale, 4-bit, 16 x 64: 1,278 / 64 / 66.
+  - KL against f32 with only the experts changed (the CPU reference, Qwen4 UD-IQ2_XXS, 256 positions): prose 0.0053
+    unchanged, 0.0075 with int8 weights and activations on one scale, 0.0519 with 4-bit weights on one scale. On code
+    every form is above the limit, the unchanged one too (0.0885, one position of 13 nats), so 256 positions do not
+    answer it.
+  - Checked here: the reference without `REF_EXPW` writes the same bytes before and after (Qwen4 UD-IQ4_XS, 12
+    tokens, every position). `REF_EXPW=one8` on that file gives 0.071 at the last of 12 random tokens: one position,
+    no verdict, but UD-IQ4_XS needs its own KL run before an engine form.
+  - Not measured: any card but the B50, 8-lane XMX, the engine, more than 256 positions.
 - **2026-12-24, Q4_1 and Q5_1 weights exact in the two-pass modes** (`-DPMIN` in `zero/kernels/decode.cl` and
   `decode_moe.cl`, QTYPE 7 in `gemm.cl`; `Engine::w8_mins_on`, `ARC_W8_MINS=0` off). A block of 32 is w = d q + m;
   it was requantized to int8 with one scale. Now q, d and m are kept and m times the block's activation sum is added.

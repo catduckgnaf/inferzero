@@ -101,6 +101,30 @@ int main() {
     const std::vector<int> have = {2048, 4096, 8192, 10240}, add = {12288, 14336, 16384, 18432};
     CHECK(kept(have, add, 0, 1, budget) == one_by_one(have, add, 0, 1, budget));
   }
+  // just-in-time weights: the calls end where the engine's own segments of one call would, a short rest stays with the
+  // call before it, and a prompt that resumes at a checkpoint is cut where it was the first time
+  CHECK(jit_step(16384) == 16384 && jit_step(8192) == 8192 && jit_step(512) == 2048 && jit_step(1536) == 3072);
+  CHECK(jit_to(5, 90000, 0) == 90000);
+  for (size_t seg : {512, 1536, 2048, 4096, 8192, 16384})
+    for (size_t from : {0, 37, 2346})
+      for (size_t n : {1, 40, 64, 65, 2048, 16384, 16424, 16448, 16449, 32768, 32800, 40001, 80000}) {
+        const size_t step = jit_step(seg), upto = from + n;
+        const Grid g{from, step, upto};
+        std::vector<size_t> cuts;
+        for (size_t done = from; done < upto;) {
+          const size_t to = jit_to(done, upto, step);
+          CHECK(to > done && to <= upto);
+          if (to == upto) {
+            CHECK(done == from || to - done > kJitRest);
+            break;
+          }
+          CHECK((to - from) % seg == 0 && g.at(to));
+          cuts.push_back(done = to);
+        }
+        for (size_t c : cuts)
+          for (size_t done = c; done < upto; done = jit_to(done, upto, step))
+            CHECK(done == c || std::find(cuts.begin(), cuts.end(), done) != cuts.end());
+      }
   // the lost prompts: by their tokens, forgotten once finished
   {
     Lost l;
@@ -125,15 +149,17 @@ int main() {
         const int off = retries(P, 2048, 2048, limit), on = retries(P, 2048, seg, limit);
         CHECK(off >= 0 && on >= 0 && on <= off + 1);
       }
-  // the chunk of Qwen4 / Flash Next: by the memory, and Qwen4 on the A770 16 GB and the B580
+  // the chunk of Qwen4 / Flash Next: by the memory, and Qwen4 on the A770 16 GB, the B580 and the Pro B50
   {
     const uint64_t g = 1ull << 30;
     const auto at = [&](bool q4, bool split, bool igpu, int gib, uint32_t id) {
       return hc_chunk(q4, split, igpu, gib * g + g / 3, id);
     };
-    CHECK(at(true, false, false, 11, 0xE20B) == 4096 && at(true, false, false, 15, 0x56A0) == 4096);
-    CHECK(at(false, false, false, 11, 0xE20B) == 2048 && at(false, false, false, 15, 0x56A0) == 2048);
-    CHECK(at(true, false, false, 15, 0xE212) == 2048 && at(true, false, false, 7, 0x56A0) == 2048);
+    CHECK(at(true, false, false, 11, 0xE20B) == 4096 && at(true, false, false, 15, 0x56A0) == 4096 &&
+          at(true, false, false, 15, 0xE212) == 4096);
+    CHECK(at(false, false, false, 11, 0xE20B) == 2048 && at(false, false, false, 15, 0x56A0) == 2048 &&
+          at(false, false, false, 15, 0xE212) == 2048);
+    CHECK(at(true, false, false, 11, 0xE20C) == 2048 && at(true, false, false, 7, 0x56A0) == 2048);
     CHECK(at(false, false, false, 23, 0xE211) == 4096 && at(false, true, false, 15, 0x56A0) == 4096);
     CHECK(at(true, false, true, 15, 0x7D55) == 4096 && at(true, false, true, 14, 0x7D55) == 2048);
   }

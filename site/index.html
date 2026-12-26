@@ -7,7 +7,8 @@
 <meta name="description" content="inferzero is a free, open-source program that runs large language models on the graphics built into Intel Core Ultra laptops and mini PCs and on Arc graphics cards, on Windows and Linux. A chat in your browser, an API for your tools, speech to text. No cloud, no account, no Python.">
 <meta name="color-scheme" content="light">
 <meta property="og:title" content="inferzero: free, open-source AI on your Intel PC">
-<meta property="og:description" content="Run Qwen3.8, Qwen4, Gemma 4, Inkling 2 and DeepSeek-V4.1-Flash on Intel Core Ultra graphics and Arc cards. Free, open source, no cloud.">
+<meta property="og:description"
+  content="Run Qwen3.8, Qwen4, Gemma 4, Muse Glimmer, Inkling 2 and DeepSeek-V4.1 on Intel GPUs. Free, open source.">
 <meta property="og:type" content="website">
 <meta property="og:image" content="https://rizagp.github.io/inferzero/banner.png">
 <meta property="og:image:width" content="2560">
@@ -15,7 +16,7 @@
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icon.png">
-<link rel="stylesheet" href="style.css?v=2026122101">
+<link rel="stylesheet" href="style.css?v=2026122601">
 </head>
 <body>
 <a class="skip" href="#main">Skip to the content</a>
@@ -47,7 +48,10 @@
     <span class="tag">No cloud, no account</span>
   </div>
   <h1>Run AI models on your own Intel PC.</h1>
-  <p class="lead">inferzero is a free, open-source program that runs large language models (Qwen3.5 to Qwen3.8, Qwen4, Gemma 4, Inkling 2, DeepSeek-V4.1-Flash) on the graphics built into Intel's Core Ultra laptops and mini PCs, and on Arc graphics cards. Chat with them in your browser, connect your own tools to them, and turn speech into text, all on your computer.</p>
+  <p class="lead">inferzero is a free, open-source program that runs large language models (Qwen3.5 to Qwen3.8, Qwen4,
+    Gemma 4, Muse Glimmer, Inkling 2, DeepSeek-V4.1-Flash) on the graphics built into Intel's Core Ultra laptops and
+    mini PCs, and on Arc graphics cards. Chat with them in your browser, connect your own tools to them, and turn speech
+    into text, all on your computer.</p>
   <div class="btns">
     <a class="btn p" href="https://github.com/rizagp/inferzero/releases/latest">Download for Windows <kbd>9 MB</kbd></a>
     <a class="btn s" href="https://github.com/rizagp/inferzero/releases/latest">Download for Linux <kbd>8 MB</kbd></a>
@@ -89,7 +93,9 @@
       <dt>Intel graphics</dt>
       <dd>A laptop, mini PC or desktop with <b>Core Ultra and Arc graphics</b> (Meteor Lake, Lunar Lake, Arrow Lake H, Panther Lake), or an <b>Arc graphics card</b>: A-series (A770, A750, A580, A380) or B-series (B580, Pro B50, Pro B60, Pro B65, Pro B70); it has also run on Intel's Data Center GPU Max. One model can also be split over <a href="multi-gpu.html">several cards</a>.</dd>
       <dt>Memory</dt>
-      <dd>16 GB of RAM for the small models (Qwen3.5 4B and 9B, Gemma 4 E4B); 32 GB for the 12B to 35B ones (Qwen4 35B-A3B among them), Inkling 2 Mini and Qwen3.8 Flash Next; DeepSeek-V4.1-Flash needs a discrete card and a very large RAM. A graphics card's own memory counts too.</dd>
+      <dd>16 GB of RAM for the small models (Qwen3.5 4B and 9B, Gemma 4 E4B); 32 GB for the 12B to 35B ones (Qwen4
+        35B-A3B and Muse Glimmer 30B among them), Inkling 2 Mini and Qwen3.8 Flash Next; DeepSeek-V4.1-Flash needs a
+        discrete card and a very large RAM. A graphics card's own memory counts too.</dd>
       <dt>Disk</dt>
       <dd>4 to 20 GB per model. Mixture-of-experts models also write a file of their own at the first start, so count about 51 GB for Qwen4 35B-A3B, 31 GB for Inkling 2 Mini and 141 GB for Flash Next. DeepSeek-V4.1-Flash is about 231 GB. Use an SSD for the mixture-of-experts models.</dd>
       <dt>Driver</dt>
@@ -121,37 +127,49 @@
   <div class="wrap">
     <div class="intro">
       <h2>How fast</h2>
-      <p>The same model (Qwen3.8 27B) on each kind of hardware, measured by the people who own it. Tokens per second: higher is faster; a word is about 1.3 tokens.</p>
+      <p>Prefill is how fast a prompt is read, generation how fast the answer is written. Both are in tokens per
+        second: higher is faster, and a word is about 1.3 tokens.</p>
     </div>
     <div class="tbl">
-      <table>
-        <thead><tr><th>Hardware</th><th class="n">Reading a prompt</th><th class="n">Writing an answer</th></tr></thead>
+      <table class="speeds">
+        <thead><tr><th>Model</th><th>Card</th><th class="n">Prefill</th><th class="n">Generation</th></tr></thead>
         <tbody>
-          <tr><td>Core Ultra 5 125H laptop <small>(where it started)</small></td><td class="n">135</td><td class="n">5.1 <small>(12.9 with drafting)</small></td></tr>
-          <tr><td>Core Ultra 9 285H <small>(Arc 140T; December)</small></td><td class="n">399-405</td><td class="n">5.3-5.4</td></tr>
-          <tr><td>Core Ultra 7 258V <small>(Arc 140V)</small></td><td class="n">444</td><td class="n">6.5 <small>(13.9 with drafting)</small></td></tr>
-          <tr><td>Core Ultra X7 358H mini PC <small>(Arc B390)</small></td><td class="n">637</td><td class="n">5.9 <small>(16.8 with drafting)</small></td></tr>
-          <tr><td>Arc A770 16 GB <small>(December)</small></td><td class="n">1,974</td><td class="n">23.6 <small>(48.4
-            with drafting on code)</small></td></tr>
-          <tr><td>Arc Pro B50 16 GB <small>(December)</small></td><td class="n">1,089-1,093</td><td class="n">13.7</td></tr>
-          <tr><td>Arc Pro B60 <small>(December)</small></td><td class="n">2,017-2,019</td><td class="n">24.9-25.1
-            <small>(54.3 with drafting in November)</small></td></tr>
-          <tr><td>Arc Pro B65</td><td class="n">2,077</td><td class="n">25.4 <small>(51.8 with drafting)</small></td></tr>
-          <tr><td>Arc B580 12 GB <small>(December)</small></td><td class="n">1,984-1,990</td><td class="n">11.6 <small>(the model does not fit: the CPU computes the part kept in RAM)</small></td></tr>
-          <tr><td>Arc Pro B70</td><td class="n">3,135</td><td class="n">35.2 <small>(70.6 with drafting)</small></td></tr>
-          <tr><td>Intel Data Center GPU Max 1550 <small>(one of its two stacks)</small></td><td class="n">2,856</td><td class="n">29.6</td></tr>
-          <tr><td>4 × Arc Pro B60, one model split</td><td class="n">2,253</td><td class="n">54.1</td></tr>
+          <tr><th scope="rowgroup" rowspan="5">Qwen4 35B-A3B</th><td>Arc Pro B70</td><td class="n">2,449-2,452
+            <small>4,651-4,680 in Fast mode</small></td><td class="n">86 <small>105 in Fast mode</small></td></tr>
+          <tr><td>Arc Pro B60</td><td class="n">2,432-2,442 <small>3,574 in Fast mode</small></td><td
+            class="n">61</td></tr>
+          <tr><td>Arc B580 12 GB</td><td class="n">2,862-2,864 <small>3,896-3,926 in Fast mode</small></td><td
+            class="n">58-60 <small>65 in Fast mode</small></td></tr>
+          <tr><td>Arc A770 16 GB</td><td class="n">1,296-1,301</td><td class="n">43-50</td></tr>
+          <tr><td>Core Ultra 9 285H laptop chip <small>Arc 140T</small></td><td class="n">371 <small>639-651 in Fast
+            mode</small></td><td class="n">17 <small>20 in Fast mode</small></td></tr>
+          <tr><th scope="rowgroup" rowspan="5">Qwen3.6 35B-A3B</th><td>Arc Pro B70</td><td class="n">5,990</td><td
+            class="n">136</td></tr>
+          <tr><td>Arc Pro B60</td><td class="n">4,119-4,120</td><td class="n">94</td></tr>
+          <tr><td>Arc B580 12 GB</td><td class="n">3,198-3,201</td><td class="n">82</td></tr>
+          <tr><td>Arc A770 16 GB</td><td class="n">2,958</td><td class="n">50</td></tr>
+          <tr><td>Core Ultra 5 125H laptop</td><td class="n">737-875 <small>an 8K prompt</small></td><td
+            class="n">21-22</td></tr>
+          <tr><th scope="rowgroup" rowspan="4">Qwen3.8 27B</th><td>Arc Pro B70</td><td class="n">3,025</td><td
+            class="n">35</td></tr>
+          <tr><td>Arc Pro B60</td><td class="n">2,017-2,019</td><td class="n">25</td></tr>
+          <tr><td>Arc A770 16 GB</td><td class="n">1,974</td><td class="n">24 <small>48 with drafting, on
+            code</small></td></tr>
+          <tr><td>Arc Pro B50 16 GB</td><td class="n">1,089-1,093</td><td class="n">14</td></tr>
+          <tr><th scope="rowgroup" rowspan="4">Inkling 2 Mini</th><td>Arc Pro B70</td><td
+            class="n">2,689-2,691</td><td class="n">65</td></tr>
+          <tr><td>Arc Pro B60</td><td class="n">2,048-2,049</td><td class="n">53</td></tr>
+          <tr><td>Arc B580 12 GB</td><td class="n">1,609</td><td class="n">46</td></tr>
+          <tr><td>Arc A770 16 GB</td><td class="n">1,450</td><td class="n">45</td></tr>
+          <tr><th scope="rowgroup" rowspan="1">Muse Glimmer 1.5 30B</th><td>Arc Pro B70</td><td
+            class="n">1,871-1,875</td><td class="n">30 <small>72 with drafting</small></td></tr>
         </tbody>
       </table>
     </div>
-    <p class="note">Prompts of 4,000 tokens (8,000 on the 125H). Rows marked December were measured on releases of 3 to
-      16 December 2026; the others on November releases. Smaller models are several times faster: the Qwen3.5 4B reads
-      7,900 tokens a second on an Arc B580. Qwen4 35B-A3B (experimental, December), in its default precise mode: a 4K
-      prompt at 2,093-2,125 tokens a second and answers at 89.1-89.4 on an Arc Pro B70, 900-904 and 36.7-36.9 on an
-      A770, 334 and 21.7-23.4 on a Core Ultra 7 258V; its fast mode (<code>--fast</code>) reads the prompt at
-      4,419-4,421 on the B70, and with MTP drafting two B70 owners saw code written at 153-184 tokens a second. Inkling
-      2 Mini (December): 2,611-2,691 and 64-65 on an Arc Pro B70, 2,048 and 53 on a Pro B60.</p>
-    <p class="more"><a href="results.html">Every setup's results, model by model →</a></p>
+    <p class="note">Measured in December 2026, most of them by the cards' owners: one card, prompts of about 4,000
+      tokens, default settings unless a row says otherwise. The model files and releases differ between rows. Qwen4 is
+      experimental.</p>
+    <p class="more"><a href="results.html">Every card and model, with the source of each number →</a></p>
   </div>
 </section>
 
@@ -178,7 +196,7 @@
 
 <footer>
   <div class="wrap">
-    <div>inferzero · Apache 2.0 · <span class="mono">release 2026.12.21.03</span><br>An independent project, not made or
+    <div>inferzero · Apache 2.0 · <span class="mono">release 2026.12.25.01</span><br>An independent project, not made or
       endorsed by Intel. Intel and Arc are trademarks of Intel Corporation or its subsidiaries.</div>
     <div><a href="https://github.com/rizagp/inferzero">GitHub</a> · <a href="https://github.com/rizagp/inferzero/releases">Releases</a> · <a href="https://github.com/rizagp/inferzero/blob/main/USAGE.md">Usage guide</a> · <a href="https://github.com/rizagp/inferzero/blob/main/CHANGELOG.md">Changelog</a> · <a href="help.html#sponsor">Sponsor</a></div>
   </div>

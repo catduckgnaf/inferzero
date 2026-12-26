@@ -14,8 +14,32 @@
 #include <map>
 #include <sstream>
 #ifdef _WIN32
+#include <io.h>
 #include <tlhelp32.h>
+#else
+#include <fcntl.h>
 #endif
+
+// A file runz writes (--dump-logits, --dump-ids, the KL references): opened, then closed with every write checked. A
+// full disk ended runs with code 0 and an empty or cut file (2026-12-25), which a comparison then read as a result.
+// Both throw, so main says it and ends with code 1.
+static FILE* open_out(const std::string& path, const char* mode = "wb") {
+  FILE* f = fopen(path.c_str(), mode);
+  if (!f) throw std::runtime_error("cannot write " + path);
+  return f;
+}
+static void close_out(FILE*& f, const std::string& path) {
+  if (!f) return;
+  const bool bad = ferror(f) != 0;
+  const bool closed = fclose(f) == 0;  // (the last buffered bytes are written here)
+  f = nullptr;
+  if (bad || !closed) throw std::runtime_error("cannot write all of " + path + " (is the disk full?)");
+}
+// (closed without the check where another error is on its way)
+struct OutGuard {
+  FILE*& f;
+  ~OutGuard() { if (f) fclose(f); }
+};
 
 static std::vector<int> parse_ids(const std::string& s) {
   std::vector<int> v;
@@ -534,7 +558,8 @@ static int run_pp(const std::string& model, const EngineOptions& eo, int gpus, c
     for (auto& [id, p] : tk) printf(" %d(%.4f)", id, p);
     printf("\n");
   }
-  FILE* dl = dump_logits.empty() ? nullptr : fopen(dump_logits.c_str(), "wb");
+  FILE* dl = dump_logits.empty() ? nullptr : open_out(dump_logits);
+  OutGuard close_dl{dl};
   if (dl) fwrite(lg.data(), sizeof(float), lg.size(), dl);
   int tok = (int)logit_scan::first_max(lg.data(), lg.size());
   if (made_up) tok = 1000;
@@ -574,7 +599,7 @@ static int run_pp(const std::string& model, const EngineOptions& eo, int gpus, c
       tok = (int)logit_scan::first_max(l2.data(), l2.size());
     }
   }
-  if (dl) fclose(dl);
+  close_out(dl, dump_logits);
   const double gms = ms_since(t1);
   if (bench_pp <= 0) {
     printf("greedy:");
@@ -1297,7 +1322,8 @@ static int run_tp(const std::string& model, const EngineOptions& eo, int gpus, c
     for (auto& [id, p] : tk) printf(" %d(%.4f)", id, p);
     printf("\n");
   }
-  FILE* dl = dump_logits.empty() ? nullptr : fopen(dump_logits.c_str(), "wb");
+  FILE* dl = dump_logits.empty() ? nullptr : open_out(dump_logits);
+  OutGuard close_dl{dl};
   if (dl) fwrite(lg.data(), sizeof(float), lg.size(), dl);
   int tok = (int)logit_scan::first_max(lg.data(), lg.size());
   if (made_up) tok = 1000;
@@ -1338,7 +1364,7 @@ static int run_tp(const std::string& model, const EngineOptions& eo, int gpus, c
     if (dl) fwrite(l2.data(), sizeof(float), l2.size(), dl);
     tok = (int)logit_scan::first_max(l2.data(), l2.size());
   }
-  if (dl) fclose(dl);
+  close_out(dl, dump_logits);
   const double gms = ms_since(t1);
   const auto [w1, n1] = syncs();
   if (bench_pp <= 0) {
@@ -1370,6 +1396,9 @@ static int run_tp(const std::string& model, const EngineOptions& eo, int gpus, c
 
 static int run_main(int argc, char** argv);
 int main(int argc, char** argv) {
+#ifndef _WIN32
+  stopsig::start();  // (before any thread: a stop while kernels compile ends it too)
+#endif
   full_speed_process();
   // (a split model that gave up on a GPU: no destructors or exit handlers, which could wait on the threads it left
   //  running; code 5, gpufail's Other; engine_tp.h tp_gave_up_exit)
@@ -1380,10 +1409,27 @@ int main(int argc, char** argv) {
     _Exit(gpufail::Other);
   };
   try {
-    return leave(run_main(argc, argv));
+    const int code = leave(run_main(argc, argv));
+    // (what was printed did not all arrive, a full disk under a redirected output: an error, not code 0. Without an
+    //  output at all, a program without a console on Windows, there is nothing to miss)
+#ifdef _WIN32
+    const bool has_out = _fileno(stdout) >= 0;
+#else
+    const bool has_out = fcntl(fileno(stdout), F_GETFD) != -1;
+#endif
+    if (has_out && (fflush(stdout) != 0 || ferror(stdout)) && code == 0) {
+      zlog::eprintf("error: the output could not all be written (is the disk full?)\n");
+      return 1;
+    }
+    return code;
   } catch (const std::exception& e) {
     zlog::eprintf("error: %s\n", e.what());
-    return leave(1);
+    // (_Exit, as serverz: after a split model's GPU did not finish, a normal exit ran the Level Zero driver's own
+    //  clean-up, which waited for that work for good and kept the GPU: a B580, 2026-12-25)
+    fflush(stdout);
+    fflush(stderr);
+    const bool gpu = dynamic_cast<const zrt::GpuWaitError*>(&e) || tp_gave_up().load();
+    _Exit(gpu ? (int)gpufail::Other : 1);
   }
 }
 
@@ -1493,9 +1539,11 @@ static int run_main(int argc, char** argv) {
             "                        cost little, but one request runs at about one card's speed. --tensor-split\n"
             "                        a,b,...: each GPU's share of the layers\n"
             "  --attn-f32           f32 attention (f16 K/V)      --act256    one activation scale per 256 values (not 32)\n"
-            "  --precise-f16        Qwen4 / Flash Next's precise mode with the f16 KV cache (ARC_FN_PRECISE=1), Flash\n"
-            "                        Next's default; --faster-precise: the int8 one (=2), Qwen4's default\n"
-            "  --fast               Qwen4 / Flash Next's fast mode (ARC_FN_PRECISE=0), as serverz --fast\n"
+            "  --mode fast|balanced|precise   speed against accuracy (Qwen4, Flash Next; NemoChonk: fast or precise,\n"
+            "                        balanced is its precise). fast: the fastest, less exact on code and tables.\n"
+            "                        balanced: nearly as exact as precise, faster, with less memory; Qwen4's default.\n"
+            "                        precise: the closest to full precision; Flash Next's default. Other models have\n"
+            "                        one mode (ARC_FN_PRECISE=0, 2, 1)\n"
             "  --npu on|off|force    the NPU computes part of each prompt chunk next to the GPU (27B, Gemma 12B; force: any\n"
             "                        Qwen3.5 / 3.6 / 3.8 or Gemma 4 model; default off, or ARC_NPU)\n"
             "profiling:\n"
@@ -1638,9 +1686,13 @@ static int run_main(int argc, char** argv) {
     else if (a == "--driver-reserve-gb" && i + 1 < argc) plat::set_env("ARC_DRIVER_RESERVE_GB", argv[++i]);  // (Engine::driver_slack)
     else if (a == "--act256") eo.act32_all = false;
     else if (a == "--attn-f32") eo.attn_int8 = false;
-    else if (a == "--faster-precise") plat::set_env("ARC_FN_PRECISE", "2");  // (precise mode, the int8 KV cache)
-    else if (a == "--precise-f16") plat::set_env("ARC_FN_PRECISE", "1");  // (precise mode, the f16 KV cache)
-    else if (a == "--fast") plat::set_env("ARC_FN_PRECISE", "0");  // (Qwen4 / Flash Next's fast mode, serverz's too)
+    else if (a == "--mode") {
+      const std::string v = next();
+      const int m = Engine::mode_by_name(v);
+      if (m < 0) throw std::runtime_error("--mode: expected fast, balanced or precise (got \"" + v + "\")");
+      plat::set_env("ARC_FN_PRECISE", std::to_string(m).c_str());
+    }
+    else if (const char* m = Engine::old_mode_flag(a)) throw std::runtime_error(a + " is now " + m);
     else if (a == "--npu") {  // the NPU next to the GPU for prompt chunks (zero/npu): on, off, force
       const std::string v = next();
       eo.npu = v == "on" ? 1 : v == "off" ? 0 : v == "force" ? 2 : -2;
@@ -1774,9 +1826,9 @@ static int run_main(int argc, char** argv) {
   }
   if (!dump_ids.empty()) {
     bos_first();  // (ids from --tokens too, as before)
-    FILE* fo = fopen(dump_ids.c_str(), "w");
+    FILE* fo = open_out(dump_ids, "w");
     for (size_t i = 0; i < toks.size(); ++i) fprintf(fo, i ? ",%d" : "%d", toks[i]);
-    fclose(fo);
+    close_out(fo, dump_ids);
     printf("%zu tokens -> %s\n", toks.size(), dump_ids.c_str());
     return 0;
   }
@@ -1887,7 +1939,7 @@ static int run_main(int argc, char** argv) {
       fwrite(lp.data(), 4, K, fo);
       fwrite(&tail, 4, 1, fo);
     }
-    fclose(fo);
+    close_out(fo, pack);
     printf("ARC_KL_PACK: %zu positions, top %zu each, the most probability left outside them %.4f\n", ref.size() / V, K, worst_tail);
     return 0;
   }
@@ -1985,7 +2037,9 @@ static int run_main(int argc, char** argv) {
     if (eng.hp.qsa_heads > 0) w += " qsa";
     if (ar == "qwen4exp" || ar == "nemochonk") w += " flashnext";
     // (mtp: the file's nextn block, as the catalog's nextn, whether or not this run drafts: has_mtp is set only with --mtp)
-    if (eng.has_mtp || GgufFile(model).get_int(ar + ".nextn_predict_layers", 0) > 0) w += " mtp";
+    // (not a block this engine does not run: Engine::has_nextn)
+    const bool runs_nextn = !eng.hp.one_mixer && !eng.hp.hc_lin;
+    if (eng.has_mtp || (runs_nextn && GgufFile(model).get_int(ar + ".nextn_predict_layers", 0) > 0)) w += " mtp";
     if (!moe && ar == "qwen35") w += " h8";
     printf("model words: %s\n", w.c_str());
   }
@@ -2695,13 +2749,12 @@ static int run_main(int argc, char** argv) {
     if (nchunks <= 0)  // (a text shorter than one chunk: nothing to score, the result would be nan)
       throw std::runtime_error("--perplexity: the text has " + std::to_string(all.size()) + " tokens, fewer than one chunk of --ppl-ctx " + std::to_string(ppl_ctx));
     if (!ppl_dump.empty()) {  // write the chunks' token ids (one comma-separated line per chunk) for ref_forward
-      FILE* fo = fopen(ppl_dump.c_str(), "w");
-      if (!fo) throw std::runtime_error("cannot write " + ppl_dump);
+      FILE* fo = open_out(ppl_dump, "w");
       for (int ch = 0; ch < nchunks; ++ch) {
         for (int j = 0; j < ppl_ctx; ++j) fprintf(fo, j ? ",%d" : "%d", all[(size_t)ch * ppl_ctx + j]);
         fprintf(fo, "\n");
       }
-      fclose(fo);
+      close_out(fo, ppl_dump);
       return 0;
     }
     double nll = 0;
@@ -2709,7 +2762,7 @@ static int run_main(int argc, char** argv) {
     // (--ppl-kl-save F / --ppl-kl F: per scored token the base run's top 64 probabilities, and KL(base || this)
     //  over those 64 plus the rest of the mass as one bucket; also how often the top token is the same)
     constexpr int KT = 64;
-    FILE* kls = ppl_kl_save.empty() ? nullptr : fopen(ppl_kl_save.c_str(), "wb");
+    FILE* kls = ppl_kl_save.empty() ? nullptr : open_out(ppl_kl_save);
     FILE* klr = ppl_kl.empty() ? nullptr : fopen(ppl_kl.c_str(), "rb");
     double kl_sum = 0, kl_max = 0;
     long same_top = 0;
@@ -2779,7 +2832,7 @@ static int run_main(int argc, char** argv) {
     printf("perplexity: %.4f over %d chunks of %d (%ld scored tokens, %zu tokens in file) in %.1f s\n", std::exp(nll / count),
            nchunks, ppl_ctx, count, all.size(), s);
     if (klr) printf("KL vs base: mean %.5f, max %.4f, same top token %.2f %%\n", kl_sum / count, kl_max, 100.0 * same_top / count);
-    if (kls) fclose(kls);
+    close_out(kls, ppl_kl_save);
     if (klr) fclose(klr);
     return 0;
   }
@@ -2942,7 +2995,7 @@ static int run_main(int argc, char** argv) {
         for (size_t i = 0; i < V; ++i) lp[i] = (float)((double)l[i] - mx - lz);
         if (fwrite(lp.data(), 4, V, fo) != V) { fclose(fo); zlog::eprintf("cannot write %s\n", getenv("ARC_KL_SAVE")); return 1; }
       }
-      fclose(fo);
+      close_out(fo, getenv("ARC_KL_SAVE"));
       printf("ARC_KL_SAVE: %zu positions (%zu..%zu) of %zu log-probs written to %s\n", toks.size() - from, from,
              toks.size() - 1, V, getenv("ARC_KL_SAVE"));
       return 0;
@@ -3032,9 +3085,9 @@ static int run_main(int argc, char** argv) {
     eng.dbg_rows = dump_rows != nullptr;
     const auto& lg = eng.forward(toks.data() + rest0, (int)(toks.size() - rest0));
     if (dump_rows) {
-      FILE* fd = fopen(dump_rows, "wb");
+      FILE* fd = open_out(dump_rows);
       for (const auto& r : eng.dbg_) fwrite(r.data(), 4, r.size(), fd);
-      fclose(fd);
+      close_out(fd, dump_rows);
       eng.dbg_rows = false;
     }
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -3158,8 +3211,8 @@ static int run_main(int argc, char** argv) {
       const size_t V = eng.hp.n_vocab;
       // (--dump-logits: the prompt's logits, then each verification pass's rows that chose a token: the same rows,
       //  in the same order, as the plain loop below writes, so the two files compare bitwise)
-      FILE* dl = dump_logits.empty() ? nullptr : fopen(dump_logits.c_str(), "wb");
-      struct Close { FILE*& f; ~Close() { if (f) fclose(f); } } close_dl{dl};
+      FILE* dl = dump_logits.empty() ? nullptr : open_out(dump_logits);
+      OutGuard close_dl{dl};
       if (dl) fwrite(lg.data(), sizeof(float), lg.size(), dl);
       std::vector<int> hist(toks.begin(), toks.end());  // (the tokens before `tok`: copy drafting's context, R1)
       uint64_t part_ln = 0, part_sy = 0;
@@ -3192,9 +3245,10 @@ static int run_main(int argc, char** argv) {
       copy_steps = stats.copy_steps, copy_drafted = stats.copy_drafted, copy_accepted = stats.copy_accepted;
       mtp_draft_ms = stats.draft_ms, mtp_verify_ms = stats.verify_ms, mtp_done_ms = stats.done_ms;
       std::copy(std::begin(stats.acc_hist), std::end(stats.acc_hist), acc_hist);
+      close_out(dl, dump_logits);
     } else {
-      FILE* dl = dump_logits.empty() ? nullptr : fopen(dump_logits.c_str(), "wb");
-      struct Close { FILE*& f; ~Close() { if (f) fclose(f); } } close_dl{dl};
+      FILE* dl = dump_logits.empty() ? nullptr : open_out(dump_logits);
+      OutGuard close_dl{dl};
       if (dl) fwrite(lg.data(), sizeof(float), lg.size(), dl);  // the prompt's logits first
       for (int i = 0; i < n_gen; ++i) {
         gen.push_back(tok);
@@ -3203,6 +3257,7 @@ static int run_main(int argc, char** argv) {
         if (dl) fwrite(l2.data(), sizeof(float), l2.size(), dl);
         tok = (int)logit_scan::first_max(l2.data(), l2.size());
       }
+      close_out(dl, dump_logits);
     }
     double gms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
     printf("\ngreedy:");

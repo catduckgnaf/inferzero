@@ -223,6 +223,7 @@ struct XCache {
   // (the context of the GPU it was made for, the stage's own on a layer split over two drivers: Dev::zctx in
   //  zero/clrt.h; what it allocates there, it frees there)
   ze_context_handle_t zc = zrt::C();
+  zrt::Dev* dev_ = &zrt::D();  // (that GPU, for a call from another thread: zero_failed_reads)
   ExpertStore st;
   int NE = 0, NL = 0;
   // the experts this cache holds: [lo_, hi_) (multi-GPU MoE: a shard's own, zero/mgpu/engine_tp_shard.h; all
@@ -739,13 +740,16 @@ struct XCache {
   // then (state_path); a new process loads the same experts before its first request (warm). Without a saved state the
   // slots are filled with the first experts of every layer of the pool.
   std::string state_path;
+  // (set by the first ensure(): a cache no pass has used holds the saved list's experts or fewer, so saving it could
+  //  only lose some; a load that fails after the cache was made did, with a cache smaller than the one before)
+  bool used_ = false;
   bool state_fixed = false;  // (read at the start, never written: runz's measuring modes, so that runs start alike)
   std::chrono::steady_clock::time_point saved_at = std::chrono::steady_clock::now();
   uint64_t warm_bytes = 0;
   double warm_ms = 0;
   int fill_copies_ = 0;  // (ARC_XFILL_OOM_TEST's count)
   void save_state() {
-    if (state_path.empty() || state_fixed) return;
+    if (state_path.empty() || state_fixed || !used_) return;
     FILE* f = fopen((state_path + ".tmp").c_str(), "wb");
     if (!f) return;
     const int hdr[3] = {NL, NE, (int)pools.size()};
@@ -753,7 +757,8 @@ struct XCache {
     try {  // (an allocation that throws: the file closed and dropped first)
       for (auto& P : pools) {
         std::vector<int> keys;
-        for (int s = P.head; s >= 0; s = P.next[s]) keys.push_back(P.key[s]);
+        for (int s = P.head; s >= 0; s = P.next[s])
+          if (P.key[s] >= 0) keys.push_back(P.key[s]);  // (an empty slot, after a failed read: not in the file)
         const int n = (int)keys.size();
         ok = ok && fwrite(&n, 4, 1, f) == 1 && fwrite(keys.data(), 4, keys.size(), f) == keys.size();
       }
@@ -789,6 +794,58 @@ struct XCache {
         if (pool_of[l] == (int)p && !have[(size_t)l * NE + e]) keep.push_back(l * NE + e), have[(size_t)l * NE + e] = 1;
     return keep;
   }
+  // The fill at load after a failed read: pool P's slots whose record was not read, order[from..] (slot = index in
+  // keep, as warm() numbers them), are empty again: no table entry, no key, at the list's end, where a miss takes
+  // them first
+  void warm_undo(Pool& P, const std::vector<int>& keep, const std::vector<int>& order, size_t from) {
+    for (size_t j = from; j < order.size(); ++j) {
+      const int s = order[j];
+      if (s >= P.n || P.key[s] != keep[s]) continue;  // (given back by shrink())
+      where[keep[s]] = -1;
+      P.key[s] = -1;
+      unlink(P, s);
+      push_back(P, s);
+    }
+  }
+  // Reads that fail give zeros instead of an error (on), or throw again (off): a split model's warm-up,
+  // Engine::warm_reads, on another thread than this GPU's, which is idle then. Off: the prefetch is waited for first,
+  // and if any read failed, everything this cache holds is forgotten: a record of zeros may have moved on from the slot
+  // it was read into (a demotion into the tier, a prefetch's staging). Returns how many reads failed
+  size_t zero_failed_reads(bool on, std::string& why) {
+    zrt::Dev* const was = std::exchange(zrt::cur, dev_);
+    struct Back { zrt::Dev* d; ~Back() { zrt::cur = d; } } back{was};
+    if (on) {
+      st.zero_failed = true;
+      return 0;
+    }
+    join();
+    st.zero_failed = false;
+    const size_t n = st.take_zeroed(why);
+    if (n) forget();
+    return n;
+  }
+  // every slot empty and nothing staged; in complement mode the tier empty too, its records free (they are copies of
+  // slots). Nothing may run on this GPU meanwhile
+  void forget() {
+    all_in_ok = false;
+    join();
+    fill_drain();
+    wait_ens(0);
+    wait_ens(1);
+    zrt::sync();
+    settle_imm();
+    if (comp())
+      for (int l = 0; l < NL; ++l)
+        for (int e = 0; e < NE; ++e)
+          if (char* p = st.unhook(l, e)) st.give_back(st.layers[l].rec, p);
+    comp_reset();
+    for (int h = 0; h < 2; ++h) stage_e[h].clear(), stage_src[h].clear(), stage_layer[h] = -1, stage_ra[h] = false;
+    // (the slots stay in their lists, without a key, as after a failed prefetch: a miss takes them)
+    for (auto& P : pools)
+      for (int s = 0; s < P.n; ++s)
+        if (P.key[s] >= 0) where[P.key[s]] = -1, fresh_[P.key[s]] = 0, P.key[s] = -1;
+    used_ = false;  // (the saved list is better than this one, save_state)
+  }
   void warm() {
     const zrt::WhyDefault why_("expert cache: warm");  // (ARC_LAUNCH_STATS: its waits and cuts by cause)
     const auto t0 = std::chrono::steady_clock::now();
@@ -810,7 +867,20 @@ struct XCache {
     for (const Pool& P : pools) fill += (double)P.n * P.rec;
     const char* what = "filling the expert cache from the SSD";
     loadp::step(what, 0, fill);
-    for (size_t p = 0; p < pools.size(); ++p) {
+    // (a failed read ends the fill, not the load: the experts read before it stay, the others are read, or their
+    //  error reported, when a request needs them. The reads alone: a failed copy is the GPU's, an error as before)
+    bool failed = false;
+    const auto read = [&](std::vector<ExpertStore::Req>& reqs, bool keep) {
+      try {
+        st.read(reqs, 0, false, keep);
+      } catch (const std::exception& ex) {
+        failed = true;
+        LOG_WRN("inferzero: filling the expert cache: %s; the experts left are read when a request needs them\n",
+                ex.what());
+      }
+      return !failed;
+    };
+    for (size_t p = 0; p < pools.size() && !failed; ++p) {
       Pool& P = pools[p];
       const std::vector<int> keep = warm_keys(p, P.n, want, pool_of, NL, NE, lo_, hi_);
       // slots in LRU order (keep[0] = most recent), records read in file order
@@ -849,7 +919,11 @@ struct XCache {
         if (comp() && fill_env == 1 && b0 == 0)
           zlog::eprintf("inferzero: ARC_XRAM_FILL=1 ignored unless ARC_XTIER_COMP=0: the RAM tier holds only the experts "
                         "the GPU's cache drops\n");
-        st.read(reqs, 0, false, fill_tier);
+        if (!read(reqs, fill_tier)) {
+          zrt::sync();  // (the earlier batches' copies)
+          warm_undo(P, keep, order, b0);
+          break;
+        }
         for (size_t j = b0; j < std::min(order.size(), b0 + S); ++j) {
           // (2026-12-02, issue #118: catduckgnaf's 3 x Pro B50, Flash Next --gpus 3, GPU 2 out of memory at this copy at
           //  14.01 of 15.13 GiB, the cache sized to leave the 0.5 GiB driver margin: memory the engine does not count.
@@ -881,21 +955,21 @@ struct XCache {
     }
     // (ARC_XHOST=1: the experts no slot took, read into the RAM tier too, so all_in() finds every expert in a slot or
     //  the tier and a token needs no routing reads)
-    if (xhost() && st.ram_capacity() > 0) {
+    if (xhost() && st.ram_capacity() > 0 && !failed) {
       std::vector<ExpertStore::Req> miss;
       for (int l = 0; l < NL; ++l)
         if (pool_of[l] >= 0)
           for (int e = lo_; e < hi_; ++e)
             if (where[(size_t)l * NE + e] < 0 && !st.ram_src(l, e)) miss.push_back({l, e, nullptr});
-      for (size_t b0 = 0; b0 < miss.size(); b0 += S) {
+      for (size_t b0 = 0; b0 < miss.size() && !failed; b0 += S) {
         std::vector<ExpertStore::Req> part(miss.begin() + b0, miss.begin() + std::min(miss.size(), b0 + S));
         for (size_t j = 0; j < part.size(); ++j) part[j].dst = stage[0] + j * stage_rec;
-        st.read(part, 0, false, true);
+        read(part, true);
       }
     }
     loadp::step(what, fill, fill);
     warm_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    if (tier_fill_on() && comp() && st.ram_capacity() > 0) warm_tier(want);
+    if (tier_fill_on() && comp() && st.ram_capacity() > 0 && !failed) warm_tier(want);
   }
   // ARC_XTIER_FILL (2026-12-18, #133; on since 2026-12-24, =0 turns it off): complement mode's tier filled at load
   // with the experts no slot took. Without it the tier starts empty and gets only what the cache drops, so the first
@@ -931,20 +1005,31 @@ struct XCache {
     all = std::min(all, (double)st.ram_capacity());
     loadp::step(what, 0, all);
     std::vector<std::pair<int, char*>> got;
-    const ExpertStore::TierFill F = st.comp_fill(
-        keys, (size_t)S,
-        [&](std::vector<ExpertStore::Req>& reqs) {
-          st.read(reqs, 0, false, false);
-          for (const auto& r : reqs) done += (double)st.layers[r.layer].rec;
-          loadp::step(what, std::min(done, all), all);
-        },
-        [&](uint64_t piece) { return piece == 0 || plat::ram_available() >= tier_floor + piece; }, got);
+    // (a failed read ends the fill, not the load: what was read before it stays in the tier, comp_fill gave the failed
+    //  batch's records back, and an expert left out is read, or its error reported, when a request needs it)
+    ExpertStore::TierFill F;
+    bool failed = false;
+    try {
+      F = st.comp_fill(
+          keys, (size_t)S,
+          [&](std::vector<ExpertStore::Req>& reqs) {
+            st.read(reqs, 0, false, false);
+            for (const auto& r : reqs) done += (double)st.layers[r.layer].rec;
+            loadp::step(what, std::min(done, all), all);
+          },
+          [&](uint64_t piece) { return piece == 0 || plat::ram_available_gpu() >= tier_floor + piece; }, got);
+    } catch (const std::exception& ex) {
+      failed = true;
+      F.bytes = (uint64_t)done;
+      LOG_WRN("inferzero: filling the RAM tier: %s; the experts left are read when a request needs them\n", ex.what());
+    }
     for (size_t i = got.size(); i-- > 0;) tier_publish(got[i].first / NE, got[i].first % NE, got[i].second);
     loadp::step(what, all, all);
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     zlog::eprintf("inferzero: RAM tier filled from the SSD: %.2f GB in %.1f s, %zu of the %zu experts the GPU's cache "
                   "does not hold%s (ARC_XTIER_FILL=0: off)\n", F.bytes / 1e9, s, got.size(), keys.size(),
-                  F.no_room   ? "; stopped to leave the system's RAM free"
+                  failed      ? "; stopped at a failed read"
+                  : F.no_room ? "; stopped to leave the system's RAM free"
                   : F.refused ? "; stopped because no more pinned memory could be allocated"
                   : F.full    ? "; the tier is full"
                               : "");
@@ -1336,6 +1421,7 @@ struct XCache {
     }
     return nullptr;
   }
+  std::atomic<bool> oom_said_{false};  // (demote's line for a copy out of memory, once a load)
   // a record for a demotion of expert key off slot address src, copied on list `cl`: pushed to `out`; false: none
   bool demote(int key, const void* src, ze_command_list_handle_t cl, std::vector<Demo>& out,
               std::map<uint64_t, std::vector<char*>>* chain = nullptr) {
@@ -1358,7 +1444,23 @@ struct XCache {
     if (!d && prompt_now_.load(std::memory_order_relaxed) && tier_scan()) { ++st.comp_scan; return false; }
     if (!d) d = tier_evict(rec);
     if (!d) { ++st.comp_lost; return false; }
-    ZE_CHECK(zeCommandListAppendMemoryCopy(cl, d, src, rec, nullptr, 0, nullptr));
+    ze_result_t r;
+    {
+      const gpufail::DriverCall in;
+      r = zeCommandListAppendMemoryCopy(cl, d, src, rec, nullptr, 0, nullptr);
+    }
+    // (out of host / device memory: the copy only keeps the expert in RAM, so it is dropped, as with no record free,
+    //  and the tier grows no more. Its record is given to nobody: the driver may still run what it had queued of the
+    //  copy)
+    if (r == 0x70000002u || r == 0x70000003u) {
+      st.limit_growth(0);
+      ++st.comp_lost;
+      if (!oom_said_.exchange(true))
+        LOG_WRN("inferzero: out of memory while keeping an expert in RAM: the RAM tier stays at %.1f GiB, the expert "
+                "is read from the SSD when a request needs it\n", st.ram_bytes() / 1073741824.0);
+      return false;
+    }
+    ZE_CHECK(r);
     out.push_back({l, e, d});
     ++st.comp_demoted;
     return true;
@@ -1371,6 +1473,11 @@ struct XCache {
   double pf_ms_ = 0;
   int pf_layer_ = -1;  // the layer a deep prefetch is filling (-1: none)
   std::string pf_err_;  // a prefetch's error (the read failed): join() drops what it read and throws it
+  bool pf_err_read_ = false;  // (it was a failed read: thrown as one)
+  void pf_failed(const std::exception& e) {
+    pf_err_ = std::string("expert prefetch: ") + e.what();
+    pf_err_read_ = dynamic_cast<const ExpertReadError*>(&e) != nullptr;
+  }
   int pf_wait_[2] = {-1, -1};  // per staging half: the layer whose copies the main list still has to wait for
   void join() {
     if (!pf_.joinable()) return;
@@ -1395,6 +1502,7 @@ struct XCache {
       const std::string e = std::move(pf_err_);
       pf_err_.clear();
       drop_prefetch(X);
+      if (pf_err_read_) throw ExpertReadError(e);
       throw std::runtime_error(e);
     }
   }
@@ -1535,7 +1643,7 @@ struct XCache {
       ZE_CHECK(zeCommandListAppendBarrier(cc, ev, 0, nullptr));  // (signalled once every copy above is done)
       zrt::list_wait(cc);
       } catch (const std::exception& e) {  // (the main list must not wait for the event forever; join() throws)
-        pf_err_ = std::string("expert prefetch: ") + e.what();
+        pf_failed(e);
         try { zrt::list_wait(cc); } catch (const std::exception&) {}  // (a GPU that hangs: its copies may still run)
         zeEventHostSignal(ev);
       }
@@ -1588,7 +1696,7 @@ struct XCache {
           st.read(pf_reqs_, 0, false, false);  // (the tier records reserved by prefetch(), none taken here)
           for (const auto& r : pf_reqs_) stage_src[pf_half_].push_back(r.src);
         } catch (const std::exception& e) {
-          pf_err_ = std::string("expert prefetch: ") + e.what();
+          pf_failed(e);
         }
         pf_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
       });
@@ -1766,6 +1874,7 @@ struct XCache {
   void ensure(int l, const int* ids, size_t n, bool prompt, bool dummy_rest) {
     const zrt::WhyDefault why_("expert cache: ensure");  // (ARC_LAUNCH_STATS: its waits and cuts by cause)
     trace_ensure(l, ids, n, prompt);
+    used_ = true;
     ens_l_ = l;  // (complement mode: tier_evict leaves this layer's records alone)
     xh_release();  // (prior layer's routing read / zrt::sync() already drained any kernel reading old xh_held_ ptrs)
     prompt_now_.store(prompt, std::memory_order_relaxed);
@@ -2091,7 +2200,7 @@ struct XCache {
       for (int e = 0; e < NE; ++e) if (!seen[e]) xa[e] = any;
     }
     static const bool verify = getenv("ARC_XVERIFY") != nullptr;  // (debug: every used slot against the file)
-    if (verify) {
+    if (verify && !st.zero_failed) {  // (not where a failed read gives zeros: nothing to compare with)
       zrt::sync();
       // (this cache's buffers: a process-wide static one of the first model's record size was too small for a larger
       // model loaded after it)

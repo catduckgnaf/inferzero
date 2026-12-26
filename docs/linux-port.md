@@ -142,7 +142,8 @@ and since 2026-11-18 Docker and Kubernetes files (`docker/`; Docker has run on U
   iGPU through `/dev/dxg`). What it took: the CPU check (`src/cpu_check.h`: `__builtin_cpu_supports` on GCC), the
   power-throttling call (`src/full_speed.h`: nothing on Linux), DXGI's GPU budget (`zrt::video_budget`: false on Linux,
   Sysman later; the memory line shows the engine's allocations and the free RAM), the free RAM (`plat::ram_available`:
-  `/proc/meminfo`'s MemAvailable), the working-set trim, 64-bit file seeks, an environment variable, the process and
+  `/proc/meminfo`'s MemAvailable; since 2026-12-25 `plat::ram_available_gpu` adds GPUReclaim, for what the GPU driver
+  allocates), the working-set trim, 64-bit file seeks, an environment variable, the process and
   thread ids, the NPU runtime's library lookups and page memory (it uses Level Zero's graph extension, which Intel's
   Linux NPU driver has too: compiled, not run), path joins (`PLAT_SEP`), the "other GPU processes" note (`/proc/*/comm`).
   The build, from the repository's folder: `g++ -std=c++20 -O2 -mavx2 -mfma -mf16c -fopenmp -rdynamic -include

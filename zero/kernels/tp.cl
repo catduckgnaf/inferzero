@@ -110,6 +110,28 @@ __kernel void tp_moe_combine(__global float* out, __global const float* sh, __gl
   out[(size_t)t * N + c] = shared ? v + sgate[t] * sh[(size_t)t * N + c] : v;
 }
 
+// Vectorized tp_moe_combine (ARC_MOE_COMBINE=1, bit for bit with tp_moe_combine): N % 4 == 0, any nu.
+__kernel void tp_moe_combine_vec(__global float* out, __global const float* sh, __global const float* sgate,
+                                 __global const float* y, __global const int* inv, int N, int nu, int shared) {
+  const int c4 = (int)get_global_id(0) * 4, t = get_global_id(1);
+  const int sg_sz = (int)get_sub_group_size(), l = (int)get_sub_group_local_id();
+  const float sg = shared ? sub_group_broadcast(l == 0 ? sgate[t] : 0.0f, 0) : 0.0f;
+  const bool active = c4 < N;
+  float4 v = (float4)(0.0f);
+  for (int k0 = 0; k0 < nu; k0 += sg_sz) {
+    const int row_l = (k0 + l < nu) ? inv[t * nu + k0 + l] : -1;
+    const int lim = min(sg_sz, nu - k0);
+    for (int j = 0; j < lim; ++j) {
+      const int r = sub_group_broadcast(row_l, j);
+      if (active && r >= 0) v += vload4(0, y + (size_t)r * N + c4);
+    }
+  }
+  if (!active) return;
+  const size_t base = (size_t)t * N + c4;
+  const float4 res = shared ? v + sg * vload4(0, sh + base) : v;
+  vstore4(res, 0, out + base);
+}
+
 // rows of `ld` values (a GEMM's output padded to its tiles of 16) packed to rows of n
 __kernel void tp_pack(__global const float* src, int ld, __global float* dst, int n, int rows) {
   const int c = get_global_id(0), r = get_global_id(1);

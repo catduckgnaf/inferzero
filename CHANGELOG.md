@@ -10,6 +10,145 @@
   rest the whole context. Thinking at two strengths, tool calls, every weight type, one GPU or several. Text only. Its
   DSpark drafter drafts up to 7 tokens a step with `--mtp`, found next to the model or given with `--dflash FILE`. The
   launchers offer the Q4_K_M file with the drafter (`spark`, 4.8 GB).
+- **Stopping the server keeps the open chat.** With a session cache on (the launchers' default), Ctrl+C, `docker stop`,
+  a closed console window and the Linux launcher ended the server without saving the chat it held, so the next start
+  read it all again; and with `--no-webui` `zero-server stop` and `restart` could not save it either, without a word.
+  Now every stop saves it first, within 8 seconds (4 when Windows closes the console), and says so when it could not. A
+  second Ctrl+C ends the server at once. A chat whose answer is still being written is lost, as before.
+- **NemoChonk: a saved chat is used again when the client sends back only the answer, without its reasoning.** Saving
+  dropped the one point the next turn could resume from, so after a reload the whole prompt was processed again (#283).
+- **The experts kept in RAM stop growing when RAM runs short.** Their size was planned at the start and then filled
+  while requests ran, whatever other programs had taken since: a prompt on a Linux PC went down to 0.65 GiB of free RAM
+  and ended with "out of memory". Now the free RAM is read before each further GiB: below the margin kept for the
+  system (4 GiB, or 2 with `--expert-ram-gb`) they stay at the size they have, with one line, and the rest are read
+  from the SSD. A copy into them that still runs out of memory is dropped instead of ending the program.
+- **A failed SSD read while a MoE model's experts are loaded no longer ends the start.** The load reads experts into the
+  GPU's cache and, for a model larger than it, the others into RAM; one read that failed there stopped the whole start.
+  Now the fill ends with a line that says so, what was read before stays, and the experts left are read when a request
+  needs them. The kernels' warm-up, which reads experts too, no longer ends the start either. On a model split over
+  several GPUs the warm-up goes on with zeros in place of what could not be read, so the GPUs stay in step, and a GPU
+  that had such a read empties its expert cache afterwards.
+- **A GGUF whose tensors overlap is refused with the reason**, instead of answering nonsense. llama.cpp's
+  `llama-gguf-split --merge` cuts Unsloth's MXFP8 tables short, which garbled a merged DeepSeek-V4.1-Flash-1214 (found by
+  manoreken2, #131). Load the first of the original parts: no merging is needed.
+- **The three modes (`ARC_FN_PRECISE`) come from one table** (`zero/gemm/modes.h`), the first step towards having them on
+  every model (`docs/design-three-modes.md`). No model runs differently yet. A model that has one form for all modes says
+  so at load when another one is asked for (`--mode fast` on a Qwen3.8 27B, for example).
+- **Generation with a drafter is faster on the A770 and the B580, the same text:** Qwen4 35B with DFlash2 on an A770
+  (Linux) 84 to 103 tok/s on code and 85 to 110 after a long prompt with UD-IQ2_XXS, 56 to 64 and 42 to 53 with
+  UD-IQ4_XS; on prose 50 to 62 and 44 to 55, still below generation without a drafter there. On a B580 UD-IQ2_XXS code
+  goes from 93 to 115 tok/s and prose from 64 to 81, still under plain generation there (86). A check of the drafts
+  now shares its attention and its expert routing between the rows it checks (every GPU, MTP too), and DFlash2 finds
+  its candidates on the GPU, in one int8 pass. On Alchemist and the B-series Qwen4's DFlash2 also stops drafting
+  sooner. `ARC_DFL_P=0.3` brings the longer drafts back.
+- **The server applies a GGUF's `suppress_tokens` to sampling.** Some files list tokens to keep out of the output
+  (`tokenizer.ggml.suppress_tokens`), and the list was not read. Gemma 4 12B QAT could write `<audio|>` in the middle of
+  a German word ("Flächenheiz<audio|>" for "Flächenheizungen"), with and without the drafter. The log says at the start
+  how many tokens are banned.
+- **Qwen4 on the B-series: generation 0.6-3.5 % faster without a drafter, the same text** (WitcherWanderer's
+  `ARC_HC_DEC=3`, now the default there), and prompts 0.4-1.2 % faster on a B60, B50 and B580
+  (`ARC_HC_CNORM_ILP=1`). Measured by WitcherWanderer (B70), catduckgnaf (B60, B50) and CNBFTSDE (B580, Windows).
+- **Prompts of MoE models 1-4 % faster on Alchemist and the B-series, the same text** (`ARC_W8_FAST=3`,
+  WitcherWanderer's, now the default there): Qwen4 in fast mode and models with Q4_K / Q5_K / Q2_K experts. Qwen4 on
+  Alchemist also generates 0.2-0.9 % faster (`ARC_HC_DEC=2`). Measured by lact-lab (A770, Windows).
+- **Linux: a stop while kernels compile always ends the program.** During a first start or the first one after an
+  update, the graphics driver's compiler takes over the stop signals (`docker stop`, Ctrl+C). A stop then ended the
+  server with an internal compiler error and error -11, or was lost and the server went on: 5 of 64 tries on a 245K's
+  iGPU. Now a thread of our own receives them: 0 of 64 lost, the usual exit status, no error lines. runz and split
+  models too. Windows is unchanged.
+- **Split MoE models with several expert types: the first prompt's check makes and frees no GPU memory** (#131: on four
+  B60s under Windows, Qwen4 UD-IQ4_XS and GSQ and Flash Next GSQ ended in the driver during their first prompt). The
+  check that the XMX kernel gives the DP4a one's bytes ran on a copy in GPU memory, made and freed while the other GPUs
+  worked; now both run on the layer's own buffer and are compared in RAM. Whether that was the cause is not known: no
+  four-card computer has run this version yet. The sparse attention's check (Qwen4's fast mode) moved from the first prompt to a split's load, and a card too
+  full for its buffers keeps the older kernel instead of ending the program.
+- **runz says when it could not write a file and ends with an error.** With a full disk, `--dump-logits` left an empty
+  or cut file and the run still ended with code 0, so a comparison took it for a result. Now every file runz writes
+  (`--dump-logits`, `--dump-ids`, the perplexity and KL files) is checked when it is closed, and so is its printed
+  output when that goes to a file: a line names the file, and the exit code is 1.
+- **Arc A770 and A750 on Linux: dense models are a little faster.** Qwen3.8 27B on an A770 writes 25.3 tokens a second
+  instead of 24.7, and reads a 4K prompt about 0.6 % faster, with the same answers.
+- **Arc A770 and A750: generation up to 3 % faster with Q4_K and Q5_K weights** (`ARC_GEMV_PAIR64`, lact-lab's #315, now
+  the default there). Qwen3.5 9B on an A770 under Windows writes 57.7 tokens a second instead of 56.0; Qwen4 in fast
+  mode gains 1.3-3.4 %, on Linux too. The last digits of the results change, the accuracy does not. `=0` turns it off.
+
+## 2026-12-25: released as 2026.12.25.01
+
+- **A change in the middle of a long chat no longer reads everything again** (Andr010-lang, #239). The server keeps
+  points it can go back to, but it had none past the system prompt where the weights are decoded just in time (a model
+  whose decoded copy does not stay on the GPU, such as Muse Glimmer on a 16 GB card), and none after the user's last message on
+  any model, where an agent's tool results are. Now it has them in both cases. Muse Glimmer on an A770, a 34K-token
+  prompt changed at three quarters: 20.6 s instead of 40.2. A first read takes as long as before, the answers are the
+  same, and each point takes ~42 MB of ordinary RAM for Glimmer (`ARC_PROMPT_CKPT_GB`, 1 GiB in all by default).
+- **A Nemotron-H or NemoChonk file with an MTP block loads.** The engine does not run that block for these models: the
+  file loads without it, a start with `--mtp` says so, and the server lists the model without MTP.
+- **NemoChonk: a long run of digits no longer holds the server up.** Splitting it took time with the square of its length.
+- **When there is no room to write an expert file again,** the message says which part of the model is newer and that
+  deleting the old file makes the room.
+- **A chat is answered by the model and mode it asked for, also when several clients ask for different ones.** While
+  one request loaded its model, another that waited could load a different one before the first was answered, and that
+  one answered both. Two programs that ask for two modes in turn now each get their own.
+- **`qwen3.5-4b-fast` is Qwen3.5 4B, whatever is loaded:** a mode after the name of a model that has no modes was an
+  unknown name, and the loaded model answered.
+- **`--mmproj`, `--mtp-model` and `--dflash` files given at the start stay when the mode changes,** and after a switch
+  to another model and back. `zero-server -Mmproj` works for a model that has no projector beside it.
+- **`zero-server restart` starts what is running now,** the model and mode chosen in the web UI, not those the server
+  was started with. `-Mode` also counts for a model file outside the model folders.
+- **Presets and saved options of before the named modes choose their mode again:** a preset with the option
+  `faster_precise` or `fn_precise` stopped with an error, one with `-Precise` left a running server in Fast, and the
+  same options saved in `options.json` were dropped without a word.
+- **Smaller fixes to the modes:** Pi's list has every mode of a server started with `--mode precise`; the web UI no
+  longer writes a mode twice; `GET /v1/models` marks a mode that is loading and keeps a model file from outside the
+  folders in the list, which can be unloaded too; `/api/show` knows `<model>-fast` before its first load.
+- **runz ends after a split model's GPU stops answering.** It printed the error and then stayed in the GPU driver's
+  clean-up, holding the GPU until it was killed. serverz was not affected.
+- **Choose Fast, Balanced or Precise.** Qwen4 and Qwen3.8 Flash Next can run in three modes, speed against accuracy, and
+  they now have names. Both launchers ask which one you want, once for each model, and keep it; the web UI's model menu
+  has the modes under the model's name; every program takes `--mode fast`, `balanced` or `precise` (`zero-server start
+  -Mode fast`), and an API client adds `-fast`, `-balanced` or `-precise` to the model's id. Pi starts in Balanced.
+  **The old switches are gone:** `--fast`, `--precise`, `--faster-precise`, `--precise-f16`, zero-server's `-Fast`,
+  `-Precise`, `-FasterPrecise`, `-PreciseF16` and the option `fn_precise`; a program given one says what to write
+  instead. Saved presets still work. Without a choice nothing changes: Qwen4 runs in Balanced, Flash Next in Precise.
+  Flash Next's accuracy in Balanced is not measured yet.
+- **zero-server restarts a server when another mode is asked for**, and leaves one alone whose mode was picked in the
+  web UI. Before, `-Model flash-fast` with Flash Next already running in precise did nothing.
+- **The launchers say what a larger or smaller prompt chunk does.** Every size could be chosen before (`--chunk N`,
+  **Prompt chunk**), without a word on when. The default is unchanged: with Qwen4 in fast mode 4,096 reads prompts
+  faster, 2,048 generates 2-3 % faster (`docs/before-after.md`).
+- **Qwen4 reads prompts much faster on an Arc Pro B50 16 GB:** a 4K prompt at 1,552 tok/s instead of 933 in Balanced,
+  with 1.1 GiB less GPU memory, and at 2,323 instead of 2,055 in Fast, both at 4,096-token chunks. The experts' faster
+  form that the B580 and B60 have, and chunks of 4,096 tokens, are now its defaults (catduckgnaf, #310; the file with
+  every expert on the GPU). Generation and accuracy as before.
+- **Qwen4 in Fast mode reads prompts faster on an Arc A770:** one of its mixers' two products takes one pass instead of
+  two, 4.7 % less GPU time for a 4K prompt at the same accuracy (after rwbautech-coder's PR #307; `ARC_HC_W8_ONE`).
+- **One model over a Pro B60 and Pro B50s with `--split tensor`** (catduckgnaf, #200): cards with the same chip can now
+  share each token's work, also a B580 or B570 with them, or a B65 with a B70 (those pairs not tried yet). Each card
+  plans with its own memory and `--ctx auto` takes the smallest context. It is for models that one card cannot hold: a
+  35B that fits the B60 reads prompts faster on the B60 alone. The launchers offer it for these cards too.
+- **`ARC_TP_SH_SPLIT=1` with `ARC_TP_WEIGHTS` loads on more GPUs than the shared expert has parts,** where it stopped
+  with an error (catduckgnaf, #309).
+- **Two opt-in switches for prompts, the same results bit for bit** (WitcherWanderer): `ARC_GDN_FAST=7` runs three
+  DeltaNet kernels of the B-series from local memory (a B70: Qwen4's 4K prompt +4.1 % in Fast, #306), and
+  `ARC_MOE_W8_CACHE_GB=auto` keeps decoded experts in GPU memory that is left over (a B70: +2.5 %, #305).
+- **Whisper transcribes faster on a B580 and on a desktop iGPU:** a 58-second recording at 27.3x real time instead of 24.2x
+  on a B580 (its encoder now on XMX) and at 5.7x instead of 5.4x on a 245K's iGPU; an A770 as before (19.5x). It runs on
+  the engine the chat models use, and takes its choices for each GPU. The text is the same on the A770 and the iGPU. On
+  the B580 two spellings of one recording changed ("harbour" to "harbor", "Dr" to "Dr."); the KL against the f32
+  reference stays below 0.001. Whisper on the NPU was not run again.
+- **Linux: the memory that the GPU driver keeps after a run counts as free for its next buffers.** Recent kernels list it
+  apart from the available RAM (`GPUReclaim` in `/proc/meminfo`), so a start right after another run could see too
+  little: a smaller share, context and expert cache on an integrated GPU, a smaller RAM tier on a graphics card. What the
+  programs' own memory needs counts without it: the kernel does not give it back to them in time. On a 245K with 45 GiB
+  of RAM, Qwen4 right after another run keeps all of its experts instead of 57 % and generates 15.9 tok/s instead of
+  11.4-13.6 (`docs/before-after.md`). Whether this is the
+  slow start after a run of #129 and #127 is not confirmed. Kernels without that line, and Windows, count as before.
+- **Word times for Chinese, Japanese, Thai, Lao, Burmese and Khmer speech.** A whole segment came out as one "word";
+  now each one or few characters have their own time, and subtitles are cut there without spaces put between them. The
+  JSON marks such a word with `"glue": true` (no space before it). Languages with spaces are as before. Checked on
+  text; not yet on a recording.
+- **Small repairs:** logits that are not a number no longer reach a sort, which could end the program (a request whose
+  logits are all so gets an error); a thread that Windows or Linux refuses no longer ends the server when it asks the
+  MCP servers for their tools or takes a page's picture; a MoE model that fails to load keeps its saved expert list.
 - **A benchmark no longer changes which experts the next start loads.** A MoE model that does not fit the GPU starts
   with the experts used last (its `.lru` file). runz's measuring and checking modes (`--bench-pp`, `--kl-ref`,
   `--dump-logits`, `--perplexity` and the others) now read that list and leave it as it was, so repeated benchmarks
@@ -68,19 +207,21 @@
 - **First step of Nemotron-H MoE on the GPU (#245): the text path, checked on small random models and on 30B files.**
   Mamba-2 has kernels of its own (`ops_mamba.cl`); attention, the shared expert and the experts are the shared layers.
   Its width of 2,688 is padded with zeros to 2,816, which leaves the results unchanged. Q8_0, Q4_0, Q4_K, IQ4_XS and
-  IQ2_XXS models are within KL 0.00001 of the f32 reference in precise mode. Not split over several GPUs yet with the
-  real 30B file. On the small models (Q8_0, IQ4_NL) a
+  IQ2_XXS models are within KL 0.00001 of the f32 reference in precise mode. The real 30B file split by layers over an
+  A770 and a B580 gives what the GPU with the first layers gives alone, in either order (the 29 tokens after 480 of
+  code, KL 0.000000); a tensor split has not run with it. On the small models (Q8_0, IQ4_NL) a
   generated token takes 75 kernel launches, from 83, with the same results bit for bit; `ARC_MOE_ROUTE_EPI=1` makes it
   71. The model has the precise mode only, with its attention in float (the shared form of Qwen3 and Gemma 4, f16 K /
   V): the 30B IQ4_XS file on a B580 is within KL 0.001 of the f32 reference on four texts, where int8 attention gave
-  up to 0.0099. `--fast` is ignored with a message: one int8 pass gave KL 0.0405 on code.
+  up to 0.0099. `--mode fast` is ignored with a message: one int8 pass gave KL 0.0405 on code.
 - **Nemotron-Labs Cascade 3 30B-A3B is in the catalog and both launchers** (`nemotron`: mradermacher's i1-IQ4_XS, 18 GB,
   text only; #245). The real file ran in the server on a B580 and an A770: thinking on and off, tool calls, a
   conversation loaded from disk after a restart, two conversations at once.
 - **The server writes Nemotron-H's chat format** (thinking, tools, its text split, llama.cpp's `tekken`). Checked with
   the published file's header: the prompts equal its own template's, and 28,847 tokens of prose, code and mixed
   scripts are llama.cpp's. Its splits (`--gpus N`, `--split layer`) give one GPU's
-  results on the small models (`tests/test_split_sim`, every part on one GPU); not run on several GPUs yet.
+  results on the small models (`tests/test_split_sim`, every part on one GPU); over two real GPUs only `--split layer`
+  has run.
 - **Q4_1 and Q5_1 weights are used exactly as the file has them** where every product takes two int8 passes
   (Nemotron-H, and Qwen4, Flash Next and NemoChonk outside fast mode). They were requantized with one scale a block
   before. The 30B Nemotron file in Q4_1 on 480 tokens of code: KL 0.0275 -> 0.0013 on a B580, 0.0270 -> 0.0022 on an
@@ -116,6 +257,12 @@
   was matched to the first part alone. When a later part, where the experts are, was replaced or finished downloading
   after the first start, the old expert file stayed in use and the text could be garbage. It is written again now, with
   a line that names the part.
+- **For testers: `pp_kit narrow` times new forms of the expert tile (catduckgnaf).** On cards with 16-lane XMX
+  (B-series, Lunar Lake, Panther Lake) it runs the tile with 4- and 2-bit weights and with one scale for a whole
+  column and token, against today's tile on the same values. On a B50 the one-scale form ran the tile about twice as
+  fast. Nothing in the engine uses these forms yet: their accuracy on long prompts is not measured.
+  `bench/dpas_narrow` (built from the sources) checks the narrow products themselves, and `ref_forward` takes
+  `REF_EXPW` to measure what such weights cost in accuracy.
 
 ## 2026-12-24: released as 2026.12.24.01
 

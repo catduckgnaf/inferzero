@@ -107,8 +107,9 @@ inline std::unique_ptr<srvwh::Service> start(const std::string& whisper_opt_in, 
   so.whisper_bytes = wh->gpu_bytes() + (128u << 20);  // (+ the word-timing buffers it grows later)
   so.whisper_props = wh->props();
   if (!asr_alone)
-    zlog::eprintf("whisper: %s on the %s in %.1f s (%.2f GiB GPU)\n", wh->id.c_str(), whisper_dev == "npu" ? "NPU + iGPU" : "iGPU",
-            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), wh->gpu_bytes() / 1073741824.0);
+    zlog::eprintf("whisper: %s on the %s in %.1f s (%.2f GiB GPU)\n", wh->id.c_str(),
+                  whisper_dev == "npu" ? "NPU + GPU" : "GPU",
+                  std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), wh->gpu_bytes() / 1073741824.0);
   return wh;
 }
 

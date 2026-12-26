@@ -1,57 +1,53 @@
-// Whisper on the Arc iGPU through Level Zero (zero/clrt.h): src/whisper.h's Backend. The matrices are the engine's
-// int8 Q8_0 GEMM form (gemm.cl, QTYPE 8, per-32 activation scales from ops.cl swiglu_quant), the encoder attention
-// is the vision encoders' vit_attn_rows (ops.cl -DVIT, f32 with f16 q / k / v), the rest zero/kernels/whisper.cl.
-// The decoder runs every token through the same GEMM kernel with the rows padded to 16 (its weights are read once
-// per pass: beams and samples share it). docs/whisper-native.md.
+// Whisper on an Arc GPU: src/whisper.h's Backend on an Engine without a language model (zero/engine.h Bare). Its
+// matrices are the shared layer's Q8_0 weights (make_weight) and its products linear() (zero/gemm/layer.h: the prompt
+// tile, on XMX where the GPU has it, and the GEMVs of 1-8 rows), the activations int8 with a scale per 32 values; the
+// encoder's attention is the image encoders' (zero/gemm/strategies/vit_attn.h). What is Whisper's own, its
+// convolutions, embeddings, decoder attention and keys / values, is zero/kernels/whisper.cl.
+// The decoder runs every token through the same products with the rows padded to 16 (its weights are read once per
+// pass: beams and samples share it). docs/whisper-native.md.
 #pragma once
 #include "../src/load_progress.h"
 #include "../src/quants.h"
 #include "../src/whisper.h"
-#include "clrt.h"
+#include "engine.h"
 #include "npu/whisper_npu.h"
 #include <chrono>
-#include <map>
 
 class WhisperEngine : public whisper::Backend {
  public:
   // npu: the encoder on the NPU (zero/npu/whisper_npu.h), the decoder here
   WhisperEngine(const whisper::Model& m, const std::string& kernel_dir = "zero/kernels", int max_seq = 5, bool npu = false)
-      : m_(m), hp_(m.hp), max_seq_(std::max(1, max_seq)) {
-    try {  // (a constructor that throws runs no destructor: what init() made on the GPU so far is freed here)
-      init(m, kernel_dir, npu);
-    } catch (...) {
-      release_all();
-      throw;
-    }
+      : e_(options(kernel_dir, npu), {"whisper", activations(m), q2_env() < 1 << 30}), m_(m), hp_(m.hp),
+        max_seq_(std::max(1, max_seq)) {
+    init(m, npu);
   }
-  ~WhisperEngine() override { release_all(); }
 
  private:
-  void release_all() {
-    if (zrt::D().cl) clFinish(cl_.queue);  // (init may have failed before the runtime existed: nothing to wait for)
-    for (auto& [k, v] : kc_map_) clReleaseKernel(v);
-    for (cl_program p : progs_) clReleaseProgram(p);
-    for (cl_mem b : mems_) clReleaseMemObject(b);
-    kc_map_.clear();
-    progs_.clear();
-    mems_.clear();
-  }
-  void init(const whisper::Model& m, const std::string& kernel_dir, bool npu) {
+  static constexpr int kConv1K = 512;  // (conv1's rows, 3 x the mel bins, padded to whole superblocks)
+  Engine e_;
+  static EngineOptions options(const std::string& kernel_dir, bool npu) {
     // (the NPU's driver is a second Level Zero driver: Level Zero initialized for every type before the GPU runtime,
     //  which asks for GPUs only)
     if (npu && ze_load()) zeInit(0);
-    if (!cl_.init(true)) throw std::runtime_error("whisper: no Level Zero GPU");
+    EngineOptions o;
+    o.kernel_dir = kernel_dir;
+    o.side = true;
+    return o;
+  }
+  static int pad16(int n) { return (n + 15) / 16 * 16; }
+  // the most values a product reads: 3,008 rows of conv1, 1,504 of conv2 (3 D) and of the FFN's second matrix (F)
+  static size_t activations(const whisper::Model& m) {
+    const size_t D = m.hp.d, F = m.file->get("encoder/layer_0/ffn/linear_0/weight").shape[0];
+    const size_t A = pad16(m.hp.n_audio_ctx), T = pad16(whisper::kWindowFrames);
+    return std::max({T * kConv1K, A * 3 * D, A * F, T * D});
+  }
+  // ARC_WH_Q2=n: the encoder's layers from n on run their products in two int8 passes (the value, then its rounding
+  // residual): the last layers carry rows with very large activations that one pass rounds too coarsely
+  static int q2_env() { return getenv("ARC_WH_Q2") ? atoi(getenv("ARC_WH_Q2")) : 1 << 30; }
+
+  void init(const whisper::Model& m, bool npu) {
     const auto t0 = std::chrono::steady_clock::now();
-    gemm_src_ = read_file(kernel_dir + "/gemm.cl");
-    ops_.load(kernel_dir, KernelParts::kOps);
-    wh_src_ = read_file(kernel_dir + "/whisper.cl");
-    dec_k_.load(kernel_dir, KernelParts::kDecode);
-    if (gemm_src_.empty() || ops_.all().empty() || wh_src_.empty() || dec_k_.all().empty())
-      throw std::runtime_error("whisper: kernels not found in " + kernel_dir);
-    {
-      const std::vector<uint32_t> tabs = build_iq_tables();
-      tabs_ = buf(tabs.size() * 4, tabs.data());
-    }
+    e_.profile = getenv("ARC_PROF") && atoi(getenv("ARC_PROF")) != 0;
     const int D = hp_.d, A = hp_.n_audio_ctx;
     Ap_ = (A + 15) / 16 * 16;
     T1p_ = (whisper::kWindowFrames + 15) / 16 * 16;
@@ -63,7 +59,7 @@ class WhisperEngine : public whisper::Backend {
     const char* what = "loading Whisper";
     loadp::step(what, 0, nl);
     if (!npu) {
-    conv1_ = weight_conv("encoder/conv1/weight", K1p_ = 512);
+    conv1_ = weight_conv("encoder/conv1/weight", kConv1K);
     conv1_b_ = half_buf("encoder/conv1/bias");
     conv2_ = weight_conv("encoder/conv2/weight", 3 * D);
     conv2_b_ = half_buf("encoder/conv2/bias");
@@ -127,19 +123,8 @@ class WhisperEngine : public whisper::Backend {
     emb_ = half_buf("decoder/embeddings/weight");
     dec_pos_ = half_buf("decoder/position_encodings/encodings");
     head_ = weight("decoder/embeddings/weight", Vp_, true);  // (tied: the output head, rows padded to a multiple of 16)
-    // working buffers: the encoder's largest (3,008 rows of conv1, 1,504 rows x 5,120 for the FFN)
-    const size_t maxMK = std::max({(size_t)T1p_ * K1p_, (size_t)Ap_ * 3 * D, (size_t)Ap_ * F, (size_t)T1p_ * D});
-    // (twice: the second half holds the residual quantization of the two-pass encoder layers, ARC_WH_Q2)
-    aq_ = buf(2 * maxMK);
-    asc_ = buf(2 * maxMK / 32 * 4);
-    absum_ = buf(2 * maxMK / 16 * 2);
-    q2defs_ = " -DQ2_AQ=" + std::to_string(maxMK) + " -DQ2_SC=" + std::to_string(maxMK / 32) + " -DQ2_AB=" +
-              std::to_string(maxMK / 16);
-    aq2_ = view(aq_, maxMK, maxMK);
-    asc2_ = view(asc_, maxMK / 32 * 4, maxMK / 32 * 4);
-    absum2_ = view(absum_, maxMK / 16 * 2, maxMK / 16 * 2);
     mel_ = buf((size_t)hp_.n_mels * whisper::kWindowFrames * 4);
-    col_ = buf(std::max((size_t)T1p_ * K1p_, (size_t)Ap_ * 3 * D) * 4);
+    col_ = buf(std::max((size_t)T1p_ * kConv1K, (size_t)Ap_ * 3 * D) * 4);
     h1_ = buf((size_t)T1p_ * D * 4);
     x_ = buf((size_t)Ap_ * D * 4);
     hn_ = buf((size_t)Ap_ * D * 4);
@@ -182,10 +167,10 @@ class WhisperEngine : public whisper::Backend {
 
  public:
   double load_ms = 0, npu_ms = 0;  // (npu_ms: the NPU encoder's time)
-  size_t gpu_bytes = 0;
+  const size_t& gpu_bytes = e_.gpu_bytes;
   const WhisperNpuEncoder* npu() const { return npu_.get(); }
-  std::map<std::string, double> prof_ms;  // (ARC_PROF=1: GPU time per kernel name)
-  std::map<std::string, int64_t> prof_n;  // (... and launches)
+  const std::map<std::string, double>& prof_ms = e_.prof_ms;  // (ARC_PROF=1: GPU time per kernel name)
+  const std::map<std::string, int>& prof_n = e_.prof_n;       // (... and launches)
 
   // ---------------------------------------------------------------- Backend
   void encode(const float* mel) override { encode_frames(mel, whisper::kWindowFrames, false, false); }
@@ -229,11 +214,11 @@ class WhisperEngine : public whisper::Backend {
     }
     {  // conv1 + GELU
       cl_kernel k = wk("wh_im2col1");
-      int c = C, t = T, kp = K1p_;
+      int c = C, t = T, kp = kConv1K;
       set_args(k, 0, mel_, c, t, kp, col_);
-      size_t g[2] = {(size_t)K1p_, (size_t)Tp};
+      size_t g[2] = {(size_t)kConv1K, (size_t)Tp};
       run("im2col1", k, 2, g, nullptr);
-      quant(col_, K1p_, Tp, T);
+      quant(col_, kConv1K, Tp, T);
       gemm(conv1_, Tp, h1_, D);
       bias_gelu(h1_, D, conv1_b_, Tp, nullptr);
     }
@@ -271,18 +256,10 @@ class WhisperEngine : public whisper::Backend {
         run("qkv_split", k, 2, g, nullptr);
       }
       {
-        static const std::string ft = [] {  // (a lambda: MSVC 19.51's static ?: bug, Engine::gemm_extra)
-          const char* f = getenv("ARC_WH_FT");
-          return f ? std::string(" -DFT=") + f : std::string();
-        }();
-        cl_kernel k = ok("vit_attn_rows", "-cl-intel-256-GRF-per-thread -DHD=64" + ft);
-        int n = A, mp = Ap, nh = hp_.n_head;
-        set_args(k, 0, q16_, k16_, v16_, n, mp, nh, att_);
-        static const int arsg = getenv("ARC_WH_ARSG") ? std::max(1, atoi(getenv("ARC_WH_ARSG"))) : 4;
-        // (16-lane sub-groups only, NO_SG8: a work-group of whole sub-groups, the block reads need all 16 lanes)
-        const size_t rows = cl_.sg8 ? (size_t)8 * arsg : ((size_t)8 * arsg + 15) / 16 * 16;
-        size_t g[2] = {((size_t)A + rows - 1) / rows * rows, (size_t)hp_.n_head}, lw[2] = {rows, 1};
-        run("enc_attn", k, 2, g, lw);
+        gemm::VitAttnIn a;
+        a.q = q16_, a.k = k16_, a.v = v16_, a.out = att_;
+        a.n = A, a.Mp = Ap, a.nh = hp_.n_head, a.hd = 64, a.kind_xmx = true;
+        e_.vit_attention("enc_attn", a);
       }
       quant(att_, D, Ap, A);
       gemm(L.out, Ap, y_, D);
@@ -374,57 +351,37 @@ class WhisperEngine : public whisper::Backend {
   }
 
  private:
-  struct GW {
-    cl_mem wq = nullptr, wh = nullptr, raw = nullptr;
-    int N = 0, K = 0;
-  };
   struct EncL {
     cl_mem ln1g, ln1b, qkv_b, out_b, ln2g, ln2b, fc1_b, fc2_b;
-    GW qkv, out, fc1, fc2;
+    GpuWeight qkv, out, fc1, fc2;
   };
   struct DecL {
     cl_mem ln1g, ln1b, qkv_b, out_b, ln2g, ln2b, cq_b, ckv_b, cout_b, ln3g, ln3b, fc1_b, fc2_b, ck16, cv16;
     cl_mem ck16b, cv16b;  // (encode_part's keys / values: the window's stay)
-    GW qkv, out, cq, ckv, cout, fc1, fc2;
+    GpuWeight qkv, out, cq, ckv, cout, fc1, fc2;
   };
   const whisper::Model& m_;
   whisper::Hparams hp_;
-  int max_seq_, n_seq_ = 1, Ap_ = 0, T1p_ = 0, Vp_ = 0, F_ = 0, K1p_ = 512;
+  int max_seq_, n_seq_ = 1, Ap_ = 0, T1p_ = 0, Vp_ = 0, F_ = 0;
   bool part_ = false;  // (the decoder on encode_part's output, of part_a_ positions)
   int part_a_ = 0;
-  ClRt cl_;
-  std::string gemm_src_, wh_src_;
-  KernelParts ops_, dec_k_;  // (zero/kernels/ops*.cl, decode*.cl: see KernelParts)
-  cl_mem tabs_ = nullptr;  // (decode.cl's tables: its GEMV takes them, Q8_0 reads none)
   cl_mem ckv_buf_ = nullptr;  // (cross_kv: a layer's keys / values in f32, before they are packed)
-  std::map<std::string, cl_kernel> kc_map_;
-  std::vector<cl_program> progs_;
-  std::vector<cl_mem> mems_;
   std::vector<EncL> enc_;
   std::vector<DecL> dec_;
-  GW conv1_, conv2_, head_;
+  GpuWeight conv1_, conv2_, head_;
   cl_mem conv1_b_, conv2_b_, enc_pos_, enc_lng_, enc_lnb_, dec_lng_, dec_lnb_, emb_, dec_pos_;
   std::unique_ptr<WhisperNpuEncoder> npu_;
   cl_mem h16_ = nullptr;
-  cl_mem aq2_, asc2_, absum2_;
-  std::string q2defs_;
   bool two_ = false;
-  // encoder layers from this one on run their matrix products in two int8 passes (the value, then its rounding
-  // residual): the last layers carry rows with very large activations that one pass rounds too coarsely
-  const int q2_from_ = getenv("ARC_WH_Q2") ? atoi(getenv("ARC_WH_Q2")) : 1 << 30;
-  cl_mem aq_, asc_, absum_, mel_, col_, h1_, x_, hn_, qkv_, att_, y_, ff_, q16_, k16_, v16_;
+  const int q2_from_ = q2_env();
+  cl_mem mel_, col_, h1_, x_, hn_, qkv_, att_, y_, ff_, q16_, k16_, v16_;
   cl_mem kc_, vc_, rtok_, rseq_, rpos_, logits_, hmap_, no_save_, pm_, pl_, po_;
   cl_mem save_ = nullptr;
   size_t save_bytes_ = 0;
   std::vector<int> lens_;
-  std::vector<std::pair<std::string, cl_event>> events_;
-  const bool profile_ = getenv("ARC_PROF") && atoi(getenv("ARC_PROF")) != 0;
 
-  cl_mem buf(size_t bytes, const void* host = nullptr) {
-    gpu_bytes += bytes;
-    mems_.push_back(cl_.buffer(CL_MEM_READ_WRITE, bytes, host));
-    return mems_.back();
-  }
+  ClRt& cl_ = e_.cl_;
+  cl_mem buf(size_t bytes, const void* host = nullptr) { return e_.buf(bytes, host); }
   cl_mem half_buf(const std::string& name) {
     const whisper::Ct2Var& v = m_.file->get(name);
     if (v.dtype != 4) throw std::runtime_error("whisper: " + name + " is not f16");
@@ -435,21 +392,21 @@ class WhisperEngine : public whisper::Backend {
     return buf(h.size(), h.data());
   }
   // an f16 matrix [N][K] as the Q8_0 GEMM form, rows padded to Np with zeros
-  // (raw: also the GPU raw Q8_0 rows, for the decoder's GEMVs of passes of 1-8 rows; the same int8 values and scales)
-  GW weight(const std::string& name, int Np = 0, bool raw = false) {
+  // (raw: its raw Q8_0 rows kept too, for the GEMVs of the decoder's passes of 1-8 rows; the encoder never runs them)
+  GpuWeight weight(const std::string& name, int Np = 0, bool raw = false) {
     const whisper::Ct2Var& v = m_.file->get(name);
     const int N = v.shape[0], K = (int)(v.count() / N);
     return upload_q8(name, v, N, K, Np ? Np : N, K, [&](int n, int k) { return whisper::h2f(((const uint16_t*)v.data)[(size_t)n * K + k]); }, raw);
   }
   // a convolution weight [N][C][3] as [N][C * 3] (K padded to Kp)
-  GW weight_conv(const std::string& name, int Kp) {
+  GpuWeight weight_conv(const std::string& name, int Kp) {
     const whisper::Ct2Var& v = m_.file->get(name);
     if (v.shape.size() != 3) throw std::runtime_error("whisper: " + name + " is not a [N][C][3] convolution");
     const int N = v.shape[0], K = v.shape[1] * v.shape[2];
     return upload_q8(name, v, N, K, N, Kp, [&](int n, int k) { return whisper::h2f(((const uint16_t*)v.data)[(size_t)n * K + k]); }, false);
   }
   template <typename F>
-  GW upload_q8(const std::string& name, const whisper::Ct2Var& v, int N, int K, int Np, int Kp, F at, bool raw) {
+  GpuWeight upload_q8(const std::string& name, const whisper::Ct2Var& v, int N, int K, int Np, int Kp, F at, bool raw) {
     if (v.dtype != 4) throw std::runtime_error("whisper: " + name + " is not f16");
     // (K <= Kp, N <= Np: conv1's K padded to 512 wrote past the rows for a model of more than 170 mel bins, audit
     //  2026-11-18)
@@ -460,111 +417,39 @@ class WhisperEngine : public whisper::Backend {
     for (int n = 0; n < N; ++n)
       for (int k = 0; k < K; ++k) f[(size_t)n * Kp + k] = at(n, k);
     const std::vector<uint8_t> q8 = quantize_rows_q8_0(f.data(), Np, Kp);
-    RepackedWeight r;
-    repack_rows(GGML_Q8_0, q8.data(), Kp, 0, Np, r);
-    GW w;
-    w.N = Np;
-    w.K = Kp;
-    w.wq = buf(r.wq.size() * 4, r.wq.data());
-    w.wh = buf(r.wh.size() * 4, r.wh.data());
-    if (raw) {  // (decode.cl's raw form: per superblock the 8 scales, then the 256 int8 values; slack after the end)
-      const size_t bb = gguf_sb_bytes(GGML_Q8_0), bp = raw_padded_sb_bytes(GGML_Q8_0), nsb = q8.size() / bb;
-      std::vector<uint8_t> g(nsb * bp + 1024, 0);
-#pragma omp parallel for
-      for (int64_t i = 0; i < (int64_t)nsb; ++i) gpu_raw_sb(GGML_Q8_0, q8.data() + i * bb, g.data() + i * bp);
-      w.raw = buf(g.size(), g.data());
-    }
+    GpuWeight w = e_.make_weight(GGML_Q8_0, q8.data(), q8.size(), Np, Kp);
+    if (!raw) e_.free_buf(w.raw);
     return w;
   }
 
-  cl_kernel get(const std::string& which, const std::string& defs, const char* name) {
-    const std::string key = which + defs + "|" + name;
-    auto it = kc_map_.find(key);
-    if (it != kc_map_.end()) return it->second;
-    const std::string& src = which == "gemm" ? gemm_src_ : which == "ops" ? ops_.for_kernel(name) : which == "decode" ? dec_k_.for_kernel(name) : wh_src_;
-    cl_program p = cl_.build(src, "-cl-std=CL3.0 -cl-mad-enable " + defs + (cl_.sg8 ? "" : " -DNO_SG8"));
-    progs_.push_back(p);
-    return kc_map_[key] = cl_.kernel(p, name);
-  }
-  cl_kernel wk(const char* name) { return get("whisper", "", name); }
-  cl_kernel ok(const char* name, const std::string& defs) { return get("ops", "-DVIT " + defs, name); }
-
+  cl_kernel wk(const char* name, const std::string& defs = "") { return e_.kernel("wh", defs, name); }
+  cl_kernel ok(const char* name) { return e_.kernel("ops", "", name); }
   void run(const char* name, cl_kernel k, int dims, const size_t* gws, const size_t* lws) {
-    cl_event e = nullptr;
-    CL_CHECK(clEnqueueNDRangeKernel(cl_.queue, k, dims, nullptr, gws, lws, 0, nullptr, profile_ ? &e : nullptr));
-    if (profile_) events_.push_back({name, e});
+    e_.run(name, k, dims, gws, lws);
   }
-  void collect() {
-    if (!profile_) return;
-    clFinish(cl_.queue);
-    for (auto& [n, e] : events_) {
-      prof_ms[n] += ClRt::event_ms(e);
-      ++prof_n[n];
-      clReleaseEvent(e);
-    }
-    events_.clear();
-  }
+  void collect() { e_.collect_profile(); }
 
-  // rows of src [Mp][K] f32 -> the int8 activations (aq_ / asc_ / absum_, per-32 scales); rows >= valid as zeros
-  // (two_: also the residual of the rounding, quantized the same way, for the GEMM's second pass)
+  // rows of src [Mp][K] f32 -> the engine's int8 activations (per-32 scales); rows >= valid as zeros
+  // (ARC_WH_Q2: also the residual of the rounding, quantized the same way, for the second pass)
   void quant(cl_mem src, int K, int Mp, int valid) {
-    cl_kernel k = get("ops", two_ ? q2defs_ : std::string(), "swiglu_quant");
+    cl_kernel k = ok("swiglu_quant");
     int KK = K, MM = Mp, TT = valid, a32 = 1, fused = 1, gelu = 0;
-    set_args(k, 0, src, KK, MM, TT, aq_, asc_, absum_, a32, fused, gelu);
+    set_args(k, 0, src, KK, MM, TT, e_.aq_, e_.asc_, e_.absum_, a32, fused, gelu);
     size_t g[2] = {256, (size_t)Mp}, l[2] = {256, 1};
     run("quant", k, 2, g, l);
   }
-  // C[Mp][N] = act . W^T (the engine's GEMM launch: split-K beyond 8192, work-group rows by Mp). rows: a decoder
-  // pass's rows; 1-8 of them on a matrix with raw rows (and one int8 pass) go through the engine's GEMVs on the raw
-  // Q8_0 rows (decode.cl gemv / gemv_mt, as Engine::matmul1 picks them for Q8_0): the weights read once per pass at
-  // ~77 GB/s instead of the 16-row GEMM tile's ~58 (14-minute file greedy: 2,885 passes)
-  bool path_said_ = false;  // (E0: the encoder's GEMM path's log line written)
-  void gemm(const GW& w, int Mp, cl_mem C, int ldc, int rows = 0) {
-    static const bool no_gemv = getenv("ARC_WH_GEMV") && atoi(getenv("ARC_WH_GEMV")) == 0;
-    if (Mp >= 256 && !path_said_) {  // (E0, 2026-11-21: what the encoder's GEMMs run on, said once)
+  // C[Mp][N] = act . W^T on the shared layer; rows: a decoder pass's (1-8 take the GEMVs on the raw rows, the weights
+  // read once a pass), 0: the encoder's, all Mp of them
+  bool path_said_ = false;  // (the encoder's product line written)
+  void gemm(const GpuWeight& w, int Mp, cl_mem C, int ldc, int rows = 0) {
+    if (!rows && !path_said_) {
       path_said_ = true;
-      zlog::eprintf("inferzero: the speech encoder (Whisper): int8 GEMMs%s on DP4a (gemm.cl)\n", two_ ? ", two passes," : "");
+      zlog::eprintf("inferzero: the speech encoder (Whisper): int8 GEMMs%s on %s\n", two_ ? ", two passes," : "",
+                    e_.gemm_path_name(GGML_Q8_0));
     }
-    if (w.raw && rows >= 1 && rows <= 8 && !two_ && !no_gemv) {
-      int N = w.N, K = w.K, M = Mp, c0 = 0, a = 0;
-      if (rows == 1) {
-        const int gr = N <= 4096 ? 1 : N <= 8192 ? 2 : N <= 65536 ? 4 : 2;
-        cl_kernel k = get("decode", "-DQT=8 -DGROWS=" + std::to_string(gr), "gemv");
-        set_args(k, 0, w.raw, N, K, tabs_, aq_, asc_, absum_, M, C, c0, a);
-        size_t g = ((size_t)(N + gr - 1) / gr * 16 + 255) / 256 * 256, l = 256;
-        run("dec_gemv", k, 1, &g, &l);
-      } else {
-        const int gr = std::min(N <= 4096 ? 1 : N <= 8192 ? 2 : 4, 2);
-        cl_kernel k = get("decode", "-cl-intel-256-GRF-per-thread -DQT=8 -DGROWS=" + std::to_string(gr) + " -DTB=" +
-                                         std::to_string(rows), "gemv_mt");
-        int T = rows, lc = ldc;
-        set_args(k, 0, w.raw, N, K, tabs_, aq_, asc_, absum_, M, T, C, lc, c0, a);
-        size_t g = ((size_t)(N + gr - 1) / gr * 16 + 255) / 256 * 256, l = 256;
-        run("dec_gemv", k, 1, &g, &l);
-      }
-      return;
-    }
-    cl_kernel k = get("gemm", "-cl-intel-256-GRF-per-thread -DQTYPE=8 -DACT32", "gemm");
-    int M = Mp, N = w.N, K = w.K, lc = ldc, co = 0;
-    const int nsb = K / 256, splits = K > 8192 ? (nsb + 16) / 17 : 1, rgroup = 4;
-    int wgy = 1;
-    while (wgy < 8 && (Mp / 16) % (wgy * 2) == 0) wgy *= 2;
-    size_t g[2] = {(size_t)N * (Mp / 16 / wgy), (size_t)wgy}, l[2] = {16, (size_t)wgy};
-    for (int pass = 0; pass < (two_ ? 2 : 1); ++pass)  // (two_: the residual's pass accumulates)
-      for (int sp = 0; sp < splits; ++sp) {
-        int s0 = nsb * sp / splits, s1 = nsb * (sp + 1) / splits, ac = sp == 0 && pass == 0 ? 0 : 1;
-        if (pass == 0) set_args(k, 0, w.wq, w.wh, aq_, asc_, absum_, C, M, N, K, lc, co, ac, rgroup, s0, s1);
-        else set_args(k, 0, w.wq, w.wh, aq2_, asc2_, absum2_, C, M, N, K, lc, co, ac, rgroup, s0, s1);
-        run(Mp >= 256 ? "enc_gemm" : "dec_gemm", k, 2, g, l);
-      }
-  }
-  cl_mem view(cl_mem b, size_t off, size_t bytes) {
-    cl_buffer_region r{off, bytes};
-    cl_int err;
-    cl_mem v = clCreateSubBuffer(b, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &r, &err);
-    CL_CHECK(err);
-    mems_.push_back(v);
-    return v;
+    e_.cur_T_ = rows ? rows : Mp;
+    e_.q2_off_ = !two_;
+    e_.linear(!rows ? "enc_gemm" : rows <= 8 ? "dec_gemv" : "dec_gemm", w, Mp, C, ldc, 0, 0, true);
   }
   void bias_gelu(cl_mem y, int N, cl_mem b, int M, cl_mem pos) {
     cl_kernel k = wk("wh_bias_gelu");
@@ -591,18 +476,18 @@ class WhisperEngine : public whisper::Backend {
   // the LayerNorm of x's rows quantized for the next GEMM in one launch; with y: x += y + rb first (the residual of
   // the projection before it). Rows >= valid as zeros (ops.cl wh_ln_quant)
   void ln_quant(cl_mem x, cl_mem y, cl_mem rb, int D, int valid, cl_mem g, cl_mem b, int Mp) {
-    cl_kernel k = get("ops", two_ ? q2defs_ : std::string(), "wh_ln_quant");
+    cl_kernel k = ok("wh_ln_quant");
     int wr = y ? 1 : 0, d = D, MM = Mp, mv = valid, a32 = 1;
     cl_mem yy = y ? y : x, bb = rb ? rb : g;
-    set_args(k, 0, x, yy, bb, wr, d, MM, mv, g, b, aq_, asc_, absum_, a32);
+    set_args(k, 0, x, yy, bb, wr, d, MM, mv, g, b, e_.aq_, e_.asc_, e_.absum_, a32);
     size_t gw[2] = {256, (size_t)Mp}, lw[2] = {256, 1};
     run("ln_quant", k, 2, gw, lw);
   }
   // gelu(ff + b) of the FFN's rows quantized for fc2 (ops.cl wh_gelu_quant)
   void gelu_quant(cl_mem ff, int F, cl_mem b, int Mp, int valid) {
-    cl_kernel k = get("ops", two_ ? q2defs_ : std::string(), "wh_gelu_quant");
+    cl_kernel k = ok("wh_gelu_quant");
     int f = F, MM = Mp, mv = valid, a32 = 1;
-    set_args(k, 0, ff, f, b, MM, mv, aq_, asc_, absum_, a32);
+    set_args(k, 0, ff, f, b, MM, mv, e_.aq_, e_.asc_, e_.absum_, a32);
     size_t gw[2] = {256, (size_t)Mp}, lw[2] = {256, 1};
     run("gelu_quant", k, 2, gw, lw);
   }
@@ -637,8 +522,7 @@ class WhisperEngine : public whisper::Backend {
       if (need > save_bytes_) {
         if (save_) {
           clFinish(cl_.queue);
-          mems_.erase(std::find(mems_.begin(), mems_.end(), save_));
-          clReleaseMemObject(save_);
+          e_.free_buf(save_);
         }
         save_ = buf(need);
         save_bytes_ = need;
@@ -695,7 +579,7 @@ class WhisperEngine : public whisper::Backend {
         //  14-minute file that cascaded into windows starting elsewhere and 100 fewer words with beam 5: kept at 5)
         static const int rb_max = getenv("ARC_WH_RB") ? std::clamp(atoi(getenv("ARC_WH_RB")), 1, 8) : 5;
         const int S = (A + 191) / 192, rb = std::min(n, rb_max);
-        cl_kernel k = get("whisper", "-DRB=" + std::to_string(rb), "wh_cross_part");
+        cl_kernel k = wk("wh_cross_part", "-DRB=" + std::to_string(rb));
         int d = D, nn = n, a = A, ap = Ap_, s = S;
         cl_mem sv = save_ ? save_ : att_;
         set_args(k, 0, y_, d, nn, part_ ? W.ck16b : W.ck16, part_ ? W.cv16b : W.cv16, a, ap, s, pm_, pl_, po_, hm, sv);

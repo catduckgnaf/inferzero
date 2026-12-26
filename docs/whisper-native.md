@@ -111,6 +111,10 @@ transcript: greedy (speed matters there, the accurate pass fixes it afterwards).
   forms): ~0.85 GB, plus per window the cross-attention K / V of the 4 decoder layers (1,500 x 1280 x 2 x 4, f16:
   ~30 MB) and the decoder's self-attention cache (448 positions, x 5 with beam 5). Loaded on demand next to the LLM
   and counted in the GPU budget (`--ctx auto` leaves room for it, as for the image encoders).
+- **On the shared engine since 2026-12-25:** `WhisperEngine` holds an `Engine` without a language model (`Engine::Bare`).
+  Its products go through `linear` and its encoder's attention through `vit_attention`, so both take the GPU kind's
+  choices, XMX included. Kernels of its own (`whisper.cl`): the convolutions' reordering, the embedding, the biases and
+  the decoder's attention.
 
 ## The pipeline
 

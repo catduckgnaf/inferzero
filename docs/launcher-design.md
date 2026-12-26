@@ -6,7 +6,9 @@ The user, 2026-12-02: "regular users will have problems setting inferzero if its
 in the launcher". Both launchers now have two levels:
 
 - **The main path asks only for the model.** The rest is picked: Fit auto, the chunk, the GPU order and split, the
-  decoded weights kept, the drafting and images, the best measured settings for this PC.
+  decoded weights kept, the drafting and images, the best measured settings for this PC. (Since 2026-12-25 the context,
+  the prompt chunk and, with two GPUs or more, the GPUs are on the main path too, each with its default: "Choosing the
+  GPUs from a list" below.)
 - **A plain summary** of what Start will do, under the model:
   - Windows: the GPU, the context, the memory, "Uses X GiB of RAM to make prompts faster (change in Advanced)" and
     what was picked;
@@ -167,6 +169,16 @@ and free memory, PCIe link. It also serves the launchers of a PC whose driver li
 - **With a split** each ticked card says what it holds ("holds 12 GB": weights, context and buffers, from the plan), and
   "slow link" in a tensor split on less than about 12 GB/s. The model table's "Fits" and "Auto context" are for the
   ticked cards: the selected model from its plan, the others by an estimate.
+
+## Choosing the mode (built 2026-12-25)
+
+A model with more than one mode (serverz `--list-models`, `"modes"`: Qwen4, Flash Next, NemoChonk) has a **Mode** row
+above the context: Fast, Balanced, Precise. Nothing is chosen for the user (the user, 2026-12-25): Start reads "Choose
+a mode" until there is a choice, which is kept for that model (`~/.inferzero/mode-choice.tsv` on Windows, the fourth
+word of `launcher-models` on Linux). Starts that have nobody to ask (a service, Docker, `--yes`) take the model's
+default and say so. The rules are in `scripts/modes.ps1`, the row in `scripts/launcher-modes.ps1`. The switches of
+before (`--fast`, `--precise`, `--faster-precise`, `--precise-f16` and zero-server's) are refused with the new name;
+an old preset or a running server's saved options are read in the new words.
 
 ## What changes for the user
 

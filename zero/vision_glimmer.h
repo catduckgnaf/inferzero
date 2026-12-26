@@ -196,7 +196,7 @@ class VisionGlimmer : public ImageGridEncoder {
   }
 
  private:
-  // (the XMX forms are not compared with this encoder yet: heads of 96 have no vit_attn_x form)
+  // (the XMX forms: vision_testz --compare measures them; off until it has)
   bool kind_xmx() const override { return false; }
   bool loaded_ = false;
   float mean_[3] = {0.5f, 0.5f, 0.5f}, std_[3] = {0.5f, 0.5f, 0.5f};

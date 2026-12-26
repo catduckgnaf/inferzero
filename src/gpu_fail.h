@@ -11,6 +11,7 @@
 //   it, ARC_IGNORE_HANG=1 runs anyway. A marker that cannot be read is ignored with a warning, never taken for a hang.
 #pragma once
 #include "platform.h"
+#include "stop_signal.h"
 #include "app_dir.h"
 #include <atomic>
 #include <chrono>
@@ -318,6 +319,7 @@ inline void check_marker() {
 //  nothing, quietly. A child process, no GPU call)
 inline void kernel_lines() {
 #ifndef _WIN32
+  const stopsig::Unblocked let_through;  // (timeout ends them with a SIGTERM)
   // (journalctl gives an unprivileged user nothing with exit code 0: dmesg then)
   FILE* p = popen("{ o=$(timeout 5 journalctl -k -n 30 --no-pager -q 2>/dev/null); if [ -n \"$o\" ]; then printf '%s\\n' \"$o\"; "
                   "else timeout 5 dmesg 2>/dev/null | tail -n 30; fi; } 2>/dev/null", "r");

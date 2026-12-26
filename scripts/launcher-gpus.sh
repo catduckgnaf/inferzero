@@ -103,12 +103,19 @@ gl_main() {  # INDEX: a ticked card made the main one, the others in their order
   for i in "${GL_SEL[@]}"; do [ "$i" = "$1" ] || n+=("$i"); done
   GL_SEL=("${n[@]}")
 }
+# ID: GL_DIE, the chip a tensor split needs alike (zero/gemm/kind.h same_tp_die): the B580, B570, B60 and B50 are one,
+# the B65 and B70 another; every other card its own device ID
+gl_die() {
+  case "$1" in 0x[eE]2[01]?) GL_DIE=bmg-g21;; 0x[eE]22?) GL_DIE=bmg-g31;; *) GL_DIE=$1;; esac
+}
 # LAYER_WHY: GL_WHY_T / GL_WHY_L, why the ticked cards cannot run a tensor / a layer split ("": they can)
 gl_reasons() {
-  local i f=${GL_SEL[0]:-0}
+  local i f=${GL_SEL[0]:-0} first
+  gl_die "${GL_ID[$f]}"; first=$GL_DIE
   GL_WHY_T=""; GL_WHY_L=${1:-}
   for i in "${GL_SEL[@]}"; do
-    [ "${GL_DRV[$i]}/${GL_ID[$i]}" = "${GL_DRV[$f]}/${GL_ID[$f]}" ] || GL_WHY_T="needs cards of the same model"
+    gl_die "${GL_ID[$i]}"
+    [ "${GL_DRV[$i]}/$GL_DIE" = "${GL_DRV[$f]}/$first" ] || GL_WHY_T="needs cards with the same chip"
   done
 }
 gl_split() {  # GL_USE: the split a start uses: the chosen one, else the other where that one cannot run, else none
@@ -252,6 +259,7 @@ gl_cmd() {  # KEY DRAFT IMG: the environment and command of a start on one GPU, 
   local path
   path=$(model_path "$1") || return 1
   MTP=0; SEL_DRAFT=$2; SEL_IMG=$3; GPUS=0
+  [ -n "${MODE:-}" ] || MODE=${TUI_MODE[$1]:-}
   best_auto "$1" > /dev/null
   [ "$SEL_DRAFT" != off ] || DSPARK=off
   dspark_pick "$path" > /dev/null || return 1

@@ -219,6 +219,7 @@
         while (!e.ckpts_.empty() && e.ckpts_.back().pos >= recs[r].pos) e.ckpts_.pop_back();
         e.ckpts_.push_back(std::move(recs[r]));
       }
+      e.ckpt_count_ram();
     }
   };
 

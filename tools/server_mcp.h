@@ -1072,10 +1072,13 @@ inline void api(const HttpRequest& rq, HttpResponse& rs, const std::string& proj
           if (auto cl = client(c.name, err)) cls.push_back(cl);
       std::vector<std::string> errs(cls.size());
       std::vector<std::thread> th;
-      for (size_t i = 0; i < cls.size(); ++i)
-        th.emplace_back([&, i] {
+      th.reserve(cls.size());
+      for (size_t i = 0; i < cls.size(); ++i) {
+        auto one = [&, i] {
           try { cls[i]->ensure_started(); } catch (const std::exception& e) { errs[i] = e.what(); }
-        });
+        };
+        try { th.emplace_back(one); } catch (const std::system_error&) { one(); }  // (no thread to be had: here)
+      }
       for (auto& t : th) t.join();
       Json r = Json::object(), ts = Json::array(), es = Json::array();
       std::string instr;

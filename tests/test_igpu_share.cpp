@@ -1,10 +1,13 @@
 // An integrated GPU's share of the RAM as the plans count it (src/igpu_share.h, issue #127), host only: the
-// total-based cap, the available-based one (Linux), and the cases that came from users' machines.
+// total-based cap, the available-based one (Linux), and the cases that came from users' machines; and the available RAM
+// read from a /proc/meminfo text (plat::parse_meminfo, #129).
 // Build: .\build.ps1 tests\test_igpu_share.cpp   Run: .\bin\test_igpu_share.exe   (prints ALL OK)
-// Linux: g++ -std=c++17 -O1 tests/test_igpu_share.cpp -o /tmp/test_igpu_share && /tmp/test_igpu_share
+// Linux: g++ -std=c++20 -O1 tests/test_igpu_share.cpp -o /tmp/test_igpu_share && /tmp/test_igpu_share
 #include "../src/igpu_share.h"
+#include "../src/platform.h"
 #include <cmath>
 #include <cstdio>
+#undef near  // (windows.h defines it)
 
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); ++fails; } } while (0)
@@ -57,6 +60,33 @@ int main() {
     // RAM unknown: no limit
     CHECK(igpu::cache_room(0, gib(22.28), gib(17.08), eng, bes) == 0);
     CHECK(igpu::cache_room(ram, 0, gib(17.08), eng, bes) == 0);
+  }
+  // /proc/meminfo as a 7.3.8 kernel writes it (a 45-GiB machine, part of the text): the pages the GPU drivers keep,
+  // free for their buffers only, are apart from MemAvailable, which leaves them out (#129)
+  {
+    const char* text =
+        "MemTotal:       47457336 kB\nMemFree:        19799020 kB\nMemAvailable:   38491104 kB\n"
+        "Buffers:            7076 kB\nCached:         19131928 kB\nGPUActive:       4837296 kB\n"
+        "GPUReclaim:      1399988 kB\nHugePages_Total:       0\nDirectMap4k:    47104552 kB\n";
+    const plat::MemInfo m = plat::parse_meminfo(text);
+    CHECK(m.listed && m.gpu_kept == 1399988ull * 1024 && m.avail == 38491104ull * 1024);
+    // an older kernel: no such line, MemAvailable alone
+    const plat::MemInfo o =
+        plat::parse_meminfo("MemTotal:       32296960 kB\nMemFree:  1048576 kB\nMemAvailable: 16882074 kB\n");
+    CHECK(!o.listed && o.gpu_kept == 0 && o.avail == 16882074ull * 1024);
+    // the line there with nothing kept; the last line without a line end; no MemAvailable: unknown, not the kept part
+    CHECK(plat::parse_meminfo("MemAvailable: 100 kB\nGPUReclaim: 0 kB").listed);
+    CHECK(plat::parse_meminfo("MemAvailable: 100 kB\nGPUReclaim: 28 kB").gpu_kept == 28 * 1024);
+    const plat::MemInfo u = plat::parse_meminfo("GPUReclaim: 28 kB\n");
+    CHECK(u.avail == 0 && u.gpu_kept == 0 && plat::parse_meminfo("").avail == 0);
+    CHECK(plat::ram_gpu_takes(0) == 0 && plat::ram_gpu_takes(1ull << 60) <= 1ull << 60);
+    // a run after a run: 5 GiB of buffers made since the load from kept pages. Counted, the room is as on a cleared
+    // machine; left out of both figures, the buffers would be taken off a second time as still to come
+    const uint64_t eng = gib(5.0), bes = gib(0.4);
+    const uint64_t cleared = igpu::cache_room(ram, gib(26.0), gib(21.0), eng, bes);
+    CHECK(near(cleared, 16.6));
+    CHECK(igpu::cache_room(ram, gib(16.0) + gib(10.0), gib(16.0) + gib(5.0), eng, bes) == cleared);
+    CHECK(near(igpu::cache_room(ram, gib(16.0), gib(16.0), eng, bes), 6.6));
   }
   // the available RAM unknown (0): no available-based cap
   CHECK(igpu::avail_cap(ram, 0) == 0);

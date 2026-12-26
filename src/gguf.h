@@ -4,6 +4,7 @@
 // expert file) has its name, type and shape but no data (data == nullptr).
 #pragma once
 // (see enc_weight_bytes below: the encoders' GPU footprint for --ctx auto)
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -120,6 +121,7 @@ class GgufFile {
   std::vector<GgufTensor> tensors;
   std::unordered_map<std::string, size_t> tensor_index;
 
+  GgufFile() = default;  // (no file: an engine without a language model, zero/engine.h Bare)
   explicit GgufFile(const std::string& path_) : path(path_) {
     if (!fm_.open(path.c_str())) throw std::runtime_error("cannot open " + path);
     try {  // (a file that fails to parse: no handle or mapping left open; the destructor does not run here)
@@ -512,6 +514,23 @@ class GgufFile {
       if (offs[i] > size_ - data_start || t.nbytes > size_ - data_start - offs[i])
         throw std::runtime_error("gguf: tensor out of range " + t.name);
       t.data = base_ + data_start + offs[i];
+    }
+    // (two tensors on the same bytes: one of them was cut short, so the model would answer nonsense. llama.cpp's
+    //  llama-gguf-split reads type 43 as one byte an element, Unsloth's MXFP8 holds 33 bytes for 32: a merged
+    //  DeepSeek-V4.1 lost the end of its Engram table that way, issue #131)
+    std::vector<uint64_t> by(nt);
+    for (uint64_t i = 0; i < nt; ++i) by[i] = i;
+    std::sort(by.begin(), by.end(), [&](uint64_t a, uint64_t b) { return offs[a] < offs[b]; });
+    uint64_t end = 0, last = 0;
+    for (uint64_t i : by) {
+      if (tensors[i].nbytes == 0) continue;
+      if (offs[i] < end)
+        throw std::runtime_error("gguf: " + path + ": " + tensors[last].name + " (type " +
+                                 std::to_string(tensors[last].type) + ") runs into " + tensors[i].name +
+                                 ": the file is damaged, perhaps by a tool that merged its parts without knowing "
+                                 "that type. Load the first of the original parts instead");
+      end = offs[i] + tensors[i].nbytes;
+      last = i;
     }
   }
 };

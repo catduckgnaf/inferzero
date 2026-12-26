@@ -669,6 +669,7 @@
   // (a chunk inside a longer prompt); the words past a row's last whole block hold ones, which neither may read as keys
   double attnfx_check(int qr = 0) {
     zrt::LaunchReal real_;  // (run for real under runz --spill-dry: attn_fxq's check comes at its first use)
+    const zrt::OomThrows oom_;  // (no room for its small buffers on a full card: attn_q8 kept, not the process's end)
     const char* name = qr ? "attn_fxq" : attnfx_name();
     const int hpg = hp.n_head / hp.n_head_kv, hd = attn_hd(), nh = hpg;
     const int tpw = attn_tpw(), lsz = attn_lsz();
@@ -741,7 +742,7 @@
       for (cl_mem& m : bufs) free_buf(m);
       throw;
     } catch (const std::exception& e) {
-      zlog::eprintf("inferzero: %s does not build here (%s): attn_q8\n", name, e.what());
+      zlog::eprintf("inferzero: %s not used here, its check did not run (%s): attn_q8\n", name, e.what());
       worst = -1;
     }
     for (cl_mem& m : bufs) free_buf(m);
@@ -830,7 +831,38 @@
     }();
     return v;
   }
-  int gdn_rows() const { return gdn_rows_env() ? gdn_rows_env() : gemm_defaults().gdn_rows == 4 ? 4 : 8; }
+  // ARC_GDN_FAST (opt-in bitmask, default 0 on every kind): fast SLM-staged forms of gdn_ahead.cl's three kernels,
+  // bit for bit identical to =0 (bit 1: gdn_state cooperative SLM staging + kh-adjacent head scheduling + GS_R=4;
+  // bit 2: gdn_kq coalesced RD8 SLM staging; bit 4: gdn_abt paired multi-SG work-group sharing K K^T and Q K^T;
+  // =7: all three).
+  static int gdn_fast_env() {
+    static const char* e = getenv("ARC_GDN_FAST");
+    static const int v = [] {
+      if (!e) return -1;
+      const int f = atoi(e);
+      if (f >= 0 && f <= 7) return f;
+      zlog::eprintf("inferzero: ARC_GDN_FAST=%d: 0..7 (the kind's)\n", f);
+      return -1;
+    }();
+    return v;
+  }
+  // (Qwen's form only: one update a token, heads of 128 rows, 16 lanes)
+  int gdn_fast() const {
+    if (hp.gdn_steps != 1 || hp.gdn_vd() != 128 || gdnx_8()) return 0;
+    const int e = gdn_fast_env();
+    return e >= 0 ? e : gemm_defaults().gdn_fast;
+  }
+  uint32_t gdn_slm_cap() const { return zrt::slm_bytes(zrt::D().dev); }
+  bool gdn_state_slm() const {
+    if (!(gdn_fast() & 1)) return false;
+    const uint32_t slm = gdn_slm_cap();
+    return !slm || slm >= 60u * 1024u;
+  }
+  int gdn_rows() const {
+    if (gdn_rows_env()) return gdn_rows_env();
+    if (gdn_state_slm()) return 4;
+    return gemm_defaults().gdn_rows == 4 ? 4 : 8;
+  }
   // x, ab (the raw projections), S, o as gdn_recur -DFUSE_GATES; work: the operands' room, the piece cut to fit it
   void gdna_run(cl_mem x, int C, cl_mem ab, int nk, int nv, cl_mem S, int T, cl_mem o, cl_mem dtb, cl_mem ssa,
                 cl_mem work, int piece) {
@@ -840,10 +872,18 @@
     if (seg <= 0) throw std::logic_error("gdna_run: no room for a block");
     const bool g8 = gdnx_8();
     const char *nq = g8 ? "gdn_kq8" : "gdn_kq", *nt = g8 ? "gdn_abt8" : "gdn_abt",
-               *ns = g8 ? "gdn_state8" : "gdn_state";
+               *ns = g8 ? "gdn_state8" : "gdn_state", *part = g8 ? "gdna8" : "gdna";
+    const int gf = gdn_fast();  // (0 at 8 lanes and with several updates a token)
+    const uint32_t slm = gdn_slm_cap();
+    const bool kq_slm = (gf & 2) && (!slm || slm >= 36u * 1024u);
+    const int rep = (nk > 0 && nv % nk == 0) ? nv / nk : 1;
+    const bool abt_pair = (gf & 4) && rep >= 2 && rep <= 4 && (!slm || slm >= (uint32_t)(2 + 2 * rep) * 4096u);
     const std::string d = gdna_defs();
-    cl_kernel kq = kernel(g8 ? "gdna8" : "gdna", d, nq), kt = kernel(g8 ? "gdna8" : "gdna", d, nt),
-              ks = g8 ? kernel("gdna8", d, ns) : kernel("gdna", d + (gdn_rows() == 4 ? " -DGS_R=4" : ""), ns);
+    const std::string sd = g8 ? "" : std::string(gdn_rows() == 4 ? " -DGS_R=4" : "") +
+                                     (gdn_state_slm() ? " -DGS_SLM" : "");
+    cl_kernel kq = kernel(part, d + (kq_slm ? " -DGKQ_SLM" : ""), nq),
+              kt = kernel(part, d + (abt_pair ? " -DGABT_REP=" + std::to_string(rep) : ""), nt),
+              ks = kernel(part, d + sd, ns);
     for (int c0 = 0; c0 < T; c0 += seg) {
       const int t = std::min(seg, T - c0), nb = (t + bt - 1) / bt;
       const cl_mem abt = from(work, (size_t)nk * (seg / bt) * kqb);
@@ -851,13 +891,14 @@
       // (the state's sub-groups: 8 or 4 rows each; at 8 lanes 4 share 8 rows, gdn_ahead8.cl GS_Q)
       const size_t one = g8 ? 8 : 16, sgs = g8 ? (size_t)vd / 8 * 4 : (size_t)vd / gdn_rows();
       const size_t wg = g8 ? 32 : std::min<size_t>(sgs, 16) * 16;
-      const size_t gq = (size_t)nk * nb * one, gt = (size_t)nv * nb * one, gs = (size_t)nv * sgs * one;
+      const size_t lq = kq_slm ? 256 : one, lt = abt_pair ? one * rep : one;  // (ARC_GDN_FAST's larger work-groups)
+      const size_t gq = (size_t)nk * nb * lq, gt = (size_t)(abt_pair ? nk : nv) * nb * lt, gs = (size_t)nv * sgs * one;
       set_args(kq, 0, x, C, nk, c0, t, nb, work);
       launch_bytes(kb + (uint64_t)t * (1 + R) * nk * 512);
-      run(nq, kq, 1, &gq, &one);
+      run(nq, kq, 1, &gq, &lq);
       set_args(kt, 0, x, C, nk, nv, c0, t, nb, work, ab, dtb, ssa, abt);
       launch_bytes(kb + tb + (uint64_t)t * (1 + R) * (nk * 512 + nv * 4));
-      run(nt, kt, 1, &gt, &one);
+      run(nt, kt, 1, &gt, &lt);
       set_args(ks, 0, x, C, nk, nv, c0, t, nb, work, abt, S, o);
       launch_bytes(kb + tb + 2ull * S->size + (uint64_t)t * (1 + R) * nv * vd * 4);
       run(ns, ks, 1, &gs, &wg);
@@ -875,7 +916,8 @@
     static std::map<std::string, bool> known;
     std::lock_guard<std::mutex> g(mu);
     const char* form = gdnx_8() ? "|8" : gdn_rows() == 4 ? "|r4" : "";
-    const std::string key = cl_.device_id + (gdn_xemu() ? "|emulated" : "") + form + gdn_defs_;
+    const std::string key = cl_.device_id + (gdn_xemu() ? "|emulated" : "") + form +
+                            (gdn_fast() ? "|f" + std::to_string(gdn_fast()) : "") + gdn_defs_;
     auto it = known.find(key);
     if (it == known.end()) {
       it = known.emplace(key, gdnx_check(true)).first;
@@ -883,7 +925,8 @@
         zlog::eprintf("inferzero: DeltaNet with its products made ahead (ARC_GDN_AHEAD), pieces of %d tokens%s: "
                       "checked against %s\n", gdn_ahead(),
                       (std::string(gdn_xemu() ? ", DPAS emulated" : "") +
-                       (gdnx_8() ? ", 8 lanes" : gdn_rows() == 4 ? ", 4 state rows a sub-group" : "")).c_str(),
+                       (gdnx_8() ? ", 8 lanes" : gdn_rows() == 4 ? ", 4 state rows a sub-group" : "") +
+                       (gdn_fast() ? ", ARC_GDN_FAST=" + std::to_string(gdn_fast()) : "")).c_str(),
                       hp.gdn_steps > 1 ? "gdn_recur" : "gdn_chunk");
     }
     gdna_ = it->second;

@@ -70,12 +70,15 @@ QTYPE 7 of `gemm.cl` (`kGemmQ8M`).
 | `ink_attn_x8.cl` | `ink_attn_pack8` | item 7 (Inkling) | the kit's packed comparison form (`pp_kit iattn`); deleted with it | `pp_kit iattn` | opt-in |
 | `ink_attn_x.cl` | `ink_attn_x` | item 7 (Inkling) | Inkling's prompt attention as flash attention on f16 DPAS, 8 rows a sub-group (`zero/xe2/engine_ink_x.h`); the prompt form of the B-series, `ARC_ATTN_PLAN=tile=3` by hand on other 16-lane XMX GPUs | the first chunk against `ink_attn_pt`, KL against f32 | default since 2026-12-18 |
 | `moe.cl` | `moe_combine` | item 7 | ExpertTiles prologue / epilogue: routing, scan, scatter, combine (every MoE model and the TP shards use them) | golden 35B / Inkling, test_route | old default |
+| `moe.cl` | `moe_combine_vec` | item 7 | `moe_combine` at 128 registers, four values a work-item, prompt chunks (ARC_MOE_COMBINE=1) | bit for bit with `moe_combine` | opt-in |
+| `moe.cl` | `moe_combine_vec1` | item 7 | the same at 1-7 rows, one value a work-item (ARC_MOE_COMBINE=1) | bit for bit with `moe_combine` | opt-in |
 | `moe.cl` | `moe_down` | item 7 | deleted once no supported model uses GSQ legacy (owner: the 35B 2-bit GSQ file) | golden with a GSQ file | old default |
 | `moe.cl` | `moe_gateup` | item 7 | deleted once no supported model uses GSQ legacy (owner: the 35B 2-bit GSQ file) | golden with a GSQ file | old default |
 | `moe.cl` | `moe_gelu_mul` | item 7 | ExpertTiles prologue / epilogue: routing, scan, scatter, combine (every MoE model and the TP shards use them) | golden 35B / Inkling, test_route | old default |
 | `moe.cl` | `moe_quant` | item 7 | ExpertTiles prologue / epilogue: routing, scan, scatter, combine (every MoE model and the TP shards use them) | golden 35B / Inkling, test_route | old default |
 | `moe.cl` | `moe_route` | item 7 | ExpertTiles prologue / epilogue: routing, scan, scatter, combine (every MoE model and the TP shards use them) | golden 35B / Inkling, test_route | old default |
 | `moe.cl` | `moe_route1` | item 7 | ExpertTiles prologue / epilogue: routing, scan, scatter, combine (every MoE model and the TP shards use them); its body also runs in the router's own launch, `ARC_MOE_ROUTE_EPI` (`-DMROUTE` of `gemv` / `gemv_v` / `gemv_bf16` / `ink_mm_f32_sg`) | golden 35B / Inkling, test_route | old default |
+| `moe.cl` | `moe_route_rows` | item 7 | ExpertTiles prologue: the routing, scan and scatter of a check's 2-8 rows in one launch (`ARC_MOE_ROUTE_ROWS`); not on a split model nor with tiles of 16 slots | test_route (the three kernels' ids, weights, slots and tiles) | old default |
 | `moe.cl` | `moe_scan` | item 7 | ExpertTiles prologue / epilogue: routing, scan, scatter, combine (every MoE model and the TP shards use them) | golden 35B / Inkling, test_route | old default |
 | `moe.cl` | `moe_scatter` | item 7 | ExpertTiles prologue / epilogue: routing, scan, scatter, combine (every MoE model and the TP shards use them) | golden 35B / Inkling, test_route | old default |
 | `moe_one.cl` | `moe_one` | item 7 | ExpertTiles strategy, the experts with one scale a column and a token | KL against f32 (prompt), the B580 | on in Qwen4's fast mode on a B580 and a B60, in its precise modes there and on an A770, else opt-in (`ARC_MOE_ONE`) |
@@ -245,7 +248,7 @@ QTYPE 7 of `gemm.cl` (`kGemmQ8M`).
 | `ops_vit.cl` | `g4v_qkv_hd` | Phase 3: encoders | stays the vision / audio tower's own kernel (`vit_*`, Gemma 4 vision `g4v_*`, Gemma 4 audio `a4_*`) | contributor with vision / audio models | old default |
 | `ops_vit.cl` | `g4v_std` | Phase 3: encoders | stays the vision / audio tower's own kernel (`vit_*`, Gemma 4 vision `g4v_*`, Gemma 4 audio `a4_*`) | contributor with vision / audio models | old default |
 | `ops_vit.cl` | `vit_add` | Phase 3: encoders | stays the vision / audio tower's own kernel (`vit_*`, Gemma 4 vision `g4v_*`, Gemma 4 audio `a4_*`) | contributor with vision / audio models | old default |
-| `ops_vit.cl` | `vit_attn_rows` | Phase 3: encoders | the encoders' attention (`strategies/vit_attn.h`) since 2026-12-16; Whisper launches it itself | contributor with vision / audio models | old default |
+| `ops_vit.cl` | `vit_attn_rows` | Phase 3: encoders | the encoders' attention (`strategies/vit_attn.h`) since 2026-12-16, Whisper's since 2026-12-25 | contributor with vision / audio models | old default |
 | `ops_vit.cl` | `vit_bias_act` | Phase 3: encoders | stays the vision / audio tower's own kernel (`vit_*`, Gemma 4 vision `g4v_*`, Gemma 4 audio `a4_*`) | contributor with vision / audio models | old default |
 | `ops_vit.cl` | `vit_gemm_f16` | Phase 3: encoders | the `f16_encoder` strategy (`strategies/f16.h`) since 2026-12-16 | contributor with vision models | old default |
 | `ops_vit.cl` | `vit_ln` | Phase 3: encoders | stays the vision / audio tower's own kernel (`vit_*`, Gemma 4 vision `g4v_*`, Gemma 4 audio `a4_*`) | contributor with vision / audio models | old default |
@@ -254,6 +257,7 @@ QTYPE 7 of `gemm.cl` (`kGemmQ8M`).
 | `tp.cl` | `tp_add` | with each model's split (3.15) | the device sum post-op (generation and prompt forms) | golden tp2 / tp3 / layer under ARC_TP_SIM; contributors with several GPUs | old default |
 | `tp.cl` | `tp_half` | with each model's split (3.15) | the device sum post-op (generation and prompt forms) | golden tp2 / tp3 / layer under ARC_TP_SIM; contributors with several GPUs | old default |
 | `tp.cl` | `tp_moe_combine` | with each model's split (3.15) | the device sum post-op (generation and prompt forms) | golden tp2 / tp3 / layer under ARC_TP_SIM; contributors with several GPUs | old default |
+| `tp.cl` | `tp_moe_combine_vec` | with each model's split (3.15) | `tp_moe_combine` with four values a work-item, prompt chunks (ARC_MOE_COMBINE=1) | bit for bit with `tp_moe_combine` | opt-in |
 | `tp.cl` | `tp_moe_mask` | with each model's split (3.15) | the device sum post-op (generation and prompt forms) | golden tp2 / tp3 / layer under ARC_TP_SIM; contributors with several GPUs | old default |
 | `tp.cl` | `tp_moe_scatter` | with each model's split (3.15) | the device sum post-op (generation and prompt forms) | golden tp2 / tp3 / layer under ARC_TP_SIM; contributors with several GPUs | old default |
 | `tp.cl` | `tp_moe_tiles1` | with each model's split (3.15) | the device sum post-op (generation and prompt forms) | golden tp2 / tp3 / layer under ARC_TP_SIM; contributors with several GPUs | old default |
@@ -265,21 +269,21 @@ QTYPE 7 of `gemm.cl` (`kGemmQ8M`).
 | `vit_x.cl` | `vit_attn_x` | Phase 3: encoders | the encoders' attention on XMX, 16 and 8 lanes (`strategies/vit_attn.h`, `ARC_VIT_ATTN_XMX=1`) | owners of XMX cards with vision models | default on the B-series for Qwen's image encoders since 2026-12-18, NemoChonk's (heads of 128) since 2026-12-26; opt-in elsewhere |
 | `vit_x.cl` | `vit_gemm_x` | Phase 3: encoders | the `f16_encoder` strategy on XMX, 16 and 8 lanes (`strategies/f16.h`, `ARC_VIT_XMX=1`) | owners of XMX cards with vision models | default on the B-series for Qwen's image encoders since 2026-12-18, NemoChonk's (two-pass modes) since 2026-12-26; opt-in elsewhere |
 | `vit_x.cl` | `vit_pack_x` | Phase 3: encoders | the `f16_encoder` strategy on XMX: the rows to f16 in front of `vit_gemm_x` | owners of XMX cards with vision models | default on the B-series for Qwen's image encoders since 2026-12-18, opt-in elsewhere |
-| `whisper.cl` | `wh_bias` | Phase 3: encoders | stays Whisper's own kernel (its GEMM: `f16_encoder`) | contributor with Whisper | old default |
-| `whisper.cl` | `wh_bias_gelu` | Phase 3: encoders | stays Whisper's own kernel (its GEMM: `f16_encoder`) | contributor with Whisper | old default |
-| `whisper.cl` | `wh_bias_res` | Phase 3: encoders | stays Whisper's own kernel (its GEMM: `f16_encoder`) | contributor with Whisper | old default |
-| `whisper.cl` | `wh_ckv_pack` | Phase 3: encoders | stays Whisper's own kernel (its GEMM: `f16_encoder`) | contributor with Whisper | old default |
-| `whisper.cl` | `wh_cross_comb` | Phase 3: encoders | stays Whisper's own kernel (its GEMM: `f16_encoder`) | contributor with Whisper | old default |
-| `whisper.cl` | `wh_cross_part` | Phase 3: encoders | stays Whisper's own kernel (its GEMM: `f16_encoder`) | contributor with Whisper | old default |
-| `whisper.cl` | `wh_embed` | Phase 3: encoders | stays Whisper's own kernel (its GEMM: `f16_encoder`) | contributor with Whisper | old default |
-| `whisper.cl` | `wh_h2f` | Phase 3: encoders | stays Whisper's own kernel (its GEMM: `f16_encoder`) | contributor with Whisper | old default |
-| `whisper.cl` | `wh_im2col1` | Phase 3: encoders | stays Whisper's own kernel (its GEMM: `f16_encoder`) | contributor with Whisper | old default |
-| `whisper.cl` | `wh_im2col2` | Phase 3: encoders | stays Whisper's own kernel (its GEMM: `f16_encoder`) | contributor with Whisper | old default |
-| `whisper.cl` | `wh_kv_copy` | Phase 3: encoders | stays Whisper's own kernel (its GEMM: `f16_encoder`) | contributor with Whisper | old default |
-| `whisper.cl` | `wh_kv_store` | Phase 3: encoders | stays Whisper's own kernel (its GEMM: `f16_encoder`) | contributor with Whisper | old default |
-| `whisper.cl` | `wh_layernorm` | Phase 3: encoders | stays Whisper's own kernel (its GEMM: `f16_encoder`) | contributor with Whisper | old default |
-| `whisper.cl` | `wh_qkv_split` | Phase 3: encoders | stays Whisper's own kernel (its GEMM: `f16_encoder`) | contributor with Whisper | old default |
-| `whisper.cl` | `wh_self_attn` | Phase 3: encoders | stays Whisper's own kernel (its GEMM: `f16_encoder`) | contributor with Whisper | old default |
+| `whisper.cl` | `wh_bias` | Phase 3: encoders | stays Whisper's own kernel (its products: `linear()`, since 2026-12-25) | contributor with Whisper | old default |
+| `whisper.cl` | `wh_bias_gelu` | Phase 3: encoders | stays Whisper's own kernel (its products: `linear()`, since 2026-12-25) | contributor with Whisper | old default |
+| `whisper.cl` | `wh_bias_res` | Phase 3: encoders | stays Whisper's own kernel (its products: `linear()`, since 2026-12-25) | contributor with Whisper | old default |
+| `whisper.cl` | `wh_ckv_pack` | Phase 3: encoders | stays Whisper's own kernel (its products: `linear()`, since 2026-12-25) | contributor with Whisper | old default |
+| `whisper.cl` | `wh_cross_comb` | Phase 3: encoders | stays Whisper's own kernel (its products: `linear()`, since 2026-12-25) | contributor with Whisper | old default |
+| `whisper.cl` | `wh_cross_part` | Phase 3: encoders | stays Whisper's own kernel (its products: `linear()`, since 2026-12-25) | contributor with Whisper | old default |
+| `whisper.cl` | `wh_embed` | Phase 3: encoders | stays Whisper's own kernel (its products: `linear()`, since 2026-12-25) | contributor with Whisper | old default |
+| `whisper.cl` | `wh_h2f` | Phase 3: encoders | stays Whisper's own kernel (its products: `linear()`, since 2026-12-25) | contributor with Whisper | old default |
+| `whisper.cl` | `wh_im2col1` | Phase 3: encoders | stays Whisper's own kernel (its products: `linear()`, since 2026-12-25) | contributor with Whisper | old default |
+| `whisper.cl` | `wh_im2col2` | Phase 3: encoders | stays Whisper's own kernel (its products: `linear()`, since 2026-12-25) | contributor with Whisper | old default |
+| `whisper.cl` | `wh_kv_copy` | Phase 3: encoders | stays Whisper's own kernel (its products: `linear()`, since 2026-12-25) | contributor with Whisper | old default |
+| `whisper.cl` | `wh_kv_store` | Phase 3: encoders | stays Whisper's own kernel (its products: `linear()`, since 2026-12-25) | contributor with Whisper | old default |
+| `whisper.cl` | `wh_layernorm` | Phase 3: encoders | stays Whisper's own kernel (its products: `linear()`, since 2026-12-25) | contributor with Whisper | old default |
+| `whisper.cl` | `wh_qkv_split` | Phase 3: encoders | stays Whisper's own kernel (its products: `linear()`, since 2026-12-25) | contributor with Whisper | old default |
+| `whisper.cl` | `wh_self_attn` | Phase 3: encoders | stays Whisper's own kernel (its products: `linear()`, since 2026-12-25) | contributor with Whisper | old default |
 | `engine_hostcpu.h (CPU)` | `host_cpu_gemv` | Phase 2 | the `host_cpu` strategy: one token's GEMV of a matrix kept in host memory, computed by the CPU (`ARC_HOST_CPU`, the discrete default) | golden with host weights (`ARC_HOST_WEIGHTS_GB`), gemm_check | old default |
 | `engine_npu.h (NPU)` | `npu_gemma_ffn` | Phase 3: Gemma 4 | the `npu` strategy for Gemma 4's FFN | laptop (Meteor Lake NPU), golden Gemma 4 with the NPU on | old default |
 | `engine_npu.h (NPU)` | `npu_qkv_start` | Phase 2 (the 27B's `mtl-npu` setup) | the `npu` strategy for q / k / v, overlapped with the GPU | laptop (Meteor Lake NPU), golden with the NPU on | old default |

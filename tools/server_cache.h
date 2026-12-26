@@ -6,7 +6,33 @@
   bool save_held() {
     std::unique_lock<std::mutex> lock(mu_, std::defer_lock);
     acquire(lock);  // (counted as a request's: take_turns lets it in between two steps)
-    bool any = false;
+    return save_slots().saved > 0;
+  }
+  // What a stop saves (src/stop_signal.h): false, a chat was lost. The engine is waited for only this long: a request
+  // that runs has it, and its chat goes with the stop
+  bool save_for_stop(std::chrono::milliseconds wait) {
+    if (!sess_cap_) return true;
+    std::unique_lock<std::mutex> lock(mu_, std::defer_lock);
+    ++waiting_, ++starting_;  // (as acquire: take_turns lets it in)
+    for (const auto end = clk::now() + wait; !lock.try_lock() && clk::now() < end;)
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    --starting_, --waiting_;
+    if (!lock.owns_lock()) {
+      LOG_WRN("session cache: a request is running: the stop does not save its conversation\n");
+      return false;
+    }
+    ++turns_;
+    turn_cv_.notify_all();
+    bool all = save_slots().lost == 0;
+    for (auto& s : saved_) all = written(s) && all;  // (one saved just before may still go to disk)
+    prefix_written();
+    return all;
+  }
+
+ private:
+  struct Saved { int saved = 0, lost = 0; };
+  Saved save_slots() {  // (the engine lock held)
+    Saved n;
     struct Back {  // (the slot bound before: a request between two steps finds the engine as it left it)
       Server& s;
       int k;
@@ -15,16 +41,18 @@
       }
     } back{*this, cur_slot_};
     for (int k = 0; k < (int)slots_.size(); ++k) {  // (--slots: each slot's; a request takes its own back with use_slot)
-      if (slots_.size() > 1 && slots_[k].busy) continue;  // (a running request's: mid-answer)
+      if (slots_.size() > 1 && slots_[k].busy) {  // (a running request's: mid-answer)
+        ++n.lost;
+        continue;
+      }
       use_slot(k);
       if (!sess_cap_ || cur_saved_ || cached_.size() < 1024) continue;
       save_current();
-      any = (!saved_.empty() && written(saved_.back())) || any;
+      ++(cur_saved_ && !saved_.empty() && written(saved_.back()) ? n.saved : n.lost);
     }
-    return any;
+    return n;
   }
 
- private:
   void sessions(const HttpRequest& rq, HttpResponse& rs) {
     if (rq.path == "/sessions/save") {
       Json r = Json::object();
@@ -409,7 +437,9 @@
     const auto t0 = clk::now();
     // the snapshot at the end of the last prompt is a few tokens after the one at its assistant turn start: not worth
     // its space (Qwen3.8 27B: 157 MB); the request being served diverges before both anyway
-    eng_.drop_snapshot(1);
+    // (NemoChonk: its turn starts at the prompt's end, so slot 1 is the only one: kept, or a client that sends the
+    //  answer back without its reasoning finds no point to resume from after a reload)
+    if (eng_.snapshot_pos(0) >= 0) eng_.drop_snapshot(1);
     const std::string file = sess_dir_ + "/" + std::to_string((uint64_t)time(nullptr)) + "-" +
                              std::to_string(plat::process_id()) + "-" + std::to_string(++use_clock_) + ".arcs";
     const std::vector<int> res = current_resume();

@@ -25,7 +25,7 @@ On Linux: `./bin/task_gen --out tasks --seeds 1-20`
 
 On Linux: `./bin/serverz -m /models/model.gguf --port 8080 --no-prefix-cache`
 
-Add `--fast`, `--mtp` or a switch only where the request says so.
+Add `--mode fast`, `--mtp` or a switch only where the request says so.
 
 **3. Ask the tasks** in a second window:
 

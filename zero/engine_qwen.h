@@ -505,21 +505,24 @@
     cl_kernel kd = kernel("ops", "-cl-intel-256-GRF-per-thread -DHD=" + std::to_string(hd) +
                                      " -DHPG=" + std::to_string(hpg) + " -DHS=" + std::to_string(hs) + " -DTPW=1" +
                                      sb_opt(hd) + q + (qlist ? " -DQLIST" : "") + kv8_ring_opt(), "attn_decode");
-    int nn = nh, hdd = hd, cp = ctx, w = 0;
+    int nn = nh, cp = ctx, w = 0;
     if (qlist && attn_plan().qsl == 2) qsa_list_check(L, T, pos0);
-    for (int t = 0; t < T; ++t) {
-      const int p = pos0 + t;
+    struct Split {
+      int S, ns, wsplit, wstart;
+      bool operator==(const Split& o) const {
+        return S == o.S && ns == o.ns && wsplit == o.wsplit && wstart == o.wstart;
+      }
+    };
+    auto split_of = [&](int p) {  // (how the row at position p divides its keys)
       int S = 256;
       while (S > 32 && (p / S + 1) * nkv * nsp_s < 512) S /= 2;
-      int kstart = 0, ns = p / S + 1, pp = p, row = t, prow = 0;
-      int wsplit = -1, wstart = 0;
+      int ns = p / S + 1, wsplit = -1, wstart = 0;
       if (kv8_ring() > 0) {
         const int W = kv8_win(), SW = 256;
         int old_end = p + 1 > W ? ((p + 1 - W + SW - 1) / SW) * SW : 0;
         const int rv = (kv8_ring_from_ + SW - 1) / SW * SW;
         if (rv > old_end) old_end = rv;
         S = SW;
-        kstart = 0;
         ns = old_end / SW + 1;
         wsplit = ns - 1;
         wstart = old_end;
@@ -527,20 +530,25 @@
         const int tiles = std::min(p / 16 + 1, hp.qsa_topk / std::max(1, L.qr) + 2), gs = nkv * nsp_s;  // (as attn_fa's)
         ns = std::clamp((qsa_dec_sg() + gs - 1) / gs, 1, std::max(1, std::min(512, tiles / 2)));  // (2 tiles a split at least)
       }
+      return Split{S, ns, wsplit, wstart};
+    };
+    for (int t = 0, rows = 1; t < T; t += rows) {  // (rows that divide them alike: one launch, engine.h attn_rows_on)
+      const int p = pos0 + t;
+      Split sp = split_of(p);
+      for (rows = 1; attn_rows_on() && t + rows < T && (rows + 1) * sp.ns <= apart_splits(); ++rows)
+        if (!(split_of(p + rows) == sp)) break;
+      int S = sp.S, ns = sp.ns, wsplit = sp.wsplit, wstart = sp.wstart, kstart = 0, pp = p, row = t;
       set_args(kd, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cp, nn, pp, apart_, row, w, kstart, S, qsa_mask_, qmw);
       if (kv8_ring() > 0) set_args(kd, 16, qrope_, L.kc, L.vc, kv8_ring(), wsplit, wstart);
       if (qlist) {
         int tls = qsa_tls(ctx);
         set_args(kd, 16, qsa_tl_, tls, ns);
       }
-      size_t gws[2] = {(size_t)ns * 16, (size_t)(nkv * nsp)}, lws[2] = {16, (size_t)nsp};
-      launch_bytes(attn_bytes(nkv, hd, p + 1, 1, nh, ns), attn_ops(nh, hd, p, 1, hp.qsa_topk));
+      size_t gws[3] = {(size_t)ns * 16, (size_t)(nkv * nsp), (size_t)rows}, lws[3] = {16, (size_t)nsp, 1};
+      launch_bytes(attn_bytes(nkv, hd, p + rows, rows, nh, ns), attn_ops(nh, hd, p, rows, hp.qsa_topk));
       v4w_arg(kd, L);
-      run("attention", kd, 2, gws, lws);
-      set_args(k_attn_comb_, 0, apart_, ns, nn, o_, row, hdd, prow);
-      size_t g1 = (size_t)nn * hd, l1 = 64;
-      launch_bytes(attn_comb_bytes(hd, nn, ns));
-      run("attn_combine", k_attn_comb_, 1, &g1, &l1);
+      run("attention", kd, rows > 1 ? 3 : 2, gws, lws);
+      attn_combine_rows(ns, nn, hd, row, rows);
     }
   }
 

@@ -15,10 +15,12 @@
 // --scale S: every matrix drawn S times its default size.
 // --experts-used N: of the 16, 6 without it. 16: every expert runs, so no rounding can change the choice, and a
 //   difference from ref_forward is the arithmetic's alone.
+// --mtp-block: one more block after the layers, an MTP (nextn) block with experts, which the engine does not run: the
+//   file loads without it.
 // --byte-vocab: tokens 0..255 are GPT-2's byte characters, so text encodes (serverz tests).
 //
 // usage: make_tiny_nemotron OUT.gguf [--seed N] [--wide] [--mats-type T] [--tensor-type SUBSTR=T] [--scale S]
-//                           [--experts-used N] [--byte-vocab]
+//                           [--experts-used N] [--byte-vocab] [--mtp-block]
 #include "tiny_gguf.h"  // (Rng, the encoders, MatTypes, Model: the GGUF writer)
 #include <cmath>
 #include <cstdio>
@@ -29,8 +31,8 @@
 
 using namespace tiny_gguf;
 
-static const char LAYERS[] = "MEMEMAEME";
-static const int NL = (int)sizeof(LAYERS) - 1, NV = 512;
+static const char LAYERS[] = "MEMEMAEME" "E";  // (the last: --mtp-block's)
+static const int NL = (int)sizeof(LAYERS) - 2, NV = 512;
 static const int MH = 16, MV = 64, MD = 128, MG = 8, MI = MH * MV;  // (Mamba-2: heads, channels a head, state, groups)
 static const int H = 8, HK = 2, HD = 128;                          // (attention: q heads, kv heads, head size)
 static const int NE = 16;                                          // (experts)
@@ -39,7 +41,7 @@ static int NU = 6;                                                 // (used a to
 int main(int argc, char** argv) {
   const char* const usage = "usage: make_tiny_nemotron OUT.gguf [--seed N] [--wide] [--mats-type T] "
                             "[--tensor-type SUBSTR=T] [--scale S] "
-                            "[--experts-used N] [--byte-vocab]\n";
+                            "[--experts-used N] [--byte-vocab] [--mtp-block]\n";
   if (argc < 2 || !strcmp(argv[1], "-h") || !strcmp(argv[1], "--help")) {
     LOG_ERR("%s", usage);
     return 2;
@@ -47,6 +49,7 @@ int main(int argc, char** argv) {
   const std::string out = argv[1];
   uint64_t seed = 1;
   bool byte_vocab = false;
+  int nb = NL;  // (blocks in the file: the layers, and --mtp-block's)
   int E = 672, FE = 928;
   double init = 1.0;
   MatTypes types;
@@ -58,6 +61,7 @@ int main(int argc, char** argv) {
     else if (a == "--scale" && i + 1 < argc) init = std::max(0.01, atof(argv[++i]));
     else if (a == "--experts-used" && i + 1 < argc) NU = std::max(1, std::min(NE, atoi(argv[++i])));
     else if (a == "--byte-vocab") byte_vocab = true;
+    else if (a == "--mtp-block") nb = NL + 1;
     else if (a == "--wide") E = 768, FE = 1024;
     else if (types.option(a, i + 1 < argc ? argv[i + 1] : nullptr, err)) {
       ++i;
@@ -88,14 +92,15 @@ int main(int argc, char** argv) {
     };
     typedef std::vector<uint64_t> S;
     auto per = [&](char c, int64_t v) {  // (an array of one value a layer: v at the layers of kind c)
-      std::vector<int64_t> a(NL);
-      for (int il = 0; il < NL; ++il) a[il] = LAYERS[il] == c ? v : 0;
+      std::vector<int64_t> a(nb);
+      for (int il = 0; il < nb; ++il) a[il] = LAYERS[il] == c ? v : 0;
       return a;
     };
     w.str("general.architecture", "nemotron_h_moe");
     w.str("general.name", "Nemotron-H MoE tiny (random weights, inferzero test)");
     w.u32("general.alignment", 32);
-    w.u32(p + "block_count", NL);
+    w.u32(p + "block_count", nb);
+    if (nb > NL) w.u32(p + "nextn_predict_layers", nb - NL);
     w.u32(p + "context_length", 8192);
     w.u32(p + "embedding_length", E);
     w.arr(p + "feed_forward_length", 5, per('E', FE));
@@ -148,8 +153,13 @@ int main(int argc, char** argv) {
     w.tensor("token_embd.weight", mat(NV, E, std::sqrt((double)E)), NL4, S{uV, uE});
     w.tensor("output_norm.weight", normw(E), F32, S{uE});
     w.tensor("output.weight", mat(NV, E, 3.0), Q8, S{uV, uE});
-    for (int il = 0; il < NL; ++il) {
+    for (int il = 0; il < nb; ++il) {
       const std::string b = "blk." + std::to_string(il) + ".";
+      if (il >= NL) {
+        w.tensor(b + "nextn.eh_proj.weight", mat(E, 2 * E), NL4, S{uE, 2 * uE});
+        w.tensor(b + "nextn.enorm.weight", normw(E), F32, S{uE});
+        w.tensor(b + "nextn.hnorm.weight", normw(E), F32, S{uE});
+      }
       w.tensor(b + "attn_norm.weight", normw(E), F32, S{uE});
       if (LAYERS[il] == 'M') {
         w.tensor(b + "ssm_in.weight", mat(P, E), NL4, S{P, uE});
@@ -182,8 +192,9 @@ int main(int argc, char** argv) {
     }
     w.write(out);
     const bool mt = types.all != kNoType;
-    printf("%s: layers %s, n_embd %d, %d experts of %d (%d a token), vocabulary %d%s%s\n", out.c_str(), LAYERS, E, NE,
-           FE, NU, NV, mt ? ", matrices " : "", mt ? ggml_type_name(types.all) : "");
+    printf("%s: layers %.*s%s, n_embd %d, %d experts of %d (%d a token), vocabulary %d%s%s\n", out.c_str(), NL,
+           LAYERS, nb > NL ? " + an MTP block" : "", E, NE, FE, NU, NV, mt ? ", matrices " : "",
+           mt ? ggml_type_name(types.all) : "");
   } catch (const std::exception& e) {
     LOG_ERR("make_tiny_nemotron: %s\n", e.what());
     return 1;

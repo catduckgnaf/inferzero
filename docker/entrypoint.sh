@@ -4,6 +4,7 @@
 #   MODEL       catalog key or .gguf path (default 4b)
 #   PORT        the server's port inside the container (default 8090)
 #   GPUS        GPUs to split the model over (default 1)
+#   MODE        fast, balanced or precise: speed against accuracy on Qwen4 and Flash Next (default: the model's own)
 #   SERVER_ARGS more serverz options, e.g. "--ctx 32768"
 #   OPTIONS     the speed and accuracy options (docs/options.md; `./zero-launcher.sh --options` lists them), a comma or
 #               space list: an id turns one on ("copy_draft"), id=off turns it off ("xcpu=off"), id=value gives one its
@@ -12,6 +13,7 @@ set -eu
 cd /opt/inferzero
 ./zero-launcher.sh --check || true
 opts=()
+[ -z "${MODE:-}" ] || opts+=(--mode "$MODE")
 OPTIONS=${OPTIONS:-}
 for o in ${OPTIONS//,/ }; do
   case "$o" in

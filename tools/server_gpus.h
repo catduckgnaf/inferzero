@@ -29,7 +29,7 @@ struct List {
 
 // what is free of a GPU's memory now, other programs' use counted: Sysman, else Windows' own figure, else 0
 static uint64_t free_memory(ze_device_handle_t d, Gpu& g) {
-  if (g.integrated) return std::min<uint64_t>(g.total, plat::ram_available());
+  if (g.integrated) return std::min<uint64_t>(g.total, plat::ram_available_gpu());
   uint64_t f = 0, t = 0;
   g.sysman = ze_sysman_mem(d, f, t);
   if (g.sysman) return std::min(f, g.total);

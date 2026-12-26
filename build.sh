@@ -17,7 +17,9 @@
 #                              pixtral_vit_ref: the f32 reference of its image encoder, tools/pixtral_vit_ref.cpp;
 #                              make_tiny_nemotron: the same for Nemotron-H MoE;
 #                              make_tiny_gemma4: a small random Gemma 4, tools/make_tiny_gemma4.cpp;
-#                              make_tiny_flashnext: a small random Flash Next, tools/make_tiny_flashnext.cpp)
+#                              make_tiny_flashnext: a small random Flash Next, tools/make_tiny_flashnext.cpp;
+#                              asr_testz, transcribez: Qwen3-ASR and Whisper on a recording, zero/;
+#                              ref_whisper: Whisper on the CPU in f32, what the engine is compared with)
 #   ./build.sh test_hc         a test: test_<name> builds tests/test_<name>.cpp (the ones the docs ask owners to run,
 #                              test_hc / test_fa / test_attn_plan ...; none in the default set)
 # (ref_forward is built without -ffast-math, as the Windows build keeps it off /fp:fast: it is the reference)
@@ -37,7 +39,10 @@ declare -A SRC=([runz]=zero/runz.cpp [serverz]=zero/serverz.cpp [mgpu_probe]=zer
                 [pixtral_vit_ref]=tools/pixtral_vit_ref.cpp [make_tiny_nemotron]=tools/make_tiny_nemotron.cpp
                 [make_tiny_gemma4]=tools/make_tiny_gemma4.cpp [make_tiny_nanbeige]=tools/make_tiny_nanbeige.cpp
                 [make_tiny_spark]=tools/make_tiny_spark.cpp
-                [make_tiny_flashnext]=tools/make_tiny_flashnext.cpp [coop_probe]=bench/coop_probe.cpp)
+                [make_tiny_flashnext]=tools/make_tiny_flashnext.cpp [coop_probe]=bench/coop_probe.cpp
+                [asr_testz]=zero/asr_testz.cpp [transcribez]=zero/transcribez.cpp
+                [ref_whisper]=tools/ref_whisper.cpp
+                [dpas_narrow]=bench/dpas_narrow.cpp)
 targets=("$@")
 # (membw_probe: the GPU's plain read rate; clinfo: the GPU, its driver and EUs. bench/gemv_probe.sh reads both, and a
 #  Linux build without them printed "GPU ?, driver ?, 0 EUs" and skipped the read-rate rows; #121, 2026-12-07)

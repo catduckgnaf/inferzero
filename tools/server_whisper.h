@@ -89,6 +89,7 @@ inline whisper::Result result_from_json(const Json& j) {
       x.end = std::max(x.start, w["end"].as_number(x.start));
       x.text = whisper::trim_copy(w["word"].str());  // (as the engine writes them: no leading space)
       x.p = (float)w["p"].as_number(0);
+      x.glue = w["glue"].as_bool(false);
       g.words.push_back(x);
     }
     r.segments.push_back(std::move(g));
@@ -1634,6 +1635,7 @@ class Service {
       x.set("end", w.end);
       x.set("word", w.text);
       x.set("p", (double)w.p);
+      if (w.glue) x.set("glue", true);
       ws.push(x);
     }
     j.set("words", ws);

@@ -13,8 +13,8 @@
 // split models) takes the XMX form for those types. Flash Next's gate / up stay per tile (moe_rg there is not the
 // per-tile kernel's results: KL 0.0181). Where XMX is on (16 lanes, its start-time checks passed). The results are
 // moe_rg's bit for bit, and moe_rg's are decode + GEMM's: checked once per expert type at its first use, on the chunk
-// itself (the DP4a kernel writes the layer's output, the XMX one a copy, compared byte for byte; any difference, or an
-// XMX kernel that does not build, keeps DP4a for that type, with a line; the copy is freed after each check).
+// itself (both kernels write the layer's output, one after the other, compared byte for byte in RAM; any difference, or
+// an XMX kernel that does not build, keeps DP4a for that type, with a line).
 // ARC_MOE_RG_XEMU=1: DPAS emulated with DP4a, on any GPU (tests); =2 on an 8-lane GPU a wrong one, which must fail.
 
   static bool rgx_emu() {
@@ -50,8 +50,6 @@
   //  gets its own first-use check; keyed by the type alone, the gate pass's check stood for it. The Researcher's review
   //  of 117c938. Other models: one form a type, as before)
   uint32_t rgx_key(const Layer& L, int i) const { return L.ex_type[i] * 2u + (hp.inkling && i == 1 ? 1u : 0u); }
-  cl_mem rgx_scratch_ = nullptr;
-  size_t rgx_scratch_bytes_ = 0;
   // the layer takes moe_rg for this matrix on XMX (or will check it now)
   bool rgx_part(const Layer& L, int i) const {
     if (!moe_rgx_on() || !rgx_type(L.ex_type[i])) return false;
@@ -85,55 +83,20 @@
            (rgx_emu() ? " -DRG_XEMU" : "") +
            (cl_.sg8 && rgx_emu() && atoi(getenv("ARC_MOE_RG_XEMU")) == 2 ? " -DRG_XBAD" : "");
   }
-  // The first use of a type on XMX: run the DP4a kernel as always into C, the XMX kernel into a copy of C taken before
-  // either ran, then compare the two buffers whole (the same tiles, rows and columns written by both). run(k) sets the
-  // arguments with the C it is given and launches.
+  // The first use of a type on XMX: the DP4a kernel's output and the XMX one's, compared whole (the same tiles, rows
+  // and columns written by both), in C itself: twice_in_place. run(k, C) sets the arguments and launches.
   template <class Run>
   void rgx_first_use(uint32_t key, cl_mem C, size_t cbytes, cl_kernel k_dp4a, cl_kernel k_xmx, const Run& run) {
     zrt::LaunchReal real_;  // (run for real under runz --spill-dry: zero/clrt.h)
     const uint32_t type = key / 2;  // (rgx_key: the type x 2, + 1 for Inkling's situ up pass)
-    // (the copy is outside the memory plan: on a nearly full card its allocation may fail, which ends the process
-    //  unless zrt::oom_throws is set; so it throws here and a failure keeps DP4a for this type, as a failed build
-    //  does; freed on every way out, an exception from a run or a read included. A Gemini review, 2026-11-17)
-    free_buf(rgx_scratch_);
-    rgx_scratch_bytes_ = 0;
-    cl_mem sc = nullptr;
-    {
-      struct Throws { bool was = zrt::oom_throws; Throws() { zrt::oom_throws = true; } ~Throws() { zrt::oom_throws = was; } } t;
-      try {
-        sc = clCreateBuffer(cl_.ctx, CL_MEM_READ_WRITE, cbytes, nullptr, nullptr);
-      } catch (const std::exception&) {
-        sc = nullptr;
-      }
-    }
-    if (!sc) {
-      rgx_state_[key] = -1;
-      zlog::eprintf("inferzero: moe_rg on XMX for %s experts: no room for its check's copy (%.0f MiB): DP4a kept\n",
+    const int r = twice_in_place(C, cbytes, [&] { run(k_dp4a, C); }, [&] { run(k_xmx, C); });
+    const bool same = r == 1;
+    rgx_state_[key] = same ? 1 : -1;
+    if (r < 0) {
+      zlog::eprintf("inferzero: moe_rg on XMX for %s experts: no RAM for its check (2 x %.0f MiB): DP4a kept\n",
                     ggml_type_name(type), cbytes / 1048576.0);
-      run(k_dp4a, C);
       return;
     }
-    mems_.push_back(sc);
-    gpu_bytes += cbytes;
-    rgx_scratch_ = sc;
-    rgx_scratch_bytes_ = cbytes;
-    struct Free {
-      Engine& e;
-      ~Free() {
-        e.free_buf(e.rgx_scratch_);
-        e.rgx_scratch_bytes_ = 0;
-      }
-    } free_after{*this};
-    CL_CHECK(clEnqueueCopyBuffer(cl_.queue, C, rgx_scratch_, 0, 0, cbytes, 0, nullptr, nullptr));
-    run(k_dp4a, C);
-    run(k_xmx, rgx_scratch_);
-    std::vector<uint8_t> a(cbytes), b(cbytes);
-    CL_CHECK(clEnqueueReadBuffer(cl_.queue, C, CL_TRUE, 0, cbytes, a.data(), 0, nullptr, nullptr));
-    CL_CHECK(clEnqueueReadBuffer(cl_.queue, rgx_scratch_, CL_TRUE, 0, cbytes, b.data(), 0, nullptr, nullptr));
-    const bool same = a == b;
-    rgx_state_[key] = same ? 1 : -1;
-    // (the copy only lives for a check: up to slots x max(n_embd, Fp) floats, 128 MiB for the 35B at 2,048-token chunks,
-    //  outside the memory plan; freed at once by free_after, audit 2026-11-17)
     static std::once_flag said;
     const char* form = !cl_.sg8 ? "" : moe_dpasw_on() ? ", 8 lanes, the split DPAS: ARC_MOE_DPASW=1" : ", 8 lanes";
     std::call_once(said, [form] { zlog::eprintf("inferzero: expert GEMMs of prompt chunks on XMX from the raw rows (ARC_MOE_RG_XMX=1%s)\n", form); });

@@ -4,10 +4,13 @@
 # Dot-sourced by zero-pi.ps1 and install-pi.ps1. Other providers in models.json are kept.
 # SpeechReserve: the running server's GPU bytes for speech to text (/props speech_reserve_bytes), kept free in the
 # other models' contexts as the server's model switch keeps it.
-function Update-PiModels([string]$ServerExe, [string]$Base, [string]$RunningId = "", [int]$RunningCtx = 0, [double]$SpeechReserve = 0, [int]$Gpus = 1) {
+# Mode: the server's --mode, which every model without a mode in its id loads in ("": each model's own).
+function Update-PiModels([string]$ServerExe, [string]$Base, [string]$RunningId = "", [int]$RunningCtx = 0,
+    [double]$SpeechReserve = 0, [int]$Gpus = 1, [string]$Mode = "") {
   $lm = @("--list-models")
   if ($SpeechReserve -gt 0) { $lm += @("--speech-reserve", ([int64]$SpeechReserve).ToString()) }
   if ($Gpus -gt 1) { $lm += @("--gpus", "$Gpus") }  # (a split server: each context per GPU, as its switches load it)
+  if ($Mode) { $lm += @("--mode", $Mode) }
   $all = @(& $ServerExe @lm | ConvertFrom-Json | ForEach-Object { $_ }) | Where-Object { $_.supported }  # (unroll)
   $cfgPath = Join-Path $env:USERPROFILE ".pi\agent\models.json"
   $cfg = if (Test-Path $cfgPath) { Get-Content -Encoding UTF8 $cfgPath -Raw | ConvertFrom-Json } else { [pscustomobject]@{} }
@@ -28,6 +31,18 @@ function Update-PiModels([string]$ServerExe, [string]$Base, [string]$RunningId =
   # several files of one repository (e.g. Qwen3.6 35B UD-Q3_K_M and UD-Q3_K_S): the file name tells them apart in /model
   # (every variant of a file shares its name: count distinct files)
   $shared = @($all | Group-Object name | Where-Object { @($_.Group | Select-Object -ExpandProperty path -Unique).Count -gt 1 } | ForEach-Object { $_.Name })
+  # (a model's modes, qwen4-fast and qwen4-precise next to its own id, which has the mode it loads in anyway: on the
+  #  file's main entry, or the one running)
+  $all = @(foreach ($m in $all) {
+    $m
+    foreach ($v in @($m.variants | Where-Object { $_ -and $_.option -eq "fn_precise" })) {
+      if ($v.alias -ne $RunningId -and ($m.alias -ne $m.base -or $v.suffix -eq "-$($m.mode)")) { continue }
+      $x = $m | Select-Object *
+      $x.alias = $v.alias; $x.ctx = $v.ctx
+      $x.tags = (@($m.tags, $v.suffix.TrimStart("-")) | Where-Object { $_ }) -join " + "
+      $x
+    }
+  })
   foreach ($m in $all) {
     $n = if ($RunningId -and $m.alias -eq $RunningId -and $RunningCtx -gt 0) { $RunningCtx } elseif ($m.ctx -gt 0) { [int]$m.ctx } else { [int][Math]::Min(32768, $m.ctx_train) }
     $list.Add([pscustomobject][ordered]@{

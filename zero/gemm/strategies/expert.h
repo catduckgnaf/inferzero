@@ -99,7 +99,9 @@ gemm::Plan plan_experts(const Layer& L, int T) {
   x.q2f = q2on && hp.moe_std && ((T <= 8 && T < rg_min0) || !moe_rg_layer_ok(L) || !rg_fits);
   x.q2g = q2on && !x.q2f;
   const bool q2f = x.q2f, q2g = x.q2g;
-  const int tm = T == 1 && !q2g ? 1 : q2f ? (T <= 4 ? 4 : 8) : hp.moe_std ? (T <= 8 ? tm_dec : tm_std) : 16, n = T * NU;
+  // (the two-pass form's slots, 2-8 rows: ARC_MOE_TM_SMALL=1, 2, 4 or 8, else the kind's; the same terms at any size)
+  const int tm_q2f = T > 8 ? 8 : tm_small >= 1 && tm_small <= 8 ? tm_small : T <= 4 ? 4 : gd.moe_tm_rows;
+  const int tm = T == 1 && !q2g ? 1 : q2f ? tm_q2f : hp.moe_std ? (T <= 8 ? tm_dec : tm_std) : 16, n = T * NU;
   x.tm = tm, x.n = n;
   // the tile count is only known on the GPU: launch for the most tiles possible (extra work-groups exit). A tile holds
   // at least one slot, so never more than the slots: 4 rows of 8 experts 32, not 40 (2026-12-12)
@@ -140,7 +142,11 @@ gemm::Plan plan_experts(const Layer& L, int T) {
                       : hc1 && q2_ && gd.moe_hc_rl_gu_2p              ? gd.moe_hc_rl_gu_2p
                                                                       : gd.moe_rl_gu;
   const int rl_dn_d = hc1 && gd.moe_hc_rl_dn ? gd.moe_hc_rl_dn : gd.moe_rl_dn;
-  x.gu_rl = tm == 1 ? (rl_gu_e ? rl_gu_e : rl_gu_d) : 1;
+  // (2-8 rows: ARC_MOE_RL_GU_S / ARC_MOE_RL_DN_S = 1..8, else the kind's: the same row groups in turn)
+  static const int rl_gu_s = getenv("ARC_MOE_RL_GU_S") ? std::clamp(atoi(getenv("ARC_MOE_RL_GU_S")), 1, 8) : 0,
+                   rl_dn_s = getenv("ARC_MOE_RL_DN_S") ? std::clamp(atoi(getenv("ARC_MOE_RL_DN_S")), 1, 8) : 0;
+  const bool rows_s = T >= 2 && T <= 8 && tm > 1 && tm <= 8;
+  x.gu_rl = tm == 1 ? (rl_gu_e ? rl_gu_e : rl_gu_d) : rows_s ? (rl_gu_s ? rl_gu_s : gd.moe_rl_gu_rows) : 1;
   // (one token, ARC_MOE_T1_AHEAD=0 / 1, else the kind's GpuDefaults::moe_t1_ahead; bit-identical: gate / up's
   //  superblock loop built for the row's K and unrolled, -DMOE_NSB, its steps' loads ahead of the first terms; and
   //  Q4_K / Q5_K experts, gate / up and down, on the vector decoders, -DMOE_VBK: no window staged in local memory
@@ -156,7 +162,9 @@ gemm::Plan plan_experts(const Layer& L, int T) {
   x.t1_ahead_dn =
       tm == 1 && (t1a_e >= 0 ? t1a_e != 0 : (gd.moe_t1_ahead && !t1a_nv) || (gd.moe_t1_ahead_q4k && q4k_dn));
   // (not NVFP4's down rows: Inkling's form (-DFV) spilled 32 bytes a thread on Meteor Lake with R 4, ocloc 26.40)
-  x.dn_rl = tm == 1 && L.ex_type[2] != GGML_NVFP4 ? (rl_dn_e ? rl_dn_e : rl_dn_d) : 1;
+  x.dn_rl = tm == 1 && L.ex_type[2] != GGML_NVFP4 ? (rl_dn_e ? rl_dn_e : rl_dn_d)
+            : rows_s && L.ex_type[2] != GGML_NVFP4      ? (rl_dn_s ? rl_dn_s : gd.moe_rl_dn_rows)
+                                                        : 1;
   // (a launch over part of the token's experts, ExpertParams::gu_rows_part: the kind's plain forms. Andr010's B580
   //  (#123), Qwen4 GSQ IQ3_S precise through the expert cache, .05's moe_hc_* in those launches too: moe_down 335 ms
   //  with the split, 277 with ARC_XSPLIT=0, tg256 37.1 / 57.2 tok/s; the split's launches of 1-7 experts ran a
@@ -859,7 +867,10 @@ std::string moe_per_tile_line() const {
 //  QTYPE 8 (moe_gemm_qtype). ocloc 26.40, gemm.cl -DMOE_TILES -DQTYPE=8 at 256 registers, with and without situ: 0
 //  scratch messages on mtl and bmg-g21; arl-h 4 and dg2-g10 50 without situ (other GPUs: Sunday). Inkling only, so
 //  the other models' decode + GEMM choices are as before)
+// (not Q4_1 / Q5_1 decoded with their mins, ARC_W8_MINS=1: each block's header is then f16 d and m, which these tiles
+//  would read as one f32 scale; the per-tile kernels take them)
 bool ink_gemm_part_ok(const Layer& L, int i) const {
+  if (per32_min_type(L.ex_type[i]) && w8_mins_on()) return false;
   return moe_gemm_part_ok(L, i) || (is_w8_type(L.ex_type[i]) && w8_variant(L.ex_type[i]) == 4);
 }
 static int moe_gemm_qtype(uint32_t t) { return w8_variant(t) == 4 ? (int)GGML_Q8_0 : 100 + w8_variant(t); }
@@ -1053,7 +1064,7 @@ void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
 int moe_one_cols() const {
   static const int v = getenv("ARC_MOE_ONE") ? std::max(0, atoi(getenv("ARC_MOE_ONE"))) : -1;
   const gemm::GpuDefaults& d = gemm_defaults();
-  return v >= 0 ? v : hp.qwen4 && (q2_ ? d.precise_one : d.moe_one_fast) ? 1 : 0;
+  return v >= 0 ? v : mode_form().one_scale && (q2_ ? d.precise_one : d.moe_one_fast) ? 1 : 0;
 }
 // (ARC_MOE_ONE_RES: the matrices with the weights' residual plane, whose products join the residual pass's sums: 1 the
 //  gate and up, 2 the down, 3 all, 0 none. Unset: all in two passes (Qwen4's precise modes), none in one pass (the fast
@@ -1086,12 +1097,11 @@ void moe_one_act(cl_mem a, cl_mem as, int M, int K, int n, bool two, bool res, s
   launch_bytes((uint64_t)n * K * (two ? 4 : 2));
   run("moe_one_act", k, 2, gws, lws);
 }
-// experts [e0, e0 + G) of matrix i as int8 with one scale a row, into moe_wq_ / moe_wh_
-void decode_w8_one(Layer& L, int i, int e0, int G, int N, int K) {
+// experts [e0, e0 + G) of matrix i as int8 with one scale a row, into wq / wh, and their residual into wr
+void decode_w8_one(Layer& L, int i, int e0, int G, int N, int K, cl_mem wq, cl_mem wh, cl_mem wr) {
   const uint32_t t = L.ex_type[i];
   int NN = G * N, KK = K, nsb = K / 256;
   const bool res = moe_one_res(i);
-  cl_mem wr = res ? moe1_wr_ : moe_wq_;
   size_t lx = 512 / nsb;  // (whole rows a work-group: 512 superblocks, or fewer)
   while (lx > 1 && NN % lx) lx /= 2;
   // (ocloc 26.40 bmg-g21: the codebook types spill nothing at 128 registers, those with mins 173 there, 47 at 256)
@@ -1102,9 +1112,9 @@ void decode_w8_one(Layer& L, int i, int e0, int G, int N, int K) {
                                      (res ? cl_.xmx ? " -DWRES" : " -DWRES -DWRES_DP4A" : ""), "decode_w8_one");
   if (xc_) {
     cl_mem tab = xc_->xtab[L.il];
-    set_args(k, 0, tab, NN, KK, tabs_, moe_wq_, moe_wh_, wr, tab, e0, N, xoff(L, i));
+    set_args(k, 0, tab, NN, KK, tabs_, wq, wh, wr, tab, e0, N, xoff(L, i));
   } else {
-    set_args(k, 0, L.ex_sub[i][e0 / G], NN, KK, tabs_, moe_wq_, moe_wh_, wr);
+    set_args(k, 0, L.ex_sub[i][e0 / G], NN, KK, tabs_, wq, wh, wr);
   }
   size_t gws[2] = {(size_t)NN, (size_t)nsb}, lws[2] = {lx, (size_t)nsb};
   launch_tag(t, i == 2 ? "down" : i == 1 ? "up" : "gate");
@@ -1114,7 +1124,6 @@ void decode_w8_one(Layer& L, int i, int e0, int G, int N, int K) {
 void moe_one(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
   const int E = hp.exp_embd(), F = hp.n_ff_exp, NE = hp.n_expert, G = moe_group_;
   const bool gate = hp.expert_gate(), dn = part == 2, two = x.q2gemm, res = moe_one_res(part);
-  cl_mem wr = res ? moe1_wr_ : moe_wq_;
   const int n = dn ? cur_T_ * hp.n_expert_used : cur_T_;
   if (dn) moe_one_act(mhq_, mhsc_, slots_, F, n, two, res, q2m_hq_, q2m_sc_);
   else moe_one_act(aq_, asc_, Mp, E, n, two, res, q2_aq_, q2_sc_);
@@ -1134,8 +1143,11 @@ void moe_one(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
     cl_ulong or2 = moe1_r2_;
     for (int e0 = 0; e0 < NE; e0 += G) {
       int e1 = e0 + G;
-      decode_w8_one(L, i, e0, G, N, K);
-      set_args(k, 0, moe_wq_, moe_wh_, moe1_aq_, moe1_sc_, dn ? my_ : mh_, N, K, ldc, acc, mtiles_, mtstart_, e0, e1,
+      MoeW8Slot* cs = res ? nullptr : moe_w8_slot(L.il, i, e0 / G);  // (the residual's third plane is not kept)
+      cl_mem wq = cs ? cs->wq : moe_wq_, wh = cs ? cs->wh : moe_wh_, wr = res ? moe1_wr_ : wq;
+      if (!cs || !cs->valid || cs->gqt != kMoeW8One) decode_w8_one(L, i, e0, G, N, K, wq, wh, wr);
+      if (cs) cs->valid = true, cs->gqt = kMoeW8One;
+      set_args(k, 0, wq, wh, moe1_aq_, moe1_sc_, dn ? my_ : mh_, N, K, ldc, acc, mtiles_, mtstart_, e0, e1,
                stok_, um, swt_, us, or2, wr);
       const ProfX p = prof_x(x.tm, e0, e1);
       if (p.known) launch_bytes(prof_x_bytes(p, N, K, (uint64_t)K, acc), prof_x_ops(p, N, K) * (1 + two + res), true);
@@ -1166,6 +1178,144 @@ void moe_ex_sub(Layer& L, int i) {
 // (ExpertGemm: the work-group's column groups and tile rows and NVFP4's fold from the plan)
 // (ARC_MOE_SEG, zero/engine_moe_seg.h: only matrix only_i, only group only_e0 (-1: all), and of what bit 1 the groups'
 //  decode, bit 2 their tiles, bit 4 the two-pass mode's silu(gate) x up; 7, the default, all of it)
+// Persistent decoded W8 cache for MoE expert groups in free GPU memory (ARC_MOE_W8_CACHE_GB=auto|<GB>, opt-in).
+// Allocates group-sized (wq, wh) buffers from VRAM left after the model, context and expert cache (only when every
+// expert fits in VRAM: !xc_ || xc_->all_in()). Requantized matrices (Q4_K / Q5_K / Q2_K) are cached first, then the
+// rest. Each slot is decoded lazily on first use with the exact same decode_w8 kernel, so subsequent chunks / prompts
+// skip decode_w8 completely, bit for bit.
+struct MoeW8Slot {
+  cl_mem wq = nullptr, wh = nullptr;
+  int gqt = -1;  // (the form it holds: moe_gemm's GEMM type, or kMoeW8One)
+  bool valid = false;
+};
+static constexpr int kMoeW8One = -2;  // (ARC_MOE_ONE's, one scale a column)
+std::vector<MoeW8Slot> moe_w8_slots_;
+int moe_w8_ng_ = 0, moe_w8_n_ = 0, moe_w8_tot_ = 0;
+double moe_w8_bytes_ = 0;
+
+void moe_w8_cache_init() {
+  static const char* env_s = getenv("ARC_MOE_W8_CACHE_GB");
+  const bool want_auto = env_s ? std::string(env_s) == "auto" : gemm_defaults().moe_w8_cache;
+  const double cap_gb = env_s && !want_auto ? std::max(0.0, atof(env_s)) : 0.0;
+  if (!want_auto && cap_gb <= 0.0) return;
+  if (opt.dry || opt.no_weights || tp_on() || opt.pp_size > 1 || !hp.moe || !hp.moe_std || moe_group_ <= 0 ||
+      opt.w8_budget_gb <= 0)
+    return;
+  if (xc_ && !xc_->all_in()) {
+    if (env_s)
+      zlog::eprintf("inferzero: ARC_MOE_W8_CACHE_GB: not taken (expert cache does not hold every expert)\n");
+    return;
+  }
+  const double GiB = 1073741824.0;
+  const bool big_igpu = zrt::integrated() && cl_.xmx && !cl_.sg8 && xmx_ && (double)device_mem() >= 64.0 * GiB;
+  if (want_auto && zrt::integrated() && !big_igpu) {
+    if (env_s)
+      zlog::eprintf("inferzero: ARC_MOE_W8_CACHE_GB=auto is for discrete cards (pass a GB number to force on iGPU)\n");
+    return;
+  }
+  // Leave extra headroom below the WDDM / GPU budget when sizing automatically so large caches do not trigger paging.
+  const double margin = want_auto ? 1.5 * GiB : 0.5 * GiB;
+  const double mine = (double)plan_dev_->device_bytes.load() - dev_bytes0_;
+  double used = std::max((double)gpu_bytes, mine);
+  double budget = (double)device_mem();
+  uint64_t wb = 0, wu = 0;
+  if (wddm_room(wb, wu)) {
+    budget = std::min(budget, (double)wb);
+    used = std::max(used, (double)wu);
+  }
+  double room = budget - driver_slack() - used - margin -
+                (double)snapshot_bytes() * 1.5 * std::max(opt.slots, 1) - (double)opt.stream_reserve;
+  if (!want_auto) room = std::min(room, cap_gb * GiB);
+  const double room0 = room;
+  const int E = hp.exp_embd(), F = hp.n_ff_exp, Fp = hp.n_ff_exp_pad, NE = hp.n_expert, G = moe_group_;
+  const int ng = (NE + G - 1) / G;
+  moe_w8_ng_ = ng;
+  moe_w8_slots_.assign(layers_.size() * 3 * (size_t)ng, {});
+  const bool gate = hp.expert_gate();
+  const auto align4k = [](size_t v) { return (v + 4095) & ~(size_t)4095; };
+  struct Cand { int il, i, gi; size_t qb, hb; };
+  std::vector<Cand> cands[2];  // 0: requantized types first (slowest decode, complements ARC_MOE_SEG), 1: others
+  for (const Layer& L : layers_) {
+    if (!L.ex_type[2] || L.il < 0 || L.il >= (int)layers_.size()) continue;
+    const gemm::ExpertParams xp = plan_experts(L, max_chunk).ex;
+    for (int i = gate ? 0 : 1; i < 3; ++i) {
+      const bool use_g = i < 2 ? xp.gu == gemm::Route::ExpertGemm : xp.dn == gemm::Route::ExpertGemm;
+      if (!use_g || (moe_one_on() && moe_one_res(i))) continue;  // (moe_one keeps no copy with a residual)
+      const int N = i == 2 ? E : F, K = i == 2 ? (hp.inkling ? Fp : F) : E;
+      if (N % 16 != 0 || K % 256 != 0) continue;
+      const bool nv16g = xc_ && hp.inkling && L.ex_type[i] == GGML_NVFP4 && !xp.nv_fold;
+      const int prio = w8_requant(L.ex_type[i]) ? 0 : 1;
+      for (int e0 = 0, gi = 0; e0 < NE; e0 += G, ++gi) {
+        const int gn = std::min(G, NE - e0);
+        const size_t qb = w8_bytes_q(gn * N, K);
+        const size_t hb = nv16g ? w8_bytes_h(gn * N, K) / 10 * 16 : w8_bytes_h(gn * N, K);
+        cands[prio].push_back({L.il, i, gi, qb, hb});
+        ++moe_w8_tot_;
+      }
+    }
+  }
+  // Pick candidates that fit and pack them into ~1 GiB slabs (sub-buffers keep allocation count and WDDM overhead low).
+  std::vector<Cand> picked;
+  for (int p = 0; p < 2; ++p)
+    for (const Cand& c : cands[p]) {
+      const size_t need = align4k(c.qb) + align4k(c.hb);
+      if ((double)need > room) continue;
+      room -= (double)need;
+      picked.push_back(c);
+    }
+  static constexpr size_t kSlabMax = (size_t)1 << 30;  // 1 GiB slabs, matching XCache pools
+  const zrt::OomThrows oom;
+  for (size_t k = 0; k < picked.size();) {
+    size_t slab_bytes = 0, j = k;
+    while (j < picked.size()) {
+      const size_t need = align4k(picked[j].qb) + align4k(picked[j].hb);
+      if (j > k && slab_bytes + need > kSlabMax) break;
+      slab_bytes += need;
+      ++j;
+    }
+    cl_mem slab = nullptr;
+    try {
+      slab = buf(slab_bytes);
+    } catch (const std::exception&) {
+      break;  // keep slabs already allocated if the driver refuses more
+    }
+    size_t off = 0;
+    for (size_t m = k; m < j; ++m) {
+      const Cand& c = picked[m];
+      MoeW8Slot& s = moe_w8_slots_[((size_t)c.il * 3 + c.i) * ng + c.gi];
+      cl_int err = 0;
+      cl_buffer_region rq{off, c.qb};
+      s.wq = clCreateSubBuffer(slab, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &rq, &err);
+      CL_CHECK(err);
+      mems_.push_back(s.wq);
+      off += align4k(c.qb);
+      cl_buffer_region rh{off, c.hb};
+      s.wh = clCreateSubBuffer(slab, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &rh, &err);
+      CL_CHECK(err);
+      mems_.push_back(s.wh);
+      off += align4k(c.hb);
+      moe_w8_bytes_ += (double)(align4k(c.qb) + align4k(c.hb));
+      ++moe_w8_n_;
+    }
+    k = j;
+  }
+  if (moe_w8_n_ == 0 && env_s && moe_w8_tot_ == 0)
+    zlog::eprintf("inferzero: ARC_MOE_W8_CACHE_GB: nothing to keep (chunks of %d tokens decode no expert group into a "
+                  "buffer, or its decoded form has a residual)\n", max_chunk);
+  else if (moe_w8_n_ == 0 && env_s)
+    zlog::eprintf("inferzero: ARC_MOE_W8_CACHE_GB: no room for decoded MoE W8 groups (%.2f GiB left)\n", room0 / GiB);
+}
+
+MoeW8Slot* moe_w8_slot(int il, int i, int gi) {
+  if (moe_w8_n_ == 0 || il < 0 || il >= (int)layers_.size() || gi < 0 || gi >= moe_w8_ng_) return nullptr;
+  if (xc_ && !xc_->all_in()) {
+    for (MoeW8Slot& s : moe_w8_slots_) s.valid = false;
+    return nullptr;
+  }
+  MoeW8Slot& s = moe_w8_slots_[((size_t)il * 3 + i) * moe_w8_ng_ + gi];
+  return s.wq ? &s : nullptr;
+}
+
 void moe_gemm(Layer& L, int part, int Mp, const gemm::ExpertParams& x, int only_i = -1, int only_e0 = -1,
               int what = 7) {
   const int E = hp.exp_embd(), F = hp.n_ff_exp, NE = hp.n_expert, G = moe_group_, Fp = hp.n_ff_exp_pad;
@@ -1285,12 +1435,17 @@ void moe_gemm(Layer& L, int part, int Mp, const gemm::ExpertParams& x, int only_
     const size_t ny = (std::max<size_t>(64, (size_t)cur_T_ * hp.n_expert_used / 16 / (NE / G) + G) + mwy - 1) / mwy * mwy;
     for (int e0 = 0; e0 < NE; e0 += G) {
       if (only_e0 >= 0 && e0 != only_e0) continue;
-      if ((!w8i || chk) && (what & 1)) {  // (the decoding tile has no decode_w8 before it; its check's reference has)
-        cl_mem ts = only_e0 < 0 ? mtstart_ : nullptr;
+      // (ARC_MOE_W8_CACHE_GB: this group's decoded copy kept; its first fill decodes every expert of it)
+      MoeW8Slot* cs = !w8i && !chk ? moe_w8_slot(L.il, i, e0 / G) : nullptr;
+      const bool kept = cs && cs->valid && cs->gqt == gqt;
+      cl_mem dwq = cs ? cs->wq : moe_wq_, dwh = cs ? cs->wh : moe_wh_;
+      if ((!w8i || chk) && (what & 1) && !kept) {  // (the decoding tile has no decode_w8; its check's reference has)
+        cl_mem ts = only_e0 < 0 && !cs ? mtstart_ : nullptr;
         if (xc_)
-          decode_w8_x(L, i, e0, G, N, K, nv16g ? " -DW8_NV16" : dmin ? " -DW8_MINS" : "", ts);
+          decode_w8_x(L, i, e0, G, N, K, nv16g ? " -DW8_NV16" : dmin ? " -DW8_MINS" : "", ts, dwq, dwh);
         else
-          decode_w8(L.ex_sub[i][e0 / G], L.ex_type[i], G * N, K, moe_wq_, moe_wh_, false, dmin, ts, e0, N);
+          decode_w8(L.ex_sub[i][e0 / G], L.ex_type[i], G * N, K, dwq, dwh, false, dmin, ts, e0, N);
+        if (cs) cs->valid = true, cs->gqt = gqt;
       }
       if (!(what & 2)) continue;
       // (gate / up: h rows of Fp, as the per-tile kernels and moe_rg write them; Fp = F unless the experts are padded)
@@ -1319,7 +1474,7 @@ void moe_gemm(Layer& L, int part, int Mp, const gemm::ExpertParams& x, int only_
                      us);
             if (xc_) set_args(k, 19, xc_->xtab[L.il], xoff(L, i));
           } else {
-            set_args(k, 0, moe_wq_, moe_wh_, a, as, ab, cc, M, NN, KK, ldc, acc, mtiles_, mtstart_, e0, e1, stok_, um,
+            set_args(k, 0, dwq, dwh, a, as, ab, cc, M, NN, KK, ldc, acc, mtiles_, mtstart_, e0, e1, stok_, um,
                      swt_, us);
           }
           if (two) {  // (gemm.cl -DTILE_TWO's last two: the residual's rows and scales)
@@ -1434,47 +1589,63 @@ bool moe_gemm_w8i_ok(int gqt, bool nv16g, bool ink_up, int K, bool reg = false) 
   const size_t local = (size_t)(K / 256) * 16 * (64 + hdr) * 4 + 8192;  // (+ the largest codebook staged)
   return local <= 48 * 1024;
 }
+// Two forms of a launch on the same contents of C, for a form's first-use check: was() runs, C is put back as it was,
+// now() runs, and the two outputs are compared in RAM. C ends with was()'s output either way. 1: the same bytes; 0:
+// not; -1: no RAM for it (2 x n), only was() ran. No GPU memory made or freed, and the reads and writes in pieces the
+// staging buffer holds already, so it never grows here: a split model's GPUs share one driver context and come to
+// their checks at different moments, one freeing a copy while another launched or built (four B60s, Windows,
+// ze_intel_gpu64.dll 0xC0000005 in the first prompt of files with several expert types, #131; the cause is not
+// proven)
+template <class Was, class Now>
+int twice_in_place(cl_mem C, size_t n, const Was& was, const Now& now) {
+  std::vector<uint8_t> c0, a, b;
+  const size_t piece = std::max(zrt::D().stage_n, (size_t)4 << 20);
+  try {
+    c0.resize(n), a.resize(n), b.resize(std::min(n, piece));
+  } catch (const std::bad_alloc&) {
+    was();
+    return -1;
+  }
+  const auto pieces = [&](auto&& f) {
+    for (size_t at = 0; at < n; at += piece) f(at, std::min(piece, n - at));
+  };
+  const auto read = [&](size_t at, size_t m, uint8_t* to) {
+    CL_CHECK(clEnqueueReadBuffer(cl_.queue, C, CL_TRUE, at, m, to, 0, nullptr, nullptr));
+  };
+  const auto write = [&](size_t at, size_t m, const uint8_t* from) {
+    CL_CHECK(clEnqueueWriteBuffer(cl_.queue, C, CL_TRUE, at, m, from, 0, nullptr, nullptr));
+  };
+  pieces([&](size_t at, size_t m) { read(at, m, c0.data() + at); });
+  was();
+  pieces([&](size_t at, size_t m) { read(at, m, a.data() + at); });
+  pieces([&](size_t at, size_t m) { write(at, m, c0.data() + at); });
+  now();
+  bool same = true;
+  pieces([&](size_t at, size_t m) {
+    if (!same) return;
+    read(at, m, b.data());
+    same = memcmp(b.data(), a.data() + at, m) == 0;
+  });
+  if (!same) pieces([&](size_t at, size_t m) { write(at, m, a.data() + at); });
+  return same ? 1 : 0;
+}
 // The slab route's check (ARC_MOE_PLAN slab): a form's first launch (its layout, matrix and sub-groups: key) runs as
-// decode_w8 + the tile into C, as always, and as the decoding tile into a copy of C taken before either ran; the two
-// buffers compared whole. state: 1 the same bits (the decoding tile from then on), -1 not (decode_w8 + the tile kept;
-// no room for the copy counts as -1 too). launch(decoding, buffer) runs one of them into the buffer
+// decode_w8 + the tile, as always, and as the decoding tile, on the same C (twice_in_place), compared whole. state: 1
+// the same bits (the decoding tile from then on), -1 not (decode_w8 + the tile kept; no RAM for the check counts as
+// -1 too). launch(decoding, buffer) runs one of them into the buffer
 std::map<uint32_t, int> slab_state_;  // (per form: 0 not checked yet, 1 passed, -1 differed)
 template <class Launch>
 void slab_first_use(uint32_t key, int& state, cl_mem C, size_t cbytes, const Launch& launch) {
   zrt::LaunchReal real_;  // (run for real under runz --spill-dry: zero/clrt.h)
   const int layout = (int)(key >> 8), mat = (int)(key >> 6) & 3, wy = (int)(key & 63);
   const char* what = mat == 2 ? "down" : mat == 1 ? "up" : "gate";
-  cl_mem sc = nullptr;
-  {  // (outside the memory plan: a failed allocation keeps the old path, as moe_rg's check does)
-    struct Throws {
-      bool was = zrt::oom_throws;
-      Throws() { zrt::oom_throws = true; }
-      ~Throws() { zrt::oom_throws = was; }
-    } t;
-    try {
-      sc = clCreateBuffer(cl_.ctx, CL_MEM_READ_WRITE, cbytes, nullptr, nullptr);
-    } catch (const std::exception&) {
-      sc = nullptr;
-    }
-  }
-  if (!sc) {
-    state = -1;
-    LOG_WRN("inferzero: the slab route's %s (layout %d): no room for its check's copy (%.0f MiB): decode_w8 + the "
-            "tile kept\n", what, layout, cbytes / 1048576.0);
-    launch(false, C);
+  const int r = twice_in_place(C, cbytes, [&] { launch(false, C); }, [&] { launch(true, C); });
+  state = r == 1 ? 1 : -1;
+  if (r < 0) {
+    LOG_WRN("inferzero: the slab route's %s (layout %d): no RAM for its check (2 x %.0f MiB): decode_w8 + the tile "
+            "kept\n", what, layout, cbytes / 1048576.0);
     return;
   }
-  struct Release {
-    cl_mem m;
-    ~Release() { clReleaseMemObject(m); }
-  } release{sc};
-  CL_CHECK(clEnqueueCopyBuffer(cl_.queue, C, sc, 0, 0, cbytes, 0, nullptr, nullptr));
-  launch(false, C);
-  launch(true, sc);
-  std::vector<uint8_t> a(cbytes), b(cbytes);
-  CL_CHECK(clEnqueueReadBuffer(cl_.queue, C, CL_TRUE, 0, cbytes, a.data(), 0, nullptr, nullptr));
-  CL_CHECK(clEnqueueReadBuffer(cl_.queue, sc, CL_TRUE, 0, cbytes, b.data(), 0, nullptr, nullptr));
-  state = a == b ? 1 : -1;
   if (state == 1)
     LOG_INF("inferzero: the slab route's %s (layout %d, %d sub-groups): the same bits as decode_w8 + the tile\n", what,
             layout, wy);

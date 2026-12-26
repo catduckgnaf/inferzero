@@ -443,7 +443,7 @@ static int glimmer_main(Engine& eng, const char* mmproj, const ImageRGB& im, con
   if (eng.profile) print_profile(eng);
   // (NemoChonk's resize gives no bytes: its reference makes its own from the picture)
   write_g4v(image, rows, n_tok, vis.n_out, chonk || (W == im.w && H == im.h) ? im : img::resize_lanczos(im, W, H));
-  if (!getenv("ARC_VIS_LM")) return 0;
+  if (!getenv("ARC_VIS_LM") && !g_compare) return 0;
   if (eng.hp.arch != (chonk ? "nemochonk" : "muse-glimmer") || vis.n_out != eng.hp.n_embd)
     throw std::runtime_error("ARC_VIS_LM: not this projector's model");
   eng.profile = false;
@@ -480,6 +480,22 @@ static int glimmer_main(Engine& eng, const char* mmproj, const ImageRGB& im, con
     for (int r = 0; r < n_tok; ++r) ids.push_back(t), media.push_back(&rows[(size_t)r * vis.n_out]);
     ids.push_back(end), media.push_back(nullptr);
   }
+  if (g_compare)
+    return compare_forms(eng, tok, [&](double& ms) {
+      int n = 0, w = 0, h = 0;
+      std::vector<float> e = vis.encode(im, n, w, h);
+      ms = vis.encode_ms;
+      return e;
+    }, [&](const std::vector<float>& e) {
+      std::vector<const float*> m = media;
+      for (size_t i = 0, r = 0; i < m.size(); ++i)
+        if (m[i]) m[i] = &e[r++ * vis.n_out];
+      eng.reset();
+      eng.set_media(ids.data(), ids.size(), &m, nullptr);
+      const std::vector<float> l = eng.forward(ids.data(), (int)ids.size());
+      eng.clear_media();
+      return l;
+    });
   eng.reset();
   g_prompt_t0 = std::chrono::steady_clock::now();
   eng.set_media(ids.data(), ids.size(), &media, nullptr);

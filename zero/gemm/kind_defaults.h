@@ -348,6 +348,10 @@ struct GpuDefaults {
   int tile_tm = 16, tile_cg = 1, tile_split_sb = 17, tile_rgroup = 4, tile_wgy_max = 8;
   int moe_gr_gu = 1, moe_gr_dn = 4, moe_cg = 1;  // the experts' (KindEntry's)
   int moe_rl_gu = 1, moe_rl_dn = 1;  // one token's row groups a sub-group (ARC_MOE_RL_GU / _DN; 1 on every kind until measured)
+  // 2-8 rows' (a verification pass's) row groups a sub-group (ARC_MOE_RL_GU_S / _DN_S), and the slots of a two-pass
+  // tile of 5-8 rows (ARC_MOE_TM_SMALL); set in defaults_for
+  int moe_rl_gu_rows = 1, moe_rl_dn_rows = 1, moe_tm_rows = 8;
+  double dfl_min_p = 0.3;  // Qwen4: the path probability below which DFlash2 stops drafting (ARC_DFL_P)
   // 2-8 rows' (a verification pass's) down rows a sub-group, one pass and two (-DQ2F), as ARC_MOE_GR_DN_S
   int moe_gr_dn_rows = 4, moe_gr_dn_rows_q2f = 4;
   // the HC models' (Qwen4, Flash Next) one-token experts, where they differ from the above (0: as above): the down
@@ -357,6 +361,9 @@ struct GpuDefaults {
   int moe_hc_rl_gu_2p = 0, moe_hc_gr_dn_2p = 0;  // two passes: gate / up's row groups, the down's rows a sub-group
   bool moe_hc_rl_gu_any = false;  // moe_hc_rl_gu_1p for every expert type, not only the codebook ones (by threads)
   int gemv_v_rows = 0;      // dense models, one token: gemv_v's rows a sub-group, as ARC_GVROWS (0: by type)
+  int gemv_rows = 0;        // dense models, one token: gemv's (not gemv_v's), as ARC_GEMV_ROWS (0: by the rows)
+  bool gv_sgnpop = false;   // the codebook types' sign table computed, not read, as ARC_GV_SGNPOP=1
+  bool xw_gu48 = false;     // the FFN's gate / up big tile at 4 x 8 sub-groups, as ARC_GEMM_XW_SLM_WG_GU=4,8
   int gemv_mt_rows = 0;     // 2-8 rows: gemv_mt's (not gemv_mt_v's) rows a sub-group at least (0: by the rule)
   // the MTP drafts' output head rows, the most common tokens (ARC_MTP_VOCAB's default; 0: the full head; the text
   // is the same either way, drafts only): 65536 on the B-series since 2026-12-19 (a B70, #122, Qwen4 UD-Q4_K_XL fast
@@ -407,15 +414,21 @@ struct GpuDefaults {
   // on Alchemist since 2026-12-23 (lact-lab, #280: an A770, Qwen4 UD-IQ4_XS, with hc_upmix_tm 8, pp4096 fast +2.9 %,
   // precise +2.2 %, bit for bit); off elsewhere
   bool hc_cnorm_vec = false;  // (set in defaults_for)
+  // Qwen4's fast mode: the mixers' down projection of prompt chunks in one int8 pass with scales per 32 values
+  // (ARC_HC_W8_ONE, engine_flashnext.h; KL-checked): on an A770 since 2026-12-25 (set in defaults_for)
+  bool hc_w8_one = false;
   int gdn_rows = 8;  // (gdn_state's state rows a sub-group, 8 or 4, ARC_GDN_ROWS; set in defaults_for)
+  // ARC_GDN_FAST (bitmask, opt-in, off on every kind): fast SLM-staged forms of gdn_ahead.cl's three kernels (bit 1:
+  // gdn_state cooperative SLM + kh-adjacent head order + 4 rows/SG; bit 2: gdn_kq coalesced SLM; bit 4: gdn_abt paired
+  // multi-SG work-group sharing K K^T and Q K^T). Bit for bit identical to ARC_GDN_FAST=0.
+  int gdn_fast = 0;
   // ... and the streams' values kept in local memory between its two loops, read once (-DHN_SLM, ARC_HC_CNORM_SLM; with
   // the vector form; HC x E floats a work-group, 40 KiB at most; bit for bit): off until a card measures it (the
   // laptop's 125H: slower, hc_cnorm 402.7 -> 637.5 ms, the prompt 487.8 against the old form's 493.2 tok/s)
   bool hc_cnorm_slm = false;
   // ... and its first loop's sums, every stream's values read in one loop before the HC reductions instead of a
-  // stream's reads after the last stream's reduction (-DHN_HC, ARC_HC_CNORM_ILP; bit for bit): off until a card
-  // measures it (the laptop's 125H, already at ~95 % of its bandwidth there: hc_cnorm 422 -> 429-440 ms; for the
-  // B-series, where hc_cnorm reached 41 %)
+  // stream's reads after the last stream's reduction (-DHN_HC, ARC_HC_CNORM_ILP; bit for bit; set in defaults_for). Off
+  // where it is not measured, and on the laptop's 125H (at ~95 % of its bandwidth there: hc_cnorm 422 -> 429-440 ms)
   bool hc_cnorm_ilp = false;
   int gdn_ahead = 0;       // (KindEntry::gdn_ahead)
   bool vit_xmx = false, vit_attn_xmx = false;  // (KindEntry's)
@@ -424,11 +437,11 @@ struct GpuDefaults {
   // default mode, pp4096 1,527 -> 1,581 tok/s, +3.5 %). Alchemist stays off: an A770 at best 1,021 against 1,021
   bool f32_xmx = false;  // (set in defaults_for)
   // Qwen4's fast mode: the experts of prompt chunks with one scale a column and a token (ARC_MOE_ONE, expert.h;
-  // KL-checked, not bit for bit): on a B580 and a B60 since 2026-12-24 (set in defaults_for)
+  // KL-checked, not bit for bit): on a B580 and a B60 since 2026-12-24, and a Pro B50 since 2026-12-25
   bool moe_one_fast = false;
   // Qwen4's precise mode: the same experts with their two residuals, and the larger dense products in H8 with the
   // weights in two int8 planes, three products in one launch (ARC_MOE_ONE, ARC_H8_DENSE, ARC_H8_W2=2 by default there;
-  // KL-checked, not bit for bit): on a B580, a B60 and an A770 since 2026-12-24 (set in defaults_for)
+  // KL-checked, not bit for bit): on a B580, a B60 and an A770 since 2026-12-24, and a Pro B50 since 2026-12-25
   bool precise_one = false;
   bool moe_lean = false, h8_dense = false, moe_lean_q8 = false;  // (KindEntry's)
   bool moe_w8_inline = false;  // moe_gemm's tiles decode their own weights, as ARC_MOE_W8_INLINE=1 (every kind off)
@@ -488,10 +501,17 @@ struct GpuDefaults {
   // owner's list that took the 27B's pp4096 1,831 -> 1,940 tok/s, their own part not measured; the third took Qwen4's
   // hc_mix 78.7 -> 68.7 ms precise, 74.6 -> 62.6 fast (#125)
   bool w8dec_grf256 = false, chunk_grf256 = false;
-  // ARC_W8_FAST=0..3 (opt-in, off by default on every kind): bit 1 header-first coalesced SLM decode_w8_sl for
+  // ARC_W8_FAST=0..3 (set in defaults_for): bit 1 header-first coalesced SLM decode_w8_sl for
   // requantized Q4_K / Q5_K / Q2_K (no wv[8][8], 0 spills at 128 GRF); bit 2 skip empty MoE experts via mtstart;
   // bit 3 both. Bit for bit with the default decode_w8.
   int w8_fast = 0;
+  // ARC_MOE_W8_CACHE_GB=auto|<GB> (opt-in, off by default on every kind): keeps decoded W8 expert groups resident in
+  // free GPU memory after the model, context and expert cache are allocated (prioritizing requantized types like
+  // Q4_K/Q5_K/Q2_K, then others). Lazy-filled on first use; bit for bit with just-in-time decode_w8.
+  bool moe_w8_cache = false;
+  // ARC_MOE_COMBINE=1 / 0 (opt-in, off by default on every kind): barrier-free 128-GRF vectorized moe_combine
+  // (vload4 / vstore4 with sub-group broadcast of inv / sgate; bit for bit with scalar moe_combine).
+  bool moe_combine = false;
 
   // the per-tile expert kernels' (moe_gateup_q / moe_down_q) smaller forms at 256 registers where they spill at 128:
   // the 140T and Alchemist (32-byte registers; their owners' driver 26.40 spills these forms, an A770's logs #125). Not
@@ -590,11 +610,12 @@ struct GpuDefaults {
   bool gemv_mt_q2f = false;
 
   // single-token and verification HC mixers' fast forms (ARC_HC_DEC=0..3: bit 1 stream-per-WG hc_down1 (-DHC_KS4),
-  // bit 2 fast hc_up1 (-DHC_UP_OPT); bit for bit; 0 everywhere until measured on each kind)
+  // bit 2 fast hc_up1 (-DHC_UP_OPT); bit for bit; set in defaults_for)
   int hc_dec = 0;
 
-  // the one-token gemv of Q4_K / Q5_K with 64 values a lane (-DGEMV_PAIR64, ARC_GEMV_PAIR64); no kind yet
-  bool gemv_pair64 = false;
+  // the one-token gemv of Q4_K / Q5_K with 64 values a lane (-DGEMV_PAIR64, ARC_GEMV_PAIR64):
+  // 0 off, 1 on (Q5_K from 4 rows a sub-group), >= 2 minimum rows a sub-group for Q4_K and Q5_K
+  int gemv_pair64 = 0;
 };
 // (2026-12-22, Alchemist: lact-lab's A770 (Windows, #125), ARC_ZE_UNORDERED=1 against the default, A B B A, the same
 //  logits, ARC_ZE_GROUP_CHECK clean: Qwen4 IQ2_XXS fast tg +5.3 %, the 27B +5.9 %, the 9B +1.6 %. The other kinds as
@@ -639,11 +660,14 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   d.gdn_ahead = e.gdn_ahead;
   d.vit_xmx = e.vit_xmx, d.vit_attn_xmx = e.vit_attn_xmx;
   d.f32_xmx = k == Kind::Xe2HPG;
-  // (2026-12-24: at the 1,280 threads of the B580 it was timed on and of the B60; the B50, B570, B65 and B70 have
-  //  other thread counts and memory speeds: ARC_MOE_ONE=1 until an owner measures it)
-  d.moe_one_fast = k == Kind::Xe2HPG && dpas && threads == 1280;
+  // (2026-12-24: at the 1,280 threads of the B580 and B60; 2026-12-25: also at the 1,024 threads of a Pro B50,
+  //  Qwen4 UD-IQ2_XXS chunk 4,096 A B B A: fast pp4096 2,055 -> 2,323 (+13 %), precise 933 -> 1,552 (+66 %,
+  //  KL 0.01476 on code vs 0.01482, -1.13 GiB VRAM), generation level; B570, B65 and B70 stay by the switch)
+  d.moe_one_fast = k == Kind::Xe2HPG && dpas && (threads == 1024 || threads == 1280);
   // (Alchemist: at the 4,096 threads of the A770 it was timed on; the A750 and the smaller ones by the switches)
   d.precise_one = d.moe_one_fast || (k == Kind::XeHPG && dpas && threads == 4096);
+  // (2026-12-25, Qwen4 UD-IQ4_XS fast, a 4,096-token chunk's GPU time 2,351 -> 2,241 ms on an A770, the KL level)
+  d.hc_w8_one = k == Kind::XeHPG && dpas && threads == 4096;
   d.moe_lean = e.moe_lean && dpas;
   d.h8_dense = (e.h8_dense || k == Kind::XeHPG) && dpas;
   d.moe_gemm_q8 = dpas ? e.moe_gemm_q8 : 0;
@@ -730,6 +754,13 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   //  22.80 (skipzx-lab, Linux), kernels batched as by default. Dense models only: hansong80's
   //  Qwen4 the same either way)
   d.gemv_v_rows = k == Kind::XeHPG ? 2 : 0;
+#ifndef _WIN32
+  // (Alchemist under Linux, 2026-12-25, an A770, the 27B GSQ IQ3_S, there and back, the same logits: tg128 24.77, 24.63
+  //  tok/s -> gemv_rows 2 alone 24.77, 24.86, gv_sgnpop alone 25.01, 25.02, both 25.34, 25.29; pp4096 1,926 -> 1,939
+  //  with xw_gu48. Dense models only, checked where each is read, as gemv_v_rows is (gemm_defaults() does not know the
+  //  model); Windows not measured)
+  if (k == Kind::XeHPG) d.gemv_rows = 2, d.gv_sgnpop = true, d.xw_gu48 = true;
+#endif
   // (Xe-LPG, 2026-12-19: the laptop's 125H, Qwen4 UD-IQ4_XS fast, --mtp, the code prompt, 256 tokens, gemv_mt at 2 rows
   //  a sub-group at least (ARC_GEMV_MT_ROWS, in the order rule 2 4 2 4 rule): gemm_z (Q5_K, 4,096 rows) 4.69 / 3.45 /
   //  4.25 / 3.44 / 4.30 / 4.68 ms a pass, the shared expert's gate / up / down (Q8_0) 6-9 % faster, 29.27 / 29.44 /
@@ -802,6 +833,16 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   //  127.7 -> 70.5 / 114.3 -> 67.0 ms, precise 101.7 -> 70.1 / 97.2 -> 67.8 ms. The B-series; Lunar Lake and
   //  Panther Lake opt-in until an owner measures it)
   d.hc_upmix_2d = k == Kind::Xe2HPG && dpas;
+  // (Qwen4's one-token mixers in their faster forms since 2026-12-25. The B-series, generation: a B70 +2.0-2.7 %
+  //  (#299), a B60 +2.5-3.5 % and a B50 +0.6-1.8 % (#302), a B580 +1.8-2.2 % on Windows (#302) and Linux. Alchemist
+  //  with hc_up1's form alone: an A770 +0.2-0.9 %; hc_down1's spills there, -2.1 to -2.9 % (#125). The prompt's mixer
+  //  norm in one loop: a B60 +1.2 %, a B580 +0.4-0.9 %, a B50 +0.4 % (#302); a B70 (2,048 threads) is not measured)
+  if (k == Kind::Xe2HPG && dpas) d.hc_dec = 3, d.hc_cnorm_ilp = threads <= 1280;
+  if (k == Kind::XeHPG) d.hc_dec = 2;
+  // (the W8 decode with its header first and none for experts without tokens, since 2026-12-25, bit for bit. 4K
+  //  prompts: an A770 Qwen4 fast +1.2-2.1 % and Tiel-Coder +3.4 % (#125), a B70 +2.6-4.4 % (#304), a B580 +1.5 %
+  //  (#302); level where the one-scale experts leave it nothing to do)
+  if (k == Kind::XeHPG || k == Kind::Xe2HPG) d.w8_fast = 3;
   // (2026-12-19, bit for bit: hc_down's two passes in one launch. A B70's 4K prompt ran hc_down as 160 launches of
   //  0.22 ms, 35 % of its bandwidth and 23 % of XMX (#122). Off on every other kind until measured; the 140T measured
   //  it slower: hc_down 10.0 -> 6.0 GB/s, +32 % time on its DP4a (pengsolaris, #127, 2026-12-19).
@@ -812,6 +853,15 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   //  at 52 % of its bandwidth, 1.31 ms of a 10.8 ms token after 16K (#122). On on Xe-LPG: the laptop's 125H gate /
   //  up -4.0 %, down -6.3 % a launch, generation +1.0 %; the other kinds until measured)
   d.moe_t1_ahead = k == Kind::XeLPG;
+  // (2026-12-25, bit for bit: a verification pass's expert work-groups take two row groups in turn, their decode
+  //  tables staged once, in tiles of 4 slots. An A770's Qwen4 UD-IQ2_XXS precise with DFlash2: a check 35.8 -> 34.8 ms
+  //  on code, 44.9 -> 43.2 on a long prompt, prose level. A B580: 34.2 -> 32.7 ms on a long prompt, 21.5 -> 20.5 on
+  //  prose; the other kinds until measured)
+  if (k == Kind::XeHPG || k == Kind::Xe2HPG) d.moe_rl_gu_rows = d.moe_rl_dn_rows = 2, d.moe_tm_rows = 4;
+  // (2026-12-25, the text the same: DFlash2 on Qwen4 stops at a path probability of 0.5, not 0.3, so fewer rows that
+  //  the check rejects. UD-IQ2_XXS precise, tok/s on code / prose / a long prompt: an A770 98.4 -> 101.8 / 61.2 ->
+  //  62.0 / 111.4 -> 109.7, a B580 109.0 -> 117.3 / 79.6 -> 81.8 / 115.1 -> 118.5; the other kinds until measured)
+  if (k == Kind::XeHPG || k == Kind::Xe2HPG) d.dfl_min_p = 0.5;
   // (2026-12-19, bit for bit: qsa_select's histograms counted in runs and its bins found by a scan. A B70 spent
   //  0.56 ms of a 10.8 ms token in it after a 16K prompt, one work-group a layer (#122); the laptop's 125H at
   //  29K: 68.3 -> 30.7 ms / 64 tokens, generation +1.7 %. On every kind: the same mask, one work-group anywhere)
@@ -869,6 +919,11 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   d.gdn_spec_fuse = k == Kind::XeHPG || k == Kind::XeLPGPlus;
 
   d.gemv_mt_q2f = k == Kind::XeHPG;  // (two A770s: +5.5-6.6 % Qwen4 precise MTP, 0 spills, #241)
+
+  // (2026-12-25, KL-checked: Q4_K / Q5_K one-token GEMV from 4 rows a sub-group; A770 Windows #125, A B B A:
+  //  9B code +3.0 % / story +2.8 % (+0.5 % over unguarded =1), Qwen4 fast 2G +1.3 % / 1G +3.4 %, 27B +0.2 %,
+  //  Gemma 4 E4B +0.3 % (below 4 rows excluded, -1.0 % unguarded); 0 new spills)
+  d.gemv_pair64 = k == Kind::XeHPG ? 4 : 0;
   return d;
 }
 

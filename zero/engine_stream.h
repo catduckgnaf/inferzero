@@ -79,7 +79,7 @@
       if (!opt.expert_ram_auto) {
         const int N = tp_on() ? std::max(1, opt.tp_size) : std::max(1, opt.pp_size);
         // (less the prompt checkpoints' RAM, every GPU's part: opt.ckpt_gb)
-        const uint64_t avail = plat::ram_available(), floor = (2ull << 30) + ckpt_rsv * (uint64_t)N;
+        const uint64_t avail = plat::ram_available_gpu(), floor = (2ull << 30) + ckpt_rsv * (uint64_t)N;
         const uint64_t cap = (avail > floor ? avail - floor : 0) / N;
         if (avail > 0 && ram > cap) {
           if ((!tp_on() || opt.tp_rank == 0) && (opt.pp_size <= 1 || opt.pp_begin <= 0))
@@ -130,7 +130,7 @@
         ram_note = b;
         tp_sized = true;
       } else {
-        const uint64_t keep = 16ull << 30, avail = plat::ram_available();
+        const uint64_t keep = 16ull << 30, avail = plat::ram_available_gpu();
         const uint64_t cap = std::min<uint64_t>(32ull << 30, (128ull << 30) / N);  // (until Linux's limit is measured)
         ram = avail > keep ? std::min<uint64_t>(std::min(share, cap), (avail - keep) / 2 / N) : 0;
         char b[200];
@@ -144,7 +144,7 @@
       //  32 GB machine got no tier: StealthDrifter's B580 (#80), the 35B Q3_K_M with 14.09 GB of experts and 6.31 GiB
       //  of them cached, 174 GB from the SSD in 150 s; --expert-ram-gb 7-8: 92 -> 97-98 % of the experts found, an
       //  uncached prompt 94-681 -> 1,358-1,532 tok/s. A machine with more free RAM keeps what it had)
-      const uint64_t keep = 16ull << 30, avail = plat::ram_available(), low = 4ull << 30;
+      const uint64_t keep = 16ull << 30, avail = plat::ram_available_gpu(), low = 4ull << 30;
       const uint64_t r_big = avail > keep ? avail - keep : 0, r_half = avail > low ? std::min(avail / 2, avail - low) : 0;
       ram = std::max(r_big, r_half) / std::max(1, opt.tp_size);
     }
@@ -285,13 +285,24 @@
       const bool pp_iso = pp_iso_ctx() && !tp_on();
       // (the decision itself: zero/xram_plan.h may_take, tested on the host, tests/test_xram_plan.cpp)
       xc_->st.ram_alloc = [zc = xc_->zc, Ng, rank, pp_iso, pinned,
-                           said = std::make_shared<std::atomic<bool>>(false)](size_t n) -> char* {
+                           said = std::make_shared<std::atomic<bool>>(false),
+                           floor0 = tier_grow_floor(), rsv = ckpt_reserve(), held = ckpt_ram_](size_t n) -> char* {
         // (the check and the allocation one step for the whole process: a split's GPUs fill their tiers on threads of
         //  their own, and N pieces passing the same check together are N GiB, the guard's whole margin on 4 GPUs; the
         //  Researcher's review of c85d0d9; one mutex for the process, xram::take_mutex; a 1 GiB host allocation now and
         //  then need not run in parallel)
         // (zero/xram_plan.h guarded_alloc: the read, the decision, the allocation and the count under its mutex)
+        // (and the machine's RAM free now, xram::ram_may_take, on both systems: the size was planned at load)
+        uint64_t avail = 0;
+        bool low = false;
+        // (the checkpoints stored since the load are out of the free RAM already: only the rest of theirs is kept)
+        const uint64_t floor = xram::floor_left(floor0, rsv, held->load(), Ng);
         auto alloc = [&](uint64_t m) -> void* {
+          const auto fits = [&] { return xram::ram_may_take(avail = plat::ram_available_gpu(), floor, m); };
+          if (!fits()) {
+            plat::trim_working_set();  // (Windows: the pages of the model file this process read are free then)
+            if ((low = !fits())) return nullptr;
+          }
           ze_host_mem_alloc_desc_t hd{ZE_STYPE_HOST_MEM_ALLOC_DESC, nullptr, 0};
           void* q = nullptr;
           if (zeMemAllocHost(zc, &hd, m, 4096, &q) != 0) return nullptr;
@@ -305,6 +316,11 @@
                               false, n, &stop, &nb, &nu)
                          : xram::guarded_alloc([](uint64_t& b, uint64_t& u) { return zrt::video_budget(b, u, true); },
                                                alloc, Ng, Ng > 1, n, &stop, &nb, &nu);
+        if (low && !said->exchange(true))
+          LOG_WRN("inferzero: the RAM tier%s stopped at %.1f GiB: %.1f GiB of RAM free, %.1f of it left to the system; "
+                  "the experts beyond it are read from the SSD\n",
+                  rank >= 0 ? (" of GPU " + std::to_string(rank)).c_str() : "", pinned->load() / 1073741824.0,
+                  avail / 1073741824.0, floor / 1073741824.0);
         if (stop && !said->exchange(true)) {
           if (pp_iso)
             // (the smallest budget over the cards, the use what they all map together)
@@ -348,6 +364,31 @@
   // (xram::grow). A size the user set is kept.
   // Where the tier is short of it, one line says by how much: those experts are read from the SSD. A tier that holds
   // every expert (not complement mode: the cache's fill at load puts them all in) is left as it is
+  // The RAM the tier leaves free as it grows, the margin its size was taken with: 4 GiB under the engine's own size,
+  // 2 under one the user set, the prompt checkpoints' RAM, and a split's other GPUs' next pieces
+  uint64_t tier_grow_floor() const {
+    const uint64_t N = tp_on() ? std::max(1, opt.tp_size) : std::max(1, opt.pp_size);
+    return ((tier_auto_ ? 4ull : 2ull) << 30) + ckpt_reserve() * N + (tp_on() ? (N - 1) << 30 : 0);
+  }
+  // The load's end: the part of the tier not filled yet is not above the RAM free now. The size was planned before the
+  // load, and what is planned but not there holds back the prompt checkpoints and the PLE table's warm-up
+  void tier_fit_free_ram() {
+    ExpertStore& st = xc_->st;
+    const uint64_t was = st.ram_capacity();
+    if (was <= st.ram_bytes()) return;
+    const uint64_t floor = tier_grow_floor();
+    const int N = tp_on() ? std::max(1, opt.tp_size) : 1;
+    uint64_t avail = plat::ram_available_gpu();
+    if (xram::ram_growth(avail, floor, N) < was - st.ram_bytes()) {
+      plat::trim_working_set();  // (Windows: the model file's pages this process read count as used until then)
+      avail = plat::ram_available_gpu();
+    }
+    const uint64_t now = st.limit_growth(xram::ram_growth(avail, floor, N));
+    if (now < was && (!tp_on() || opt.tp_rank == 0))
+      zlog::eprintf("inferzero: the RAM tier's size lowered from %.1f to %.1f GiB%s: %.1f GiB of RAM free now, %.1f of "
+                    "it left to the system\n", was / 1073741824.0, now / 1073741824.0, tp_on() ? " a GPU" : "",
+                    avail / 1073741824.0, floor / 1073741824.0);
+  }
   bool tier_auto_ = false;  // (the tier's size is the engine's own, not --expert-ram-gb / ARC_XRAM_GB)
  public:
   // (a layer split's stage loop, zero/mgpu/engine_pp.h: whether this engine streams experts, and the RAM tier it kept)
@@ -400,7 +441,7 @@
           win ? std::max<uint64_t>(1, xram::room(nb, nu, xram_known_mapped(&x), 1, false).per_gpu) : 0;
       const uint64_t was = st.ram_cap();
       // (4 GiB left free, as the other automatic sizes: the server keeps a prompt in RAM only above 2 GiB free)
-      const uint64_t to = xram::grow(was, need, plat::ram_available(), (4ull << 30) + ckpt_reserve(), room);
+      const uint64_t to = xram::grow(was, need, plat::ram_available_gpu(), (4ull << 30) + ckpt_reserve(), room);
       if (to > was) {
         st.set_ram(to);
         zlog::eprintf("inferzero: the RAM tier raised from %.1f to %.1f GiB, towards the experts the GPU's cache does "
@@ -435,7 +476,8 @@
     const int N = tp_on() ? std::max(1, opt.tp_size) : 1;
     // (held: the experts the cache holds, its padding left out (issue #133), and the tier)
     const uint64_t all = xc_->all_bytes(), held = xc_->cache_real_bytes() + st.ram_cap();
-    const double free_ram = (double)plat::ram_available(), after = free_ram - (double)st.ram_cap() * N - 8.0 * GiB;
+    const double free_ram = (double)plat::ram_available();
+    const double after = free_ram - (double)plat::ram_gpu_takes(st.ram_cap() * N) - 8.0 * GiB;
     // (the rule on discrete cards only, as the tier: an iGPU's cache is that RAM already, and the rule untested there;
     //  ARC_XBUF=1 still forces it. The Researcher's review)
     const bool on = forced >= 0 ? forced == 1 : !zrt::integrated() && all > held && after >= 16.0 * GiB;
@@ -465,7 +507,7 @@
     static const bool on = !getenv("ARC_IGPU_RAM_CHECK") || atoi(getenv("ARC_IGPU_RAM_CHECK")) != 0;
     if (!on || !zrt::integrated() || (opt.dry && !opt.plan) || tp_on() || opt.pp_size > 1) return want;
     const double GiB = 1073741824.0;
-    const uint64_t ram = plat::ram_total(), at_load = ram_at_load(), now = plat::ram_available();
+    const uint64_t ram = plat::ram_total(), at_load = ram_at_load(), now = plat::ram_available_gpu();
     // (what comes beside the cache: its staging, the 0.1 GiB of kernels and host side, the server's snapshots, the
     //  caller's encoder room, as the automatic plan counts them)
     const uint64_t beside = x.stage_bytes + (uint64_t)(0.1 * GiB) + snapshot_bytes() * std::max(opt.slots, 1) +
@@ -475,13 +517,17 @@
     if (!say) return room;
     const uint64_t least = x.min_bytes();
     if (room < least) {
+      // (a kernel that lists the pages the GPU driver keeps has them counted already, plat::ram_available_gpu: clearing
+      //  them would give nothing more)
+      const char* kept = plat::read_meminfo().listed
+                             ? ""
+                             : "run echo 2 | sudo tee /proc/sys/vm/drop_caches if a run before kept its memory, or ";
       char s[600];
       snprintf(s, sizeof s,
                "not enough RAM for the expert cache on this integrated GPU: %.2f GiB of RAM available now (%.2f at load), "
                "%.2f GiB kept for the system, the model's buffers %.2f GiB; the cache needs at least %.2f GiB. Close other "
-               "programs, or run echo 2 | sudo tee /proc/sys/vm/drop_caches if a run before kept its memory, or lower "
-               "--ctx (ARC_IGPU_RAM_CHECK=0 skips this check)",
-               now / GiB, at_load / GiB, igpu::avail_floor(ram) / GiB, gpu_bytes / GiB, least / GiB);
+               "programs, or %slower --ctx (ARC_IGPU_RAM_CHECK=0 skips this check)",
+               now / GiB, at_load / GiB, igpu::avail_floor(ram) / GiB, gpu_bytes / GiB, least / GiB, kept);
       throw std::runtime_error(s);
     }
     zlog::eprintf("inferzero: expert cache %.2f -> %.2f GiB: %.2f GiB of RAM available now (%.2f at load), less %.2f GiB "
@@ -689,6 +735,7 @@
       xc_->warm();
       zlog::eprintf("inferzero: cache filled from the SSD: %.2f GB in %.1f s\n", xc_->warm_bytes / 1e9, xc_->warm_ms / 1000);
     }
+    tier_fit_free_ram();
     zrt::print_memory();
     // (where the staging counts: a discrete card's in host memory, beside the cache; ARC_XSTAGE_VRAM=1 on the card's)
     const char* stage_at = zrt::integrated()  ? ""
@@ -1012,7 +1059,8 @@
     std::vector<int> ord(NE);
     for (int e = 0; e < NE; ++e) ord[e] = e;
     const int k16 = std::min(16, NE);
-    std::partial_sort(ord.begin(), ord.begin() + k16, ord.end(), [&](int a, int b) { return lg[a] > lg[b]; });
+    const auto at = [&](int i) { return logit_scan::ordered(lg[i]); };
+    std::partial_sort(ord.begin(), ord.begin() + k16, ord.end(), [&](int a, int b) { return at(a) > at(b); });
     ord.resize(k16);
     xp_ord_[h] = std::move(ord);
     xp_ord_l_[h] = lay;
@@ -1330,8 +1378,9 @@
     return i == 0 ? 0 : i == 1 ? (int)li.part[0] : (int)(li.part[0] + li.part[1]);
   }
   // decode_w8 of experts [e0, e0 + G) of matrix i from their records (moe_gemm)
+  // (extra: -DW8_NV16 / -DW8_MINS; wq, wh: where to, else moe_wq_ / moe_wh_)
   void decode_w8_x(const Layer& L, int i, int e0, int G, int N, int K, const char* extra = "",
-                   cl_mem tstart = nullptr) {  // (extra: -DW8_NV16 / -DW8_MINS)
+                   cl_mem tstart = nullptr, cl_mem wq = nullptr, cl_mem wh = nullptr) {
     const uint32_t type = L.ex_type[i];
     const int nsb = K / 256;
     if (N % 16) throw std::runtime_error("decode_w8_x: N = " + std::to_string(N) + " is not a multiple of 16");
@@ -1347,6 +1396,7 @@
                      type != GGML_IQ1_M && type != GGML_IQ1_S) || sl_rq;
     if (wf > 0) w8_fast_log(wf);
     cl_mem tab = xc_->xtab[L.il];
+    if (!wq) wq = moe_wq_, wh = moe_wh_;
     int NN = G * N, xo = xoff(L, i);
     if (sl) {
       const int sl_ng = sl_rq && nsb <= 4 && N % 32 == 0 && 32 * nsb * sb_b <= 32768 ? 2 : 1;
@@ -1355,7 +1405,7 @@
                                          (sl_ng > 1 ? " -DSL_NG=" + std::to_string(sl_ng) : std::string()) +
                                          (sl_rq ? " -DW8_SL_RQ" : "") + (skip_e ? " -DW8_TSTART" : "") + extra,
                            "decode_w8_sl");
-      set_args(k, 0, tab, NN, K, tabs_, moe_wq_, moe_wh_, tab, e0, N, xo);
+      set_args(k, 0, tab, NN, K, tabs_, wq, wh, tab, e0, N, xo);
       if (skip_e) set_args(k, 10, tstart);
       size_t g1 = (size_t)NN * nsb, l1 = (size_t)16 * sl_ng * nsb;
       run(nm.c_str(), k, 1, &g1, &l1);
@@ -1366,7 +1416,7 @@
     cl_kernel k = kernel("decode", w8sb_grf(type, mins) + "-DXCACHE -DQT=" +
                                          std::to_string(type) + (skip_e ? " -DW8_TSTART" : "") + extra + w8sb_defs(),
                          "decode_w8_sb");
-    set_args(k, 0, tab, NN, K, tabs_, moe_wq_, moe_wh_, tab, e0, N, xo);
+    set_args(k, 0, tab, NN, K, tabs_, wq, wh, tab, e0, N, xo);
     if (skip_e) set_args(k, 10, tstart);
     size_t gws[2] = {(size_t)NN, (size_t)nsb}, lws[2] = {lx, 1};
     run(nm.c_str(), k, 2, gws, lws);

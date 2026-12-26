@@ -9,6 +9,7 @@
 #include <functional>
 #include <limits>
 #include <random>
+#include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -57,12 +58,16 @@ class Sampler {
     // the whole vocabulary, without building a pair for each of its ~262K entries per token.
     const float best = logits[logit_scan::first_max(logits.data(), logits.size())], thr = best - 40.0f * p_.temperature;
     for (int i = 0; i < V; ++i)
-      if (logits[i] >= thr) c.push_back({logits[i], i});
+      if (logits[i] >= thr && !logit_scan::is_nan(logits[i])) c.push_back({logits[i], i});
     if (p_.top_k < 0) k = (int)c.size();  // (no top-k: all the candidates, never fewer than one: the best is there)
-    if ((int)c.size() < k) {  // not enough: the whole vocabulary
+    if (c.empty() || (int)c.size() < k) {  // not enough: the whole vocabulary
       c.clear();
       c.reserve(V);
-      for (int i = 0; i < V; ++i) c.push_back({logits[i], i});
+      // (without its NaNs, which have no place in a sort's order; none left: an error for this request)
+      for (int i = 0; i < V; ++i)
+        if (!logit_scan::is_nan(logits[i])) c.push_back({logits[i], i});
+      if (c.empty()) throw std::runtime_error("sampler: every logit is NaN");
+      k = p_.top_k < 0 ? (int)c.size() : std::min<int>(k, (int)c.size());
     }
     return draw(c, k);
   }

@@ -9,6 +9,7 @@
 #include "audio.h"
 #include "json.h"
 #include "logits_scan.h"
+#include "word_split.h"
 #include "tokenizer.h"
 #include "platform.h"  // (windows.h on Windows; plat::FileMap)
 #ifdef _WIN32
@@ -517,6 +518,7 @@ struct Word {
   double start = 0, end = 0;
   std::string text;
   float p = 0;
+  bool glue = false;  // (no space before it in the text: Chinese, Japanese, Thai ...; src/word_split.h)
 };
 struct Segment {
   double start = 0, end = 0;
@@ -1244,7 +1246,9 @@ class Transcriber {
         std::vector<int> idx(V);
         std::iota(idx.begin(), idx.end(), 0);
         const int k = std::min(V, B + 1);
-        std::partial_sort(idx.begin(), idx.begin() + k, idx.end(), [&](int a, int c) { return lp[a] > lp[c]; });
+        std::partial_sort(idx.begin(), idx.begin() + k, idx.end(), [&](int a, int c) {
+          return logit_scan::ordered(lp[a]) > logit_scan::ordered(lp[c]);
+        });
         for (int i = 0; i < k; ++i)
           if ((lp[idx[i]] > kMaskedHalf)) cands.push_back({beams[b].lp + lp[idx[i]], (int)b, idx[i]});
       }
@@ -1413,21 +1417,14 @@ class Transcriber {
           prev = path_i[p];
         }
     }
-    // words: a token starting with a space (or the first one) begins a new word; punctuation joins the word before
-    struct W { std::string text; int t0, t1; size_t seg; };
-    std::vector<W> words;
-    for (int i = 0; i < (int)text_tokens.size(); ++i) {
-      const std::string piece = m_.tok->decode({text_tokens[i]});
-      const bool space = !piece.empty() && piece[0] == ' ';
-      const bool punct = !piece.empty() && !space && std::all_of(piece.begin(), piece.end(), [](char ch) {
-        return ispunct((unsigned char)ch) != 0;
-      });
-      if (words.empty() || (space && !punct) || seg_of[i] != words.back().seg) words.push_back({piece, i, i + 1, seg_of[i]});
-      else { words.back().text += piece; words.back().t1 = i + 1; }
-    }
+    // words from the tokens (src/word_split.h: also in the languages written without spaces)
+    std::vector<std::string> pieces;
+    for (int t : text_tokens) pieces.push_back(m_.tok->decode({t}));
+    const std::vector<WordSpan> words = split_words(pieces, seg_of);
     for (Segment& g : segs) g.words.clear();
-    for (const W& wd : words) {
+    for (const WordSpan& wd : words) {
       Word x;
+      x.glue = wd.glue;
       x.text = trim(wd.text);
       if (x.text.empty()) continue;
       x.start = time_offset + tok_start[std::min(wd.t0, R - 1)];

@@ -1662,6 +1662,9 @@ __kernel void attn_decode(__global const char* qi, __global const float* qsc, __
                           int ring, int wsplit, int wstart
 #endif
                           V4W_ARG) {
+  // (a third grid dimension: that many rows from pos / qrow on, each as its own launch; as attn_dsplit's)
+  pos += (int)get_group_id(2), qrow += (int)get_group_id(2);
+  part += get_group_id(2) * get_num_groups(0) * nh * (HD + 2);
   const int lane = get_sub_group_local_id(), split = get_global_id(0) / SG;
   const int g = get_global_id(1) / NSP, h0 = g * HPG + (get_global_id(1) % NSP) * HS;
   const int lo = win > 0 ? max(0, pos - win + 1) : 0;
@@ -1844,6 +1847,10 @@ __kernel void attn_dsplit(__global const char* qi, __global const float* qsc, __
                           int ring, int wsplit, int wstart
 #endif
                           V4W_ARG) {
+  // (a third grid dimension: that many rows from pos0 / qrow0 on in one launch, a work-group a row, each as its own
+  //  launch did: its position, q row and partials; the caller groups rows of the same splits. 2 dimensions: row 0)
+  pos0 += (int)get_group_id(2), qrow0 += (int)get_group_id(2);
+  part += get_group_id(2) * (size_t)nsplit * nh * (HD + 2);
   __local float sp[2][NHG][NSUB][RH][SG];
   const int lane = get_sub_group_local_id(), sg = get_sub_group_id(), hgi = sg / NSUB, dj = sg % NSUB;
   const int g = get_group_id(1), split = get_group_id(0), h0 = g * HPG + hgi * HG;
@@ -2072,9 +2079,11 @@ __kernel void attn_dsplit(__global const char* qi, __global const float* qsc, __
 // One work-item per (q head, output dim); grid (nh * hd), local 64 (hd: multiple of 64). The lanes of a sub-group
 // take the split maxima and weights 16 at a time, then every lane sums its dim over the splits with the weights
 // broadcast (independent loads, no data-dependent branches). Splits with no valid key (max = -inf) weigh 0.
+// A second grid dimension: that many rows from prow / orow on.
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void attn_combine(__global const float* part, int nsplit, int nh, __global float* out, int orow, int hd,
                            int prow) {
+  prow += (int)get_global_id(1), orow += (int)get_global_id(1);
   const int h = get_global_id(0) / hd, d = get_global_id(0) % hd, lane = get_sub_group_local_id();
   __global const float* p = part + ((size_t)prow * nsplit * nh + h) * (hd + 2);
   const size_t stride = (size_t)nh * (hd + 2);

@@ -382,15 +382,16 @@
   // chunk order either way: bit for bit (checked at start with both). Unset: ARC_GEMM_XW_SLM_WG's for all.
   // A GEMM's input is written in the order of the GEMM that reads it (xw_role_, the role in flight: h8_matmul1,
   // xw_gu_matmul8, rmsnorm_h8 for its next GEMM), so the FFN's input and the attention's (both K = n_embd) can differ
-  static const XwBig& xw_big_gu_cfg() {  // (one per GPU kind, as xw_big_cfg)
+  // (one per GPU kind, as xw_big_cfg; the kind's xw_gu48 for dense models only, so a discrete card has two)
+  const XwBig& xw_big_gu_cfg() const {
     if (zrt::integrated()) {
-      static const XwBig ci = xw_big_gu_make();
+      static const XwBig ci = xw_big_gu_make(false);
       return ci;
     }
-    static const XwBig cd = xw_big_gu_make();
-    return cd;
+    static const XwBig moe = xw_big_gu_make(false), dense = xw_big_gu_make(true);
+    return hp.moe ? moe : dense;
   }
-  static XwBig xw_big_gu_make() {
+  static XwBig xw_big_gu_make(bool dense) {
     {
       XwBig b = xw_big_cfg();
       if (const char* w = getenv("ARC_GEMM_XW_SLM_WG_GU")) {
@@ -399,10 +400,12 @@
             2L * b.cps * ((long)y * (b.tm / 8) * 512 + (long)x * b.nc * 1024) <= 65536)
           b.x = x, b.y = y;
         else zlog::eprintf("inferzero: ARC_GEMM_XW_SLM_WG_GU=%s not X,Y with 2 / 4 / 8 each, X x Y <= 32, in 64 KB: as the other GEMMs\n", w);
-      } else if (!getenv("ARC_GEMM_XW_SLM_WG") && !zrt::integrated() && !xw_kind_defaults().xw_wg44 && b.x == 4 &&
-                 b.y == 4 && b.cps == 1 && b.tm == 32 && b.nc == 2) {
+      } else if (!getenv("ARC_GEMM_XW_SLM_WG") && !zrt::integrated() &&
+                 (!xw_kind_defaults().xw_wg44 || (dense && xw_kind_defaults().xw_gu48)) && b.x == 4 && b.y == 4 &&
+                 b.cps == 1 && b.tm == 32 && b.nc == 2) {
         // (a discrete 8-lane card where xw_big_cfg left 4 x 4, i.e. a tile, stages or SPLIT=0 asked: the gate / up at 4 x 8;
-        //  skipzx-lab's A770 (Linux, #45); Windows confirmed (hansong80: 1,653 -> 1,760 against SPLIT=0); docs/before-after.md)
+        //  skipzx-lab's A770 (Linux, #45); Windows confirmed (hansong80: 1,653 -> 1,760 against SPLIT=0). Or the kind's
+        //  xw_gu48: Alchemist's dense models under Linux, 2026-12-25; docs/before-after.md)
         b.y = 8;
       }
       return b;
@@ -460,7 +463,7 @@
     }();
     return c;
   }
-  static const XwBig& xw_big_for(int role) {
+  const XwBig& xw_big_for(int role) const {
     const int g = xw_role_group(role);
     if (g >= 0 && xw_role_cfg().set[g]) return xw_role_cfg().b[g];
     return xw_gu_role(role) ? xw_big_gu_cfg() : xw_big_cfg();

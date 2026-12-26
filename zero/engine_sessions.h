@@ -278,6 +278,8 @@
   };
   HostSnap hsnap_;
   std::vector<HostSnap> ckpts_;  // (prompt checkpoints, ckpt_take: the bound slot's, by position)
+  // (the RAM they take now, all slots: ckpt_count_ram. The RAM tier's next piece reads it, on any thread)
+  std::shared_ptr<std::atomic<uint64_t>> ckpt_ram_ = std::make_shared<std::atomic<uint64_t>>(0);
   uint64_t ckpt_cap_ = 0;        // (their RAM on this GPU, all slots: plan_ckpt_cap at the load's end)
   // ---- conversation slots (see bind): the state buffers' fields, each slot's device addresses for them, the views
   // inside them, the addresses the buffer objects were created with, the host state of the slots not bound
@@ -574,6 +576,7 @@
   GgufFile f_;
   std::string path_;
   ClRt cl_;
+  std::string wh_src_;  // (whisper.cl)
   std::string gemm_src_, asr_src_, gemmw8i_src_;  // (gemmw8i: decode.cl in front of gemm.cl, ARC_MOE_W8_INLINE)
   KernelParts ops_, dec_;  // (zero/kernels/ops*.cl, decode*.cl: a kernel built from its part and the ones before it)
   std::map<std::string, cl_kernel> kcache_;
@@ -732,7 +735,7 @@
     const bool tied = !f_.find("output.weight");
     // (the MTP block's layer only when it is loaded, engine_load.h: opt.mtp && opt.mtp_block; audit 2026-11-16)
     const std::string mtp_pre = "blk." + std::to_string(hp.n_layer) + ".";
-    const bool mtp_on = opt.mtp && opt.mtp_block;
+    const bool mtp_on = opt.mtp && opt.mtp_block && has_nextn();
     // (a layer split's stage, --split layer: only the tensors it loads, its layers [pp_begin, pp_end) and, on the last
     //  stage, the head and the MTP block, as engine_load.h does. Each stage counted the whole model's weights before:
     //  two B60s' 27B put 4.64 / 6.15 GiB of each stage's weights in host memory where none were needed, 0.91 tok/s
@@ -779,7 +782,7 @@
     //  layers that reuse another's KV (kv_src, from n_layer_kv on) none. 6 bytes a value counted Gemma 4 31B ~2.8x;
     //  the first form of this fix (2 hd + 8, a ring of window + 2,048) 4-5 % and a chunk's length short, the
     //  Researcher's review of 71d3fa0. The old rule (exact false) keeps 6 bytes a value and window + 2,048)
-    const bool q2_est = hp.gemma || (two_pass_model() && fn_precise());  // (q2_init's q2_, which runs after this)
+    const bool q2_est = hp.gemma || fn_precise();  // (q2_init's q2_, which runs after this)
     const bool frows_est = (q2_est && hp.gemma) || hp.qwen3;
     const bool att8_est = q2_est && hp.gemma && hp.n_ple > 0 && !(getenv("ARC_G4_ATT8") && atoi(getenv("ARC_G4_ATT8")) == 0);
     // (the tight chunk; 1024 below where 4096 would cost weights in RAM, which kv_est then reads)
@@ -902,7 +905,7 @@
       //  it is as before but for the MTP parts and apart_ (+0.05-0.17))
       // (only when the MTP block loads: load_mtp's own test, --mtp, the block in the file, the last stage of a layer
       //  split (mtp_on alone counted it for a file without the block, audit 2026-11-23); its KV per slot, as kv_est's)
-      const bool mtp_loads = mtp_on && pp_last() && f_.find("blk." + std::to_string(hp.n_layer) + ".nextn.eh_proj.weight");
+      const bool mtp_loads = mtp_on && pp_last() && has_nextn();
       const double mtp_part =
           mtp_loads ? (double)ctx * hp.n_head_kv * (double)kv_pos_bytes() * std::max(opt.slots, 1) + 0.12 * GiB : 0.0;
       const double apart = 4.0 * std::max(ctx / 256 + 1, 512) * hp.n_head * (hp.head_dim + 2) * 4.0;

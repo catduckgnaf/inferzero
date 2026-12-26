@@ -106,7 +106,7 @@ __kernel void vit_gemm_x(__global const half* P, __global const float* rs, __glo
 //   P . V   O[8 rows][dims] += P[8][16 keys] . V[16 keys][dims]    P rounded to f16 (at most 1: 11 bits down to 2^-14)
 // and one online softmax step a span. At 8 lanes a span's scores come in two halves, the even and the odd keys, so lane
 // l holds keys 2l and 2l + 1 and P's operand needs no shuffle. Every row sees every key (no mask).
-// -DHD: the head's dims, 64, 72 or 128 (NemoChonk's). At 72 the last group of dims runs over the row's end: the
+// -DHD: the head's dims, 64, 72, 96 or 128 (NemoChonk's). At 72 the last group of dims runs over the row's end: the
 // buffers hold 64 bytes past the last row, and what lies past a row's dims is masked out of q.
 // VX_PACKED: each whole span of 16 rows of k and v as vit_attn_pack left it, the rows after them plain.
 // q, k, v [nh][Mp][HD]; out[m][h * HD + d]. grid (ceil(n / (8 NT)) * NT * VX_LANES, nh), local (NT * VX_LANES, 1)

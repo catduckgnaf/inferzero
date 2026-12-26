@@ -62,12 +62,19 @@ function Set-GpuTick($sel, [string]$pci, [bool]$on) {
 }
 function Set-GpuMain($sel, [string]$pci) { return , @(@($pci) + @(@($sel) | Where-Object { $_ -and $_ -ne $pci })) }
 
+# the chip a tensor split needs alike (zero/gemm/kind.h same_tp_die): the B580, B570, B60 and B50 are one, the B65 and
+# B70 another; every other card its own device ID
+function Get-GpuDie([string]$id) {
+  if ($id -match '^0xe2[01].$') { return "bmg-g21" }
+  if ($id -match '^0xe22.$') { return "bmg-g31" }
+  return $id
+}
 # why each split cannot run on the ticked cards ("": it can). $layerWhy: the switch's own reason for this model
 function Get-SplitReasons($gpus, $sel, [string]$layerWhy) {
   $c = @(@($sel) | ForEach-Object { $p = $_; @($gpus) | Where-Object { $_.pci -eq $p } })
   $r = @{ tensor = ""; layer = $layerWhy }
-  if (@($c | ForEach-Object { "$($_.driver)/$($_.id)" } | Select-Object -Unique).Count -gt 1) {
-    $r.tensor = "needs cards of the same model" }
+  if (@($c | ForEach-Object { "$($_.driver)/$(Get-GpuDie $_.id)" } | Select-Object -Unique).Count -gt 1) {
+    $r.tensor = "needs cards with the same chip" }
   return $r
 }
 # the split that runs: the one asked for where it can, else the other; "" when neither can or one card is ticked
@@ -454,8 +461,9 @@ $gpuOrderBox.Add_Leave({
     Set-GpuChoice (Get-GpusByOrder $script:gpus $gpuOrderBox.Text $n $script:gpuStart)
   })
 function Update-StartButton {
-  $why = Get-GpuStartReason
-  $startBtn.Text = $(if ($why -eq "Choose a GPU") { $why } else { "Start" })
+  $why = Get-ModeStartReason
+  if (-not $why) { $why = Get-GpuStartReason }
+  $startBtn.Text = $(if ($why -like "Choose a*") { $why } else { "Start" })
   $startBtn.Enabled = -not $why -and -not ($script:actProc -and -not $script:actProc.HasExited) -and
     $grid.SelectedRows.Count -gt 0
 }

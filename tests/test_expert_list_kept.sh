@@ -2,8 +2,8 @@
 # A MoE model's saved expert list (its .lru file: what the next start loads into the GPU's cache) stays as it was after
 # runz's measuring modes, and is written by a plain prompt (zero/xcache.h save_state, EngineOptions::expert_list_fixed).
 #   bash tests/test_expert_list_kept.sh MODEL.gguf [runz options, e.g. --gpus 2 --split layer]
-# The model: a MoE model whose experts go through the cache (one that does not fit the GPU, or --xcache-gb N given
-# here). The list files found after the first plain prompt are put back at the end. Exit 1 on a failure.
+# The model: a MoE model whose experts go through the cache (one that does not fit the GPU, or ARC_XCACHE_GB=N
+# set). The list files found after the first plain prompt are put back at the end. Exit 1 on a failure.
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
 MODEL=${1:?a MoE model file}; shift

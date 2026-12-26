@@ -77,6 +77,9 @@ td small{color:var(--mute)}
 /* (a number cell's note on its own line, so the numbers columns stay narrow and the first column readable) */
 td.n small{display:block;white-space:normal}
 td:first-child{min-width:12em}
+.speeds tbody th{background:var(--card);border-top:1px solid var(--line);vertical-align:top}
+td:first-child small{display:block}
+@media (max-width:760px){.speeds td:first-child,.speeds td{min-width:0}.speeds th,.speeds td{padding:8px 7px}}
 .tbl{overflow-x:auto}
 @media (max-width:760px){table{font-size:.9rem}th,td{padding:9px 10px}td small{display:block;white-space:normal}th.n{white-space:normal}td:first-child{min-width:9em}}
 .note{color:var(--mute);font-size:.92rem;margin-top:12px}
@@ -98,9 +101,6 @@ footer a{color:var(--mute)}
 .jump{display:flex;flex-wrap:wrap;gap:8px;margin-top:18px}
 .jump a{font-size:.9rem;padding:5px 11px;border-radius:999px;background:var(--card);border:1px solid var(--line);color:var(--ink);text-decoration:none}
 .jump a:hover{border-color:#bdbdb8}
-.jump a[aria-current="true"]{background:var(--ink);color:var(--bg,#fff);border-color:var(--ink)}
-/* (results.html with its script: one setup at a time, the tab chosen above; without the script every section shows) */
-html.tabs section[id^="s-"]:not(.on){display:none}
 .setup{color:var(--mute);font-size:.95rem;margin:-2px 0 16px}
 h3.sub{margin:26px 0 10px}
 section[id^="s-"]{padding:40px 0}

@@ -154,6 +154,10 @@
                              (hp.ds41 ? " -DROUTE_DS -DRSCALE=" + flt_def(ds_.wscale) : std::string()) +
                              (ink ? ink_route_defs() : std::string()) +
                              (lat ? lat_route_defs() : std::string());
+    // (ARC_MOE_ROUTE_ROWS=0: moe_route, moe_scan and moe_scatter, as before. Tiles of up to 8 slots only: moe_rg's 16
+    //  and moe_gemm read the scan's tstart. Not on a split model, which masks between the three)
+    static const bool rows_on = !getenv("ARC_MOE_ROUTE_ROWS") || atoi(getenv("ARC_MOE_ROUTE_ROWS")) != 0;
+    const bool route_rows = rows_on && T >= 2 && T <= 8 && tm <= 8 && !q2g && ex.rg_tm == 16 && !tp_moe();
     if (!pre || mroute_.ran) {  // (routed: an earlier step, or in the router's launch)
     } else if (T == 1 && !q2g) {  // one token: its NU experts are the tiles
       cl_kernel k = kernel("moe", defs, "moe_route1");
@@ -165,6 +169,15 @@
       size_t g1 = 16, l1 = 16;
       run("moe_route", k, 1, &g1, &l1);
       if (tp_moe()) tp_moe_tiles1();  // (multi-GPU: this GPU's experts' tiles only, zero/mgpu/engine_tp_shard.h)
+    } else if (route_rows) {  // (a verification pass: routing, slots and tiles in one launch)
+      cl_kernel k = kernel("moe", defs + " -DRT=" + std::to_string(T), "moe_route_rows");
+      set_args(k, 0, ink ? ink_rl_ : rl_, ldl, mids_, mwts_, sgate_, mtiles_, stok_, swt_, minv_);
+      if (g4) set_args(k, 9, L.escale);
+      if (hp.ds41) set_args(k, 9, dsl_[L.il].ebias);
+      if (ink) set_args(k, 9, ink_esc_dn(L.il), ink_ebias(L.il));
+      if (lat) set_args(k, 9, L.ebias);
+      size_t g1 = (size_t)16 * T, l1 = g1;
+      run("moe_route", k, 1, &g1, &l1);
     } else {
       {
         cl_kernel k = kernel("moe", defs, "moe_route");
@@ -200,10 +213,13 @@
     //  Not on a split model, whose masked experts' slots the last offset would count)
     if (pre) prof_cnt_.clear();  // (ARC_MOE_SEG's third step: the chunk's own, put back by MoeUse)
     if (pre && profile && !(T == 1 && !q2g) && !tp_moe()) {
-      std::vector<int> off(hp.n_expert);
-      CL_CHECK(clEnqueueReadBuffer(cl_.queue, moffs_, CL_TRUE, 0, off.size() * 4, off.data(), 0, nullptr, nullptr));
-      prof_cnt_.resize(hp.n_expert);
-      for (int e = 0; e < hp.n_expert; ++e) prof_cnt_[e] = (e + 1 < hp.n_expert ? off[e + 1] : n) - off[e];
+      std::vector<int> off(route_rows ? n : hp.n_expert);
+      CL_CHECK(clEnqueueReadBuffer(cl_.queue, route_rows ? mids_ : moffs_, CL_TRUE, 0, off.size() * 4, off.data(), 0,
+                                   nullptr, nullptr));
+      prof_cnt_.assign(hp.n_expert, 0);
+      if (route_rows)
+        for (int e : off) ++prof_cnt_[e];
+      else for (int e = 0; e < hp.n_expert; ++e) prof_cnt_[e] = (e + 1 < hp.n_expert ? off[e + 1] : n) - off[e];
     }
     // (ARC_DUMP_ROUTES=file: append the experts every token chose in this layer, for expert-cache studies:
     //  int32 layer, int32 tokens, then tokens x NU int32 expert ids)
@@ -581,7 +597,6 @@
     } else if (ink && ink_defer_combine_) {
       // (Inkling, one token, I2 step 1: ink_layer sums my_ with its FFN conv and residual in one launch, ink_moe_out)
     } else {
-      cl_kernel k = kernel("moe", defs, "moe_combine");
       // (Flash Next, DeepSeek-V4.1: the block output alone, combined into the streams after)
       // (the output read as zero by the kernel itself (z), not zeroed by a launch before it: a launch less a MoE layer,
       //  bit for bit (2026-12-03; a zero_k each layer before, design-step-waits.md step 1). Gemma 4 waits for its
@@ -592,10 +607,25 @@
       // (Inkling: the experts' sum alone into ink_mo_; it is also the shared expert's input, read as 0 (z bit 2) times
       //  the zero gate, so no stale buffer enters the sum)
       const cl_mem own = ink ? ink_mo_ : hp.one_mixer ? x_ : lat ? lat_ : nullptr;  // (the experts' sum alone)
-      set_args(k, 0, own ? own : g4 ? gmoe_ : hp.hc || hp.ds41 ? hco_ : x_, own ? own : msh_, sgate_, my_, minv_, Ex,
-               z);
-      size_t gws[2] = {((size_t)Ex + 255) / 256 * 256, (size_t)T}, lws[2] = {256, 1};  // (moe_combine checks c < N)
-      run("moe_combine", k, 2, gws, lws);
+      const cl_mem dst = own ? own : g4 ? gmoe_ : hp.hc || hp.ds41 ? hco_ : x_, sh_b = own ? own : msh_;
+      const uint64_t rw_rows = (uint64_t)NU + 1 + ((z & 1) ? 0 : 1) + ((z & 2) ? 0 : 1);
+      launch_bytes((uint64_t)T * ((uint64_t)Ex * rw_rows + NU + 1) * 4);
+      if (moe_combine_vec() && Ex % 4 == 0) {
+        moe_combine_log();
+        const std::string cdefs = "-DMOE_COMBINE_ONLY -DNU=" + std::to_string(NU);
+        const bool vec = T >= 8;
+        cl_kernel k = kernel("moe", cdefs, vec ? "moe_combine_vec" : "moe_combine_vec1");
+        set_args(k, 0, dst, sh_b, sgate_, my_, minv_, Ex, z);
+        const size_t nx = vec ? (size_t)(Ex / 4) : (size_t)Ex;
+        const size_t lx = vec ? 256 : 64;
+        size_t gws[2] = {((nx + lx - 1) / lx) * lx, (size_t)T}, lws[2] = {lx, 1};
+        run("moe_combine", k, 2, gws, lws);
+      } else {
+        cl_kernel k = kernel("moe", defs, "moe_combine");
+        set_args(k, 0, dst, sh_b, sgate_, my_, minv_, Ex, z);
+        size_t gws[2] = {((size_t)Ex + 255) / 256 * 256, (size_t)T}, lws[2] = {256, 1};  // (moe_combine checks c < N)
+        run("moe_combine", k, 2, gws, lws);
+      }
     }
     if (!xmiss.empty()) {  // (the CPU's experts into the cache in the background, for the next tokens)
       const auto tf = std::chrono::steady_clock::now();

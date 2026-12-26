@@ -7,7 +7,7 @@ Status: draft for the user's review (2026-11-24). Nothing is built yet.
 Every matrix product in inferzero picks its own kernel today:
 - dense layers through `matmul` / `matmul1` (engine.h:1392, 1525);
 - MoE experts through `layer_moe` (engine_moe.h:8);
-- audio, vision and Whisper through wrappers of their own;
+- audio, vision and Whisper through wrappers of their own (Whisper through `linear` since 2026-12-25);
 - f32 / bf16 products through more kernels again.
 
 So a faster GEMM helps only the paths that call it.
@@ -16,7 +16,7 @@ So a faster GEMM helps only the paths that call it.
 |---|---|
 | The dense tile GEMM (gemm.cl, XMX, H8R, wide tile) | Inkling's experts ran per tile (`moe_gateup_q`) because `moe_gemm_layer_ok` wanted every layer to pass. Measured on the 125H, 4K prompt: the tile GEMM is 3.4x faster (10.3 s → 3.0 s) |
 | The int8 tile GEMM | Gemma 4's audio encoder has no int8 path at all: `vit_gemm_f16` only (audio_gemma4a.h:403) |
-| The engine's split-K and grid rules | Whisper has a copy of them (whisper_engine.h:519), which doesn't follow later changes |
+| The engine's split-K and grid rules | Whisper had a copy of them, which didn't follow later changes (retired 2026-12-25: its products go through `linear`) |
 | Fused decode inside the kernel (`moe_rg`) | The expert tile GEMM still decodes every expert to W8 first: `decode_w8` took 7.0 s of the same 4K prompt and ate the GEMM's gain |
 
 Two more problems:
@@ -1418,7 +1418,7 @@ What decides the plan is what can be checked where:
 - per-256 H8 (`ARC_H8_SB`) next to H8R;
 - `gemm_x16` if the 140T's f16 measurements never beat int8;
 - the duplicate GEMV forms (`gemv` and `gemv_v`, `gemv_mt` and `gemv_mt_v`) merged where one form measures as fast;
-- Whisper's own GEMM;
+- Whisper's own GEMM (dropped 2026-12-25);
 - each switch that no catalog entry or test uses.
 
 **The order with a rewrite:**
@@ -1489,7 +1489,7 @@ From a read of the code on 2026-11-24 (line numbers of that tree):
   - audio_gemma4a.h:403: f16 only, `vit_gemm_f16`;
   - audio_qwen3a.h:407 and vision_qwen3vl.h:339: two-pass `matmul`;
   - vision_gemma4v.h:351: one-pass `matmul`;
-  - whisper_engine.h:519: its own GEMV / GEMM and split-K.
+  - whisper_engine.h: its own GEMV / GEMM and split-K until 2026-12-25, `linear` since.
 - **Switches** that change GEMM / GEMV choices, by family:
   - GEMV: about 16;
   - GEMM: about 25;

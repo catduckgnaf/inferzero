@@ -24,6 +24,19 @@
   // (ARC_FN_PRECISE's mode, -1 unset; ARC_KV8_PRECISE where it is unset: fn_mode, engine_load.h. "on", serverz
   //  --precise's: kFnPreciseOwn, precise with the K/V cache the model takes by default)
   static constexpr int kFnPreciseOwn = 3;
+  // (the modes by the names the users see, the same in every program: serverz and runz --mode, zero-server -Mode, both
+  //  launchers, the web UI and Pi. docs/design-three-modes.md; -1: no such name)
+  static int mode_by_name(const std::string& s) {
+    return s == "fast" ? 0 : s == "precise" ? 1 : s == "balanced" ? 2 : -1;
+  }
+  static const char* mode_name(int m) { return m == 0 ? "fast" : m == 1 ? "precise" : "balanced"; }
+  // (what to write for a switch of before 2026-12-25; null: not one of them)
+  static const char* old_mode_flag(const std::string& a) {
+    return a == "--fast" ? "--mode fast"
+         : a == "--faster-precise" ? "--mode balanced"
+         : a == "--precise-f16" ? "--mode precise"
+         : a == "--precise" ? "--mode balanced (Qwen4's default) or --mode precise (Flash Next's)" : nullptr;
+  }
   static int fn_mode_env() {
     static const int m = [] {
       if (const char* e = getenv("ARC_FN_PRECISE")) {
@@ -52,7 +65,7 @@
   // (precise mode with the int8 K/V cache, Qwen4 and Flash Next: ARC_FN_PRECISE=2, Qwen4's default since 2026-12-22,
   //  Flash Next's when asked for or with ARC_FN_QWEN4=1; not with ARC_FN_KV16, and kv8_precise_on not with
   //  --attn-f32 either)
-  bool kv8_hc() const { return hp.hc && fn_mode() == 2 && !fn_kv16(); }
+  bool kv8_hc() const { return mode_form().kv == gemm::KvForm::Int8Blocks && !fn_kv16(); }
   // (float attention's f16 KV cache: the suffix of its saved states' folder, the fast mode's apart)
   const char* f16_layout() const { return opt.attn_int8 ? "" : fn_precise() ? "-f16" : "-f16-fast"; }
   bool kv8_precise_on() const { return kv8_hc() && opt.attn_int8; }
@@ -308,7 +321,7 @@
   // the RAM available now, for this load's plans (Linux; a no-op on Windows, where it is not counted)
   static void note_ram_available() {
 #ifndef _WIN32
-    ram_at_load() = plat::ram_available();
+    ram_at_load() = plat::ram_available_gpu();
     share_said() = 0;
 #endif
   }
@@ -474,7 +487,7 @@
     if (r == 0) return;
     const uint64_t N = tp_on() ? (uint64_t)std::max(1, opt.tp_size) : 1;
     const uint64_t cap = xc_ ? xc_->st.ram_cap() : 0, used = xc_ ? xc_->st.ram_bytes() : 0;
-    const uint64_t tier_left = (cap > used ? cap - used : 0) * N, avail = plat::ram_available();
+    const uint64_t tier_left = plat::ram_gpu_takes((cap > used ? cap - used : 0) * N), avail = plat::ram_available();
     const uint64_t keep = (2ull << 30) + tier_left;
     ckpt_cap_ = std::min(r, avail > keep ? (avail - keep) / N : 0);
     if (!tp_on() || opt.tp_rank == 0) {
@@ -496,6 +509,14 @@
       ckpts_.push_back(std::move(hsnap_));
     }
     hsnap_ = std::move(keep);
+    ckpt_count_ram();
+  }
+  // after every change of the stored checkpoints: the RAM those of all slots take
+  void ckpt_count_ram() {
+    uint64_t n = ckpt_bytes();
+    for (const auto& h : slot_host_)
+      for (const auto& c : h.ckpts) n += host_snap_bytes(c);
+    ckpt_ram_->store(n);
   }
   int ckpt_count() const { return (int)ckpts_.size(); }
   int ckpt_pos(int i) const { return ckpts_[i].pos; }
@@ -515,11 +536,13 @@
   void ckpt_drop(int i) {
     TP_MIRROR(ckpt_drop(i), TpMirror::kNone, 0);
     if (i >= 0 && i < (int)ckpts_.size()) ckpts_.erase(ckpts_.begin() + i);
+    ckpt_count_ram();
   }
   // every checkpoint past position p
   void ckpt_drop_after(int p) {
     TP_MIRROR(ckpt_drop_after(p), TpMirror::kNone, 0);
     while (!ckpts_.empty() && ckpts_.back().pos > p) ckpts_.pop_back();
+    ckpt_count_ram();
   }
   bool ckpt_restore(int i) {
     TP_MIRROR(ckpt_restore(i), TpMirror::kNone, 0);
@@ -680,7 +703,10 @@
   //  passes without kernels (launch_dry) need the routing real, so not with these)
   bool expert_cache() const { return xc_ != nullptr; }
   // (not the QSA 27B yet: its tails would need the roll-back per row of the batched pass)
-  bool batch_verify_ok() const { return batch_ok() && has_mtp && !gemma_mtp_ && !hp.hc && !hp.qsa_own && !pp_front_; }
+  // (nor a model of residual streams, Flash Next / Qwen4 and NemoChonk: hp.streams)
+  bool batch_verify_ok() const {
+    return batch_ok() && has_mtp && !gemma_mtp_ && !hp.streams() && !hp.qsa_own && !pp_front_;
+  }
   const std::vector<float>& forward_batch(const std::vector<int>& slots, const std::vector<int>& toks) {
     TP_MIRROR_ROWS(forward_batch(slots, toks), TpMirror::kBatch, (int)slots.size());
     const int B = (int)slots.size();

@@ -419,7 +419,7 @@ Line numbers are main 6fb85d7's; since 3b102cd, engine.h's lines after 255 are o
 | invariant | H8 off after checks: h8f_off_ dropped, kernels rebuilt | engine.h:566-570 | none | 79dc9a3 2026-11-18 IQ3T v2 reads ahead (bit-identical), Flash Next HCF_ROWS store loop exact... |
 | guard | x16: wanted rule; x16_check once per device; shape refusals | xe2:823-847, 882, 911-1003 | x16_check | 8fd167f 2026-11-02 Self audit of the B60 work; docs for discrete GPUs |
 | guard | xw_init / xw_check per key; fall back DPASW -> split barrier -> C_RND -> 2D -> off | engine_xw.h:1060-1198 | xw_check | 1badde8 2026-11-11 The H8 prompt GEMMs with wider XMX tiles, opt-in (QUEUE 33.4) |
-| guard | rgx_first_use: DP4a vs XMX copy byte compare per type key; differs or no room -> DP4a for that type, layer back to decode + GEMM | engine_moe_xw.h:78-127, 43-53; engine_moe.h:614-616 | itself | 79b5a1f 2026-11-23 Fixed two faults of 117c938 (dormant: Inkling's fast MoE path is off), th... |
+| guard | rgx_first_use: DP4a vs XMX byte compare per type key, in place (twice_in_place); differs or no RAM -> DP4a for that type, layer back to decode + GEMM | engine_moe_xw.h:78-127, 43-53; engine_moe.h:614-616 | itself | 79b5a1f 2026-11-23 Fixed two faults of 117c938 (dormant: Inkling's fast MoE path is off), th... |
 | guard | rgx_kernel build failure -> DP4a (soft_fail) | engine_moe_xw.h:55-66 | none | 79b5a1f 2026-11-23 Fixed two faults of 117c938 (dormant: Inkling's fast MoE path is off), th... |
 
 #### B.4 zero/engine_setup.h
@@ -1106,9 +1106,6 @@ the models' own paths and the switches added since. Each with its fate from the 
 | the encoders (vision, audio, speech) | `ARC_VIT_Q2` | registry row |
 | the encoders (vision, audio, speech) | `ARC_VIT_XMX` | catalog default per kind |
 | the encoders (vision, audio, speech) | `ARC_VIT_ATTN_XMX` | catalog default per kind |
-| the encoders (vision, audio, speech) | `ARC_WH_ARSG` | catalog + tuner |
-| the encoders (vision, audio, speech) | `ARC_WH_FT` | catalog + tuner |
-| the encoders (vision, audio, speech) | `ARC_WH_GEMV` | retire |
 | the encoders (vision, audio, speech) | `ARC_WH_Q2` | registry row |
 | the encoders (vision, audio, speech) | `ARC_WH_RB` | catalog + tuner |
 | the experts | `ARC_MOE_GU_MC` | decide in item 7: an opt-in form, kept or deleted with its check |

@@ -17,6 +17,7 @@
 #include "../src/gguf.h"
 #include "../src/load_progress.h"
 #include "../src/quants.h"
+#include "../src/stop_signal.h"  // (Linux: the thread that receives a stop)
 #include "io_beat.h"
 #include "tier_free.h"
 #include <algorithm>
@@ -62,7 +63,8 @@ inline void drop_stale_tmp(const std::string& tmp, const plat::BuildLock& lock) 
 // Refuses to start writing `bytes` next to `path` when its drive has less free (plus 256 MB of room): a full disk
 // stopped a build after tens of minutes, with the numbers nowhere (S3). A drive whose free space cannot be read: no
 // check.
-inline void need_free_space(const std::string& path, uint64_t bytes, const char* what) {
+// (newer: the part of a split GGUF that made the file now at `path` out of date, "" for none)
+inline void need_free_space(const std::string& path, uint64_t bytes, const char* what, const std::string& newer = "") {
   std::error_code e;
   const auto dir = std::filesystem::path(path).parent_path();
   const auto sp = std::filesystem::space(dir.empty() ? std::filesystem::path(".") : dir, e);
@@ -71,7 +73,17 @@ inline void need_free_space(const std::string& path, uint64_t bytes, const char*
   if (sp.available < need) {
     char msg[160];
     snprintf(msg, sizeof msg, " needs %.1f GB on its drive, %.1f GB are free: ", need / 1e9, sp.available / 1e9);
-    throw std::runtime_error(std::string(what) + " " + path + msg + "free some space, or put the models on another drive");
+    // (an older file of that name stays until the new one is whole: its bytes are the room, if the user gives them up)
+    const uint64_t old = std::filesystem::exists(path, e) ? std::filesystem::file_size(path, e) : 0;
+    std::string alt;
+    if (!e && old > 0) {
+      char gb[32];
+      snprintf(gb, sizeof gb, "%.1f GB", old / 1e9);
+      alt = std::string("; or delete the old file of that name (") + gb + "), which the new one replaces";
+      if (!newer.empty()) alt += ": " + newer + " is newer than it";
+    }
+    throw std::runtime_error(std::string(what) + " " + path + msg +
+                             "free some space, or put the models on another drive" + alt);
   }
 }
 // (self audit 2026-11-20 A8: guards counted, not told apart by the handler they replaced, so two builds on two threads
@@ -152,8 +164,20 @@ struct XBuildStopGuard {
     if (old == SIG_IGN) std::signal(sig, SIG_IGN);  // (kept ignored)
     return old;
   }
+#ifndef _WIN32
+  // (stopsig's thread asks: a file is being written, so that stops at its next check and the last guard ends the
+  //  process)
+  static bool held(int sig) {
+    std::lock_guard<std::mutex> g(mu());
+    if (depth > 0) g_xbuild_sig.store(sig);
+    return depth > 0;
+  }
+#endif
   XBuildStopGuard() {
     std::lock_guard<std::mutex> g(mu());
+#ifndef _WIN32
+    stopsig::taken.store(held);
+#endif
     if (depth++ == 0) {
       old_int = take(SIGINT);
       old_term = take(SIGTERM);
@@ -166,6 +190,9 @@ struct XBuildStopGuard {
     std::signal(SIGINT, old_int == SIG_ERR ? SIG_DFL : old_int);
     std::signal(SIGTERM, old_term == SIG_ERR ? SIG_DFL : old_term);
     const int sig = g_xbuild_sig.exchange(0);
+#ifndef _WIN32
+    if (sig && stopsig::on) stopsig::end(sig);  // (blocked in this thread: a raise would do nothing)
+#endif
     if (sig) std::raise(sig);
   }
   // (resumable: the expert file, whose .tmp is kept after a finished layer and taken up again at the next start, S2)
@@ -204,6 +231,8 @@ inline void copy_mapped(const GgufFile& f, void* dst, const uint8_t* src, size_t
                            "then start again" + kept);
 }
 
+// An expert record the SSD did not give: the GPU is well, and a later read may work (the load goes on after one)
+struct ExpertReadError : std::runtime_error { using std::runtime_error::runtime_error; };
 struct ExpertStore {
   struct LayerInfo {
     uint32_t type[3] = {};  // gate, up, down GGUF types
@@ -565,6 +594,13 @@ struct ExpertStore {
       ram_resv_.assign(ram_n_, nullptr);
     }
   }
+  // the tier grows by `more` bytes past the pieces it has, at most (0: by none). Returns its size then
+  uint64_t limit_growth(uint64_t more) {
+    std::lock_guard<std::mutex> g(ram_mu_);
+    const uint64_t have = ram_used_ + ram_left_;
+    if (ram_cap_ > have && more < ram_cap_ - have) ram_cap_ = have + more;
+    return ram_cap_;
+  }
   // The tier's records for layer l's experts es, taken now on the caller's thread for reads a prefetch thread does
   // next (read() with keep = false then fills these and takes no others). Which records enter the tier then depends
   // only on the order of the calls, not on two threads' timing near the cap: ARC_XCPU, whose choice of experts
@@ -835,16 +871,24 @@ struct ExpertStore {
     if (reqs.empty()) return;
     size_t next = 0, done = 0;
     int busy = 0;
+    size_t of[2 * kQD] = {};  // (slot -> the request it reads)
     auto issue = [&](int s) {
-      const Req& r = reqs[next++];
-      const LayerInfo& L = layers[r.layer];
-      const uint64_t o = L.off + (uint64_t)r.expert * L.rec;
       Slot& sl = slots[s];
-      if (!af_.start(sl.id, r.dst, (uint32_t)L.rec, o))
-        throw std::runtime_error("expert read failed (" + std::to_string(af_.error(sl.id)) + ")");
-      sl.busy = true;
-      ++busy;
-      bytes_read += L.rec;
+      while (next < reqs.size()) {
+        const Req& r = reqs[of[s] = next++];
+        const LayerInfo& L = layers[r.layer];
+        const uint64_t o = L.off + (uint64_t)r.expert * L.rec;
+        if (af_.start(sl.id, r.dst, (uint32_t)L.rec, o)) {
+          sl.busy = true;
+          ++busy;
+          bytes_read += L.rec;
+          return;
+        }
+        const std::string why = "expert read failed (" + std::to_string(af_.error(sl.id)) + ")";
+        if (!zero_failed) throw ExpertReadError(why);
+        zero_record(r, why);  // (the slot takes the next request)
+        ++done;
+      }
     };
     try {
       for (int s = 0; s < kQD && next < reqs.size(); ++s) issue(s);
@@ -852,9 +896,12 @@ struct ExpertStore {
         int ids[kQD], map[kQD], n = 0;
         for (int s = 0; s < kQD; ++s) if (slots[s].busy) ids[n] = slots[s].id, map[n++] = s;
         const int w = af_.wait_any(ids, n);
-        if (w < 0) throw std::runtime_error("expert read: wait failed (" + std::to_string(af_.error()) + ")");
+        if (w < 0) throw ExpertReadError("expert read: wait failed (" + std::to_string(af_.error()) + ")");
         const int s = map[w];
-        if (!af_.finish(slots[s].id)) throw std::runtime_error("expert read failed");
+        if (!af_.finish(slots[s].id)) {
+          if (!zero_failed) throw ExpertReadError("expert read failed");
+          zero_record(reqs[of[s]], "expert read failed");
+        }
         slots[s].busy = false;
         --busy;
         ++done;
@@ -873,8 +920,36 @@ struct ExpertStore {
     }
     reads += reqs.size();
   }
+  void zero_record(const Req& r, const std::string& why) {
+    memset(r.dst, 0, layers[r.layer].rec);
+    std::lock_guard<std::mutex> g(zero_mu_);
+    if (zeroed_.empty()) zero_why_ = why;
+    zeroed_.push_back((size_t)r.layer * n_expert + r.expert);
+  }
+  std::mutex zero_mu_;           // (the caller's reads and the prefetch thread's)
+  std::vector<size_t> zeroed_;   // (keys of the records zeroed instead of read)
+  std::string zero_why_;
 
  public:
+  // A split model's warm-up (Engine::warm_reads): a failed read leaves a record of zeros and does not throw, so every
+  // GPU runs the whole pass and the split stays in step. Zeros, not the bytes that were there: those can give NaN,
+  // and the router then picks experts out of range. The texts of such a pass mean nothing: its caller drops them, and
+  // XCache::forget() what the cache and the tier hold. Set and cleared with no read running
+  std::atomic<bool> zero_failed{false};
+  // the records zeroed since the last call: how many, and the first one's error. The ones the tier published (not
+  // complement mode: a tier record there is read from the SSD) leave it, their memory unused, as after a failed read
+  size_t take_zeroed(std::string& why) {
+    std::vector<size_t> keys;
+    {
+      std::lock_guard<std::mutex> g(zero_mu_);
+      keys.swap(zeroed_);
+      why.swap(zero_why_);
+      zero_why_.clear();
+    }
+    if (ram_rec_ && !comp_)
+      for (size_t k : keys) ram_rec_[k].store(nullptr, std::memory_order_release);
+    return keys.size();
+  }
   std::atomic<uint64_t> reads{0}, bytes_read{0};
 
  private:
@@ -1051,7 +1126,8 @@ struct ExpertStore {
       plat::remove_file(rs.c_str());
       drop_stale_tmp(tmp, lock);  // (S7)
     }
-    need_free_space(path, file_bytes - pos, "the expert file");  // (S3: before anything is written)
+    // (S3: before anything is written)
+    need_free_space(path, file_bytes - pos, "the expert file", newer_part(f, path));
     BuildWatch watch("the expert file", f.path, tmp);            // (S1: a drive that stops answering)
     // unbuffered writes (4 KB multiples from page-aligned buffers): 15 GB through the Windows file cache filled the
     // RAM (3.9 GB left, paging) on the 32 GB laptop

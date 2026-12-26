@@ -16,6 +16,15 @@
 
 namespace logit_scan {
 
+// whether v is NaN, by its bits: the engine builds with /fp:fast, where v != v and std::isnan may be taken as false
+inline bool is_nan(float v) {
+  uint32_t u;
+  memcpy(&u, &v, 4);
+  return (u & 0x7FFFFFFFu) > 0x7F800000u;
+}
+// v for a sort's order: a NaN has no place in one (undefined behaviour), so it counts as the lowest value
+inline float ordered(float v) { return is_nan(v) ? -3.402823466e38f : v; }
+
 // The index std::max_element gives: the first of equal largest values (-0 equals +0), a NaN never chosen unless it is
 // the first value, which then stays. n == 0: 0. (The bits tested for the NaN, so /fp:fast cannot drop the test.)
 inline size_t first_max(const float* l, size_t n) {

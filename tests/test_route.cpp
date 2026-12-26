@@ -1,14 +1,80 @@
 // Checks the MoE routing kernels of zero/kernels/moe.cl (moe_route, moe_route1) against a CPU computation on random
-// logits: softmax weights (Qwen), top NU of NE experts, weights normalized over the selection, the shared-expert gate, the per-expert counts.
+// logits: softmax weights (Qwen), top NU of NE experts, weights normalized over the selection,
+// the shared-expert gate, the per-expert counts.
+// moe_route_rows (the 2-8 tokens of a verification pass in one launch) against moe_route's ids and weights, bit for
+// bit, and against the slots and tiles its ids give on the CPU.
 // usage: test_route [kernel_file]
 #include "../src/clrt.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <numeric>
 #include <random>
 #include <string>
 #include <vector>
+
+// moe_route_rows for T tokens of NU experts in tiles of TM slots. The logits share a strong bias per expert, so that
+// tokens choose the same experts and tiles fill
+static bool check_rows(ClRt& cl, const std::string& src, std::mt19937& rng, int NE, int NU, int T, int TM) {
+  std::normal_distribution<float> nd(0.0f, 1.0f);
+  const int ldl = NE + 1, n = T * NU;
+  std::vector<float> lg((size_t)T * ldl), bias(ldl);
+  for (auto& x : bias) x = nd(rng) * 2.0f;
+  for (int i = 0; i < T * ldl; ++i) lg[i] = nd(rng) + bias[i % ldl];
+  cl_program pr = cl.build(src, "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread -DNE=" + std::to_string(NE) +
+                                    " -DNU=" + std::to_string(NU) + " -DTM=" + std::to_string(TM) +
+                                    " -DRT=" + std::to_string(T));
+  cl_mem blg = cl.buffer(CL_MEM_READ_ONLY, lg.size() * 4, lg.data());
+  std::vector<int> zero(NE, 0);
+  cl_mem bc = cl.buffer(CL_MEM_READ_WRITE, NE * 4, zero.data());
+  auto out = [&](size_t words) { return cl.buffer(CL_MEM_READ_WRITE, words * 4); };
+  auto get = [&](cl_mem b, auto& v) {
+    CL_CHECK(clEnqueueReadBuffer(cl.queue, b, CL_TRUE, 0, v.size() * 4, v.data(), 0, nullptr, nullptr));
+  };
+  std::vector<int> id0(n), id1(n), tl(1 + 3 * n), stok(n), inv(n);
+  std::vector<float> w0(n), w1(n), g0(T), g1(T), swt(n);
+  {
+    cl_kernel k = cl.kernel(pr, "moe_route");
+    cl_mem bid = out(n), bw = out(n), bg = out(T);
+    int ld = ldl, tt = T;
+    set_args(k, 0, blg, ld, tt, bid, bw, bg, bc);
+    size_t gws[2] = {16, (size_t)T}, lws[2] = {16, 1};
+    CL_CHECK(clEnqueueNDRangeKernel(cl.queue, k, 2, nullptr, gws, lws, 0, nullptr, nullptr));
+    get(bid, id0), get(bw, w0), get(bg, g0);
+  }
+  {
+    cl_kernel k = cl.kernel(pr, "moe_route_rows");
+    cl_mem bid = out(n), bw = out(n), bg = out(T), bt = out(1 + 3 * n), bs = out(n), bsw = out(n), bi = out(n);
+    int ld = ldl;
+    set_args(k, 0, blg, ld, bid, bw, bg, bt, bs, bsw, bi);
+    size_t g = (size_t)16 * T, l = g;
+    CL_CHECK(clEnqueueNDRangeKernel(cl.queue, k, 1, nullptr, &g, &l, 0, nullptr, nullptr));
+    get(bid, id1), get(bw, w1), get(bg, g1), get(bt, tl), get(bs, stok), get(bsw, swt), get(bi, inv);
+  }
+  const bool same = id0 == id1 && !memcmp(w0.data(), w1.data(), n * 4) && !memcmp(g0.data(), g1.data(), T * 4);
+  // the slots: (token, expert) pairs by expert, then token; the tiles: each expert's slots, TM at a time
+  std::vector<int> ord(n), tiles(1, 0);
+  std::iota(ord.begin(), ord.end(), 0);
+  std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return id0[a] < id0[b]; });
+  bool slots = true;
+  int full = 0;
+  for (int s = 0; s < n; ++s)
+    slots = slots && stok[s] == ord[s] / NU && inv[ord[s]] == s && !memcmp(&swt[s], &w0[ord[s]], 4);
+  for (int s = 0; s < n;) {
+    const int e = id0[ord[s]];
+    int m = 0;
+    while (m < TM && s + m < n && id0[ord[s + m]] == e) ++m;
+    tiles.insert(tiles.end(), {e, s, m});
+    ++tiles[0], s += m, full = std::max(full, m);
+  }
+  tl.resize(tiles.size());
+  const bool ok = same && slots && tl == tiles;
+  printf("moe_route_rows T %d NU %2d TM %d: ids and weights %s, slots %s, %d tiles (up to %d slots) %s %s\n", T, NU, TM,
+         same ? "same" : "DIFFER", slots ? "same" : "DIFFER", tiles[0], full, tl == tiles ? "same" : "DIFFER",
+         ok ? "OK" : "FAIL");
+  return ok;
+}
 
 int main(int argc, char** argv) {
   const std::string file = argc > 1 ? argv[1] : "zero/kernels/moe.cl";
@@ -95,6 +161,11 @@ int main(int argc, char** argv) {
       fails += !ok;
     }
   }
+  for (int t = 2; t <= 8; ++t)
+    for (int tm : {1, 4, 8}) fails += !check_rows(cl, src, rng, NE, 8, t, tm);
+  fails += !check_rows(cl, src, rng, 184, 8, 5, 4);  // (an expert count that is no multiple of 16)
+  fails += !check_rows(cl, src, rng, NE, 6, 7, 2);
+  fails += !check_rows(cl, src, rng, NE, 16, 8, 8);
   printf(fails ? "test_route: %d FAILED\n" : "test_route: all passed\n", fails);
   return fails ? 1 : 0;
 }

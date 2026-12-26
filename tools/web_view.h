@@ -544,10 +544,13 @@ inline View render(const std::string& url, int screen, int width = 1280, int hei
   const std::wstring a2 = common("p2") + L"--window-size=" + std::to_wstring(width) + L"," + std::to_wstring(height) +
                           L" --dump-dom \"" + wurl + L"\"";
   std::string e2;
-  std::thread t2([&] { edge_run(a2, 45000, &v.html, e2, &v.html_cut); });
+  auto dom = [&] { edge_run(a2, 45000, &v.html, e2, &v.html_cut); };
+  std::thread t2;
+  try { t2 = std::thread(dom); } catch (const std::system_error&) {}  // (no thread to be had: one after the other)
   std::string e1;
   edge_run(a1, 45000, nullptr, e1);
-  t2.join();
+  if (t2.joinable()) t2.join();
+  else dom();
   for (const std::string* e : {&e1, &e2})
     if (e->find("3 GB") != std::string::npos) v.note = *e;
   std::string full;

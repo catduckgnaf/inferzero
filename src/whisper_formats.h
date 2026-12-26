@@ -72,9 +72,9 @@ struct Cue {
 // words [a, b) as lines of at most max_chars (a longer word alone on its line): the lines' first words, or empty
 // when they take more than max_lines. Two lines: the split that evens them out (the top one not longer than needed)
 inline std::vector<size_t> line_breaks(const std::vector<Word>& w, size_t a, size_t b, int max_chars, int max_lines) {
-  auto len = [&](size_t i, size_t j) {  // (words i..j-1 joined by spaces)
+  auto len = [&](size_t i, size_t j) {  // (words i..j-1 as their line joins them)
     size_t n = 0;
-    for (size_t k = i; k < j; ++k) n += w[k].text.size() + (k > i ? 1 : 0);
+    for (size_t k = i; k < j; ++k) n += w[k].text.size() + (k > i && !w[k].glue ? 1 : 0);
     return n;
   };
   if (a >= b) return {a};
@@ -93,7 +93,7 @@ inline std::vector<size_t> line_breaks(const std::vector<Word>& w, size_t a, siz
   std::vector<size_t> f = {a};
   size_t n = 0;
   for (size_t k = a; k < b; ++k) {
-    const size_t add = w[k].text.size() + (k > f.back() ? 1 : 0);
+    const size_t add = w[k].text.size() + (k > f.back() && !w[k].glue ? 1 : 0);
     if (k > f.back() && n + add > (size_t)max_chars) { f.push_back(k); n = w[k].text.size(); }
     else n += add;
   }
@@ -166,7 +166,7 @@ inline std::vector<Cue> make_cues(const Result& r, const CueOptions& o) {
     for (size_t l = 0; l < c.first.size(); ++l) {
       std::string line;
       for (size_t k = c.first[l]; k < (l + 1 < c.first.size() ? c.first[l + 1] : c.words.size()); ++k)
-        line += (line.empty() ? "" : " ") + c.words[k].text;
+        line += (line.empty() || c.words[k].glue ? "" : " ") + c.words[k].text;
       c.lines.push_back(line);
     }
     if (c.end <= c.start) c.end = c.start + 0.3;
@@ -196,7 +196,8 @@ inline std::string to_json(const Result& r) {
          ", \"compression_ratio\": " + num(g.compression_ratio, 3) + ", \"temperature\": " + num(g.temperature, 1) + ", \"words\": [";
     for (size_t w = 0; w < g.words.size(); ++w)
       o += (w ? ", " : "") + std::string("{\"start\": ") + num(g.words[w].start) + ", \"end\": " + num(g.words[w].end) +
-           ", \"word\": " + json_str(g.words[w].text) + ", \"p\": " + num(g.words[w].p, 3) + "}";
+           ", \"word\": " + json_str(g.words[w].text) + ", \"p\": " + num(g.words[w].p, 3) +
+           (g.words[w].glue ? ", \"glue\": true}" : "}");
     o += "]}";
   }
   return o + "\n]}\n";
@@ -211,7 +212,8 @@ inline std::string to_fw(const Result& r) {
          (g.speaker.empty() ? std::string() : ", \"speaker\": " + json_str(g.speaker)) + ", \"words\": [";
     for (size_t w = 0; w < g.words.size(); ++w)
       o += (w ? ", " : "") + std::string("{\"start\": ") + num(g.words[w].start) + ", \"end\": " + num(g.words[w].end) +
-           ", \"word\": " + json_str(g.words[w].text) + ", \"p\": " + num(g.words[w].p, 3) + "}";
+           ", \"word\": " + json_str(g.words[w].text) + ", \"p\": " + num(g.words[w].p, 3) +
+           (g.words[w].glue ? ", \"glue\": true}" : "}");
     o += "]}";
   }
   return o + "\n]}\n";
@@ -225,8 +227,9 @@ inline std::string to_captions(const Result& r) {
     if (ws.empty()) { Word w; w.text = trim_copy(g.text); w.start = g.start; w.end = g.end; w.p = 1; ws.push_back(w); }
     for (const Word& w : ws) {
       const long long s = std::llround(w.start * 1000), e = std::llround(w.end * 1000);
-      o += (first ? "\n" : ",\n") + std::string(" {\"text\": ") + json_str((first ? "" : " ") + w.text) + ", \"startMs\": " +
-           std::to_string(s) + ", \"endMs\": " + std::to_string(e) + ", \"timestampMs\": " + std::to_string((s + e) / 2) +
+      o += (first ? "\n" : ",\n") + std::string(" {\"text\": ") +
+           json_str((first || w.glue ? "" : " ") + w.text) + ", \"startMs\": " + std::to_string(s) +
+           ", \"endMs\": " + std::to_string(e) + ", \"timestampMs\": " + std::to_string((s + e) / 2) +
            ", \"confidence\": " + num(w.p, 3) + "}";
       first = false;
     }
@@ -295,7 +298,8 @@ inline std::string to_vtt(const std::vector<Cue>& cues, bool word_timing) {
       // (the times as they are written: milliseconds)
       long long last = std::llround(c.start * 1000), end = std::llround(c.end * 1000);
       for (size_t w = 0; w < c.words.size(); ++w) {
-        if (w) text += std::find(c.first.begin(), c.first.end(), w) != c.first.end() ? "\n" : " ";
+        if (w)
+          text += std::find(c.first.begin(), c.first.end(), w) != c.first.end() ? "\n" : c.words[w].glue ? "" : " ";
         const long long t = std::llround(c.words[w].start * 1000);
         if (w && t > last && t < end) {
           text += "<" + clock(t / 1000.0, '.', 3) + ">";
@@ -329,7 +333,8 @@ inline std::string to_srv3(const std::vector<Cue>& cues) {
     o += "<p t=\"" + std::to_string(t) + "\" d=\"" + std::to_string(d) + "\">";
     for (size_t w = 0; w < c.words.size(); ++w) {
       const long long off = std::max(0LL, std::llround(c.words[w].start * 1000) - t);
-      o += "<s" + (w ? " t=\"" + std::to_string(off) + "\"" : std::string()) + ">" + xml((w ? " " : "") + c.words[w].text) + "</s>";
+      o += "<s" + (w ? " t=\"" + std::to_string(off) + "\"" : std::string()) + ">" +
+           xml((w && !c.words[w].glue ? " " : "") + c.words[w].text) + "</s>";
     }
     o += "</p>\n";
   }
@@ -350,7 +355,7 @@ inline std::string to_ass(const std::vector<Cue>& cues) {
       const long long k = std::max(1LL, std::llround((nxt - c.words[w].start) * 100));
       std::string t = c.words[w].text;
       for (char& ch : t) if (ch == '{' || ch == '}') ch = ' ';
-      text += "{\\k" + std::to_string(k) + "}" + t + (w + 1 < c.words.size() ? " " : "");
+      text += "{\\k" + std::to_string(k) + "}" + t + (w + 1 < c.words.size() && !c.words[w + 1].glue ? " " : "");
     }
     std::string name = c.speaker;  // (the Name field: no commas)
     for (char& ch : name) if (ch == ',') ch = ' ';

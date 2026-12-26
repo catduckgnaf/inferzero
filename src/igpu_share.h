@@ -41,7 +41,9 @@ inline uint64_t avail_cap(uint64_t ram_total, uint64_t ram_avail) {
 // - the part of the engine's buffers (engine_bytes, allocated since load) the RAM has not given yet (a buffer may get
 //   its pages when first written).
 // With nothing else changing it equals the load's plan. It is less where other programs took RAM since the load, or
-// where the driver kept freed pages (tof06's run after a run: 19 GB "used" until drop_caches, #127).
+// where the driver kept freed pages on a kernel that does not list them (tof06's run after a run: 19 GB "used" until
+// drop_caches, #127; plat::ram_available_gpu counts them where it does). Both figures are that function's: counted in
+// one of them only, the buffers made from such pages would be taken off twice.
 // 0 when the RAM is unknown: no limit. 1 when nothing fits.
 inline uint64_t cache_room(uint64_t ram_total, uint64_t avail_load, uint64_t avail_now, uint64_t engine_bytes,
                            uint64_t beside) {

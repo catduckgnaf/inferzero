@@ -197,7 +197,7 @@ class PpEngine {
   static RamBudget ram_budget(int n, const EngineOptions& o, const std::vector<double>& host_gb, bool iso) {
     RamBudget r;
     const double GiB = 1073741824.0;
-    const uint64_t keep = 16ull << 30, avail = plat::ram_available();
+    const uint64_t keep = 16ull << 30, avail = plat::ram_available_gpu();
     const uint64_t avail_half = avail > keep ? (avail - keep) / 2 : 0;
     // (Windows: what it lets the GPUs map of RAM (the non-local budget), measured once here for all the stages,
     //  not by each against the whole: together they could pass it; the audit of 2026-11-23. And divided by the
@@ -563,6 +563,23 @@ class PpEngine {
   std::function<bool()> cancel_saved_;  // (the last stage's cancel, off during a mirrored call)
 };
 
+inline size_t Engine::warm_reads(bool zeros, std::string& why) {
+  size_t n = 0;
+  auto one = [&](Engine& e) {
+    std::string w;
+    const size_t k = e.xc_ ? e.xc_->zero_failed_reads(zeros, w) : 0;
+    if (k && !n) why = w;
+    n += k;
+  };
+  if (tp_front_)
+    for (int r = 0; r < tp_front_->gpus(); ++r) one(tp_front_->shard(r));
+  else if (pp_front_)
+    for (int r = 0; r < pp_front_->stages(); ++r) one(pp_front_->stage(r));
+  else
+    one(*this);
+  return n;
+}
+
 // The mirror's layer-split half (TpMirror::start / finish, zero/mgpu/engine_tp.h): the call on stages 0 .. S-2 in
 // turn on this thread, each on its GPU with the rows of the one before, then the last stage's own call reads the
 // rows of the stage before it. A cancel stops between the server's calls only (a call is at most a chunk of the
@@ -592,6 +609,7 @@ inline void pp_mirror_start(Engine& last, const std::function<void(Engine&)>& f,
     Engine& s = rows ? p.seg_on(k) : *p.stages_[r];
     s.rope_shift = last.rope_shift;  // (the fields the server sets on its engine before a call)
     s.prompt_more = last.prompt_more;
+    s.dfl_later = last.dfl_later;
     s.profile = last.profile;
     s.cancel = nullptr;
     if (rows) s.dfl_hand_in();  // (DFlash2: the accumulator's rows of the stage before)

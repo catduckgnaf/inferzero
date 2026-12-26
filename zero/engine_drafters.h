@@ -113,6 +113,7 @@
   // its own layers to them as one GPU's later layers do: the last stage's context is one GPU's, bit for bit.
   // (acc rows v * max_chunk + r: the rows this call wrote or took, passed on after it)
   int dfl_rows_lo_ = INT_MAX, dfl_rows_hi_ = 0;
+  size_t dfl_window_len() const { return dfl_ ? (size_t)dfl_win_ : 0; }  // (the context rows a draft looks back on)
   void dfl_hand_out(Engine& to) {
     const int lo = dfl_rows_lo_, hi = dfl_rows_hi_, M = max_chunk;
     dfl_rows_lo_ = INT_MAX, dfl_rows_hi_ = 0;
@@ -711,8 +712,12 @@
     dfl_lg_.resize((size_t)dfl_nd() * hp.n_vocab);
     dfl_hph_.resize((size_t)dfl_nd() * (dfl_markov_ ? E : dfl_rank_));  // (DSpark: the rows the confidence reads)
   }
-  // the positions whose features this pass keeps: the last dfl_win_ of [p0, p0 + n)
-  void dfl_window(int p0, int n) {
+  // the positions whose features this pass keeps: the last dfl_win_ of [p0, p0 + n); later (dfl_later): none
+  void dfl_window(int p0, int n, bool later = false) {
+    if (later) {
+      dfl_cap_lo_ = INT_MAX, dfl_cap_base_ = dfl_cap_end_ = 0;
+      return;
+    }
     dfl_cap_lo_ = std::max(p0, p0 + n - dfl_win_);
     dfl_cap_base_ = p0 + (dfl_cap_lo_ - p0) / max_chunk * max_chunk;
     dfl_cap_end_ = p0 + n;
@@ -918,6 +923,7 @@
     const std::string defs = dfl_defs();
     const size_t xo = (size_t)dfl_row0_ * E * 4;  // (the first draft row's bytes in dfl_x_)
     const bool split = tp_on() && tp_;  // (a tensor split: the block on GPU 0, its draft rows to every shard)
+    const OnePass one_pass(*this, dfl_one_pass());
     if (split && opt.tp_rank != 0) {
       const int nh = std::min(dfl_nd(), std::max(1, max_drafts));
       dfl_xs_.resize((size_t)nh * E);
@@ -1021,6 +1027,26 @@
     }
     return dflash_head(tok, max_drafts, split);
   }
+  // (the drafter's products in one int8 pass where the model runs two, Qwen4's precise modes: a draft is a guess, and
+  //  the model checks each one in its own passes. ARC_DFL_ONE=0: the model's passes)
+  static bool dfl_one_pass() {
+    static const bool on = !getenv("ARC_DFL_ONE") || atoi(getenv("ARC_DFL_ONE")) != 0;
+    return on;
+  }
+  struct OnePass {
+    Engine& e;
+    bool two;
+    std::string defs;
+    explicit OnePass(Engine& en, bool on) : e(en), two(en.q2mm_), defs(en.q2_defs_) {
+      if (on) e.q2mm_ = false, e.q2_defs_.clear();
+    }
+    ~OnePass() { e.q2mm_ = two, e.q2_defs_ = defs; }
+  };
+  static constexpr int kDflSum = 256;  // (tokens a row whose exponentials are summed where the GPU finds the best)
+  static bool dfl_topk_gpu() {
+    static const bool on = !getenv("ARC_DFL_TOPK") || atoi(getenv("ARC_DFL_TOPK")) != 0;
+    return on;
+  }
   // the drafts' rows dfl_row0_ .. B-1 (dfl_x_): final norm, the target's head, the selector's projection, the selector
   std::vector<int> dflash_head(int tok, int max_drafts, bool split) {
     const int saved = cur_T_, nd = dfl_nd();
@@ -1055,8 +1081,23 @@
           linear("dfl", dfl_hproj_, 16, r0 ? from(dfl_hp_, (size_t)r0 * dfl_rank_ * 4) : dfl_hp_, dfl_rank_, 0, 0, true);
       }
     }
-    CL_CHECK(clEnqueueReadBuffer(cl_.queue, logits_, CL_TRUE, 0, (size_t)nh * nl * 4, dfl_lg_.data(), 0, nullptr,
-                                 nullptr));
+    // (the candidates found on the GPU, engine_compact.h, instead of nh whole rows read and searched here: 7 rows of
+    //  Qwen4's are 7 MB a step. The sums of exponentials then come from each row's best kDflSum tokens: they only
+    //  decide where the drafts stop, dfl_select's min_p. ARC_DFL_TOPK=0: the whole rows)
+    std::vector<CompactRow> crow;
+    if (dfl_topk_gpu() && !split && !dh && compact_ok()) {
+      deferred_ = true, deferred_gen_ = logits_gen_;
+      compact_logits(nh, 24.0f, (uint32_t)std::max(dfl_topk_, kDflSum), {}, crow);
+      deferred_ = false;
+      for (const CompactRow& r : crow)
+        if (!r.complete || (int)r.cand.size() < dfl_topk_) {  // (a flat row or a NaN: the whole rows)
+          crow.clear();
+          break;
+        }
+    }
+    if (crow.empty())
+      CL_CHECK(clEnqueueReadBuffer(cl_.queue, logits_, CL_TRUE, 0, (size_t)nh * nl * 4, dfl_lg_.data(), 0, nullptr,
+                                   nullptr));
     if (sel)
       CL_CHECK(clEnqueueReadBuffer(cl_.queue, dfl_hp_, CL_TRUE, 0, (size_t)nh * dfl_rank_ * 4, dfl_hph_.data(), 0,
                                    nullptr, nullptr));
@@ -1073,6 +1114,16 @@
     std::vector<double> z((size_t)nh);
     std::vector<int> idx((size_t)nl);
     for (int t = 0; t < nh; ++t) {
+      if (!crow.empty()) {
+        auto& cd = crow[t].cand;  // (by token; the best K by value, the lower token first on equal ones, as top_k)
+        std::partial_sort(cd.begin(), cd.begin() + K, cd.end(), [](const auto& x, const auto& y) {
+          return x.second != y.second ? x.second > y.second : x.first < y.first;
+        });
+        for (int k = 0; k < K; ++k) cand[t].push_back({cd[k].second, cd[k].first});
+        mx[t] = cd[0].second;
+        for (const auto& c : cd) z[t] += std::exp((double)c.second - mx[t]);
+        continue;
+      }
       const float* l = &dfl_lg_[(size_t)t * nl];
       logit_scan::top_k(l, nl, K, idx.data());
       float m = l[idx[0]];
@@ -1095,7 +1146,9 @@
   // takes the draft, sigmoid of its confidence head on the row and w1[prev]) in the place of that probability
   std::vector<int> dfl_select(int tok, int nh, const std::vector<std::vector<std::pair<float, int>>>& cand,
                               const float* mx, const double* z) {
-    static const double min_p = getenv("ARC_DFL_P") ? atof(getenv("ARC_DFL_P")) : 0.3;  // (code 11.4 -> 11.6, prose up)
+    static const double env_p = getenv("ARC_DFL_P") ? atof(getenv("ARC_DFL_P")) : -1;
+    // (0.3: code 11.4 -> 11.6, prose up; Qwen4's by GPU kind)
+    const double min_p = env_p >= 0 ? env_p : hp.qwen4 ? gemm_defaults().dfl_min_p : 0.3;
     std::vector<int> out;
     int prev = tok;
     const int rk = dfl_rank_;

@@ -56,6 +56,13 @@
     if (!tp_part_) tp_part_ = buf((size_t)max_chunk * hp.n_embd * 4);
     if (!tp_h_) tp_h_ = buf((size_t)max_chunk * hp.n_embd * 2);
   }
+  // The first-use checks that make and free GPU buffers, done at a split's load, not in its first prompt: the GPUs
+  // share one driver context, and one freeing while another launches or builds is what #131's crash points to
+  // (twice_in_place, zero/gemm/strategies/expert.h). Only the sparse attention's, where attention() would ask for it
+  void first_checks() {
+    for (const Layer& L : layers_)
+      if (L.qr > 0 && kv8_sb(hp.head_dim) == 1) attnfxq_kernel(L.qr);
+  }
   // (the MTP layer or Gemma 4's drafter is loaded here: on a split, GPU 0 only)
   bool mtp_placed() const { return mtp_block_ || gemma_mtp_; }
   int n_logits() const { return lm_head_.N; }  // this engine's logits per row (its vocabulary rows when split)
@@ -85,7 +92,8 @@
   //  sums per token)
   bool tp_att_kv_ = false, tp_att_idle_ = false;
   TpRange tpq_{0, 0};  // (this shard's q-heads, global ids; with tp_att_qsplit_ only)
-  cl_kernel k_tp_moe_mask_ = nullptr, k_tp_moe_scatter_ = nullptr, k_tp_moe_tiles1_ = nullptr, k_tp_moe_combine_ = nullptr;
+  cl_kernel k_tp_moe_mask_ = nullptr, k_tp_moe_scatter_ = nullptr, k_tp_moe_tiles1_ = nullptr,
+            k_tp_moe_combine_ = nullptr, k_tp_moe_combine_vec_ = nullptr;
   // ARC_TP_WEIGHTS is rank ordered. An unset value deliberately keeps the old integer partition exactly.
   static const std::vector<double>& tp_weights(int N) {
     static const std::vector<double> weights = [&] {
@@ -163,6 +171,11 @@
       e = std::max(b + 1, std::min(e, units - (N - r - 1)));
     }
     return {b * unit, e * unit};
+  }
+  // rank r's columns of the shared expert, in tiles of 256. Fewer tiles than GPUs: ARC_TP_WEIGHTS cannot give every GPU
+  // one (tp_range throws), so the even cut, whose last GPUs hold none
+  static TpRange tp_sh_range(int64_t ffs, int N, int r) {
+    return ffs / 256 < N ? tp_even_range(ffs, 256, N, r) : tp_range(ffs, 256, N, r);
   }
   std::deque<std::vector<uint8_t>> tp_keep_;               // (the cut tensors' bytes, freed after the load: tp_loaded)
   std::unordered_map<std::string, GgufTensor> tp_cut_;     // (name -> this shard's part)
@@ -382,7 +395,7 @@
     static const bool want_sh_split = getenv("ARC_TP_SH_SPLIT") && atoi(getenv("ARC_TP_SH_SPLIT")) != 0;
     if (want_sh_split && moe && !hp.gemma && !hp.inkling && !lat && tpg_.ffs >= 512 && tpg_.ffs % 256 == 0) {
       tp_sh_split_ = true;
-      tpf_sh_ = tp_range(tpg_.ffs, 256, N, r);
+      tpf_sh_ = tp_sh_range(tpg_.ffs, N, r);
       hp.n_ff_shexp = (int)(tpf_sh_.second - tpf_sh_.first);
     }
     if (want_sh_split) {
@@ -467,9 +480,17 @@
     // (Inkling 2: no shared expert; the experts' sum alone into ink_mo_, which its FFN conv then reads whole)
     int N = E, nu = hp.n_expert_used,
         shared = hp.inkling ? 0 : tp_sh_split_ ? (hp.n_ff_shexp > 0 ? 1 : 0) : opt.tp_rank == 0 ? 1 : 0;
-    set_args(k_tp_moe_combine_, 0, tp_part_, hp.inkling ? ink_mo_ : msh_, sgate_, my_, minv_, N, nu, shared);
-    size_t gws[2] = {((size_t)E + 255) / 256 * 256, (size_t)T}, lws[2] = {256, 1};
-    run("moe_combine", k_tp_moe_combine_, 2, gws, lws);
+    if (moe_combine_vec() && T >= 8 && N % 4 == 0) {
+      moe_combine_log();
+      set_args(k_tp_moe_combine_vec_, 0, tp_part_, hp.inkling ? ink_mo_ : msh_, sgate_, my_, minv_, N, nu, shared);
+      const size_t nx = (size_t)(N / 4), lx = 256;
+      size_t gws[2] = {((nx + lx - 1) / lx) * lx, (size_t)T}, lws[2] = {lx, 1};
+      run("moe_combine", k_tp_moe_combine_vec_, 2, gws, lws);
+    } else {
+      set_args(k_tp_moe_combine_, 0, tp_part_, hp.inkling ? ink_mo_ : msh_, sgate_, my_, minv_, N, nu, shared);
+      size_t gws[2] = {((size_t)E + 255) / 256 * 256, (size_t)T}, lws[2] = {256, 1};
+      run("moe_combine", k_tp_moe_combine_, 2, gws, lws);
+    }
     if (hp.inkling) tp_sum_into(ink_mo_, T, true);
     else if (hp.hc || hp.ds41) tp_reduce_hc(T);
     else tp_reduce(T);
@@ -637,15 +658,16 @@
     if (dot == std::string::npos || il < 0 || il >= hp.n_layer) return 1.0;
     const std::string s = name.substr(dot + 1);
     const int N = opt.tp_size;
-    auto part = [&](int64_t total, int64_t unit) {
+    auto part = [&](int64_t total, int64_t unit, bool shared = false) {
       if (total <= 0) return 1.0;
+      auto cut = [&](int r) { return shared ? tp_sh_range(total, N, r) : tp_range(total, unit, N, r); };
       if (rank >= 0) {  // (one rank's own share: runz's per-block report)
-        const TpRange range = tp_range(total, unit, N, rank);
+        const TpRange range = cut(rank);
         return (double)(range.second - range.first) / (double)total;
       }
       int64_t largest = 0;
       for (int r = 0; r < N; ++r) {
-        const TpRange range = tp_range(total, unit, N, r);
+        const TpRange range = cut(r);
         largest = std::max(largest, range.second - range.first);
       }
       return (double)largest / (double)total;
@@ -670,7 +692,7 @@
           if (tp_att_qsplit_)
             return r->unit == U::KvHeads ? 1.0 / (double)tpg_.nkv : tp_qsplit_most() / (double)tpg_.nh;
           return part(tpg_.nkv, 1);
-        case U::ShFfn: return part(tpg_.ffs, 256);
+        case U::ShFfn: return part(tpg_.ffs, 256, true);
         case U::Ffn: return part(tpg_.ff, 256);
       }
     // (Qwen4's fused attn_qkv_gate / ssm_beta_alpha, as the file lists them: both halves split by k-head, the views
@@ -807,6 +829,7 @@
     k_tp_moe_scatter_ = cl_.kernel(p, "tp_moe_scatter");
     k_tp_moe_tiles1_ = cl_.kernel(p, "tp_moe_tiles1");
     k_tp_moe_combine_ = cl_.kernel(p, "tp_moe_combine");
+    k_tp_moe_combine_vec_ = cl_.kernel(p, "tp_moe_combine_vec");
   }
   // after load_weights: the cut tensors are on the GPU; their host copies go (27B over 2 GPUs: ~7.5 GB of RAM each)
   void tp_loaded() {

@@ -112,11 +112,21 @@ fresh
 STUB_SERVERZ=exit0 start --port "$(free_port)"
 [ "$RC" -eq 0 ] && ! has "$OUT" "reachable from your network"; check $? "default host: no note (code $RC)"
 
-# 4b. --faster-precise reaches serverz
+# 4b. --mode reaches serverz; a wrong one and the switches of before are refused, with what to write
+fresh
+STUB_SERVERZ=exit0 start --port "$(free_port)" --mode Fast
+[ "$RC" -eq 0 ] && grep -qx -- --mode "$STUB_DIR/serverz.args" && grep -qx -- fast "$STUB_DIR/serverz.args"
+check $? "--mode passed to serverz (code $RC)"
+fresh
+STUB_SERVERZ=exit0 start --port "$(free_port)" --mode quick
+[ "$RC" -eq 2 ] && has "$OUT" "fast, balanced or precise"; check $? "--mode quick refused (code $RC)"
 fresh
 STUB_SERVERZ=exit0 start --port "$(free_port)" --faster-precise
-[ "$RC" -eq 0 ] && grep -qx -- --faster-precise "$STUB_DIR/serverz.args"
-check $? "--faster-precise passed to serverz (code $RC)"
+[ "$RC" -eq 2 ] && has "$OUT" "--faster-precise is now --mode balanced"
+check $? "--faster-precise: the new name (code $RC)"
+fresh
+STUB_SERVERZ=exit0 start --port "$(free_port)" -- --fast
+[ "$RC" -eq 2 ] && has "$OUT" "it is now --mode fast"; check $? "--fast after --: the new name (code $RC)"
 
 # 5. Downloads (the catalog's 4b), each answered by the stand-in curl: refused with its message, nothing downloaded.
 dl() {  # STUB_CURL MESSAGE LABEL

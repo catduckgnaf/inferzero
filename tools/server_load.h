@@ -54,12 +54,15 @@ struct ServeOpts {
   bool split_layer = false;
   std::vector<double> shares;
   std::string vopt, vval;  // the catalog option selected for this load, if any
-  void select_variant(const ModelInfo& m) {
-    eo.mtp = m.mtp;
-    dflash_auto = m.draft != 1;
-    eo.mtp_block = m.draft != 2;
-    if (m.draft == 1) eo.dflash.clear();
-    mmproj = m.vision ? "" : "-";
+  // own: the entry the server was started with, or a mode of it: the start's own drafter and image options stay
+  void select_variant(const ModelInfo& m, bool own) {
+    if (!own) {
+      eo.mtp = m.mtp;
+      dflash_auto = m.draft != 1;
+      eo.mtp_block = m.draft != 2;
+      if (m.draft == 1) eo.dflash.clear();
+      mmproj = m.vision ? "" : "-";
+    }
     vopt = m.vopt;
     vval = m.vval;
     if (!vopt.empty()) apply_variant(eo, vopt, vval);
@@ -281,11 +284,11 @@ static std::unique_ptr<Loaded> load_model(const std::string& model, const std::s
           ClRt rt;
           std::string err;
           if (rt.init() && ClRt::open_devices(so.gpus, false, err) == so.gpus)
-            s.sysman_cap_override = Engine::snapshot_tp_sysman_cap(so.gpus, false);
+            s.sysman_cap_override = Engine::snapshot_tp_sysman_caps(so.gpus, false)[0];
         }
 #endif
         try {
-          return auto_ctx(model, s, so.budget_given, enc);
+          return auto_ctx_tp(model, s, so.budget_given, enc, true);
         } catch (const std::exception& e) {
           if (zrt::plan_as.on) throw;
           LOG_WRN("--ctx auto: the split over %d GPUs could not be sized (%s): sized as on one GPU\n", so.gpus, e.what());
@@ -605,6 +608,13 @@ static std::unique_ptr<Loaded> load_model(const std::string& model, const std::s
     //  test model whose vocabulary encoded it to nothing, and [0] read past the end)
     const std::vector<int> hi = L->tok->encode("Hi", false);
     if (hi.empty()) LOG_WRN("warm-up skipped: the tokenizer gives no token for \"Hi\"\n");
+    // (a failed SSD read of an expert ends the warm-up, not the load: the server answers the requests whose experts it
+    //  can read. A split's GPUs would stop in the middle of a pass and the split be lost: there a failed read gives
+    //  zeros until the warm-up is over, and a GPU that had one starts with an empty cache, Engine::warm_reads)
+    const bool split = L->tp || L->pp;
+    std::string why;
+    if (split) eng.warm_reads(true, why);
+    try {
     if (!hi.empty() && (warmed = eng.warm_up_once(hi[0], so.warm_prompt, split_key)))
       zlog::eprintf("kernels warmed up for this model in %.1f s (once after an update)%s\n",
               std::chrono::duration<double>(std::chrono::steady_clock::now() - tw).count(),
@@ -621,6 +631,15 @@ static std::unique_ptr<Loaded> load_model(const std::string& model, const std::s
       }
       eng.reset();
     }
+    } catch (const ExpertReadError& e) {
+      if (split) throw;
+      LOG_WRN("the kernels' warm-up stopped: %s; the first request takes longer\n", e.what());
+      eng.warm_up_undo();
+    }
+    if (split)
+      if (const size_t n = eng.warm_reads(false, why))
+        LOG_WRN("%zu expert reads failed in the kernels' warm-up: %s; the expert caches of those GPUs start empty\n", n,
+                why.c_str());
   }
   // (ARC_GEMM_PLAN=1: the routes the warm-up took, since a stopped server runs no destructor; zero/gemm_plan.h. A split
   //  model: shard 0's / the last stage's)

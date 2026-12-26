@@ -23,6 +23,22 @@ static void write_part(const std::string& path, int no, const std::string& tenso
   std::ofstream(path, std::ios::binary) << s;
 }
 
+// (two tensors of 8 floats, the second `at` bytes after the first: 32 is right, less runs into the first one)
+static bool overlap_refused(const std::string& path, uint64_t at) {
+  std::string s = "GGUF";
+  put<uint32_t>(s, 3), put<uint64_t>(s, 2), put<uint64_t>(s, 0);
+  for (int i = 0; i < 2; ++i)
+    put_str(s, i ? "b" : "a"), put<uint32_t>(s, 1), put<uint64_t>(s, 8), put<uint32_t>(s, 0), put<uint64_t>(s, i * at);
+  s.resize((s.size() + 31) / 32 * 32 + 64);
+  std::ofstream(path, std::ios::binary) << s;
+  try {
+    const GgufFile g(path);
+  } catch (const std::exception& e) {
+    return std::string(e.what()).find("a (type 0) runs into b") != std::string::npos;
+  }
+  return false;
+}
+
 int main() try {
   const auto dir = std::filesystem::temp_directory_path() / "inferzero-gguf-split";
   std::filesystem::create_directories(dir);
@@ -35,6 +51,9 @@ int main() try {
     const GgufTensor &q = g.get("blk.0.attn_qkv.weight"), &t = g.get("blk.0.attn_gate.weight");
     ok = q.dims[1] == 4 && t.dims[1] == 2 && ((const float*)q.data)[0] == 0.0f && ((const float*)t.data)[0] == 32.0f;
   }
+  const std::string c = (dir / "overlap.gguf").string();
+  ok = ok && !overlap_refused(c, 32) && overlap_refused(c, 16) && overlap_refused(c, 0);
+  std::filesystem::remove(c);
   std::filesystem::remove(a), std::filesystem::remove(b), std::filesystem::remove(dir);
   puts(ok ? "test_gguf_split: ALL OK" : "test_gguf_split: FAILED");
   return ok ? 0 : 1;

@@ -27,8 +27,10 @@ services:
     ports:
       - "127.0.0.1:8090:8090"       # this machine only; "8090:8090" to let the network reach it
     environment:
-      MODEL: 4b                     # a catalog key (4b, 9b, 27b, 35b, qwen4, inkling, flash, g12, g31, e4b) or a .gguf path
+      MODEL: 4b                     # a catalog key (4b, 9b, 27b, 35b, qwen4, inkling, glimmer, flash, g12, g31, e4b)
+                                    # or a .gguf path
       GPUS: "1"
+      MODE: ""                      # Qwen4, Flash Next: fast, balanced or precise (empty: the model's default)
       SERVER_ARGS: ""               # more serverz options, e.g. "--ctx 32768"
       OPTIONS: ""                   # speed and accuracy options (docs/options.md), e.g. "copy_draft,xcpu=off,budget=12"
     volumes:   # (${HOME}: yours when you are in the docker group; under sudo it is root's, so the models go there)

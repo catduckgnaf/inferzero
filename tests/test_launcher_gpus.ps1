@@ -58,7 +58,12 @@ $r = Get-SplitReasons $four @($b60a.pci, $b60b.pci) ""
 Check "alike cards: tensor" (Get-Split $r @(1, 2) "tensor") "tensor"
 Check "alike cards: layer asked" (Get-Split $r @(1, 2) "layer") "layer"
 $r = Get-SplitReasons $four @($b70.pci, $b60b.pci) ""
-Check "unlike cards" "$($r.tensor)/$(Get-Split $r @(1, 2) 'tensor')" "needs cards of the same model/layer"
+Check "unlike cards" "$($r.tensor)/$(Get-Split $r @(1, 2) 'tensor')" "needs cards with the same chip/layer"
+$b50 = Card 5 "Pro B50" "0000:8a:00.0" "0xe212" 15.6 15 5 8
+$r = Get-SplitReasons @($b60a, $b50) @($b60a.pci, $b50.pci) ""
+Check "a B60 with a B50: tensor" "$($r.tensor)/$(Get-Split $r @(1, 2) 'tensor')" "/tensor"
+Check "chips" ((@("0xe20b", "0xE20C", "0xe222", "0xe223", "0x56a0") | ForEach-Object { Get-GpuDie $_ }) -join ",") `
+  "bmg-g21,bmg-g21,bmg-g31,bmg-g31,0x56a0"
 $r = Get-SplitReasons $four @($b70.pci, $b60b.pci) "for models other than DeepSeek only"
 Check "no split runs" (Get-Split $r @(1, 2) "tensor") ""
 Check "one card: no split" (Get-Split $r @(1) "tensor") ""

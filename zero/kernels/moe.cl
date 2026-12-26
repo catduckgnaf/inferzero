@@ -8,6 +8,72 @@
 // DP4a operand of inputs 4j .. 4j+3. Scales [N/16][K/128][16].
 // Activations: int8 rows (K per row) with per-32 scales sc[(k / 32) * M + row] (rmsnorm_quant's act32 layout).
 
+#ifdef MOE_COMBINE_ONLY
+// Barrier-free 128-GRF vectorized moe_combine kernels (ARC_MOE_COMBINE=1, bit for bit with scalar moe_combine):
+// one coalesced read of inv[t * NU + 0..NU-1] and sgate[t] per sub-group, broadcast in registers, vload4 / vstore4.
+__kernel void moe_combine_vec1(__global float* x, __global const float* sh, __global const float* sgate,
+                               __global const float* y, __global const int* inv, int N, int z) {
+  const int c = (int)get_global_id(0), t = get_global_id(1);
+  const int l = (int)get_sub_group_local_id();
+  const float sg = sub_group_broadcast(l == 0 ? sgate[t] : 0.0f, 0);
+  const bool active = c < N;
+  float v = 0.0f;
+#if NU <= 8
+  const int row_l = l < NU ? inv[t * NU + l] : 0;
+#pragma unroll
+  for (int k = 0; k < NU; ++k) {
+    const int r = sub_group_broadcast(row_l, k);
+    if (active) v += y[(size_t)r * N + c];
+  }
+#else
+  const int sg_sz = (int)get_sub_group_size();
+  for (int k0 = 0; k0 < NU; k0 += sg_sz) {
+    const int row_l = (k0 + l < NU) ? inv[t * NU + k0 + l] : 0;
+    const int lim = min(sg_sz, NU - k0);
+    for (int j = 0; j < lim; ++j) {
+      const int r = sub_group_broadcast(row_l, j);
+      if (active) v += y[(size_t)r * N + c];
+    }
+  }
+#endif
+  if (!active) return;
+  const size_t i = (size_t)t * N + c;
+  const float x0 = (z & 1) ? 0.0f : x[i], s0 = (z & 2) ? 0.0f : sh[i];
+  x[i] = x0 + (v + sg * s0);
+}
+
+__kernel void moe_combine_vec(__global float* x, __global const float* sh, __global const float* sgate,
+                              __global const float* y, __global const int* inv, int N, int z) {
+  const int c4 = (int)get_global_id(0) * 4, t = get_global_id(1);
+  const int l = (int)get_sub_group_local_id();
+  const float sg = sub_group_broadcast(l == 0 ? sgate[t] : 0.0f, 0);
+  const bool active = c4 < N;
+  float4 v = (float4)(0.0f);
+#if NU <= 8
+  const int row_l = l < NU ? inv[t * NU + l] : 0;
+#pragma unroll
+  for (int k = 0; k < NU; ++k) {
+    const int r = sub_group_broadcast(row_l, k);
+    if (active) v += vload4(0, y + (size_t)r * N + c4);
+  }
+#else
+  const int sg_sz = (int)get_sub_group_size();
+  for (int k0 = 0; k0 < NU; k0 += sg_sz) {
+    const int row_l = (k0 + l < NU) ? inv[t * NU + k0 + l] : 0;
+    const int lim = min(sg_sz, NU - k0);
+    for (int j = 0; j < lim; ++j) {
+      const int r = sub_group_broadcast(row_l, j);
+      if (active) v += vload4(0, y + (size_t)r * N + c4);
+    }
+  }
+#endif
+  if (!active) return;
+  const size_t base = (size_t)t * N + c4;
+  const float4 x0 = (z & 1) ? (float4)(0.0f) : vload4(0, x + base);
+  const float4 s0 = (z & 2) ? (float4)(0.0f) : vload4(0, sh + base);
+  vstore4(x0 + (v + sg * s0), 0, x + base);
+}
+#else
 #define SG 16
 #define BCAST(x, i) intel_sub_group_shuffle((x), (i))
 
@@ -175,15 +241,9 @@ inline float MOE_ACT(float x) {
 #define MOE_ACT(x) (x)
 #endif
 
-// One sub-group per token: softmax over the NE router logits, top NU (ties: lower expert), weights renormalized
-// over the selection; counts the tokens of every expert. Row t of `logits` holds the shared-expert gate logit at
-// column NE. grid (16, T), local (16, 1).
-__attribute__((intel_reqd_sub_group_size(SG)))
-__kernel void moe_route(__global const float* logits, int ldl, int T, __global int* ids, __global float* wts,
-                        __global float* sgate, __global int* counts ESCALE_ARG ROUTE_ARG) {
-  const int t = get_group_id(1), l = get_sub_group_local_id();
-  if (t >= T) return;
-  __global const float* lg = logits + (size_t)t * ldl;
+// A token's choice, one 16-lane sub-group: lg its router logits, sel / w its NU experts and their weights
+inline void moe_pick(__global const float* lg, int* sel, float* w ESCALE_ARG ROUTE_ARG) {
+  const int l = get_sub_group_local_id();
   float v[NEV];
   float mx = -INFINITY;
 #pragma unroll
@@ -192,7 +252,6 @@ __kernel void moe_route(__global const float* logits, int ldl, int T, __global i
     mx = fmax(mx, v[i]);
   }
   mx = sub_group_reduce_max(mx);
-  int sel[NU];
   float p[NU], sum = 0.0f;
 #pragma unroll
   for (int k = 0; k < NU; ++k) {
@@ -211,14 +270,86 @@ __kernel void moe_route(__global const float* logits, int ldl, int T, __global i
     sum += p[k];
   }
 #pragma unroll
+  for (int k = 0; k < NU; ++k) w[k] = ROUTE_W(p[k], sum) ESCALE_MUL(sel[k]);
+}
+// One sub-group per token: softmax over the NE router logits, top NU (ties: lower expert), weights renormalized
+// over the selection; counts the tokens of every expert. Row t of `logits` holds the shared-expert gate logit at
+// column NE. grid (16, T), local (16, 1).
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void moe_route(__global const float* logits, int ldl, int T, __global int* ids, __global float* wts,
+                        __global float* sgate, __global int* counts ESCALE_ARG ROUTE_ARG) {
+  const int t = get_group_id(1), l = get_sub_group_local_id();
+  if (t >= T) return;
+  __global const float* lg = logits + (size_t)t * ldl;
+  int sel[NU];
+  float w[NU];
+  moe_pick(lg, sel, w ESCALE_PASS ROUTE_PASS);
+#pragma unroll
   for (int k = 0; k < NU; ++k)
     if (l == k) {
       ids[t * NU + k] = sel[k];
-      wts[t * NU + k] = ROUTE_W(p[k], sum) ESCALE_MUL(sel[k]);
+      wts[t * NU + k] = w[k];
       atomic_inc(&counts[sel[k]]);
     }
   if (l == 0) sgate[t] = SGATE(lg);
 }
+
+#ifdef RT
+// The RT = 2-8 tokens of a verification pass in one launch in place of moe_route + moe_scan + moe_scatter: one
+// work-group, a sub-group a token, then a lane a (token, expert) pair, which finds its slot and its tile by counting
+// the pairs before it in (expert, token) order. The same ids, weights and tiles; an expert's slots in token order
+// (moe_scatter's follow its atomics). offs / cursor / tstart stay unwritten: only moe_rg and moe_gemm read tstart,
+// neither at so few rows. grid and local (16 * RT)
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void moe_route_rows(__global const float* logits, int ldl, __global int* ids, __global float* wts,
+                             __global float* sgate, __global int* tiles, __global int* stok, __global float* swt,
+                             __global int* inv ESCALE_ARG ROUTE_ARG) {
+  __local int pick[RT * NU], first[RT * NU];
+  const int t = get_sub_group_id(), l = get_sub_group_local_id(), i = t * SG + l, n = RT * NU;
+  __global const float* lg = logits + (size_t)t * ldl;
+  int sel[NU];
+  float w[NU];
+  moe_pick(lg, sel, w ESCALE_PASS ROUTE_PASS);
+#pragma unroll
+  for (int k = 0; k < NU; ++k)
+    if (l == k) {
+      pick[t * NU + k] = ids[t * NU + k] = sel[k];
+      wts[t * NU + k] = w[k];
+    }
+  if (l == 0) sgate[t] = SGATE(lg);
+  barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
+  int s = 0, rank = 0, cnt = 0;
+  if (i < n) {
+    const int e = pick[i];
+    for (int j = 0; j < n; ++j) {
+      const int same = pick[j] == e;
+      s += pick[j] < e;
+      cnt += same;
+      rank += same && j < i;
+    }
+    s += rank;
+    stok[s] = i / NU;
+    swt[s] = wts[i];
+    inv[i] = s;
+    first[i] = rank % TM == 0 ? s : INT_MAX;  // (a tile starts at this slot)
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (i < n) {
+    int ti = 0, nt = 0;
+    for (int j = 0; j < n; ++j) {
+      ti += first[j] < s;
+      nt += first[j] != INT_MAX;
+    }
+    if (rank % TM == 0) {
+      __global int* tp = tiles + 1 + 3 * ti;
+      tp[0] = pick[i];
+      tp[1] = s;
+      tp[2] = min(TM, cnt - rank);
+    }
+    if (i == 0) tiles[0] = nt;
+  }
+}
+#endif
 
 // Single token (TM = 1): routing straight into NU one-slot tiles, slot k = the k-th selected expert (no counts,
 // scan or scatter). grid (16), local (16).
@@ -500,3 +631,4 @@ __kernel void moe_combine(__global float* x, __global const float* sh, __global 
   const float x0 = (z & 1) ? 0.0f : x[i], s0 = (z & 2) ? 0.0f : sh[i];
   x[i] = x0 + (v + sgate[t] * s0);
 }
+#endif

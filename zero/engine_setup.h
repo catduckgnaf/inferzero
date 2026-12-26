@@ -433,6 +433,17 @@
     return 1;
   }
 
+  // The memory a model-wide choice counts: this GPU's, or on a tensor split the smallest of its GPUs'. Every shard must
+  // choose the same weight layout (engine_tp.h refuses the split otherwise), and unlike cards hold different amounts:
+  // a B60 and four B50s, the 35B's 18.3 GiB of experts within the B60's 24 GB and over a B50's 16 (#200)
+  uint64_t split_min_mem() const {
+    uint64_t m = zrt::D().global_mem;
+    if (tp_on() && (int)zrt::devs.size() >= opt.tp_size)
+      for (int r = 0; r < opt.tp_size; ++r)
+        if (zrt::devs[r]->global_mem) m = std::min<uint64_t>(m, zrt::devs[r]->global_mem);
+    return m;
+  }
+
   // Decides whether decoded W8 weights stay resident.
   void plan_weights() {
     if (hp.moe) {  // Q8_0 matrices (repacked at load) and 2-bit experts: nothing is decoded just in time
@@ -463,7 +474,8 @@
         });
       }
       static const bool keep = wr && atoi(wr) != 0;
-      if (hp.moe_std && opt.stream_experts && !keep && zrt::D().global_mem && ex > zrt::D().global_mem) w8_resident = false;
+      const uint64_t mem = split_min_mem();
+      if (hp.moe_std && opt.stream_experts && !keep && mem && ex > mem) w8_resident = false;
       return;
     }
     size_t raw = 0, w8 = 0;
@@ -593,6 +605,10 @@
       asr_src_ = read_file(opt.kernel_dir + "/asr.cl");
       if (asr_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/asr.cl");
     }
+    if (which == "wh" && wh_src_.empty()) {  // (Whisper's own kernels, zero/whisper_engine.h)
+      wh_src_ = read_file(opt.kernel_dir + "/whisper.cl");
+      if (wh_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/whisper.cl");
+    }
     if (which == "x16" && x16_src_.empty()) {  // (the f16 XMX prompt GEMM of discrete GPUs, zero/xe2/engine_xe2.h)
       x16_src_ = read_file(opt.kernel_dir + "/gemm_x16.cl");
       if (x16_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/gemm_x16.cl");
@@ -692,7 +708,8 @@
       gemmw8i_src_ = dec_.for_kernel("decode_w8_sb") + "\n" + gemm_src_;
     const std::string& src = which == "gemm" ? gemm_src_ : which == "decode" ? dec_.for_kernel(name) : which == "moe" ? moe_src_
                              : which == "gemmw8i" ? gemmw8i_src_
-                             : which == "asr" ? asr_src_ : which == "x16" ? x16_src_ : which == "h8" ? h8_src_ : which == "x8" ? x8_src_
+                             : which == "asr" ? asr_src_ : which == "wh" ? wh_src_
+                             : which == "x16" ? x16_src_ : which == "h8" ? h8_src_ : which == "x8" ? x8_src_
                              : which == "gdnx" ? gdnx_src_ : which == "attnx" ? attnx_src_
                              : which == "attnfx" ? attnfx_src_ : which == "attnfxq" ? attnfxq_src_
                              : which == "attnfx16" ? attnfx16_src_ : which == "vitx" ? vitx_src_
@@ -969,6 +986,157 @@
       w8 += std::string("The GPU's matrix kernels gave wrong results in a start-up check (") + d +
             " against the CPU): answers will be wrong. Install Intel's current Arc / Core Ultra graphics driver.";
     }();
+  }
+  // The GPU's part of a start, after build_kernels: its DP4a GEMM checked against the CPU, its XMX kernels against
+  // DP4a, and the forms that follow from what passed (init(), and init_bare() for an engine without a language model)
+  void init_xmx() {
+    if (!opt.dry) gemm_self_check();  // (W3: the DP4a GEMM against the CPU, a bad driver; zero/engine_setup.h)
+    const bool xmx_force = getenv("ARC_XMX_FORCE") && atoi(getenv("ARC_XMX_FORCE")) != 0;
+    const bool sg8_igpu = cl_.sg8 && zrt::integrated();
+    if (!opt.dry && cl_.xmx && sg8_igpu && !xmx_force && !p140_ && !getenv("ARC_XMX_TRY")) {
+      if (first_for_device("xmx_off8"))
+        zlog::eprintf("inferzero: XMX off on this 8-lane GPU (slower than DP4a on a 140T); ARC_XMX_FORCE=1 to try it\n");
+    }
+    if (!opt.dry && ((cl_.xmx && (!sg8_igpu || xmx_force || p140_)) || getenv("ARC_XMX_TRY"))) {  // (ARC_XMX_TRY=1: the check on any GPU, tests)
+      // (the switches of zero/xe2/engine_xe2.h, before the check so it covers them: every GPU that offers XMX, discrete
+      // or integrated; a GPU without it, as the 125H, never comes here)
+      xe2_ = true;
+      // (once per kind of GPU (cl_.device_id: its name and driver) in a process: a tensor split's GPUs are all one
+      //  device (ClRt::open_devices), and 4 B60s loaded in 8.7-14.9 s with each shard checking again. Once per
+      //  process before the audit of 2026-11-23 (the Researcher): a layer split of unlike cards (a B60 + an A770, #57)
+      //  gave the second card the first one's results, the A770 the B60's 2D block loads, its own XMX kernels unchecked)
+      // (and the expert tiles' own results, 2026-12-14: only the engine that ran the check had them, so the next one in
+      //  the process (a model loaded again, a split's second shard) kept the defaults: the Q8_0 form's tiles on DP4a
+      //  where XMX had passed, and the opt-in 8-lane tiles on XMX where they had failed)
+      struct XmxKnown {
+        int xmx = -1, x2d = 0, slow = 0;
+        bool q8 = false, situ = false, x8 = true, xw8 = true, q8m = false;
+      };
+      static std::mutex xmx_mu;
+      static std::map<std::string, XmxKnown> xmx_by_dev;
+      XmxKnown got;
+      q8m_held_ = w8_mins_held();
+      {
+        std::lock_guard<std::mutex> g(xmx_mu);
+        // (keyed by the 140T preset too, 2026-12-02, table B finding 1: xmx_check skips its speed check when p140_ is on,
+        //  so on a 140T the first model of a server decided XMX for every later model, with or without the speed check)
+        // (and by whether the MoE tiles were checked, xmx_check_moe: a dense model's result does not vouch for them)
+        XmxKnown& kn = xmx_by_dev[cl_.device_id + (p140_ ? "|p140" : "") + (xmx_check_moe() ? "|moe" : "") +
+                                   (hp.inkling ? "|situ" : "") +  // (Inkling's own tile form)
+                                   (q8m_held_ ? "|mins" : "")];  // (the Q4_1 / Q5_1 form, QTYPE 7)
+        if (kn.xmx < 0) {
+          int& xmx_known = kn.xmx;
+          int& x2d_known = kn.x2d;
+          int& slow_known = kn.slow;
+          // (zero/xe2/engine_xe2.h: the check with the 2D block loads first, where they are wanted; a build that fails
+          //  or differs leaves them out and checks again, so XMX itself is not lost to them)
+          x2d_ = x2d_wanted();
+          xmx_known = xmx_check() ? 1 : 0;
+          if (x2d_ && !xmx_known && !xmx_slow_) {
+            zlog::eprintf("inferzero: 2D block loads (ARC_GEMM_2D) do not build or differ: not used\n");
+            x2d_ = false;
+            xmx_known = xmx_check() ? 1 : 0;
+          }
+          x2d_known = x2d_ && xmx_known ? 1 : 0;
+          slow_known = xmx_slow_ ? 1 : 0;
+          kn.q8 = moe_q8_xmx_ok_, kn.situ = moe_situ_xmx_ok_, kn.x8 = moe_x8_ok_, kn.xw8 = moe_xw8_ok_;
+          kn.q8m = q8m_xmx_ok_;
+          if (xmx_known) zlog::eprintf("inferzero: XMX on for the prompt GEMMs (results checked against DP4a)%s\n",
+                                 x2d_known ? ", with 2D block loads" : "");
+        }
+        got = kn;
+      }
+      xmx_ = got.xmx == 1;
+      x2d_ = got.x2d == 1;
+      moe_q8_xmx_ok_ = got.q8, moe_situ_xmx_ok_ = got.situ, moe_x8_ok_ = got.x8, moe_xw8_ok_ = got.xw8;
+      q8m_xmx_ok_ = got.q8m;
+      // (the XMX expert switches are skipped when XMX is off here: said, not silent (#45, skipzx-lab's A770, where the
+      //  speed check picks DP4a for the 35B and ARC_MOE_X8 / ARC_MOE_RG_XMX did nothing without a word). Untested here)
+      if (!xmx_ && !opt.dry && hp.n_expert > 0 && first_for_device("moe_xmx_unused")) {
+        const bool x8 = cl_.sg8 && moe_x8_env(), xw8 = cl_.sg8 && moe_xw8_env();
+        // (ARC_MOE_RG_XEMU: moe_rg's XMX form emulated and used whatever xmx_ is, so not this line's case. ARC_XMX_FORCE
+        //  skips only the speed check: its hint only where that check chose DP4a. The Researcher's review of 1920822)
+        const bool rg = getenv("ARC_MOE_RG_XMX") && atoi(getenv("ARC_MOE_RG_XMX")) != 0 && !rgx_emu();
+        if (x8 || xw8 || rg) {
+          std::string names;
+          for (const auto& n : {std::make_pair(x8, "ARC_MOE_X8"), std::make_pair(xw8, "ARC_MOE_XW8"),
+                                std::make_pair(rg, "ARC_MOE_RG_XMX")})
+            if (n.first) names += std::string(names.empty() ? "" : " and ") + n.second;
+          zlog::eprintf("inferzero: %s set but not used: XMX is off on this GPU (%s)\n", names.c_str(),
+                        got.slow ? "the start-up speed check chose DP4a; ARC_XMX_FORCE=1 forces XMX, which also puts the "
+                                   "dense prompt GEMMs on it, where the check found it slower"
+                                 : "its kernels do not build or differ from DP4a");
+        }
+      }
+      // (XMX slower than DP4a in the speed check of an iGPU: the GPU's own defaults, as on one without XMX)
+      if (got.slow) xe2_ = false;
+    }
+    // (ARC_MOE_XW8=1 on an 8-lane iGPU whose XMX stays off (a 140T without ARC_XMX_FORCE or its preset; p140_wanted
+    //  leaves MoE models out): moe_xw8's tiles checked alone (xmx_check mode 2) and used by themselves, the dense
+    //  GEMMs on DP4a as before. Once per kind of GPU in a process. The Researcher's review of 365ef767)
+    // (ARC_MOE_XW8_TEST=2 / 3, a test on an 8-lane iGPU without XMX (the 125H): this path with the DPAS emulated, right
+    //  / wrong, as ARC_XMX_TRY=2 / 3 are for the rest, which they would turn on)
+    moe_xw8_solo_ = false;
+    if (!opt.dry && (cl_.xmx || moe_xw8_test() != 0) && sg8_igpu && !xmx_ && moe_xw8_env() && hp.n_expert > 0) {
+      static std::mutex solo_mu;
+      static std::map<std::string, bool> solo_by_dev;
+      std::lock_guard<std::mutex> g(solo_mu);
+      auto it = solo_by_dev.find(cl_.device_id);
+      if (it == solo_by_dev.end()) it = solo_by_dev.emplace(cl_.device_id, (xmx_check(2), moe_xw8_ok_)).first;
+      moe_xw8_ok_ = it->second;
+      moe_xw8_solo_ = it->second;
+    }
+    // (the H8 kernels this engine runs, checked against DP4a apart from the rest of XMX and kept per kind of check, not
+    //  once per process: a server that loads the 35B (no H8) and then the 27B (H8 + 4 column groups) checks those then;
+    //  a failing H8 kernel turns H8 off, not XMX. Self audit 2026-11-08)
+    if (!opt.dry && xmx_ && h8_) {
+      static std::mutex h8_mu;
+      static std::map<std::string, bool> h8_known;
+      // (with the GPU's kind: a 140T and an A770, or a B70 and a B60, in one process share no check; audit 2026-11-23)
+      const std::string key = cl_.device_id + "|" + std::to_string(h8_qtype()) + "|cg" + std::to_string(h8_cg_for(64)) + (p140_ ? "|140t" : "") +
+                              (h8_env() ? "|env" : "") + (x2d_ ? "|2d" : "");
+      std::lock_guard<std::mutex> g(h8_mu);
+      auto it = h8_known.find(key);
+      if (it == h8_known.end()) it = h8_known.emplace(key, xmx_check(1)).first;
+      if (!it->second) {
+        zlog::eprintf("inferzero: the H8 XMX kernels differ from DP4a or do not build: H8 off, XMX kept (please report)\n");
+        p140_ = false;
+        h8_auto_ = false;
+        h8_ = false;
+      }
+    }
+    // (not in a dry run: there XMX is never checked (xmx_ stays false), and --ctx auto's plan must still count H8's
+    //  buffers the real load will have; audit 2026-11-17, the B390 / Lunar Lake default made it matter on shared memory)
+    if (p140_ && !xmx_ && !opt.dry) {  // (its kernels did not build or differ: the plain DP4a path, and H8 only if asked for)
+      p140_ = false;
+      if (!h8_env()) h8_ = false;
+    }
+    if (h8_auto_ && !xmx_ && !opt.dry) {  // (the discrete default needs XMX: H8 on DP4a is not what was measured)
+      h8_auto_ = false;
+      if (!h8_env()) h8_ = false;
+    }
+    // (H8 turned off by a check above after build_kernels: its float copy (h8f_off_, the -DH8F of the four quantization
+    //  kernels) is not read by anything any more. Dropped, and the kernels built again without it, before
+    //  alloc_buffers sizes aq_: ~0.35 GB of the 27B back, and one float write a value less. The int8 rows the GEMMs
+    //  read are the same. Audit 2026-11-18)
+    if (!h8_ && h8f_off_) {
+      h8f_off_ = 0;
+      h8f_defs_.clear();
+      if (!opt.dry) build_kernels();
+    }
+    if (p140_ && first_for_device("p140")) {
+      const bool res = p140_res_;
+      zlog::eprintf("inferzero: XMX + H8 preset (Arc 140T, A-series): for prompt chunks of %d+ tokens, %s DP4a below "
+                    "(ARC_140T=0: off)\n",
+                    p140_min(res), res ? "resident" : "just-in-time");
+    }
+    if (!opt.dry) x16_init();  // (the f16 XMX prompt GEMM: zero/xe2/engine_xe2.h)
+    if (!opt.dry) xw_init();   // (the H8R GEMM with wider XMX tiles: the 140T preset and discrete cards' H8 (h8_auto_), or ARC_GEMM_XW=1: zero/xe2/engine_xw.h)
+    if (!opt.dry) h8p_init();  // (ARC_H8_DENSE, after the tile's check: the same file)
+    if (!opt.dry && hp.ssm_nv > 0) gdnx_init();  // (the chunked DeltaNet on XMX, ARC_GDN_CHUNK=3: the same file)
+    if (!opt.dry && hp.ssm_nv > 0) gdna_init();  // (its products made ahead, ARC_GDN_AHEAD: the same file)
+    if (!opt.dry && k_attn_q8_) attnx_init();      // (the prompt attention on XMX, ARC_ATTN_XMX=1: the same file)
+    if (!opt.dry && k_attn_q8_) attnfx_init();     // (the prompt attention as flash attention on XMX, ARC_ATTN_FX=1: the same file)
   }
   // (the check's MoE tile cases (100 / 101 / 8 "moe"), only for a model with experts: a dense model never launches
   //  those kernels, yet built them at start-up, QTYPE 8's tile among them, which spills on a B580 (cbetti's log,
