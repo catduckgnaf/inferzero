@@ -2,14 +2,12 @@
 // (EngineOptions::stream_reserve, --ctx auto), as they are uploaded on the first image or clip. The server's and
 // vision_testz's.
 #pragma once
-#include "audio_gemma4a.h"
-#include "vision_gemma4v.h"
 #include "vision_glimmer.h"
 #include "vision_inkling2.h"
 #include "vision_qwen3vl.h"
 
 // (arch: the text model's; g: its mmproj; img_max: the most tokens of a picture, 0: the encoder's own default. 0 when
-//  the model has no encoder on the GPU: Gemma 4 12B's run on the CPU)
+//  the model has no encoder on the GPU)
 inline size_t encoder_gpu_bytes(const std::string& arch, const GgufFile& g, int img_max) {
   size_t b = 0;
   // (qwen4exp: Qwen4-35B-A3B and Flash Next read images too. Without it their reserve was 0, the expert cache took
@@ -21,10 +19,5 @@ inline size_t encoder_gpu_bytes(const std::string& arch, const GgufFile& g, int 
     b += VisionInkling2::gpu_bytes(g, img_max > 0 ? img_max : 2048);
   if (arch == "muse-glimmer" && VisionGlimmer::usable(g))
     b += VisionGlimmer::gpu_bytes(g, img_max > 0 ? img_max : 1024);
-  if (arch == "gemma4") {
-    if (g.get_str("clip.vision.projector_type", "") == "gemma4v")
-      b += VisionGemma4V::gpu_bytes(g, img_max > 0 ? img_max : 1120);
-    if (g.get_str("clip.audio.projector_type", "") == "gemma4a") b += AudioGemma4A::gpu_bytes(g);
-  }
   return b ? b + ((size_t)64 << 20) : 0;  // (+ kernels and slack)
 }

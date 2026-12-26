@@ -513,6 +513,97 @@ static void fq_row(float* v, int n, bool is_v = false) {
   const int B = getenv("REF_ATTQB") && !row ? atoi(getenv("REF_ATTQB")) : n;
   round_int8(v, (size_t)n, B, getenv("REF_ATTQ2") ? 2 : 1);  // (REF_ATTQ2=1: two int8 passes)
 }
+// REF_ROUTES_IN=file (Gemma 4's 26B, Qwen3.5 / 3.6 MoE, Qwen4, Flash Next): every token takes the experts the engine
+// chose, as runz ARC_DUMP_ROUTES wrote them for the same ids (a file of its own a run: it appends), weighted by this
+// pass's own router logits. The KL that is left is the products' and the attention's; what goes is the routers'
+// near-ties, where a difference of 0.001 in a logit picks another expert (2026-12-26). Records: int32 layer, int32
+// tokens, tokens x n_expert_used ids; a long prompt's chunks follow each other, and a warm-up's stand before them, so
+// a layer's routes are the last of its records in a row that make T tokens. Empty without the variable
+static std::vector<int> routes_in(int il, int T, int NU) {
+  const char* p = getenv("REF_ROUTES_IN");
+  if (!p) return {};
+  FILE* f = fopen(p, "rb");
+  if (!f) zlog::eprintf("REF_ROUTES_IN: cannot read %s\n", p), exit(1);
+  std::vector<std::vector<int>> recs;
+  int h[2];
+  while (fread(h, 4, 2, f) == 2 && h[1] > 0) {
+    std::vector<int> ids((size_t)h[1] * NU);
+    if (fread(ids.data(), 4, ids.size(), f) != ids.size()) break;
+    if (h[0] == il) recs.push_back(std::move(ids));
+  }
+  fclose(f);
+  for (size_t end = recs.size(); end > 0; --end) {
+    size_t n = 0, b = end;
+    while (b > 0 && n < (size_t)T * NU) n += recs[--b].size();
+    if (n != (size_t)T * NU) continue;
+    std::vector<int> all;
+    for (; b < end; ++b) all.insert(all.end(), recs[b].begin(), recs[b].end());
+    return all;
+  }
+  zlog::eprintf("REF_ROUTES_IN: no routes of layer %d for %d tokens in %s\n", il, T, p);
+  exit(1);
+}
+
+// Token t's experts id[0, NU), this pass's own best first, replaced by the given ones; none given: kept. A forced
+// choice would hide a router that is wrong, so the gaps are counted and printed at the end: how far this pass's logit
+// of the worst expert taken lies below the last one it would have taken itself. Near-ties show as small gaps only.
+// REF_ROUTES_OUT=file: the experts taken, written as ARC_DUMP_ROUTES does (given back through REF_ROUTES_IN, this
+// pass's own choices give its own logits bit for bit)
+struct RouteLog {
+  size_t n = 0;              // tokens x layers with a given choice
+  std::vector<double> gaps;  // of those with another choice than this pass's own
+  double mx = 0;
+  int il = -1, t = -1;
+  std::map<int, std::vector<int>> taken;  // (REF_ROUTES_OUT) by layer
+  ~RouteLog() {
+    if (const char* p = getenv("REF_ROUTES_OUT"); p && !taken.empty()) {
+      FILE* f = fopen(p, "wb");
+      if (!f) zlog::eprintf("REF_ROUTES_OUT: cannot write %s\n", p);
+      for (const auto& [l, ids] : taken) {
+        const int h[2] = {l, (int)(ids.size() / nu)};
+        if (f) fwrite(h, 4, 2, f), fwrite(ids.data(), 4, ids.size(), f);
+      }
+      if (f) fclose(f);
+    }
+    if (!n) return;
+    std::sort(gaps.begin(), gaps.end());
+    const auto over = [&](double g) { return (size_t)(gaps.end() - std::upper_bound(gaps.begin(), gaps.end(), g)); };
+    zlog::eprintf("\nREF_ROUTES_IN: %zu of %zu choices (%.2f %%) differ from this pass's own; logit gap median %.5f, ",
+                  gaps.size(), n, 100.0 * gaps.size() / n, gaps.empty() ? 0.0 : gaps[gaps.size() / 2]);
+    zlog::eprintf("max %.5f (layer %d, token %d); above 0.01: %zu, 0.1: %zu, 1: %zu\n", mx, il, t, over(0.01),
+                  over(0.1), over(1));
+  }
+  int nu = 1;
+};
+static void take_routes(const std::vector<int>& given, int il, int t, int NU, const float* l, std::vector<int>& id) {
+  static RouteLog G;
+  static const bool out = getenv("REF_ROUTES_OUT") != nullptr;
+  if (given.empty() && !out) return;
+  const float cut = l[id[NU - 1]];
+  double gap = 0;
+  bool other = false;
+  if (!given.empty()) {
+    for (int k = 0; k < NU; ++k) {
+      const int e = given[(size_t)t * NU + k];
+      if (std::find(id.begin(), id.begin() + NU, e) != id.begin() + NU) continue;
+      other = true, gap = std::max(gap, (double)cut - l[e]);
+    }
+    for (int k = 0; k < NU; ++k) id[k] = given[(size_t)t * NU + k];
+  }
+#pragma omp critical(ref_routes)
+  {
+    if (!given.empty()) ++G.n;
+    if (other) G.gaps.push_back(gap);
+    if (other && gap > G.mx) G.mx = gap, G.il = il, G.t = t;
+    if (out) {
+      auto& v = G.taken[il];
+      if (v.size() < (size_t)(t + 1) * NU) v.resize((size_t)(t + 1) * NU);
+      std::copy(id.begin(), id.begin() + NU, v.begin() + (size_t)t * NU);
+      G.nu = NU;
+    }
+  }
+}
+
 static void gemma4_layers(const std::vector<int>& toks, std::vector<float>& x) {
   const int T = (int)toks.size(), nl = hp("block_count"), E = hp("embedding_length"), nh = hp("attention.head_count");
   const int hd_full = hp("attention.key_length"), hd_swa = hp("attention.key_length_swa", hd_full);
@@ -563,6 +654,8 @@ static void gemma4_layers(const std::vector<int>& toks, std::vector<float>& x) {
   }
   std::vector<std::vector<float>> Ks(nl), Vs(nl);
   std::vector<int> hds(nl), nkvs(nl);
+  // (REF_DUMP=file: the last token's residual row after each layer, as runz ARC_DUMP_ROWS writes them; REF_CMP)
+  FILE* fdump = getenv("REF_DUMP") ? fopen(getenv("REF_DUMP"), "wb") : nullptr;
   for (int il = 0; il < nl; ++il) {
     const std::string p = "blk." + std::to_string(il) + ".";
     const bool swa = pat && (*pat)[il] != 0;
@@ -692,14 +785,22 @@ static void gemma4_layers(const std::vector<int>& toks, std::vector<float>& x) {
       matmul(p + "ffn_gate_inp.weight", rin, T, lg);
       ein = fake_quant(p + "ffn_gate_up_exps.weight", ein, E);  // (REF_Q: the experts' inputs rounded as the engine's)
       std::vector<std::vector<std::pair<int, float>>> by_e(NE);  // per expert: (token, weight)
+      const std::vector<int> given = routes_in(il, T, NU);
       for (int t = 0; t < T; ++t) {
         const float* l = &lg[(size_t)t * NE];
         std::vector<int> idx(NE);
         for (int e = 0; e < NE; ++e) idx[e] = e;
         std::partial_sort(idx.begin(), idx.begin() + NU, idx.end(), [&](int a, int b) { return l[a] > l[b] || (l[a] == l[b] && a < b); });
+        take_routes(given, il, t, NU, l, idx);
         double z = 0;
         for (int k = 0; k < NU; ++k) z += std::exp((double)l[idx[k]] - l[idx[0]]);
         for (int k = 0; k < NU; ++k) by_e[idx[k]].push_back({t, (float)(std::exp((double)l[idx[k]] - l[idx[0]]) / z * es[idx[k]])});
+        if (getenv("REF_ROUTES") && given.empty() && t == T - 1) {  // (debug: the last token's choice, its margin)
+          std::partial_sort(idx.begin(), idx.begin() + NU + 1, idx.end(), [&](int a, int b) { return l[a] > l[b]; });
+          printf("routes %d:", il);
+          for (int k = 0; k < NU; ++k) printf(" %d", idx[k]);
+          printf(" | margin %.4f to %d\n", l[idx[NU - 1]] - l[idx[NU]], idx[NU]);
+        }
       }
       const GgufTensor& tgu = F->get(p + "ffn_gate_up_exps.weight");
       const GgufTensor& tdn = F->get(p + "ffn_down_exps.weight");
@@ -776,8 +877,11 @@ static void gemma4_layers(const std::vector<int>& toks, std::vector<float>& x) {
         for (int i = 0; i < E; ++i) x[(size_t)t * E + i] = (x[(size_t)t * E + i] + y[(size_t)t * E + i]) * scale;
       }
     }
+    if (fdump) fwrite(&x[(size_t)(T - 1) * E], 4, E, fdump);
     zlog::eprintf("\rlayer %d/%d", il + 1, nl);
   }
+  if (fdump) fclose(fdump);
+  if (fdump && getenv("REF_CMP")) ref_cmp_dumps(getenv("REF_DUMP"), getenv("REF_CMP"), (size_t)E, 1);
 }
 
 // Qwen3.8 Flash Next (qwen4exp), mirroring llama.cpp src/models/qwen4exp.cpp (see docs/flash-next-spec.md):
@@ -1149,6 +1253,7 @@ static void qwen4exp_layers(const std::vector<int>& toks, std::vector<float>& x)
     auto sgw = vecf(p + "ffn_gate_inp_shexp.weight");
     std::vector<float> rl;
     matmul(p + "ffn_gate_inp.weight", h, T, rl);
+    const std::vector<int> given = routes_in(il, T, NU);
 #pragma omp parallel for
     for (int t = 0; t < T; ++t) {
       const float* ht = &h[(size_t)t * E];
@@ -1169,6 +1274,7 @@ static void qwen4exp_layers(const std::vector<int>& toks, std::vector<float>& x)
           zlog::eprintf("\n");
         }
       }
+      take_routes(given, il, t, NU, l, id);
       double z = 0;
       for (int k = 0; k < NU; ++k) z += std::exp((double)l[id[k]] - l[id[0]]);
       std::vector<float> ge(Fe), ue(Fe), de(E);
@@ -1932,6 +2038,7 @@ int main(int argc, char** argv) {
       auto sgw = vecf(p + "ffn_gate_inp_shexp.weight");
       std::vector<float> rl;
       matmul(p + "ffn_gate_inp.weight", h, T, rl);
+      const std::vector<int> given = routes_in(il, T, NU);
 #pragma omp parallel for
       for (int t = 0; t < T; ++t) {
         const float* ht = &h[(size_t)t * E];
@@ -1944,6 +2051,7 @@ int main(int argc, char** argv) {
         for (int i = 0; i < NE; ++i) id[i] = i;
         const float* l = &rl[(size_t)t * NE];
         std::stable_sort(id.begin(), id.end(), [&](int a, int b) { return l[a] > l[b]; });
+        take_routes(given, il, t, NU, l, id);
         double z = 0;
         for (int k = 0; k < NU; ++k) z += std::exp((double)l[id[k]] - l[id[0]]);
         std::vector<float> ge(Fe), ue(Fe), de(E);

@@ -828,7 +828,8 @@ static void file_tools(const HttpRequest& rq, HttpResponse& rs, bool terminal, i
                                         std::to_string(ix->doc.unread[0]) + "\"; up to " + std::to_string(files::kScanPagesPerCall) +
                                         " pages a call, 10-60 s a page) has the vision model transcribe them; afterwards search_file finds their text too"
                                   : "scanned pages " + left + " are images: the loaded model has no image encoder, so they cannot be read. "
-                                    "Tell the user to load a vision model (Qwen 3.5 4B / 9B, Gemma 4 E4B / 12B / 26B with its mmproj) and ask again";
+                                    "Tell the user to load a vision model (Qwen 3.5 4B / 9B with its mmproj) and ask "
+                                    "again";
       }
       if (ix->doc.paras.empty()) {
         r.set("note", (ix->doc.note.empty() ? "no text in the file" : ix->doc.note) + (scan_note.empty() ? "" : "; " + scan_note));
@@ -914,7 +915,8 @@ static void file_tools(const HttpRequest& rq, HttpResponse& rs, bool terminal, i
           size_t cut = std::min(data.size(), (size_t)2000);
           while (cut < data.size() && cut > 0 && ((unsigned char)data[cut] & 0xC0) == 0x80) --cut;
           r.set("beginning", data.substr(0, cut));
-          // (said as a must: Gemma 4 E4B, asked about all of a 159 KB file, answered from this outline alone, 2026-10-31)
+          // (said as a must: a small model, asked about all of a 159 KB file, answered from this outline alone,
+          //  2026-10-31)
           r.set("note", "this is only the outline and the beginning, not the document's text: do not answer from it. Read "
                         "the sections the question needs (read_file with section: N, or pages: \"A-B\" for a range of pages "
                         "in one call), or find passages with search_file; for a question about all of it (a summary, its "

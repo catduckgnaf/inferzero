@@ -3,7 +3,6 @@
 #include "../tools/api_compat.h"
 #include "../tools/json_constraint.h"
 #include "../tools/tool_constraint.h"
-#include "../src/chat_gemma4.h"
 #include <cstdio>
 
 static int fails = 0;
@@ -203,74 +202,7 @@ int main() {
     expect(apic::to_chat("ollama_chat", no_tag, out, err) && out["model"].str() == "plain-name",
            "model: unchanged when it has no tag");
   }
-  // ---- Gemma 4 output split: thought blocks anywhere, tool calls inside a thought, stray closes; the stream (one
-  // character at a time) adds up to the whole-output split
-  {
-    struct Case { const char* name; std::string text, reason, content; bool tool; };
-    const std::vector<Case> cases = {
-        {"gemma: plain", "Hello there.", "", "Hello there.", false},
-        {"gemma: one thought", "<|channel>thought\nplan A<channel|>Answer.", "plan A", "Answer.", false},
-        {"gemma: two thoughts", "<|channel>thought\nT1<channel|>Text <|channel>thought\nT2<channel|>More", "T1\n\nT2", "Text More", false},
-        {"gemma: stray close", "<channel|>\n\n read file<channel|>", "", "read file", false},
-        {"gemma: tool in thought", "<|channel>thought\nI will read<|tool_call>call:read{path:x}<tool_call|>", "I will read", "", true},
-        {"gemma: tool after text", "Sure.\n<|tool_call>call:f{}<tool_call|>", "", "Sure.\n", true},
-    };
-    for (const Case& c : cases) {
-      const auto sp = gemma4::OutputParser::split(c.text, true);
-      gemma4::OutputParser p;
-      std::string r, t, dr, dc;
-      for (size_t i = 1; i <= c.text.size(); ++i) {
-        p.update(c.text.substr(0, i), i == c.text.size(), dr, dc);
-        r += dr;
-        t += dc;
-      }
-      const bool ok = sp.reason == c.reason && sp.content == c.content && sp.tool == c.tool && r == sp.reason && t == sp.content;
-      if (!ok) printf("    got reason [%s] content [%s] streamed [%s] [%s]\n", sp.reason.c_str(), sp.content.c_str(), r.c_str(), t.c_str());
-      expect(ok, c.name);
-    }
-  }
-  // ---- Gemma 4 after a tool response: the prompt opened the thought block, the output starts inside it
-  {
-    const std::string text = "Wait, I already did that.\nLet me check.<channel|>\n\nDone.";
-    const auto sp = gemma4::OutputParser::split(text, true, true);
-    gemma4::OutputParser p(true);
-    std::string r, t, dr, dc;
-    for (size_t i = 1; i <= text.size(); ++i) {
-      p.update(text.substr(0, i), i == text.size(), dr, dc);
-      r += dr;
-      t += dc;
-    }
-    expect(sp.reason == "Wait, I already did that.\nLet me check." && sp.content == "Done." && r == sp.reason && t == sp.content,
-           "gemma: output starting inside a prefilled thought");
-    const auto sp2 = gemma4::OutputParser::split("I will read it<|tool_call>call:read{}<tool_call|>", true, true);
-    expect(sp2.reason == "I will read it" && sp2.content.empty() && sp2.tool, "gemma: prefilled thought, then a tool call");
-  }
-  // ---- Gemma 4 tool calls written with a broken nesting (long edits in Pi): repaired with the tool's schema
-  {
-    const Json tools = Json::parse(R"([{"type":"function","function":{"name":"edit","parameters":{"type":"object",
-      "properties":{"path":{"type":"string"},"edits":{"type":"array","items":{"type":"object",
-      "properties":{"oldText":{"type":"string"},"newText":{"type":"string"}}}}},"required":["path","edits"]}}}])");
-    const std::string Q = "<|\"|>";
-    // "]" where "}]" belongs, then path
-    const std::string t1 = "<|tool_call>call:edit{edits:[{oldText:" + Q + "a{x}" + Q + ",newText:" + Q + "b, c" + Q +
-                           "},{oldText:" + Q + "d" + Q + ",newText:" + Q + "f\"{y}\"" + Q + "],path:" + Q + "x.py" + Q + "}<tool_call|>";
-    auto c1 = gemma4::parse_tool_calls(t1, tools);
-    expect(c1.size() == 1 && c1[0].arguments["path"].str() == "x.py" && c1[0].arguments["edits"].size() == 2 &&
-               !c1[0].arguments["edits"][1].has("]") && c1[0].arguments["edits"][1]["newText"].str() == "f\"{y}\"",
-           "gemma call: object closed by ']'");
-    // path written inside the last edit
-    const std::string t2 = "<|tool_call>call:edit{edits:[{oldText:" + Q + "a" + Q + ",newText:" + Q + "b" + Q + ",path:" + Q +
-                           "x.py" + Q + "}]}<tool_call|>";
-    auto c2 = gemma4::parse_tool_calls(t2, tools);
-    expect(c2.size() == 1 && c2[0].arguments["path"].str() == "x.py" && !c2[0].arguments["edits"][0].has("path"),
-           "gemma call: required path moved up");
-    // streaming: the arguments come whole when the call is complete, equal to the final parse
-    auto pc = gemma4::partial_tool_calls(t2.substr(0, t2.size() - 20), false, tools);
-    auto pf = gemma4::partial_tool_calls(t2, false, tools);
-    expect(pc.size() == 1 && pc[0].args.empty() && pf.size() == 1 && pf[0].args == c2[0].arguments.dump(),
-           "gemma call: streamed arguments whole and repaired");
-  }
-  // ---- constrained Gemma 4 tool calls (tools/tool_constraint.h), with Pi-like tool schemas
+  // ---- constrained tool calls (tools/tool_constraint.h), with Pi-like tool schemas
   {
     const Json tools = Json::parse(R"([
       {"type":"function","function":{"name":"edit","parameters":{"type":"object","properties":{"path":{"type":"string"},
@@ -280,36 +212,6 @@ int main() {
         "offset":{"type":"integer"},"limit":{"type":"integer"}},"required":["path"]}}},
       {"type":"function","function":{"name":"browser_navigate","parameters":{"type":"object","properties":{
         "action":{"type":"string","enum":["back","forward","reload"]}},"required":["action"]}}}])");
-    tcon::GemmaCall g(tools);
-    const std::string Q = "<|\"|>";
-    const std::string ok = "call:edit{path:" + Q + "x.py" + Q + ",edits:[{oldText:" + Q + "a = {1, 2}\n\"q\"" + Q + ",newText:" + Q +
-                           "b: [3]," + Q + "},{oldText:" + Q + "c" + Q + ",newText:" + Q + "d" + Q + "}]}<tool_call|>";
-    bool prefixes = true;
-    for (size_t n = 0; n < ok.size(); ++n) prefixes = prefixes && g.check(ok.substr(0, n)) == jcon::PARTIAL;
-    expect(prefixes && g.check(ok) == jcon::DONE, "tool call: a valid edit call, every prefix partial");
-    const std::string body = "call:edit{edits:[{oldText:" + Q + "a" + Q + ",newText:" + Q + "b" + Q + "}]";
-    expect(g.check(body + "}") == jcon::FAIL && g.check(body + ",") == jcon::PARTIAL && g.check(body + ",pa") == jcon::PARTIAL,
-           "tool call: path cannot be left out (only ',' and more keys)");
-    expect(g.check("call:edit{edits:[{edits:") == jcon::FAIL, "tool call: edits nested in an edit refused");
-    expect(g.check("call:edit{edits:[{32") == jcon::FAIL && g.check("call:edit{edits:[{old") == jcon::PARTIAL,
-           "tool call: only the item's keys");
-    expect(g.check("call:edit{edits:[{oldText:" + Q + "a" + Q + "}") == jcon::FAIL, "tool call: an edit needs newText");
-    expect(g.check("call:edit{path:\"x.py\"") == jcon::FAIL, "tool call: strings only with <|\"|>");
-    expect(g.check("call:edit{path:" + Q + "a" + Q + ",path:") == jcon::FAIL, "tool call: a key only once");
-    expect(g.check("call:xyz") == jcon::FAIL && g.check("call:re") == jcon::PARTIAL && g.check("call:read") == jcon::PARTIAL &&
-               g.check("call:edi{") == jcon::FAIL, "tool call: only the request's tools");
-    const std::string rd = "call:read{path:" + Q + "f" + Q + ",offset:10}";
-    expect(g.check(rd) == jcon::PARTIAL && g.check(rd + "<tool_") == jcon::PARTIAL && g.check(rd + "<tool_call|>") == jcon::DONE &&
-               g.check(rd + "x") == jcon::FAIL && g.check(rd + "<tool_call|>x") == jcon::FAIL, "tool call: ends with <tool_call|>");
-    expect(g.check("call:read{path:" + Q + "f" + Q + ",offset:1.5") == jcon::FAIL &&
-               g.check("call:read{path:" + Q + "f" + Q + ",offset:" + Q) == jcon::FAIL, "tool call: integer arguments");
-    expect(g.check("call:browser_navigate{action:" + Q + "rel") == jcon::PARTIAL &&
-               g.check("call:browser_navigate{action:" + Q + "relo" + Q) == jcon::FAIL &&
-               g.check("call:browser_navigate{action:" + Q + "reload" + Q + "}<tool_call|>") == jcon::DONE, "tool call: enum values");
-    const std::string tx = "I will edit it.<|tool_call>call:ed";
-    expect(g.open_call(tx) == tx.size() - 7 && g.open_call(tx + "<tool_call|>") == std::string::npos &&
-               g.open_call("no call") == std::string::npos, "tool call: the open call is found");
-    // ---- Qwen format (chat.h parse_tool_calls), same tools
     tcon::QwenCall qc(tools);
     const std::string qok = "\n<function=edit>\n<parameter=path>\nx.py\n</parameter>\n<parameter=edits>\n"
                             "[{\"oldText\": \"a = {1, 2}\", \"newText\": \"b\"}]\n</parameter>\n</function>\n</tool_call>";
@@ -358,12 +260,6 @@ int main() {
     Checker c(Json::parse(R"({"type":"object","properties":{"name":{"type":"string"},"age":{"type":"integer"}},"required":["name","age"]})"), false);
     expect(c.check("{\"name\": \"x\", \"age\": 34,") == jcon::FAIL && c.check("{\"name\": \"x\",") == jcon::PARTIAL &&
                c.check("{\"name\": \"x\", \"age\": 34}") == jcon::DONE, "json: no comma after the last allowed key");
-    const Json tl = Json::parse(R"([{"type":"function","function":{"name":"read","parameters":{"type":"object",
-      "properties":{"path":{"type":"string"}},"required":["path"]}}}])");
-    tcon::GemmaCall g2(tl);
-    const std::string Q2 = "<|\"|>";
-    expect(g2.check("call:read{path:" + Q2 + "f" + Q2 + ",") == jcon::FAIL &&
-               g2.check("call:read{path:" + Q2 + "f" + Q2 + "}") == jcon::PARTIAL, "tool call: no comma after the last key");
   }
   // ---- Qwen template: earlier turns' reasoning dropped by default, kept with preserve_thinking
   {

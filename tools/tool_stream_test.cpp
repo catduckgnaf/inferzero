@@ -1,10 +1,9 @@
-// Checks the streaming of tool calls (chat::partial_tool_calls, gemma4::partial_tool_calls, Inkling's parser) against
+// Checks the streaming of tool calls (chat::partial_tool_calls, Inkling's parser) against
 // the parsers of whole responses: for every prefix of a response, each call's streamed arguments must be a prefix of
 // its final arguments, end on a whole UTF-8 character and only grow; the final arguments must be valid JSON equal to
 // parse_tool_calls' (with a repeated key read as JSON readers do: the last value counts). Then the reasoning and
 // content of every parser, fed a byte at a time: each piece whole UTF-8 characters, all of them the whole response's.
 // usage: tool_stream_test [fuzz iterations]
-#include "../src/chat_gemma4.h"
 #include "../src/chat_inkling.h"
 #include "../src/log.h"
 #include <cstdio>
@@ -64,8 +63,6 @@ int main(int argc, char** argv) {
     {"type":"function","function":{"name":"bash","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":["number","null"]}}}}}])");
   auto qp = [&](const std::string& t, bool f) { return chat::partial_tool_calls(t, tools, f); };
   auto qw = [&](const std::string& t) { return chat::parse_tool_calls(t, tools); };
-  auto gp = [](const std::string& t, bool f) { return gemma4::partial_tool_calls(t, f); };
-  auto gw = [](const std::string& t) { return gemma4::parse_tool_calls(t); };
 
   const std::vector<std::string> qwen = {
     "I'll write it.\n\n<tool_call>\n<function=write>\n<parameter=path>\nsrc/a.py\n</parameter>\n<parameter=content>\n"
@@ -85,17 +82,6 @@ int main(int argc, char** argv) {
     "[{\"oldText\": \"line1\nline2\", \"newText\": \"x\"}]\n</parameter>\n</function>\n</tool_call>",
     "<tool_call>\n<function=edit>\n<parameter=edits>\n[{\"oldText\": \"a\", \"newText\": 1.5e3, \"n\": null}, [true, false]]\n</parameter>\n</function>\n</tool_call>",
   };
-  const std::string Q = "<|\"|>";
-  const std::vector<std::string> gemma = {
-    "<|tool_call>call:write{path:" + Q + "src/a.py" + Q + ",content:" + Q + "x = {'a': [1, 2]}\nprint(\"é 中文 😀\") # <| |> , : }" + Q + "}<tool_call|>",
-    "<|tool_call>call:edit{path:" + Q + "R.md" + Q + ",edits:[{oldText:" + Q + "a\nb" + Q + ",newText:" + Q + "c" + Q + "},{oldText:" + Q + "d" + Q + ",newText:" + Q + Q + "}]}<tool_call|>",
-    "<|tool_call>call:read{path:" + Q + "x" + Q + ", limit: 40, flag: true, none: None, f: 1.50, word: hello world, nested: [1, [2, 3], {a: 4}]}<tool_call|>"
-    "<|tool_call>call:bash{\"command\": \"ls \\\"-la\\\"\", \"timeout\": null}<tool_call|>",
-    "<|tool_call>call:write{path:" + Q + "a" + Q + ",content:" + Q + "unterminated \xE4\xB8\xAD",
-    "<|tool_call>call:noargs<tool_call|><|tool_call>{x:1}<tool_call|><|tool_call> call:w {k:" + Q + "v" + Q + ",k:2}<tool_call|>",
-    "<|tool_call>call:x{a:{b:{c:[" + Q + "d" + Q + ",]}},e:\"bad\\q\",}",
-    "<|tool_call>call:x{a:[1}<tool_call|>",  // a stray '}' in an array made the parser loop forever
-  };
   for (const auto& t : qwen) check(t, qp, qw);
   // array parameters stream while they are written (Pi's edit puts its whole change in `edits`): before "newText"
   // is generated, the first edit's oldText is already in the arguments
@@ -106,7 +92,6 @@ int main(int argc, char** argv) {
     if (pc.empty() || pc[0].args.find("\"oldText\": \"a\\nb\"") == std::string::npos)
       fail("edits not streamed", t, cut, pc.empty() ? "none" : pc[0].args);
   }
-  for (const auto& t : gemma) check(t, gp, gw);
 
   // Pi's tools (pi-coding-agent 1.1 with pi-unsloth-webtools, pi-browser-control and MCP codemode; parameter types as
   // Pi sends them): one call each, as Qwen writes them. Final arguments must have the schema's types, and long string
@@ -210,15 +195,10 @@ int main(int argc, char** argv) {
   const std::vector<std::string> qa = {"<tool_call>", "</tool_call>", "<function=write>", "<function=edit>", "<function=read>",
     "<parameter=path>", "<parameter=content>", "<parameter=edits>", "<parameter=limit>", "</parameter>", "</function>", "\n", "\n",
     "a", "\xC3\xA9", "\"", "\\", "{", "}", "[", "]", ",", ":", "1", " ", "<", ">", "/", "=", "</", "<para", "</tool_c", "\xF0\x9F\x98\x80"};
-  const std::vector<std::string> ga = {"<|tool_call>", "<tool_call|>", "call:", "write", "edit", "{", "}", "[", "]", ",", ":", Q, Q,
-    "\"", "\\", "path", "content", " ", "\n", "1", "true", "None", "x", "\xC3\xA9", "<|", "|>", "\xF0\x9F\x98\x80"};
   for (int it = 0; it < iters && failures <= 10; ++it) {
-    const bool g = it & 1;
-    const auto& al = g ? ga : qa;
-    std::string t = g ? "<|tool_call>call:" : "<tool_call>\n<function=write>\n";
-    for (int n = rng() % 40; n > 0; --n) t += al[rng() % al.size()];
-    if (g) check(t, gp, gw);
-    else check(t, qp, qw);
+    std::string t = "<tool_call>\n<function=write>\n";
+    for (int n = rng() % 40; n > 0; --n) t += qa[rng() % qa.size()];
+    check(t, qp, qw);
   }
 
   // Inkling 2: a call comes whole once its message ends
@@ -258,12 +238,6 @@ int main(int argc, char** argv) {
     chat::OutputParser p(true, tools);
     check_deltas(p, t);
   }
-  const std::string gemma_text =
-      "<|channel>thought\nthinking \xE2\x98\x95<channel|>Answer \xE2\x80\x94 \xF0\x9F\x98\x80 \xE2\x98\x95";
-  for (const std::string& t : {gemma_text, gemma_text + gemma[0]}) {
-    gemma4::OutputParser p;
-    check_deltas(p, t);
-  }
   for (const std::string& t : {ink, ink + ink_call}) {
     inkling::OutputParser p;
     check_deltas(p, t, true);
@@ -271,13 +245,11 @@ int main(int argc, char** argv) {
   {
     chat::OutputParser q(true, tools);
     check_deltas(q, qwen_text + " \xE4\xB8", false, 2);
-    gemma4::OutputParser g;
-    check_deltas(g, gemma_text + " \xE4\xB8", false, 2);
     inkling::OutputParser k;
     check_deltas(k, "<|message_model|><|content_text|>\xE3\x81\x93 \xE4\xB8", true, 2);
   }
 
-  // the parser wrappers: Qwen calls only after the reasoning, Gemma anywhere
+  // the parser wrappers: Qwen calls only after the reasoning
   chat::OutputParser qparser(true, tools);
   const std::string qt = "reasoning <tool_call>\n<function=read>\n</think>\n\n<tool_call>\n<function=read>\n<parameter=path>\nx\n</parameter>\n</function>\n</tool_call>";
   const auto qc = qparser.partial_tool_calls(qt, true);
@@ -349,6 +321,6 @@ int main(int argc, char** argv) {
         fail("a stop right after a closed reasoning", g.answer, std::strlen(g.answer), std::to_string(g.guard));
   }
   if (failures) { printf("%d FAILURE(S)\n", failures); return 1; }
-  printf("tool call streaming: ALL OK (%zu + %zu cases, %d random)\n", qwen.size(), gemma.size(), iters);
+  printf("tool call streaming: ALL OK (%zu cases, %d random)\n", qwen.size(), iters);
   return 0;
 }

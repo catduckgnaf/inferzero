@@ -3,9 +3,8 @@
 // zero/gemm/attn_plan.h) is built once an engine from its GPU kind's entry and the switches (ARC_ATTN_PLAN, and the
 // older ones it aliases); the Qwen models' route functions read it: layer_attn / qsa_attention / qsa_float_attention
 // (engine_qwen.h), attn_decode_rows (engine.h), the XMX forms' set-up (zero/xe2/engine_xe2.h attnx_* / attnfx_*).
-// Today's values everywhere, so the same kernels, options and launches as before. Gemma 4's and Qwen3
-// dense's float attention (attn_float.h) and Inkling's (ink_attn) do not read it; attn_hs / attn_tpw keep Gemma's
-// own rule.
+// Today's values everywhere, so the same kernels, options and launches as before. Qwen3 dense's and
+// Nemotron-H's float attention (attn_float.h) and Inkling's (ink_attn) do not read it.
 
 // (built again when the q heads per kv head change: load_hparams' shape check reads it before a split's tp_setup, and
 //  ARC_TP_ATT_QSPLIT=1 gives a shard fewer q heads per kv head than the model's: Qwen4 over 3, 4 of its 8. Planned for
@@ -24,7 +23,7 @@ const gemm::AttnPlan& attn_plan() const {
     in.kind = gemm_kind(), in.dpas = cl_.xmx, in.integrated = zrt::integrated();
     in.hpg = hpg;
     in.slm = plan_dev_ ? (int)std::min<uint32_t>(zrt::slm_bytes(plan_dev_->dev), 1u << 30) : 0;
-    in.hd = hp.head_dim, in.fx_hd = hp.qwen3 ? hp.head_dim : 256, in.gemma = hp.gemma, in.inkling = hp.inkling;
+    in.hd = hp.head_dim, in.fx_hd = hp.qwen3 ? hp.head_dim : 256, in.inkling = hp.inkling;
     in.xmx16 = (cl_.xmx && !cl_.sg8) || (attn_xemu() && !attn_xemu8());
     in.xmx8 = (cl_.xmx && cl_.sg8) || attn_xemu8();
     in.qwen4 = q4_forms();
@@ -64,7 +63,7 @@ const gemm::AttnPlan& attn_plan() const {
   attn_hpg_.store(hpg, std::memory_order_release);
   return attn_plan_;
 }
-// attn_q8's work-group: 16 x its sub-groups a token x its tokens (512 by default; attn_tpw, attn_nsp: Gemma's too)
+// attn_q8's work-group: 16 x its sub-groups a token x its tokens (512 by default; attn_tpw, attn_nsp)
 int attn_lsz() const { return 16 * attn_nsp() * attn_tpw(); }
 // The driver's limit for a hand-set work-group, read from the built kernel (the plan's 512 cap for the 256-register
 // builds is the backstop, zero/gemm/attn_plan.h): a key past it goes back to the kind's default with one line, said
@@ -100,12 +99,11 @@ void attn_sb_note() const {
 }
 // attn_q8 (and its sparse masks' form) built with the plan's tokens a work-group: opts(tpw) gives its build options.
 // A tpw whose work-group the built kernel cannot take goes back to the default, 32 / nsp (512 work-items)
-// (the plan's k4, K's tile read as uint4, joins the options of the Qwen routes only: Gemma's attn_q8 builds as before)
+// (the plan's k4: K's tile read as uint4)
 template <class F> cl_kernel attn_q8_kernel(F opts0) {
-  const std::string k4 = !hp.gemma && attn_plan().k4 ? " -DQ8_K4" : "";
+  const std::string k4 = attn_plan().k4 ? " -DQ8_K4" : "";
   auto opts = [&](int tpw) { return opts0(tpw) + k4; };
   cl_kernel k = kernel("ops", opts(attn_tpw()), "attn_q8");
-  if (hp.gemma) return k;
   attn_sb_note();
   uint32_t lim = 0;
   if (kernel_group_fits(k, (uint32_t)attn_lsz(), &lim)) return k;

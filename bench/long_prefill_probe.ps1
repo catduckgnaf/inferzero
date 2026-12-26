@@ -1,10 +1,11 @@
 # Where does a long prompt's time go? Per-kernel profile of the prompt at growing depth (QUEUE row 0, long prompts).
 #
 #   .\bench\long_prefill_probe.ps1 -Model C:\hf\Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf
-#   .\bench\long_prefill_probe.ps1 -Model C:\hf\gemma-4-12b-it-qat-q4_0.gguf -Depths 65536,131072   (default: 64K, 131K, 262K)
+#   .\bench\long_prefill_probe.ps1 -Model C:\hf\Qwen3.5-9B-UD-Q4_K_XL.gguf -Depths 65536,131072
+#     (default: 64K, 131K, 262K)
 #
-# Wanted most (issue #4): Gemma 4 26B-A4B and 31B (head-512 global layers, `attn_fa_gh`), Gemma 4 12B, Qwen3.8 27B,
-# each at 64K, 131K and 262K. 262K has not been measured on any card for models of 26B and up: whether it loads, how
+# Wanted most (issue #4): Qwen3.8 27B
+# at 64K, 131K and 262K. 262K has not been measured on any card for models of 26B and up: whether it loads, how
 # much memory it needs and its speed are all unknown, so a FAILED line (with the error) is a result too: post it.
 # For each depth N it runs `runz <model> --bench-pp N --n 0 --prof` once and writes the whole output (GPU, switches,
 # time to first token, per-kernel table) to long_prefill_<model>_<date>.txt, then prints a summary line per depth:

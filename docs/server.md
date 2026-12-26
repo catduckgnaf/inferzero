@@ -128,7 +128,7 @@
   `repeat_penalty` / `repeat_last_n`, `logit_bias`, `seed` (0 is a seed too), `stop`, `max_tokens`; `logprobs` /
   `top_logprobs`; `top_k` 0 or less: no top-k (not sent: the model's own default);
   `presence_penalty` not sent: 1.5 during the reasoning on Qwen and Inkling 2 (against endless reasoning), 0 on Muse
-  Glimmer, Gemma 4 and DeepSeek-V4.1; 0 for the answer;
+  Glimmer and DeepSeek-V4.1; 0 for the answer;
   `n` > 1 (without streaming; `/v1/completions` takes `n` too); `response_format` `json_object` / `json_schema` (sampling is constrained, so the answer
   always parses and fits the schema: types, properties / required / additionalProperties, items, prefixItems
   (`items: false`: none past them), minItems / maxItems, enum, const, anyOf / oneOf, allOf (object parts merged into
@@ -172,10 +172,10 @@
     `GET /api/tags`, `POST /api/show`, `GET /api/ps`, `GET /api/version`: apps with an Ollama setting connect to
     `http://127.0.0.1:8090`.
   - OpenAI audio: `POST /v1/audio/transcriptions` and `/v1/audio/translations` (multipart upload) with
-    `--whisper auto`: Qwen3-ASR 1.7B by default, `model=gemma4-e4b` or `model=whisper` (Whisper large-v3, words
-    with times, translations; its encoder on the NPU with `--whisper-device npu`); Gemma 4 12B is refused; json,
-    text, srt, vtt, verbose_json, streaming, and subtitle / Remotion formats. Without `--whisper`: a model with an
-    audio encoder (Gemma 4 E4B). Saved transcripts: `/v1/transcripts`; live recording: `/v1/live`. Which model
+    `--whisper auto`: Qwen3-ASR 1.7B by default, or `model=whisper` (Whisper large-v3, words
+    with times, translations; its encoder on the NPU with `--whisper-device npu`); json,
+    text, srt, vtt, verbose_json, streaming, and subtitle / Remotion formats. Without `--whisper`: a chat model with an
+    audio encoder, which no model here has now. Saved transcripts: `/v1/transcripts`; live recording: `/v1/live`. Which model
     answers what: [docs/qwen3-asr.md](qwen3-asr.md#using-it); the endpoints in full:
     [docs/whisper-native.md](whisper-native.md#server-api).
 - Model switching: a request whose `model` is another model of `--list-models` (its id, `org/repo` name or file; with
@@ -248,8 +248,7 @@
   says how many it holds.
   Muse Glimmer takes them where its prompt goes chunk by chunk (its W8 copies resident, the discrete cards); where
   its prompt goes layer by layer with weights decoded just in time (the iGPUs) it takes none, as no model does there:
-  each piece would read every matrix again. Gemma 4 takes none: a rewind within its rings serves it, and its own
-  rings are left as they are.
+  each piece would read every matrix again.
 - Long prompts of a Mixture-of-Experts model (Qwen4, the 35B-A3B, Flash Next) go **layer by layer** when the GPU's
   expert cache has room for at most half of the experts, in segments of up to 8,192 tokens (16,384 on the 35B): the
   experts that are not on the GPU are read once a segment, not once a chunk. The same output bit for bit, and
@@ -257,10 +256,10 @@
   - With several conversation slots (`--slots`), one chunk at a time as before: a segment would hold up the others.
   - A cancelled request loses the segment it stopped. The same prompt sent again then goes chunk by chunk until it is
     finished, so a client that times out and retries gets there.
-  - `ARC_PROMPT_LAYERS=0` turns it off; `=1` turns it on at any cache share and with several slots. Gemma 4, Inkling 2,
+  - `ARC_PROMPT_LAYERS=0` turns it off; `=1` turns it on at any cache share and with several slots. Inkling 2,
     DeepSeek-V4.1 and `--split layer` always go chunk by chunk.
 - The NPU next to the GPU (`--npu on|off|force`, default off): the Intel AI Boost NPU computes part of each prompt
-  chunk's matrix products while the GPU computes the rest, through Level Zero alone (Qwen3.8 27B and Gemma 4 12B;
+  chunk's matrix products while the GPU computes the rest, through Level Zero alone (Qwen3.8 27B;
   generation unchanged). Where it pays off, how it is turned on and off, and the results:
   [docs/npu-experiment.md](npu-experiment.md).
 - Several GPUs (`--gpus N`, inferzero): `--split tensor` (the default: every layer cut over the GPUs) or `--split
@@ -278,8 +277,8 @@
   `server.log` (2026.12.21.03, #252); a start the test refuses exits with code 3 and rotates nothing.
 - Conversation slots (`--slots N`, inferzero): the server holds N conversations, each with its own KV cache and
   states; requests in different slots take turns step by step (by GPU time), so two clients answer at the same
-  time. When several are generating, their next tokens and drafts run in one engine pass (Qwen dense and MoE, Gemma
-  4, and Flash Next without a drafter; logits bit-identical to each slot alone; `ARC_NO_BATCH=1`: turns only). Each
+  time. When several are generating, their next tokens and drafts run in one engine pass (Qwen dense and MoE,
+  and Flash Next without a drafter; logits bit-identical to each slot alone; `ARC_NO_BATCH=1`: turns only). Each
   slot gets the context that fits N of them (streamed MoE models: 128K in all, at least 32K per slot). A step that
   fails ends its requests and starts their conversations over. A batched pass verifies at most 8 rows, so every
   slot's answer equals what it gets alone: two MTP slots (1 + 3 rows each) share a pass, DFlash2 slots take turns
@@ -301,11 +300,10 @@
   that turn again, not the whole conversation. `--preserve-thinking` (Qwen3.6; Qwen3.8 always does) keeps earlier
   reasoning in the prompt instead: nothing is processed again, the context fills faster.
 - `--mtp`: speculative decoding. Qwen3.5/3.6/3.8: the model's own MTP (multi-token prediction) block in the GGUF
-  (`nextn` tensors). Gemma 4: the assistant drafter `mtp-*.gguf` next to the model (found automatically), which
-  reads the main model's KV cache. The drafts are verified in one main-model pass and the next token is still
+  (`nextn` tensors). The drafts are verified in one main-model pass and the next token is still
   sampled from the model's distribution, so the output is unchanged (checked: identical answers at every draft
   count). `--mtp-drafts N`: inferzero 1–7 (default 7 for the 27B, 3 for it on the B-series cards, 7 whenever
-  DFlash2 drafts, 5 for the 35B, 3 for the 4B and Flash Next, 2 for the 9B; Gemma 4's drafters always draft 3).
+  DFlash2 drafts, 5 for the 35B, 3 for the 4B and Flash Next, 2 for the 9B).
   `--mtp-min-p P` (as runz's): a further draft only while the MTP block gives the last one at least this probability
   (default 0.5; lower drafts more, higher fewer). The output is the same at any value.
   `--mtp-model FILE` (implies `--mtp`): an MTP head in a file of its own, such as Flash Next's
@@ -345,10 +343,9 @@
   `zero-server` and both launchers pass the one they find next to the model or in its Hugging Face repository
   ([USAGE.md](../USAGE.md)).
 - Images (`image_url` content parts, data URLs) and audio (`input_audio`, `/v1/audio/transcriptions`) when the
-  model's `mmproj-*.gguf` is next to it (or given with `--mmproj`): images on Gemma 4 12B / E4B / 26B, Qwen3.5 4B /
-  9B, Qwen3.8 27B, Qwen3.6 35B, Qwen4, Flash Next, Muse Glimmer and Inkling 2 Mini (one GPU), audio on Gemma 4 12B /
-  E4B; the encoders run on the GPU.
-- Constrained tool calls (Gemma 4 and Qwen): while the model writes a tool call, only tokens that keep the call
+  model's `mmproj-*.gguf` is next to it (or given with `--mmproj`): images on Qwen3.5 4B /
+  9B, Qwen3.8 27B, Qwen3.6 35B, Qwen4, Flash Next, Muse Glimmer and Inkling 2 Mini (one GPU); the encoders run on the GPU.
+- Constrained tool calls (Qwen and NemoChonk): while the model writes a tool call, only tokens that keep the call
   valid for the tool's JSON schema are allowed (required arguments such as `path` cannot be left out, only known
   keys); the content stays the model's choice. `ARC_TOOL_CONSTRAINT=0` turns it off; `ARC_LOG_TOOLCALLS=file.jsonl`
   logs the raw text of every tool call.
@@ -440,7 +437,7 @@ Center GPU Max): [docs/xe2-tuning.md](xe2-tuning.md).
 Qwen4, DeepSeek-V4.1, Inkling 2 and Muse Glimmer), and each reads 1/N of the weights per token:
 - the heads and FFN columns are divided, and the MoE models' experts too;
 - `--slots` gives batched decoding over the split;
-- `--split layer` gives each GPU whole layers instead: every model but DeepSeek-V4.1, Gemma 4 only this way.
+- `--split layer` gives each GPU whole layers instead: every model but DeepSeek-V4.1.
 
 Not yet on a split model: the prompt and session caches on disk. MTP drafting works on both splits (by tensors since
 2026-12-10, by layers since 2026-12-16), DFlash2 too (2026-12-21, docs/multi-gpu.md), and images (2026-12-15). A

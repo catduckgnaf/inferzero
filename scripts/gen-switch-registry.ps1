@@ -75,7 +75,7 @@ $rules = @(
   @('^ZE_GROUP_(CHECK|H8_TEST)$', 'tests', 'no'),
   @('^ZE_GUARD$', 'tests', 'no'),  # (clrt.h: the buffers' guard zones, a write past an end)
   @('^MOE_XEMU$', 'tests', 'no'),  # (the B-series' expert tiles, DPAS emulated: gemm/strategies/expert.h)
-  @('^(VIS_LM|VIS_EMB|VIS_STATE|VIS_TEXT|VIS_CTX|AUDIO_)', 'tests', 'no'),  # (the test tools' own: vision_testz, the audio harness)
+  @('^(VIS_LM|VIS_EMB|VIS_STATE|VIS_TEXT|VIS_CTX)', 'tests', 'no'),  # (the test tools' own: vision_testz)
   @('^(VIS_GEN|VIS_LOGITS|VIS_STEPS)', 'tests', 'no'),  # (vision_testz's answer runs: Muse Glimmer's KL)
   @('^(DBG_|DEBUG_|DUMP_|INK_DUMP|DSP_DUMP|PROF|LAUNCH_STATS|GEMM_PLAN|XTRACE|XHIST|LOG_|BENCH_RUNS|KL_|KLIST|GC_)', 'logs, profiles and the KL tools', 'no'),
   @('^KIT_', 'logs, profiles and the KL tools', 'no'),  # (runz --kernel-kit's own)
@@ -91,7 +91,7 @@ $rules = @(
   @('^(GEMV|GV|HEAD_Q|MT_STACK)', 'the generation GEMVs and the head', 'yes'),
   @('^(ATTN_|FA_|QWEN_DSPLIT|QWEN_DS_S|QWEN_PS|KV8_PRECISE|KV_V4R|ROPE_TAB)', 'attention', 'yes'),
   @('^(GDN_|CONV_GRF)', 'DeltaNet', 'yes'),
-  @('^(MOE_|TP_RG_GU|G4_RG_GU|G4_RTILE|NVFP4_FOLD)', 'the experts', 'yes'),
+  @('^(MOE_|TP_RG_GU|NVFP4_FOLD)', 'the experts', 'yes'),
   @('^XHOST', 'the expert cache and its file', 'no'),
   @('^(XCACHE_GB|XRAM_|XBUF|XBUILD_|XCOPY|XPF_MIN|XPLACE|XSTAGE|XTMP_DAYS|XWARM|XLIST_SYNC|ZERO_NO_STREAM|XSPLIT|XALL|XCPU|XDEEP_MIN|XTIER_|XPREDICT)', 'the expert cache and its file', 'no'),
   @('^(TP_|PP_|GPU_ORDER)', 'multi-GPU', 'no'),
@@ -100,11 +100,10 @@ $rules = @(
   @('^(NPU)', 'the NPU', 'yes'),
   @('^(HOST_CPU|HOST_GEMV)', 'the host CPU', 'yes'),
   @('^(WH_Q2|WH_RB)', 'the encoders (vision, audio, speech)', 'yes'),
-  @('^(VIT_F32|VIT_Q2|VIT_XMX|VIT_ATTN_XMX|ASR_Q2)', 'the encoders (vision, audio, speech)', 'yes'),
+  @('^(VIT_Q2|VIT_XMX|VIT_ATTN_XMX|ASR_Q2)', 'the encoders (vision, audio, speech)', 'yes'),
   @('^(ASR_|WH_|VIT_|VIS_|MEDIA_)', 'the encoders (vision, audio, speech)', 'no'),
   @('^F32_XMX', 'the prompt GEMMs', 'yes'),
   @('^(FN_|HC_|HCF_|QSA)', 'a model''s own path: Flash Next', 'yes'),
-  @('^(G4_)', 'a model''s own path: Gemma 4', 'yes'),
   @('^(DS_)', 'a model''s own path: DeepSeek-V4.1', 'yes'),
   @('^(INK_)', 'a model''s own path: Inkling 2', 'yes'),
   @('^(Q3_)', 'a model''s own path: Qwen3', 'yes'),
@@ -126,12 +125,12 @@ $useropt = "stays: a user option"
 $diag = "stays: a documented diagnostic"
 $overrides = @{
   # (the test tools' and the tests' own; logs)
-  AUDIO_PREP = $hid; AUDIO_REPLY = $hid; AUDIO_WAV = $hid; VIS_LM_FORCE = $hid; VIS_EMB = $hid
+  VIS_LM_FORCE = $hid; VIS_EMB = $hid
   VIS_GEN = $hid; VIS_LOGITS = $hid; VIS_STEPS = $hid
   VIS_STATE = $hid; VIS_TEXT = $hid; VIS_CTX = $hid
   # (developer tools and diagnostics users are told about (docs/install.md's tools, docs/logging.md): kept as they are,
   #  not settings a user tunes and not dropped)
-  AUDIO_EMB = $diag; VIS_LM = $diag; KLIST = $diag; PROF = $diag; WAIT_STATS = $diag
+  VIS_LM = $diag; KLIST = $diag; PROF = $diag; WAIT_STATS = $diag
   PROMPT_WARM = $hid; TP_DEVSYNC_WRAP = $hid; GEMM_XW_LANES = $hid; GEMM_XW_TRY = $hid; GEMM_DEFS = $hid
   GDN_FUSE = $hid; INK_FUSE = $hid  # (golden's fusion-off rows)
   GEMV_MT_ROWS = $hid  # (a sweep of the 2-8-row gemv_mt's rows, 2026-12-19)
@@ -151,10 +150,9 @@ $overrides = @{
   EXPERTS_CHECK = "stays: the failsafe"; XBUILD_VERIFY = "stays: the failsafe"; ZE_KPROPS = "stays: the failsafe"
   CHECK_ROUTES = "stays: the failsafe"  # (a debug check of the experts' routing and cache table, docs/gpu-failsafe.md)
   # (engine settings outside the GEMM layer)
-  DFL_GAPMAX = $reg; ECOQOS = $reg; VIT_F32 = $reg; WH_Q2 = $reg; XPF_MIN = $reg; XWARM = $reg; DS_KV32 = $reg
-  G4_KF16 = $reg; Q3_KF32 = $reg  # (memory: server_catalog.h's estimate key reads them)
-  G4_ATT8 = $reg; G4_Q2MM = $reg  # (an accuracy mode; engine_sessions.h's estimate reads them)
-  G4_ONE = $hid; Q3_Q2 = $hid  # (one pass on a two-pass model, for a KL bisect: zero/gemm/accuracy.h)
+  DFL_GAPMAX = $reg; ECOQOS = $reg; WH_Q2 = $reg; XPF_MIN = $reg; XWARM = $reg; DS_KV32 = $reg
+  Q3_KF32 = $reg  # (memory: server_catalog.h's estimate key reads them)
+  Q3_Q2 = $hid  # (one pass on a two-pass model, for a KL bisect: zero/gemm/accuracy.h)
   FN_AB32 = $reg; FN_HCBF16 = $reg; HC_Q8EXACT = $reg; FN_RT32 = $reg; HC_F32 = $reg; HEAD_Q = $reg; HEAD_Q4 = $reg; ASR_Q2 = $reg
   VIT_Q2 = $reg; W8_MINS = $reg; INK_RESIDENT = $reg; NPU_DOWN = $reg; NPU_MIN = $reg; NPU_QKV = $reg; NPU_SHARE = $reg
   XCPU_THREADS = $reg; XDEEP_MIN = $reg; XSPLIT = $reg; XALL = $reg; ARG_CACHE = $reg; TP_OVERLAP = $reg
@@ -166,7 +164,7 @@ $overrides = @{
   DS_ATTN_HPW = $cat; QSA_RT = $cat; FA_ROWS = $cat; FA_GQ = $cat; FA_KB = $cat; FA_SPLIT = $cat
   WH_RB = $cat; '140T_MIN' = $cat; GEMM_XW_GRF = $cat; X16_GRF = $cat; GEMM_XW_K128 = $cat
   GEMM_XW_SLM = $cat; GEMV_ROWS = $cat; GV_K4 = $cat; GV_SMALL = $cat; GV_SMALL_ANY = $cat; GV4 = $cat
-  HOST_GEMV_MB = $cat; G4_RG_GU = $cat; G4_RTILE = $cat; MOE_ASCT = $cat; MOE_RG_MAX = $cat; MOE_RG_NY = $cat
+  HOST_GEMV_MB = $cat; MOE_ASCT = $cat; MOE_RG_MAX = $cat; MOE_RG_NY = $cat
   MOE_G = $cat; FA_FS = $cat; FA_GR = $cat; FA_HL = $cat; FA_QB = $cat; HCF_ROWS = $cat
   GPREP_GRF = "catalog GRF setting, the switch retired"
   # (retired with their old kernels or as aliases)
@@ -246,6 +244,9 @@ $overrides["QSA_FX16"] = "opt-in (16-lane XMX; =2 emulated, the laptop's check; 
 $overrides["QSA_FX16_WG"] = "stays with ARC_QSA_FX16: its work-group (token groups of 8 x q heads), for the owners' sweep"
 # (feat/hc-w8: Flash Next's prompt mixers as two-pass int8 GEMMs; KL-checked, opt-in until measured)
 $overrides["HC_W8"] = "the default on the B-series, Xe3-LPG, Xe-LPG and the 140T since 2026-12-08, Lunar Lake since 2026-12-09, Alchemist since 2026-12-10 (DP4a, KL-checked; a 140V +5.6 % precise pp4096; an A770 +4.7 %, +18.7 % with MOE_Q2_GEMM, #125; a B580's mixers 4x faster, two 125Hs +9-10 % precise pp4096, a 140T +10.9 % with MOE_Q2_GEMM and vb), =0 off; opt-in elsewhere"
+$overrides["HC_W8_ONE"] = "on for Alchemist since 2026-12-25 (every Alchemist card with DPAS since " +
+  "2026-12-26) (KL-checked, not bit for bit: an A770's 4K prompt -4.7 % GPU time, the KL level, #125, #307; " +
+  "docs/before-after.md), off elsewhere"
 $overrides["MOE_Q2_GEMM"] = "on for Xe-LPG and the 140T, Alchemist since 2026-12-10 (an A770 +12.6 %, #125), " +
   "the B-series since 2026-12-16 (a B580 +2.8 %, #123), Lunar Lake since 2026-12-20 (a 140V +14.7 %, #128), " +
   "precise pp4096: Qwen4 precise mode's long chunks' gate / up " +
@@ -305,7 +306,7 @@ $overrides["HC_DEC"] = "the default on the B-series (3) and Alchemist (2) since 
   "work-group, hc_up1 with its weights read first): 0..3, 0 the old forms; the other kinds to measure"
 $overrides["GEMV_PAIR64"] = "Alchemist default from 4 rows/sg (2026-12-25, #125; =0 off, =1 on everywhere; " +
   "not bit for bit, a lane of gemv takes 64 values of Q4_K / Q5_K; a 165U +11-16 % generation, #296; " +
-  "A770 9B +2.8-3.0 %, Qwen4 fast +1.3 % 2G / +3.4 % 1G, 27B +0.2 %, Gemma 4 E4B +0.3 %)"
+  "A770 9B +2.8-3.0 %, Qwen4 fast +1.3 % 2G / +3.4 % 1G, 27B +0.2 %)"
 $overrides["MOE_TILE_TWO"] = "opt-in everywhere (KL-checked: a two-pass model's prompt experts, both passes in one " +
   "launch; a Pro B50 +7.4 %, a B580 +4.6 % pp4096, #301): the other kinds to measure, then the default where it wins"
 $overrides["W8_FAST"] = "the default (3) on Alchemist and the B-series since 2026-12-25 (bit for bit, the W8 decode " +
@@ -338,7 +339,7 @@ $overrides["MOE_W8I_WY"] = $hid
 # (2026-12-15: the residual's outlier channel kept exact, zero/engine_outch.h; accuracy only, at a cost)
 # (feat/moe-one-scale: the experts with one scale a column and a token)
 $overrides["MOE_ONE"] = "on in Qwen4's fast mode on a B580 and a B60, in its precise modes " +
-  "there and on an A770, else opt-in (KL-checked): the speed and KL on " +
+  "there and on every Alchemist card with DPAS, else opt-in (KL-checked): the speed and KL on " +
   "each GPU kind decide"
 $overrides["MOE_ONE_RES"] = "with ARC_MOE_ONE: the experts' matrices that keep their weights' residual"
 $overrides["OUTCH"] = "opt-in (accuracy only, at a cost; the 27B's KL): the owners' coding task tests decide"

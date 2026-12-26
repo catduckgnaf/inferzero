@@ -9,7 +9,7 @@
 #   .\tests\run_tests.ps1 -NoAutoDetect -Model4B <4b.gguf> # only the models given on the command line
 #
 # Parameters:
-#   -Model4B / -Model27B / -Model35B / -ModelGemma / -ModelFlashNext   GGUF files (Flash Next: the
+#   -Model4B / -Model27B / -Model35B / -ModelFlashNext   GGUF files (Flash Next: the
 #                              packaged file or the -00001-of- shard)
 #   -DFlash27B / -DFlash35B    DFlash2 drafter folders (containing model.safetensors), zero engine only
 #   -Ref35B <file>             opt-in 35B KL check. tests\data\ref_35b_capital_all.bin is the f32 reference of the
@@ -33,7 +33,6 @@ param(
   [string]$Model4B = "",
   [string]$Model27B = "",
   [string]$Model35B = "",
-  [string]$ModelGemma = "",
   [string]$ModelFlashNext = "",
   [string]$DFlash27B = "",
   [string]$DFlash35B = "",
@@ -56,7 +55,7 @@ function Resolve-Arg([string]$p) {
   return $p  # kept as given: the check reports it as missing
 }
 $Model4B = Resolve-Arg $Model4B; $Model27B = Resolve-Arg $Model27B; $Model35B = Resolve-Arg $Model35B
-$ModelGemma = Resolve-Arg $ModelGemma; $ModelFlashNext = Resolve-Arg $ModelFlashNext
+$ModelFlashNext = Resolve-Arg $ModelFlashNext
 $DFlash27B = Resolve-Arg $DFlash27B; $DFlash35B = Resolve-Arg $DFlash35B; $PackGguf = Resolve-Arg $PackGguf
 if ($Ref35B -and -not [System.IO.Path]::IsPathRooted($Ref35B)) { $Ref35B = Join-Path (Get-Location).Path $Ref35B }
 if (-not [System.IO.Path]::IsPathRooted($Data)) {
@@ -110,7 +109,7 @@ if (Test-Path -LiteralPath $hub) {
     ForEach-Object { $_.FullName })
 }
 . (Join-Path $root "scripts\app-dir.ps1")
-$pkgs = Join-Path (Get-AppDir) "zero\models"  # (MoE packages: Gemma 4 26B, Qwen3.6 35B, Flash Next)
+$pkgs = Join-Path (Get-AppDir) "zero\models"  # (MoE packages: Qwen3.6 35B, Flash Next)
 if (Test-Path -LiteralPath $pkgs) { $searchRoots += $pkgs }
 $conv = Join-Path (Get-AppDir) "models"  # (setup's converted 35B)
 if (Test-Path -LiteralPath $conv) { $searchRoots += $conv }
@@ -157,7 +156,6 @@ if (-not $NoAutoDetect -and (-not $SkipGpu -or $ListModels)) {
   if (-not $Model35B) { $Model35B = Find-Gguf @("Qwen3.6-35B-A3B-UD-IQ4_XS.gguf", "Qwen3.6-35B-A3B-UD-Q3_K_M.gguf") }
   # (the packaged single file first: its expert file is next to it; the shards would write their own, 56 GB)
   if (-not $ModelFlashNext) { $ModelFlashNext = Find-Gguf @("Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S.gguf", "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf", "Qwen3.8-Flash-Next-IQ4_XS.gguf") }
-  if (-not $ModelGemma) { $ModelGemma = Find-Gguf @("gemma-4-12b*qat*q4_0*.gguf", "gemma-4-12b*qat*.gguf") }
   if (-not $DFlash27B) { $DFlash27B = Find-DFlash @("*Qwen3.8-27B-DFlash2*") }
   if (-not $DFlash35B) { $DFlash35B = Find-DFlash @("*Qwen3.6-35B-A3B-DFlash2*") }
 }
@@ -169,7 +167,7 @@ $bins = @{ zero = @{ run = ".\bin\runz.exe"; server = ".\bin\serverz.exe" } }
 Write-Host ("inferzero tests: engine {0}{1}" -f ($engines -join " + "), $(if ($SkipGpu) { ", model-free CPU checks only (-SkipGpu)" } else { "" }))
 if (-not $SkipGpu -or $ListModels) {
   foreach ($kv in @(@("4B", $Model4B), @("27B", $Model27B), @("35B-A3B", $Model35B), @("Flash Next", $ModelFlashNext),
-                    @("Gemma 4 12B", $ModelGemma), @("DFlash2 27B", $DFlash27B), @("DFlash2 35B", $DFlash35B))) {
+                    @("DFlash2 27B", $DFlash27B), @("DFlash2 35B", $DFlash35B))) {
     Write-Host ("   {0,-12} {1}" -f $kv[0], $(if (Have $kv[1]) { $kv[1] } elseif ($kv[1]) { "(missing: $($kv[1]))" } else { "(none)" }))
   }
 }
@@ -243,7 +241,6 @@ Unit "serverz's kernel and web UI folders: the program's own first" .\bin\test_f
 Unit "a card's PCIe link, and the number a GPU order gives it" .\bin\test_pcie_link.exe @() "ALL OK"
 Unit "the RAM tier's room and its runtime guard (PR #100's numbers)" .\bin\test_xram_plan.exe @() "ALL OK"
 Unit "the tensor split's rules by block kind (zero/mgpu/tp_rules.h)" .\bin\test_tp_rules.exe @() "ALL OK"
-Unit "where a layer split may cut Gemma 4 (zero/mgpu/pp_cut.h)" .\bin\test_pp_cut.exe @() "ALL OK"
 Unit "the hang marker's probe decision (#114: Linux discrete cards only)" .\bin\test_hang_probe.exe @() "ALL OK"
 Unit "a split's GPU order from the host links: ranking and cache (#113)" .\bin\test_gpu_order.exe @() "ALL OK"
 Unit "an iGPU's share: the total and available RAM caps (#127)" .\bin\test_igpu_share.exe @() "ALL OK"
@@ -259,7 +256,7 @@ Unit "the shared GEMM layer's per-kind defaults against the trait rules they rep
 Unit "the accuracy classes: only a test switch gives a two-pass model one pass" .\bin\test_accuracy.exe @() "ALL OK"
 Unit "the three modes of every model against the rules their table replaced" .\bin\test_modes.exe @() "ALL OK"
 Unit "the attention plan against the rules it replaced, and ARC_ATTN_PLAN's keys against their aliases" .\bin\test_attn_plan.exe @() "ALL OK"
-Unit "the float attention's plan against Gemma 4's and Qwen3's own choices" .\bin\test_float_attn.exe @() "ALL OK"
+Unit "the float attention's plan against Qwen3's own choices" .\bin\test_float_attn.exe @() "ALL OK"
 Unit "the MoE layer's plan per kind, and ARC_MOE_PLAN's keys against their alias (ARC_MOE_DN_QIN)" .\bin\test_moe_plan.exe @() "ALL OK"
 if (Test-Path .\bin\test_json.exe) { Unit "JSON parser and schema checks (numbers, escapes, repeated keys, string bounds, patterns)" .\bin\test_json.exe @() "test_json: all passed" }
 if (Test-Path .\bin\test_cpu_kquants.exe) { Unit "CPU experts' K-quant dot products (ARC_XCPU) against dequant_row" .\bin\test_cpu_kquants.exe @() "test_cpu_kquants: all passed" }
@@ -277,7 +274,7 @@ Unit "tool call streaming" .\bin\tool_stream_test.exe @("3000") "ALL OK"
 if (-not $Model4B) { Skip "tool constraint memo (same verdicts)" "no -Model4B (its vocabulary)" }
 else { Unit "tool constraint memo (same verdicts)" .\bin\test_tool_constraint.exe @($Model4B, "40") "0 mismatches" }
 
-# chat template rendering (the native Qwen one and minja's Gemma 4 ones) against committed goldens, byte for byte;
+# chat template rendering (the native Qwen one) against committed goldens, byte for byte;
 # the goldens are what Jinja2 rendered (tests\test_chat_golden.ps1 says how they were made). No Python
 if (-not (Test-Path .\bin\chat_render.exe)) { Skip "chat templates (goldens)" "bin\chat_render.exe not built" }
 else {
@@ -300,7 +297,7 @@ else {
 # hyper-connection kernels of zero/kernels/ops.cl (Flash Next) vs a CPU computation on random data (uses the GPU)
 if ($SkipGpu) { Skip "hyper-connection kernels (zero)" "-SkipGpu" }
 else { Unit "hyper-connection kernels (zero)" .\bin\test_hc.exe @() "ALL OK" }
-# float attention kernels (Gemma 4; head 128) vs a CPU computation in double (uses the GPU)
+# float attention kernels (head 128) vs a CPU computation in double (uses the GPU)
 if ($SkipGpu) { Skip "float attention kernels (zero)" "-SkipGpu" }
 elseif (Test-Path .\bin\test_fa.exe) { Unit "float attention kernels (zero)" .\bin\test_fa.exe @() "test_fa: all passed" }
 # MoE routing kernels (softmax) vs a CPU computation (uses the GPU)
@@ -385,31 +382,6 @@ foreach ($eng in $engines) {
       ($o -match "slot bytes: \d+ real, \d+ counted: OK") ([regex]::Match($o, "slot bytes: [^,]*, [^:]*: \w+").Value)
     $o = Run-Exe $run @($Model4B, "--tokens", $ids, "--n", "9", "--mtp", "--attn-f32", "--slots-check")
     Check "$tag slots with --attn-f32 (f16 K/V rows; interleaved only, no batched pass)" ($o -match "slots check: passed" -and $o -match "slot bytes: \d+ real, \d+ counted: OK") ([regex]::Match($o, "slot bytes: [^,]*, [^:]*: \w+").Value)
-  }
-
-  # 4c. Gemma 4 (its accurate two-pass mode, the only one since 2026-10-22): for each model found (12B, E4B, 26B),
-  #     the next-token distributions vs its f32 CPU reference (ref_forward) within KL 0.01 (the target), the
-  #     assistant drafter's greedy text equal to plain decoding, and the slots check.
-  #     (KL bound: 0.01; the 26B 0.015 on these 20 positions: one near-tie position has KL 0.13, the mean 0.0101,
-  #      top token 19 / 20. Its target, KL < 0.01 on a 480-token code prompt, is met at 0.0044: docs/before-after.md)
-  $gemmas = @(@("12B", $(if ($ModelGemma) { $ModelGemma } else { Find-Gguf @("gemma-4-12b*qat*q4_0*.gguf", "gemma-4-12b*qat*.gguf") }), "ref_gemma12b_google_chat_all.bin", 0.01),
-              @("E4B", (Find-Gguf @("gemma-4-E4B*q4_0*.gguf")), "ref_gemma_e4b_chat_all.bin", 0.01),
-              @("26B", (Find-Gguf @("gemma-4-26B*q4_0*.gguf")), "ref_gemma_26b_chat_all.bin", 0.015))
-  $gids = "2,2,105,2364,107,155122,528,1156,23974,3217,506,7217,563,3730,236761,106,107,105,4368,107"
-  foreach ($g in $gemmas) {
-    $gn = $g[0]; $gm = $g[1]
-    if (-not (Have $gm)) { Skip "$tag Gemma 4 $gn KL / drafter / slots" (Why $gm "Gemma 4 $gn model"); continue }
-    Write-Host "   Gemma 4 ${gn}: $gm"
-    $gref = Join-Path $Data $g[2]  # (f32 reference of Google's QAT Q4_0 model)
-    if (-not (Test-Path $gref)) { Make-Ref $gm $gids $gref }
-    $o = Run-Exe $run @($gm, "--tokens", $gids, "--n", "12", "--kl-ref", $gref)
-    $kl = Get-KL $o
-    Check "$tag Gemma 4 $gn KL vs f32 reference < $($g[3]) (mean of 20 positions)" ($null -ne $kl -and $kl -lt $g[3]) ("KL = {0}" -f $(if ($null -eq $kl) { "(no KL line)" } else { $kl }))
-    $greedy = Get-Greedy $o
-    $o = Run-Exe $run @($gm, "--tokens", $gids, "--n", "12", "--mtp")
-    Check "$tag Gemma 4 $gn assistant drafter (greedy identical)" ($greedy -and (Get-Greedy $o) -eq $greedy) ([regex]::Match($o, "MTP: [^\r\n]*").Value)
-    $o = Run-Exe $run @($gm, "--tokens", $gids, "--n", "9", "--slots-check")
-    Check "$tag Gemma 4 $gn slots: bit-identical, misuse refused, memory counted" ($o -match "slots check: passed" -and $o -match "slot bytes: \d+ real, \d+ counted: OK") ([regex]::Match($o, "slot bytes: [^,]*, [^:]*: \w+").Value)
   }
 
   # 4d. Qwen3.6-35B-A3B GSQ (tools\convert_gsq.cpp): MoE path vs its f32 CPU reference. Opt-in: the reference in

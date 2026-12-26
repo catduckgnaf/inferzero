@@ -20,7 +20,7 @@ QTYPE 7 of `gemm.cl` (`kGemmQ8M`).
 | `attn_fx16.cl` | `attn_fx16` | Phase 2 (discrete) | attention on XMX, stays its own kernel | contributors, golden at depth | old default |
 | `attn_fxq.cl` | `attn_fxq` | Phase 2 (discrete) | `ARC_ATTN_PLAN=qfx=1` / `0`, the default on the B-series for Qwen4: the fast mode's sparse prompt attention on XMX, stays its own kernel | contributors, KL against f32; golden Qwen4 with it off | both |
 | `decode.cl` | `amax_probe` | Phase 2 | stays: the start check of the head's argmax (engine_compact.h amax_selfcheck); the argmax itself becomes the head GEMV's epilogue | golden, runz --sample-check | old default |
-| `decode.cl` | `decode_w8_one` | Phase 2 (dense), item 7 (experts) | the weight loaders (W8 / H8 forms) | KL against f32 (prompt), the B580 | on in Qwen4's fast mode on a B580 and a B60, in its precise modes there and on an A770, else opt-in (`ARC_MOE_ONE`) |
+| `decode.cl` | `decode_w8_one` | Phase 2 (dense), item 7 (experts) | the weight loaders (W8 / H8 forms) | KL against f32 (prompt), the B580 | on in Qwen4's fast mode on a B580 and a B60, in its precise modes there and on every Alchemist card with DPAS, else opt-in (`ARC_MOE_ONE`) |
 | `decode.cl` | `decode_w8_sb` | Phase 2 (dense), item 7 (experts) | the weight loaders (W8 / H8 forms) | golden, gemm_check | old default |
 | `decode.cl` | `decode_w8_sl` | Phase 2 (dense), item 7 (experts) | the weight loaders (W8 / H8 forms) | golden, gemm_check | old default |
 | `decode.cl` | `decode_w8_vb` | Phase 2 (dense), item 7 (experts) | the weight loaders (W8 / H8 forms) | golden, gemm_check | old default |
@@ -35,7 +35,6 @@ QTYPE 7 of `gemm.cl` (`kGemmQ8M`).
 | `engine.h (inline)` | `probe` | - | stays: the int8 peak probe (`Engine::int8_tops`, DP4a and XMX forms) | - | old default |
 | `engine.h (inline)` | `rd_block` | - | stays: the bandwidth probe | - | old default |
 | `engine.h (inline)` | `rd_strip` | - | stays: the bandwidth probe | - | old default |
-| `engine_npu.h (inline)` | `npu_gelu16` | Phase 2 (the 27B's `mtl-npu` setup) | the `npu` strategy's helpers; follow the W8 layout if the loaders change it | laptop (Meteor Lake NPU), golden with the NPU on | old default |
 | `engine_npu.h (inline)` | `npu_merge` | Phase 2 (the 27B's `mtl-npu` setup) | the `npu` strategy's helpers; follow the W8 layout if the loaders change it | laptop (Meteor Lake NPU), golden with the NPU on | old default |
 | `engine_npu.h (inline)` | `npu_norm16` | Phase 2 (the 27B's `mtl-npu` setup) | the `npu` strategy's helpers; follow the W8 layout if the loaders change it | laptop (Meteor Lake NPU), golden with the NPU on | old default |
 | `engine_npu.h (inline)` | `npu_put` | Phase 2 (the 27B's `mtl-npu` setup) | the `npu` strategy's helpers; follow the W8 layout if the loaders change it | laptop (Meteor Lake NPU), golden with the NPU on | old default |
@@ -54,7 +53,7 @@ QTYPE 7 of `gemm.cl` (`kGemmQ8M`).
 | `gemm_xw.cl` | `gemm_xw` | Phase 2 (discrete / 140T) | `wide_h8r` strategy | contributors (B-series, 140T, A770), xw_peak | old default |
 | `gemm_xw.cl` | `gemm_xw_w2` | Phase 2 (16-lane XMX) | `wide_h8r` strategy: the two-plane H8 GEMM's three products in one launch (`ARC_H8_W2=2`) | its first-use check against the three `gemm_xw` launches, Qwen4's KL | on in Qwen4's precise modes on a B580 and a B60, else opt-in |
 | `gemm_xw8.cl` | `gemm_xw8` | Phase 2 (discrete / 140T) | `wide_h8r` strategy | contributors (B-series, 140T, A770), xw_peak | old default |
-| `gemm_xw8.cl` | `gemm_xw8_w2` | Phase 2 (discrete / 140T) | `wide_h8r` strategy: the two-plane H8 GEMM's three products in one launch (`ARC_H8_W2=2`) | its first-use check against the three `gemm_xw8` launches, Qwen4's KL | on in Qwen4's precise modes on an A770, else opt-in |
+| `gemm_xw8.cl` | `gemm_xw8_w2` | Phase 2 (discrete / 140T) | `wide_h8r` strategy: the two-plane H8 GEMM's three products in one launch (`ARC_H8_W2=2`) | its first-use check against the three `gemm_xw8` launches, Qwen4's KL | on in Qwen4's precise modes on every Alchemist card with DPAS, else opt-in |
 | `h8.cl` | `h8_act` | Phase 2 (the 4B / 9B take H8 on the iGPU; the 27B does not) | the H8 rotation as the GEMM prologue (activations) and the weight loader (weights) | golden 4B / 9B, gemm_check | old default |
 | `h8.cl` | `h8_unwgl` | Phase 2 (the 4B / 9B take H8 on the iGPU; the 27B does not) | the H8 rotation as the GEMM prologue (activations) and the weight loader (weights) | golden 4B / 9B, gemm_check | old default |
 | `h8.cl` | `h8_weights` | Phase 2 (the 4B / 9B take H8 on the iGPU; the 27B does not) | the H8 rotation as the GEMM prologue (activations) and the weight loader (weights) | golden 4B / 9B, gemm_check | old default |
@@ -71,15 +70,15 @@ QTYPE 7 of `gemm.cl` (`kGemmQ8M`).
 | `moe.cl` | `moe_combine_vec1` | item 7 | the same at 1-7 rows, one value a work-item (ARC_MOE_COMBINE=1) | bit for bit with `moe_combine` | opt-in |
 | `moe.cl` | `moe_down` | item 7 | deleted once no supported model uses GSQ legacy (owner: the 35B 2-bit GSQ file) | golden with a GSQ file | old default |
 | `moe.cl` | `moe_gateup` | item 7 | deleted once no supported model uses GSQ legacy (owner: the 35B 2-bit GSQ file) | golden with a GSQ file | old default |
-| `moe.cl` | `moe_gelu_mul` | item 7 | ExpertTiles prologue / epilogue: routing, scan, scatter, combine (every MoE model and the TP shards use them) | golden 35B / Inkling, test_route | old default |
 | `moe.cl` | `moe_quant` | item 7 | ExpertTiles prologue / epilogue: routing, scan, scatter, combine (every MoE model and the TP shards use them) | golden 35B / Inkling, test_route | old default |
 | `moe.cl` | `moe_route` | item 7 | ExpertTiles prologue / epilogue: routing, scan, scatter, combine (every MoE model and the TP shards use them) | golden 35B / Inkling, test_route | old default |
 | `moe.cl` | `moe_route1` | item 7 | ExpertTiles prologue / epilogue: routing, scan, scatter, combine (every MoE model and the TP shards use them); its body also runs in the router's own launch, `ARC_MOE_ROUTE_EPI` (`-DMROUTE` of `gemv` / `gemv_v` / `gemv_bf16` / `ink_mm_f32_sg`) | golden 35B / Inkling, test_route | old default |
+| `moe.cl` | `moe_silu_mul` | item 7 | ExpertTiles prologue / epilogue: routing, scan, scatter, combine (every MoE model and the TP shards use them); its body also runs in the router's own launch, `ARC_MOE_ROUTE_EPI` (`-DMROUTE` of `gemv` / `gemv_v` / `gemv_bf16` / `ink_mm_f32_sg`) | golden 35B / Inkling, test_route | old default |
 | `moe.cl` | `moe_route_rows` | item 7 | ExpertTiles prologue: the routing, scan and scatter of a check's 2-8 rows in one launch (`ARC_MOE_ROUTE_ROWS`); not on a split model nor with tiles of 16 slots | test_route (the three kernels' ids, weights, slots and tiles) | old default |
 | `moe.cl` | `moe_scan` | item 7 | ExpertTiles prologue / epilogue: routing, scan, scatter, combine (every MoE model and the TP shards use them) | golden 35B / Inkling, test_route | old default |
 | `moe.cl` | `moe_scatter` | item 7 | ExpertTiles prologue / epilogue: routing, scan, scatter, combine (every MoE model and the TP shards use them) | golden 35B / Inkling, test_route | old default |
-| `moe_one.cl` | `moe_one` | item 7 | ExpertTiles strategy, the experts with one scale a column and a token | KL against f32 (prompt), the B580 | on in Qwen4's fast mode on a B580 and a B60, in its precise modes there and on an A770, else opt-in (`ARC_MOE_ONE`) |
-| `moe_one.cl` | `moe_one_act` | item 7 | ExpertTiles strategy, the experts with one scale a column and a token | KL against f32 (prompt), the B580 | on in Qwen4's fast mode on a B580 and a B60, in its precise modes there and on an A770, else opt-in (`ARC_MOE_ONE`) |
+| `moe_one.cl` | `moe_one` | item 7 | ExpertTiles strategy, the experts with one scale a column and a token | KL against f32 (prompt), the B580 | on in Qwen4's fast mode on a B580 and a B60, in its precise modes there and on every Alchemist card with DPAS, else opt-in (`ARC_MOE_ONE`) |
+| `moe_one.cl` | `moe_one_act` | item 7 | ExpertTiles strategy, the experts with one scale a column and a token | KL against f32 (prompt), the B580 | on in Qwen4's fast mode on a B580 and a B60, in its precise modes there and on every Alchemist card with DPAS, else opt-in (`ARC_MOE_ONE`) |
 | `moe_xw8.cl` | `moe_xw8` | item 7 (8-lane XMX: the 140T, Alchemist) | ExpertTiles strategy, the experts' wide tile | contributors (A770, 140T) | old default |
 | `ops.cl` | `conv_state_update` | Phase 2 | the DeltaNet chain (its own kernels, prologue / epilogue around them) | golden | old default |
 | `ops.cl` | `gated_norm_h8r` | Phase 2 | GEMM prologue / epilogue (norm, quantization, rotation) | golden, gemm_check fused forms | old default |
@@ -112,16 +111,11 @@ QTYPE 7 of `gemm.cl` (`kGemmQ8M`).
 | `ops_attn.cl` | `mtp_concat_hc` | Phase 2 (drafters) | MTP drafter step, stays its own kernel | golden mtp | old default |
 | `ops_attn.cl` | `qsa_fa_combine` | Phase 2 | attention, stays its own kernel (prompt and decode forms) | golden at depth | old default |
 | `ops_attn.cl` | `rope_table_q` | Phase 2 (shared by every model) | a prologue (the Qwen attention's RoPE table) | golden | old default |
-| `ops_attn_g.cl` | `add_norm_quant` | Phase 3: Gemma 4 (and Spark-X re-checked then) | Gemma's attention, stays its own kernel; norms and PLE as prologue / epilogue | contributor with Gemma 4, tiny Gemma 4 model | old default |
-| `ops_attn_g.cl` | `add_rmsnorm` | Phase 3: Gemma 4 (and Spark-X re-checked then) | Gemma's attention, stays its own kernel; norms and PLE as prologue / epilogue | contributor with Gemma 4, tiny Gemma 4 model | old default |
-| `ops_attn_g.cl` | `attn_fa_g` | Phase 3: Gemma 4 (and Spark-X re-checked then) | Gemma's attention, stays its own kernel; norms and PLE as prologue / epilogue | contributor with Gemma 4, tiny Gemma 4 model | old default |
-| `ops_attn_g.cl` | `attn_fa_gc` | Phase 3: Gemma 4 (and Spark-X re-checked then) | Gemma's attention, stays its own kernel; norms and PLE as prologue / epilogue | contributor with Gemma 4, tiny Gemma 4 model | old default |
-| `ops_attn_g.cl` | `attn_fa_gh` | Phase 3: Gemma 4 (and Spark-X re-checked then) | Gemma's attention, stays its own kernel; norms and PLE as prologue / epilogue | contributor with Gemma 4, tiny Gemma 4 model | old default |
-| `ops_attn_g.cl` | `attn_prep_g` | Phase 3: Gemma 4 (and Spark-X re-checked then) | Gemma's attention, stays its own kernel; norms and PLE as prologue / epilogue | contributor with Gemma 4, tiny Gemma 4 model | old default |
-| `ops_attn_g.cl` | `ple_combine` | Phase 3: Gemma 4 (and Spark-X re-checked then) | Gemma's attention, stays its own kernel; norms and PLE as prologue / epilogue | contributor with Gemma 4, tiny Gemma 4 model | old default |
-| `ops_attn_g.cl` | `ple_gate_quant` | Phase 3: Gemma 4 (and Spark-X re-checked then) | Gemma's attention, stays its own kernel; norms and PLE as prologue / epilogue | contributor with Gemma 4, tiny Gemma 4 model | old default |
+| `ops_attn_g.cl` | `attn_fa_g` | done (zero/gemm/strategies/attn_float.h) | the shared float attention's kernels (Glimmer, Qwen3 dense, Nemotron-H); norms as prologue / epilogue | golden of those models | old default |
+| `ops_attn_g.cl` | `attn_fa_gc` | done (zero/gemm/strategies/attn_float.h) | the shared float attention's kernels (Glimmer, Qwen3 dense, Nemotron-H); norms as prologue / epilogue | golden of those models | old default |
+| `ops_attn_g.cl` | `attn_fa_gh` | done (zero/gemm/strategies/attn_float.h) | the shared float attention's kernels (Glimmer, Qwen3 dense, Nemotron-H); norms as prologue / epilogue | golden of those models | old default |
+| `ops_attn_g.cl` | `attn_prep_g` | done (zero/gemm/strategies/attn_float.h) | the shared float attention's kernels (Glimmer, Qwen3 dense, Nemotron-H); norms as prologue / epilogue | golden of those models | old default |
 | `ops_attn_g.cl` | `rope_table` | Phase 2 (shared by every model) | a prologue / epilogue (RoPE table, the head's softcap) | golden | old default |
-| `ops_attn_g.cl` | `softcap_rows` | Phase 2 (shared by every model) | a prologue / epilogue (RoPE table, the head's softcap) | golden | old default |
 | `ops_dflash.cl` | `dfl_add` | Phase 2 (drafters) | the DFlash2 drafter's own kernels; its products through the layer | golden dflash kind (to add) | old default |
 | `ops_dflash.cl` | `dfl_attn` | Phase 2 (drafters) | the DFlash2 drafter's own kernels; its products through the layer | golden dflash kind (to add) | old default |
 | `ops_dflash.cl` | `dfl_conv` | Phase 2 (drafters) | the DFlash2 drafter's own kernels; its products through the layer | golden dflash kind (to add) | old default |
@@ -148,7 +142,6 @@ QTYPE 7 of `gemm.cl` (`kGemmQ8M`).
 | `ops_ds41.cl` | `ds_topk` | Phase 3: DeepSeek-V4.1 | its attention, compressor, indexer and Engram stay its own kernels; the mix as prologue | tiny DeepSeek model (make_tiny_deepseek41), contributor | old default |
 | `ops_flashnext.cl` | `asc_transpose` | Phase 2 (the Qwen4 pilot, its blocks: design-qwen4.md section 2 items 5-6) | its own kernels (`hc_*` mixers, QSA, PLE) or prologue / epilogue; `hc_down1` / `hc_up1` as `f32_small` | golden Qwen4; contributor with Flash Next, tiny Flash Next model | old default |
 | `ops_flashnext.cl` | `gemv_bf16` | Phase 2 (the Qwen4 pilot; the MoE routers of every model use them; Inkling's sinks and router in prompt chunks on the B-series, Alchemist and Meteor Lake, `ARC_INK_F32SG=2`) | `f32_small` strategy; file renamed (names table) | golden Qwen4 / 35B / Inkling | old default |
-| `ops_flashnext.cl` | `gemv_f32` | Phase 2 (the Qwen4 pilot; the MoE routers of every model use them) | `f32_small` strategy; file renamed (names table) | golden Qwen4 / 35B / Inkling | old default |
 | `ops_flashnext.cl` | `hc_combine` | Phase 2 (the Qwen4 pilot, its blocks: design-qwen4.md section 2 items 5-6) | its own kernels (`hc_*` mixers, QSA, PLE) or prologue / epilogue; `hc_down1` / `hc_up1` as `f32_small` | golden Qwen4; contributor with Flash Next, tiny Flash Next model | old default |
 | `ops_flashnext.cl` | `hc_streams` | Phase 2 (the Qwen4 pilot, its blocks: design-qwen4.md section 2 items 5-6) | stays its own kernel (a prompt chunk's input rows copied to every stream) | golden Qwen4; contributor with Flash Next, tiny Flash Next model | new default |
 | `ops_flashnext.cl` | `hc_combine_rms` | Phase 2 (the Qwen4 pilot, its blocks: design-qwen4.md section 2 items 5-6) | its own kernels (`hc_*` mixers, QSA, PLE) or prologue / epilogue; `hc_down1` / `hc_up1` as `f32_small` | golden Qwen4; contributor with Flash Next, tiny Flash Next model | old default |
@@ -232,25 +225,13 @@ QTYPE 7 of `gemm.cl` (`kGemmQ8M`).
 | `ops_inkling.cl` | `ink_rows_kv_sg` | item 7 (Inkling) | `ink_rows_kv`, the sums in registers (`ARC_INK_SG`) | golden Inkling | both |
 | `ops_inkling.cl` | `ink_situ` | item 7 (Inkling) | Inkling's chain: mixes, norms, convs as prologue / epilogue, attention and controller as their own kernels or GEMMs | golden Inkling | old default |
 | `ops_inkling.cl` | `ink_take` | item 7 (Inkling) | Inkling's chain: mixes, norms, convs as prologue / epilogue, attention and controller as their own kernels or GEMMs | golden Inkling | old default |
-| `ops_vit.cl` | `a4_attn` | Phase 3: encoders | stays the vision / audio tower's own kernel (`vit_*`, Gemma 4 vision `g4v_*`, Gemma 4 audio `a4_*`) | contributor with vision / audio models | old default |
-| `ops_vit.cl` | `a4_glu_dw` | Phase 3: encoders | stays the vision / audio tower's own kernel (`vit_*`, Gemma 4 vision `g4v_*`, Gemma 4 audio `a4_*`) | contributor with vision / audio models | old default |
-| `ops_vit.cl` | `a4_norm_axpy` | Phase 3: encoders | stays the vision / audio tower's own kernel (`vit_*`, Gemma 4 vision `g4v_*`, Gemma 4 audio `a4_*`) | contributor with vision / audio models | old default |
-| `ops_vit.cl` | `a4_silu` | Phase 3: encoders | stays the vision / audio tower's own kernel (`vit_*`, Gemma 4 vision `g4v_*`, Gemma 4 audio `a4_*`) | contributor with vision / audio models | old default |
-| `ops_vit.cl` | `g4v_clamp` | Phase 3: encoders | stays the vision / audio tower's own kernel (`vit_*`, Gemma 4 vision `g4v_*`, Gemma 4 audio `a4_*`) | contributor with vision / audio models | old default |
-| `ops_vit.cl` | `g4v_geglu` | Phase 3: encoders | stays the vision / audio tower's own kernel (`vit_*`, Gemma 4 vision `g4v_*`, Gemma 4 audio `a4_*`) | contributor with vision / audio models | old default |
-| `ops_vit.cl` | `g4v_norm` | Phase 3: encoders | stays the vision / audio tower's own kernel (`vit_*`, Gemma 4 vision `g4v_*`, Gemma 4 audio `a4_*`) | contributor with vision / audio models | old default |
-| `ops_vit.cl` | `g4v_norm_add` | Phase 3: encoders | stays the vision / audio tower's own kernel (`vit_*`, Gemma 4 vision `g4v_*`, Gemma 4 audio `a4_*`) | contributor with vision / audio models | old default |
-| `ops_vit.cl` | `g4v_pool` | Phase 3: encoders | stays the vision / audio tower's own kernel (`vit_*`, Gemma 4 vision `g4v_*`, Gemma 4 audio `a4_*`) | contributor with vision / audio models | old default |
-| `ops_vit.cl` | `g4v_qkv` | Phase 3: encoders | stays the vision / audio tower's own kernel (`vit_*`, Gemma 4 vision `g4v_*`, Gemma 4 audio `a4_*`) | contributor with vision / audio models | old default |
-| `ops_vit.cl` | `g4v_qkv_hd` | Phase 3: encoders | stays the vision / audio tower's own kernel (`vit_*`, Gemma 4 vision `g4v_*`, Gemma 4 audio `a4_*`) | contributor with vision / audio models | old default |
-| `ops_vit.cl` | `g4v_std` | Phase 3: encoders | stays the vision / audio tower's own kernel (`vit_*`, Gemma 4 vision `g4v_*`, Gemma 4 audio `a4_*`) | contributor with vision / audio models | old default |
-| `ops_vit.cl` | `vit_add` | Phase 3: encoders | stays the vision / audio tower's own kernel (`vit_*`, Gemma 4 vision `g4v_*`, Gemma 4 audio `a4_*`) | contributor with vision / audio models | old default |
+| `ops_vit.cl` | `vit_add` | Phase 3: encoders | stays the vision / audio tower's own kernel (`vit_*`) | contributor with vision / audio models | old default |
 | `ops_vit.cl` | `vit_attn_rows` | Phase 3: encoders | the encoders' attention (`strategies/vit_attn.h`) since 2026-12-16, Whisper's since 2026-12-25 | contributor with vision / audio models | old default |
-| `ops_vit.cl` | `vit_bias_act` | Phase 3: encoders | stays the vision / audio tower's own kernel (`vit_*`, Gemma 4 vision `g4v_*`, Gemma 4 audio `a4_*`) | contributor with vision / audio models | old default |
+| `ops_vit.cl` | `vit_bias_act` | Phase 3: encoders | stays the vision / audio tower's own kernel (`vit_*`) | contributor with vision / audio models | old default |
 | `ops_vit.cl` | `vit_gemm_f16` | Phase 3: encoders | the `f16_encoder` strategy (`strategies/f16.h`) since 2026-12-16 | contributor with vision models | old default |
-| `ops_vit.cl` | `vit_ln` | Phase 3: encoders | stays the vision / audio tower's own kernel (`vit_*`, Gemma 4 vision `g4v_*`, Gemma 4 audio `a4_*`) | contributor with vision / audio models | old default |
-| `ops_vit.cl` | `vit_qkv_rope` | Phase 3: encoders | stays the vision / audio tower's own kernel (`vit_*`, Gemma 4 vision `g4v_*`, Gemma 4 audio `a4_*`) | contributor with vision / audio models | old default |
-| `ops_vit.cl` | `vit_quant_pad` | Phase 3: encoders | stays the vision / audio tower's own kernel (`vit_*`, Gemma 4 vision `g4v_*`, Gemma 4 audio `a4_*`) | contributor with vision / audio models | old default |
+| `ops_vit.cl` | `vit_ln` | Phase 3: encoders | stays the vision / audio tower's own kernel (`vit_*`) | contributor with vision / audio models | old default |
+| `ops_vit.cl` | `vit_qkv_rope` | Phase 3: encoders | stays the vision / audio tower's own kernel (`vit_*`) | contributor with vision / audio models | old default |
+| `ops_vit.cl` | `vit_quant_pad` | Phase 3: encoders | stays the vision / audio tower's own kernel (`vit_*`) | contributor with vision / audio models | old default |
 | `tp.cl` | `tp_add` | with each model's split (3.15) | the device sum post-op (generation and prompt forms) | golden tp2 / tp3 / layer under ARC_TP_SIM; contributors with several GPUs | old default |
 | `tp.cl` | `tp_half` | with each model's split (3.15) | the device sum post-op (generation and prompt forms) | golden tp2 / tp3 / layer under ARC_TP_SIM; contributors with several GPUs | old default |
 | `tp.cl` | `tp_moe_combine` | with each model's split (3.15) | the device sum post-op (generation and prompt forms) | golden tp2 / tp3 / layer under ARC_TP_SIM; contributors with several GPUs | old default |
@@ -282,7 +263,6 @@ QTYPE 7 of `gemm.cl` (`kGemmQ8M`).
 | `whisper.cl` | `wh_qkv_split` | Phase 3: encoders | stays Whisper's own kernel (its products: `linear()`, since 2026-12-25) | contributor with Whisper | old default |
 | `whisper.cl` | `wh_self_attn` | Phase 3: encoders | stays Whisper's own kernel (its products: `linear()`, since 2026-12-25) | contributor with Whisper | old default |
 | `engine_hostcpu.h (CPU)` | `host_cpu_gemv` | Phase 2 | the `host_cpu` strategy: one token's GEMV of a matrix kept in host memory, computed by the CPU (`ARC_HOST_CPU`, the discrete default) | golden with host weights (`ARC_HOST_WEIGHTS_GB`), gemm_check | old default |
-| `engine_npu.h (NPU)` | `npu_gemma_ffn` | Phase 3: Gemma 4 | the `npu` strategy for Gemma 4's FFN | laptop (Meteor Lake NPU), golden Gemma 4 with the NPU on | old default |
 | `engine_npu.h (NPU)` | `npu_qkv_start` | Phase 2 (the 27B's `mtl-npu` setup) | the `npu` strategy for q / k / v, overlapped with the GPU | laptop (Meteor Lake NPU), golden with the NPU on | old default |
 | `engine_npu.h (NPU)` | `npu_rows` | Phase 2 (the 27B's `mtl-npu` setup) | the `npu` strategy: a dense product's rows on the Meteor Lake NPU | laptop (Meteor Lake NPU), golden with the NPU on | old default |
 | `engine_xcpu.h (CPU)` | `xcpu_run` | item 7 | ExpertTiles' `cpu_experts` strategy: the experts the GPU cache misses, computed by the CPU (`ARC_XCPU`) | golden 35B with `ARC_XCPU=1`, gemm_check experts | old default |

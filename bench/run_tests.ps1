@@ -52,8 +52,8 @@ $hub = if ($env:HF_HUB_CACHE) { $env:HF_HUB_CACHE } elseif ($env:HF_HOME) { Join
 . (Join-Path $PSScriptRoot "..\scripts\app-dir.ps1")
 $pkg = Join-Path (Get-AppDir) "zero\models"  # (the data folder; an older one is moved once)
 $names = "Qwen3.5-4B-UD-Q4_K_XL.gguf", "Qwen3.5-9B-UD-Q4_K_XL.gguf", "Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf",
-  "Qwen3.6-35B-A3B-UD-IQ4_XS.gguf", "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S.gguf", "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
-  "gemma-4-E4B_q4_0-it.gguf", "gemma-4-12b-it-qat-q4_0.gguf", "gemma-4-26b-a4b-it-qat-q4_0.gguf", "gemma-4-26B_q4_0-it.gguf"
+  "Qwen3.6-35B-A3B-UD-IQ4_XS.gguf", "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S.gguf",
+  "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf"
 # (and every folder the server reads, model-dirs.txt, e.g. C:\hf: serverz --list-models)
 $listed = @()
 $sz = Join-Path $root "bin\serverz.exe"
@@ -78,7 +78,7 @@ Say ""
 Say $(if ($quick) { "This takes about an hour. Keep the PC plugged in; it will not sleep." } else { "This takes many hours (overnight is best). Keep the PC plugged in; it will not sleep." })
 Say "You can leave it alone: at the end a zip file appears on the Desktop."
 
-# ---- 1. the XMX switches (Qwen models only: Gemma has no DeltaNet and its attention is not on XMX)
+# ---- 1. the XMX switches (Qwen models only)
 if ($qwen) {
   Run-Step "1/2  bench\f33_sweep.ps1 (the new XMX switches)" {
     if ($quick) { & (Join-Path $root "bench\f33_sweep.ps1") -Models $qwen -Quick }

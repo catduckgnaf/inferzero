@@ -5,8 +5,7 @@
  public:
   // The order of a model's long prompts in the server, for one with streamed experts and its other weights on the GPU
   // (EngineOptions::prompt_layers): chunk by chunk the experts that are not cached are read again for every chunk,
-  // layer by layer once a segment. Not Gemma 4's (a cancel inside a segment needs sliding-window rows its rings no
-  // longer hold, and would drop the conversation), not Inkling 2's or DeepSeek-V4.1's (passes of their own), not a
+  // layer by layer once a segment. Not Inkling 2's or DeepSeek-V4.1's (passes of their own), not a
   // layer split (its stages run one after the other inside a call, where a cancel waits for all of them). With several
   // conversation slots only when asked for: a request that arrives during a segment waits for its end (the laptop's
   // Qwen4: 18.9 s to its first token, 2.6 s chunk by chunk)
@@ -14,7 +13,7 @@
     return (opt.slots <= 1 || opt.prompt_layers == 1) && prompt_order_model();
   }
   bool prompt_order_model() const {
-    return stream_ && w8_resident && !hp.swa_rings && !hp.n_ple && !hp.inkling && !hp.ds41 && opt.pp_size <= 1;
+    return stream_ && w8_resident && !hp.inkling && !hp.ds41 && opt.pp_size <= 1;
   }
   // tokens a call of the server's prompt loop may have: a segment, or one chunk. Chosen once after the load: an expert
   // cache that shrinks later (out of device memory) changes nothing, as the buffer is there or not
@@ -56,7 +55,7 @@
   }
   // whether a call of n tokens goes layer by layer in segments (forward_layer_major)
   bool by_segments(int n) const {
-    return lm_prompts() && !x_views_.empty() && n > max_chunk && !hp.n_ple && !hp.inkling && (!hp.ds41 || ds_lm_on());
+    return lm_prompts() && !x_views_.empty() && n > max_chunk && !hp.inkling && (!hp.ds41 || ds_lm_on());
   }
   // and whether the places ckpt_inside() names in it are taken: DeltaNet models (CkptGather)
   bool ckpt_inside_ok(int n) const { return hp.ssm_d_state > 0 && !qsa_tail_buf_ && by_segments(n); }

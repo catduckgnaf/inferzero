@@ -414,7 +414,8 @@ struct GpuDefaults {
   // precise +2.2 %, bit for bit); off elsewhere
   bool hc_cnorm_vec = false;  // (set in defaults_for)
   // Qwen4's fast mode: the mixers' down projection of prompt chunks in one int8 pass with scales per 32 values
-  // (ARC_HC_W8_ONE, engine_flashnext.h; KL-checked): on an A770 since 2026-12-25 (set in defaults_for)
+  // (ARC_HC_W8_ONE, engine_flashnext.h; KL-checked): on Alchemist since 2026-12-25, every XeHPG card with DPAS
+  // since 2026-12-26 (set in defaults_for)
   bool hc_w8_one = false;
   int gdn_rows = 8;  // (gdn_state's state rows a sub-group, 8 or 4, ARC_GDN_ROWS; set in defaults_for)
   // ARC_GDN_FAST (bitmask, opt-in, off on every kind): fast SLM-staged forms of gdn_ahead.cl's three kernels (bit 1:
@@ -440,7 +441,8 @@ struct GpuDefaults {
   bool moe_one_fast = false;
   // Qwen4's precise mode: the same experts with their two residuals, and the larger dense products in H8 with the
   // weights in two int8 planes, three products in one launch (ARC_MOE_ONE, ARC_H8_DENSE, ARC_H8_W2=2 by default there;
-  // KL-checked, not bit for bit): on a B580, a B60 and an A770 since 2026-12-24, and a Pro B50 since 2026-12-25
+  // KL-checked, not bit for bit): on a B580, a B60 and an A770 since 2026-12-24, a Pro B50 since 2026-12-25,
+  // and every XeHPG card with DPAS since 2026-12-26
   bool precise_one = false;
   bool moe_lean = false, h8_dense = false, moe_lean_q8 = false;  // (KindEntry's)
   bool moe_w8_inline = false;  // moe_gemm's tiles decode their own weights, as ARC_MOE_W8_INLINE=1 (every kind off)
@@ -663,10 +665,10 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   //  Qwen4 UD-IQ2_XXS chunk 4,096 A B B A: fast pp4096 2,055 -> 2,323 (+13 %), precise 933 -> 1,552 (+66 %,
   //  KL 0.01476 on code vs 0.01482, -1.13 GiB VRAM), generation level; B570, B65 and B70 stay by the switch)
   d.moe_one_fast = k == Kind::Xe2HPG && dpas && (threads == 1024 || threads == 1280);
-  // (Alchemist: at the 4,096 threads of the A770 it was timed on; the A750 and the smaller ones by the switches)
-  d.precise_one = d.moe_one_fast || (k == Kind::XeHPG && dpas && threads == 4096);
+  // (Alchemist: every XeHPG card with DPAS, whatever its thread count; timed on an A770 and an A750, #321)
+  d.precise_one = d.moe_one_fast || (k == Kind::XeHPG && dpas);
   // (2026-12-25, Qwen4 UD-IQ4_XS fast, a 4,096-token chunk's GPU time 2,351 -> 2,241 ms on an A770, the KL level)
-  d.hc_w8_one = k == Kind::XeHPG && dpas && threads == 4096;
+  d.hc_w8_one = k == Kind::XeHPG && dpas;
   d.moe_lean = e.moe_lean && dpas;
   d.h8_dense = (e.h8_dense || k == Kind::XeHPG) && dpas;
   d.moe_gemm_q8 = dpas ? e.moe_gemm_q8 : 0;
@@ -920,8 +922,8 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   d.gemv_mt_q2f = k == Kind::XeHPG;  // (two A770s: +5.5-6.6 % Qwen4 precise MTP, 0 spills, #241)
 
   // (2026-12-25, KL-checked: Q4_K / Q5_K one-token GEMV from 4 rows a sub-group; A770 Windows #125, A B B A:
-  //  9B code +3.0 % / story +2.8 % (+0.5 % over unguarded =1), Qwen4 fast 2G +1.3 % / 1G +3.4 %, 27B +0.2 %,
-  //  Gemma 4 E4B +0.3 % (below 4 rows excluded, -1.0 % unguarded); 0 new spills)
+  //  9B code +3.0 % / story +2.8 % (+0.5 % over unguarded =1), Qwen4 fast 2G +1.3 % / 1G +3.4 %, 27B +0.2 %;
+  //  0 new spills)
   d.gemv_pair64 = k == Kind::XeHPG ? 4 : 0;
   return d;
 }

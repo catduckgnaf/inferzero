@@ -5,7 +5,7 @@
 // env: ATT_NH (q heads, 24), ATT_NKV (kv heads, 4), ATT_HD (head dim, 256), ATT_WIN (window, 0 = causal),
 //      ATT_HS / ATT_TPW (tiling; default as the engine), ATT_GRF128 (default register file),
 //      ATT_P0 (only the queries from this position on: the cost at depth of a long prompt without running all of it)
-// e.g. Gemma 4 12B global layers: ATT_NH=16 ATT_NKV=1 ATT_HD=512; its sliding layers: ATT_NKV=8 ATT_WIN=1024
+// e.g. global layers of 512-wide heads: ATT_NH=16 ATT_NKV=1 ATT_HD=512; its sliding layers: ATT_NKV=8 ATT_WIN=1024
 #include "../src/clrt.h"
 #include "../src/quants.h"
 #include <cmath>
@@ -56,7 +56,7 @@ int main(int argc, char** argv) {
   std::vector<uint32_t> kqb((size_t)nkv * ctx * hd / 4, 0);
   std::vector<uint8_t> vqb((size_t)nkv * ctx * hd, 0);
   std::vector<float> v(hd);
-  // rows with a few large dims (as Gemma's V rows), int8 with an absmax scale per 64-dim block
+  // rows with a few large dims (as some models' V rows), int8 with an absmax scale per 64-dim block
   auto fill_row = [&](int8_t* dst, float* sc, float mag) {
     for (int i = 0; i < hd; ++i) v[i] = nd(rng) * mag * (i % 97 == 5 ? 8.0f : 1.0f);
     for (int c = 0; c < KB; ++c) {

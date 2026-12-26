@@ -1,4 +1,4 @@
-// Checks the float attention kernels of zero/kernels/ops.cl (Gemma 4, and head 128) against a CPU
+// Checks the float attention kernels of zero/kernels/ops.cl (heads of 128 and 256) against a CPU
 // computation in double on random data: attn_fa_g (one row per sub-group, -DFA_ROWS, -DFA_SPLIT + attn_fa_gc) and
 // attn_fa_gh (KB 1 and 2), heads of 128 and 256, global (causal) and sliding with a ring cache smaller than the
 // positions. The forms that are meant to be bit-identical (attn_fa_g, FA_ROWS, attn_fa_gh) are compared byte for
@@ -33,9 +33,10 @@ int main(int argc, char** argv) {
       s += read_file(std::string("zero/kernels/") + f);
     return s;
   };
-  const std::string src = ops_src();
   ClRt cl;
   if (!cl.init()) return 1;
+  // (no 8-lane sub-groups, Xe2 / Xe3: the engine's -DNO_SG8, or gdn_recur stops the whole build there)
+  const std::string src = (cl.sg8 ? "" : "#define NO_SG8\n") + ops_src();
   std::mt19937 rng(7);
   std::normal_distribution<float> nd(0.0f, 1.0f);
   int fails = 0;
@@ -83,7 +84,7 @@ int main(int argc, char** argv) {
       cl_mem bk = cl.buffer(CL_MEM_READ_ONLY, kc.size() * 4, kc.data());
       cl_mem bv = cl.buffer(CL_MEM_READ_ONLY, vc.size() * 2, vc.data());
       cl_mem bo = cl.buffer(CL_MEM_READ_WRITE, (size_t)M * nh * HD * 4);
-      int cp = cap, nn = nh, nk = nkv, pp = pos0, w = win, nlo = -1, nhi = -1;
+      int cp = cap, nn = nh, nk = nkv, pp = pos0, w = win;
       auto result = [&](int rows) {
         std::vector<float> o((size_t)rows * nh * HD);
         CL_CHECK(clEnqueueReadBuffer(cl.queue, bo, CL_TRUE, 0, o.size() * 4, o.data(), 0, nullptr, nullptr));
@@ -105,7 +106,7 @@ int main(int argc, char** argv) {
       {
         cl_kernel k = cl.kernel(cl.build(src, base + " -DFA_G -DGQ=" + std::to_string(gq)), "attn_fa_g");
         int MM = M;
-        set_args(k, 0, bq, bk, bv, cp, nn, nk, pp, MM, bo, w, nlo, nhi);
+        set_args(k, 0, bq, bk, bv, cp, nn, nk, pp, MM, bo, w);
         size_t gws[3] = {16, (size_t)(nh / gq), (size_t)M}, lws[3] = {16, 1, 1};
         CL_CHECK(clEnqueueNDRangeKernel(cl.queue, k, 3, nullptr, gws, lws, 0, nullptr, nullptr));
         o_g = result(M);
@@ -114,7 +115,7 @@ int main(int argc, char** argv) {
       {  // FA_ROWS 4
         cl_kernel k = cl.kernel(cl.build(src, base + " -DFA_G -DGQ=" + std::to_string(gq) + " -DFA_ROWS=4"), "attn_fa_g");
         int MM = M;
-        set_args(k, 0, bq, bk, bv, cp, nn, nk, pp, MM, bo, w, nlo, nhi);
+        set_args(k, 0, bq, bk, bv, cp, nn, nk, pp, MM, bo, w);
         size_t gws[3] = {16, (size_t)(nh / gq), (size_t)M}, lws[3] = {16, 1, 4};
         CL_CHECK(clEnqueueNDRangeKernel(cl.queue, k, 3, nullptr, gws, lws, 0, nullptr, nullptr));
         check("attn_fa_g FA_ROWS 4", result(M), &o_g);
@@ -126,11 +127,11 @@ int main(int argc, char** argv) {
         cl_mem part = cl.buffer(CL_MEM_READ_WRITE, (size_t)n * nh * 64 * (HD + 2) * 4);
         cl_kernel k = cl.kernel(pr, "attn_fa_g");
         int MM = n, sg = ns;
-        set_args(k, 0, bq, bk, bv, cp, nn, nk, pp, MM, bo, w, nlo, nhi, sg, part);
+        set_args(k, 0, bq, bk, bv, cp, nn, nk, pp, MM, bo, w, sg, part);
         size_t gws[3] = {16, (size_t)(nh / gq), (size_t)n * ns}, lws[3] = {16, 1, 1};
         CL_CHECK(clEnqueueNDRangeKernel(cl.queue, k, 3, nullptr, gws, lws, 0, nullptr, nullptr));
         cl_kernel kc2 = cl.kernel(pr, "attn_fa_gc");
-        set_args(kc2, 0, part, nn, pp, MM, bo, w, nlo, nhi);
+        set_args(kc2, 0, part, nn, pp, MM, bo, w);
         size_t g2[3] = {(size_t)HD, (size_t)nh, (size_t)n};
         CL_CHECK(clEnqueueNDRangeKernel(cl.queue, kc2, 3, nullptr, g2, nullptr, 0, nullptr, nullptr));
         check("attn_fa_g FA_SPLIT", result(n), nullptr);
@@ -142,7 +143,7 @@ int main(int argc, char** argv) {
                                                   " -DGR=" + std::to_string(gr) + " -DKB=" + std::to_string(kb)),
                                 "attn_fa_gh");
         int MM = M;
-        set_args(k, 0, bq, bk, bv, cp, nn, nk, pp, MM, bo, w, nlo, nhi);
+        set_args(k, 0, bq, bk, bv, cp, nn, nk, pp, MM, bo, w);
         size_t gws[3] = {(size_t)16 * fs, (size_t)nkv, (size_t)(M + gr - 1) / gr}, lws[3] = {(size_t)16 * fs, 1, 1};
         CL_CHECK(clEnqueueNDRangeKernel(cl.queue, k, 3, nullptr, gws, lws, 0, nullptr, nullptr));
         check(kb == 1 ? "attn_fa_gh KB 1" : "attn_fa_gh KB 2", result(M), &o_g);
@@ -150,7 +151,7 @@ int main(int argc, char** argv) {
     }
   }
   // attn_prep_g at head 128: q / k RMS norms with weights, NEOX RoPE (base 10000) or none
-  // (theta_base 0), q scaled by 1/sqrt(128), V as projected (has_v = 2, no norm); the f32 q and the float K / V rows
+  // (theta_base 0), q scaled by 1/sqrt(128), V as projected; the f32 q and the float K / V rows
   for (int rope : {1, 0}) {
     const int HD = 128, Mr = 4, pos0 = 37, cap = 64, ldq = (nh + 2 * nkv) * HD;
     const float eps = 1e-6f, base = rope ? 10000.0f : 0.0f, qs = 1.0f / std::sqrt(128.0f);
@@ -163,14 +164,17 @@ int main(int argc, char** argv) {
     cl_mem bqn = cl.buffer(CL_MEM_READ_ONLY, qn.size() * 4, qn.data()), bkn = cl.buffer(CL_MEM_READ_ONLY, kn.size() * 4, kn.data());
     cl_mem bqf = cl.buffer(CL_MEM_READ_WRITE, (size_t)Mr * nh * HD * 4);
     cl_mem bkc = cl.buffer(CL_MEM_READ_WRITE, (size_t)nkv * cap * HD * 4), bvc = cl.buffer(CL_MEM_READ_WRITE, (size_t)nkv * cap * HD * 2);
-    cl_mem dummy = cl.buffer(CL_MEM_READ_WRITE, (size_t)Mr * nh * HD * 4);
+    std::vector<float> rt((size_t)Mr * HD);  // (rope_table's rows: the angles' cos and sin)
+    for (int m = 0; m < Mr; ++m)
+      for (int i = 0; i < HD / 2; ++i) {
+        const double th = (pos0 + m) * std::pow(10000.0, -2.0 * i / HD);
+        rt[(size_t)m * HD + 2 * i] = (float)std::cos(th), rt[(size_t)m * HD + 2 * i + 1] = (float)std::sin(th);
+      }
+    cl_mem brt = cl.buffer(CL_MEM_READ_ONLY, rt.size() * 4, rt.data());
     cl_kernel k = cl.kernel(pr, "attn_prep_g");
-    int ld = ldq, nn = nh, nk = nkv, hv = 2, MM = Mr, pp = pos0, uff = 0, cp = cap, f16 = 3;
+    int ld = ldq, nn = nh, nk = nkv, MM = Mr, pp = pos0, cp = cap;
     float ep = eps, bs = base, q_s = qs;
-    cl_mem no_table = nullptr;
-    set_args(k, 0, bqkv, ld, nn, nk, hv, bqn, bkn, MM, pp, ep, bs, bqn, uff, q_s, dummy, dummy, dummy, dummy, dummy, dummy,
-             cp, no_table);
-    set_args(k, 22, f16, bqf, bkc, bvc);
+    set_args(k, 0, bqkv, ld, nn, nk, bqn, bkn, MM, pp, ep, bs, q_s, cp, brt, bqf, bkc, bvc);
     size_t gws[2] = {(size_t)(nh + nkv) * 16, (size_t)Mr}, lws[2] = {16, 1};
     CL_CHECK(clEnqueueNDRangeKernel(cl.queue, k, 2, nullptr, gws, lws, 0, nullptr, nullptr));
     std::vector<float> qf((size_t)Mr * nh * HD), kcg((size_t)nkv * cap * HD);

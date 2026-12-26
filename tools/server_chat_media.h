@@ -46,7 +46,6 @@
     size_t start;
     int n;
     std::shared_ptr<std::vector<float>> embd;
-    bool causal = false;
     int gw = 0, gh = 0;  // Qwen images: grid for the M-RoPE positions
   };
 
@@ -58,10 +57,9 @@
     if (image) {
       const auto im = img::decode(bytes);
       int w, h;
-      m.rows = qvision_ ? qvision_->plan(im.w, im.h, w, h) : vision_->plan(im.w, im.h, w, h);
+      m.rows = qvision_->plan(im.w, im.h, w, h);
       if (encode) {
-        m.e = std::make_shared<std::vector<float>>(
-            qvision_ ? qvision_->encode(im, actual, m.gw, m.gh) : vision_->encode(im, actual));
+        m.e = std::make_shared<std::vector<float>>(qvision_->encode(im, actual, m.gw, m.gh));
         zlog::eprintf("image %dx%d -> %d tokens, encoded in %.0f ms\n", im.w, im.h, actual, ms_since(t0));
       }
     } else {
@@ -74,7 +72,7 @@
       }
     }
     if (encode) {
-      const int width = image ? (qvision_ ? qvision_->n_out : vision_->out_dim()) : audio_->out_dim();
+      const int width = image ? qvision_->n_out : audio_->out_dim();
       if (actual != m.rows || m.e->size() != (size_t)m.rows * width)
         throw std::runtime_error(std::string(image ? "image" : "audio") + " encoder planned " + std::to_string(m.rows) +
                                  " rows of width " + std::to_string(width) + ", returned " + std::to_string(actual) +
@@ -126,8 +124,7 @@
       //  positions back, over the picture's, and the answers ignored the question and looped)
       const bool plain_pos = ink_ || glim_;
       if (spans)
-        spans->push_back({count, m.rows, m.e, !image || qvision_ != nullptr || eng_.hp.n_ple != 0,
-                          plain_pos ? 0 : m.gw, plain_pos ? 0 : m.gh});
+        spans->push_back({count, m.rows, m.e, plain_pos ? 0 : m.gw, plain_pos ? 0 : m.gh});
       // placeholder ids: identical media (encoded to the same token count) match in the prefix cache. Each row takes
       // other bits of the 64-bit hash, so two pictures do not match by chance in 30 bits
       for (int r = 0; r < m.rows; ++r) {
