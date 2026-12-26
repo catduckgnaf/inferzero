@@ -81,6 +81,29 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-26, iGPUs without XMX generate faster with Q4_K files: 64 values a lane in the one-token GEMV**
+  (`ARC_GEMV_PAIR64`, now the default on Xe-LPG too, at any number of rows a sub-group; Alchemist and the 140T from
+  4 rows). It covers Q4_K and Q5_K matrices of 1,024 values a row and more, nothing else. Not bit for bit: the same
+  integer sums, their scales applied in another grouping. A Core Ultra 5 245K's iGPU, Linux, `runz --bench-pp`'s
+  generation of 64 tokens, off on on off:
+
+  | tok/s | Off | On |
+  |---|---|---|
+  | Qwen3.5 9B UD-Q4_K_XL | 9.87, 9.73 | 12.11, 12.16 (+24 %) |
+  | Qwen3.5 4B UD-Q4_K_XL | 17.87, 17.87; 16.78, 17.79 | 20.22, 19.42; 19.02, 19.23 (+11 %) |
+  | Qwen4 UD-IQ2_XXS, fast | 18.99, 18.06 | 18.98, 19.43 |
+  | Qwen3.8 27B GSQ-RCO IQ3_S, 8 runs each, median (range) | 3.63 (1.63-3.79) | 3.92 (1.47-3.99) |
+
+  Other programs read up to 680 GB from the disk during the 27B's runs, which explains its slowest ones: a wide
+  spread, no loss seen. A Core Ultra 7 165U had measured +11-16 % (#296). The 125H's kind takes it from these runs, not
+  measured there.
+
+  | KL against f32, token by token, mean | Off | On |
+  |---|---|---|
+  | 9B code / prose, 480 positions | 0.00102 / 0.00085 | 0.00100 / 0.00078 |
+  | 9B code / prose, 2,048 | 0.00094 / 0.00109 | 0.00102 / 0.00106 |
+  | 4B code / prose, 480 | 0.00090 / 0.00094 | 0.00088 / 0.00087 |
+  | 4B code / prose, 2,048 | 0.00083 / 0.00099 | 0.00080 / 0.00096 |
 - **2026-12-26, MXFP4 experts on the prompt's faster path in one-pass models** (`moe_q8_type`,
   `zero/gemm/expert_types.h`). They joined the types that decode + GEMM and moe_rg take with one scale per 32 values;
   before, their gate / up ran per tile in every prompt chunk, and from 1,280 rows a chunk the down too. Not bit for bit:
