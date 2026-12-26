@@ -130,8 +130,8 @@ static int run(int argc, char** argv) {
     else if (a == "--offsets") o.offsets = true;
     else if (a == "--stage") {
       o.stage = next();
-      if (o.stage != "all" && o.stage != "dense" && o.stage != "fused" && o.stage != "experts")
-        throw std::runtime_error("--stage all | dense | fused | experts");
+      if (o.stage != "all" && o.stage != "dense" && o.stage != "fused" && o.stage != "experts" && o.stage != "values")
+        throw std::runtime_error("--stage all | dense | fused | experts | values");
     }
     else if (a == "--seed") o.seed = std::stoull(next());
     else if (a == "--types") o.types = next();
@@ -142,7 +142,8 @@ static int run(int argc, char** argv) {
   if (!weights.empty()) return weights_stats(weights, out);
   if (model.empty()) {
     fprintf(stderr, "usage: gemm_check --model M.gguf [--out results.tsv] [--quick] [--seed N] [--types Q4_K,IQ3_S] [--reps N] [--offsets]\n"
-                    "                  [--stage all|dense|fused|experts]   (experts: a MoE model's, the 35B-A3B's)\n"
+                    "                  [--stage all|dense|fused|experts|values]   (experts: a MoE model's;\n"
+                    "                   values: whole experts of the file, the GPU's decode against the file)\n"
                     "                  [--chunk N]   (the engine's prompt chunk, as a card with less memory gets it)\n"
                     "       gemm_check --weights M.gguf [--weights N.gguf ...] [--out stats.tsv]   (no GPU: the rows' means)\n");
     return 1;
@@ -171,6 +172,8 @@ static int run(int argc, char** argv) {
   {  // (a standard MoE model (the 35B-A3B): its experts' paths too, stage 3)
     const std::vector<Engine::GcRow> mr = eng.gemm_check_moe(o);
     rows.insert(rows.end(), mr.begin(), mr.end());
+    const std::vector<Engine::GcRow> vr = eng.gemm_check_values(o);
+    rows.insert(rows.end(), vr.begin(), vr.end());
   }
   const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   FILE* f = out.empty() ? stdout : plat::fopen_path(std::filesystem::path(out), "wb");

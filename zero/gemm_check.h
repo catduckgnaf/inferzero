@@ -27,6 +27,7 @@
     bool offsets = false;
     // ("all"; "dense": the matrix products alone; "fused": the fused forms; "experts": a MoE model's experts alone, as
     //  the 35B-A3B runs them, its expert cache leaving little room for the others)
+    // ("values": whole experts of the model's own file as decode_w8 writes them, against the file's values)
     std::string stage = "all";
   };
   struct GcRow {
@@ -865,6 +866,78 @@
     if (hp.one_mixer) layer_one_mixer(L, T, Mp);
     else layer_moe(L, T, Mp);
     return x_;
+  }
+  // --stage values: whole experts from the file (the first, middle and last expert of up to three layers of each type
+  // and matrix), decoded by the GPU's decode_w8 and compared value for value with the CPU's dequant_row.
+  // Any MoE model with one tensor a matrix; the types decode_w8 gives exactly (not the requantized ones)
+  std::vector<GcRow> gemm_check_values(const GcOptions& o) {
+    std::vector<GcRow> rows;
+    if (o.stage != "values") return rows;
+    const char* names[3] = {"gate", "up", "down"};
+    std::map<std::pair<int, uint32_t>, std::vector<int>> where;  // (matrix, type) -> its layers
+    for (int il = 0; il < hp.n_layer; ++il)
+      for (int i = 0; i < 3; ++i)
+        if (const GgufTensor* t = f_.find("blk." + std::to_string(il) + ".ffn_" + names[i] + "_exps.weight"))
+          where[{i, t->type}].push_back(il);
+    for (const auto& [key, all] : where) {
+      const uint32_t type = key.second;
+      if (!o.types.empty() &&
+          ("," + o.types + ",").find("," + std::string(ggml_type_name(type)) + ",") == std::string::npos)
+        continue;
+      std::vector<int> ls = {all.front(), all[all.size() / 2], all.back()};
+      ls.erase(std::unique(ls.begin(), ls.end()), ls.end());
+      for (int il : ls) {
+        const std::string name = "blk." + std::to_string(il) + ".ffn_" + names[key.first] + "_exps.weight";
+        const GgufTensor& t = f_.get(name);
+        GcRow r;
+        r.type = ggml_type_name(type);
+        r.shape = name;
+        r.form = "decode_w8";
+        r.ref = "the file's values (dequant_row)";
+        const int K = t.dims.size() == 3 ? (int)t.dims[0] : 0, N = K ? (int)t.dims[1] : 0, NE = K ? (int)t.dims[2] : 0;
+        r.N = N, r.K = K, r.T = 0;
+        if (!K || K % 256 || N % 16 || !is_w8_type(type) || w8_requant(type)) {
+          r.status = "not taken", r.note = "the shape or the type (requantized, or none of decode_w8's)";
+          rows.push_back(r);
+          continue;
+        }
+        const bool per32 = is_per32_type(type);
+        const size_t eb = t.nbytes / NE, rb = eb / N;
+        std::vector<int> cols(N);
+        for (int n = 0; n < N; ++n) cols[n] = n;
+        size_t cmp = 0, bad = 0;
+        double dm = 0, wm = 0;
+        for (int e : {0, NE / 2, NE - 1}) {
+          const uint8_t* src = t.data + (size_t)e * eb;
+          cl_mem raw = upload_padded(type, src, eb);
+          cl_mem dq = buf(w8_bytes_q(N, K)), dh = buf(w8_bytes_h(N, K) + 64);
+          decode_w8(raw, type, N, K, dq, dh);
+          const std::vector<uint32_t> q = gc_read<uint32_t>(dq, w8_bytes_q(N, K) / 4);
+          const size_t hb = per32 ? w8_bytes_h(N, K) / 10 * 8 : w8_bytes_h(N, K);
+          const std::vector<uint32_t> h = gc_read<uint32_t>(dh, hb / 4);
+          free_buf(dq), free_buf(dh), free_buf(raw);
+          std::vector<double> got;
+          gc_w8_rows(q, h, K, per32, false, cols, got);
+          std::vector<float> want(K);
+          for (int n = 0; n < N; ++n) {
+            dequant_row(type, src + (size_t)n * rb, K, want.data());
+            for (int k = 0; k < K; ++k) {
+              const float g = (float)got[(size_t)n * K + k];
+              ++cmp;
+              if (g == want[k]) { wm = std::max(wm, std::fabs((double)want[k])); continue; }
+              ++bad;
+              dm = std::max(dm, std::fabs((double)g - want[k])), wm = std::max(wm, std::fabs((double)want[k]));
+            }
+          }
+        }
+        r.err = wm > 0 ? dm / wm : dm;
+        r.status = bad || wm <= 0 ? "FAIL" : "ok";  // (all zeros: nothing was compared)
+        r.note = "experts 0, " + std::to_string(NE / 2) + ", " + std::to_string(NE - 1) + ": " + std::to_string(cmp) +
+                 " values, " + std::to_string(bad) + " differ; the largest " + std::to_string(wm);
+        rows.push_back(r);
+      }
+    }
+    return rows;
   }
   std::vector<GcRow> gemm_check_moe(const GcOptions& o) {
     std::vector<GcRow> rows;

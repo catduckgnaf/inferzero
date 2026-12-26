@@ -289,13 +289,14 @@
     // (in host memory while plan_tight's share of the weights lasts: the first matrices loaded; the same bytes and
     //  kernels, so the logits are bit-identical)
     const bool host = host_left_ >= total;
-    if (host) {
-      host_left_ -= total;
-      host_bytes_ += total;
-    }
+    // (counted once the memory is there: an allocation that throws, zrt::oom_throws, leaves the counts as they were)
+    auto count = [&] {
+      if (host) host_left_ -= total, host_bytes_ += total;
+      else gpu_bytes += total;
+    };
     up_host_ = host;  // (read by every caller that fills a GpuWeight: its host flag, matmul1's split for #99)
     if (opt.dry) {
-      if (!host) gpu_bytes += total;
+      count();
       return nullptr;
     }
     loadp::add((double)nbytes);
@@ -307,13 +308,19 @@
       host_ptrs_.push_back(p);
       m = zrt::wrap(p, total);
       mems_.push_back(m);
+      count();
       dst = (uint8_t*)p;
     } else {
       m = clCreateBuffer(cl_.ctx, CL_MEM_READ_ONLY | CL_MEM_ALLOC_HOST_PTR, total, nullptr, &err);
       CL_CHECK(err);
       mems_.push_back(m);
-      gpu_bytes += total;
-      dst = (uint8_t*)clEnqueueMapBuffer(cl_.queue, m, CL_TRUE, CL_MAP_WRITE, 0, total, 0, nullptr, nullptr, &err);
+      count();
+      try {  // (the map's host memory can fail as the buffer's can; free_buf takes the buffer off the count)
+        dst = (uint8_t*)clEnqueueMapBuffer(cl_.queue, m, CL_TRUE, CL_MAP_WRITE, 0, total, 0, nullptr, nullptr, &err);
+      } catch (...) {
+        free_buf(m);
+        throw;
+      }
       CL_CHECK(err);
     }
     const int64_t chunks = (int64_t)((nsb + 4095) / 4096);

@@ -355,6 +355,17 @@
                                          : "");
     }
   }
+  bool all_experts_cached() const {
+    if (!xc_) return false;
+    const XCache& x = *xc_;
+    for (size_t p = 0; p < x.pools.size(); ++p) {
+      int64_t want = 0;
+      for (size_t l = 0; l < x.lrec.size() && l < x.pool_of.size(); ++l)
+        if (x.pool_of[l] == (int)p && x.lrec[l]) want += x.nloc();
+      if (x.pools[p].n < want) return false;
+    }
+    return true;
+  }
   // The tier in complement mode against what it is for, once the GPU's cache is sized (2026-12-08, #133): the experts
   // the cache does not hold, in the bytes they take in the tier (a slot each where the sizes share one,
   // ExpertStore::tier_bytes: their own bytes would leave it ~4-5 % short on a mixed file), and room to pack them
@@ -410,14 +421,7 @@
     //  the cache shrinks later for an encoder or on OOM, dropped experts read from the SSD instead of a 1 GiB tier;
     //  giving the RAM to the next stage is still the better trade)
     if (opt.pp_size > 1 && tier_auto_) {
-      bool all_fit = true;
-      for (size_t p = 0; p < x.pools.size(); ++p) {
-        int64_t want = 0;
-        for (size_t l = 0; l < x.lrec.size() && l < x.pool_of.size(); ++l)
-          if (x.pool_of[l] == (int)p && x.lrec[l]) want += x.nloc();
-        if (x.pools[p].n < want) { all_fit = false; break; }
-      }
-      if (all_fit) {
+      if (all_experts_cached()) {
         if (say)
           zlog::eprintf("inferzero: the RAM tier lowered from %.1f to 0.0 GiB: the GPU's cache holds all of its "
                         "experts\n", st.ram_cap() / GiB);

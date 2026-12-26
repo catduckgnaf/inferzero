@@ -7,7 +7,7 @@ start-time checks, the speed check included; one that failed runs as a GPU witho
 
 | Switch | B-series (discrete, 16-lane XMX) | B390, Lunar Lake (iGPU, 16-lane XMX) | Arc 140T (iGPU, 8-lane XMX) | Alchemist A770 / A750 / A580 (discrete, 8-lane XMX) | 125H (no XMX) |
 |---|---|---|---|---|---|
-| XMX for the prompt GEMMs | on (checked bit for bit at start) | on if the speed check finds it faster | only in the 140T preset (`ARC_XMX_FORCE=1`: `gemm_x8`) | the 140T preset; other models `gemm_x8` if the speed check finds it faster | none |
+| XMX for the prompt GEMMs | on (checked bit for bit at start) | on (the same check, since 2026-12-26) | the 140T preset; other models `gemm_x8` (since 2026-12-26) | the 140T preset; other models `gemm_x8` if the speed check finds it faster | none |
 | `ARC_140T` (the preset) | – | – | on: Qwen dense, weights decoded just in time | on: Qwen dense; since 2026-11-18 also where the decoded weights would fit (unless `--budget` is given) | – |
 | `ARC_H8` | on: Qwen dense, 4 column groups | on: Qwen dense, 1 column group | in the preset (chunks of 512+ tokens) | in the preset | off |
 | `ARC_GEMM_XW` | on with H8 (`gemm_xw` 32 x 64; the B60's die, B60 / B580 / B50, 64 x 32 since 2026-11-21; on Linux from compute runtime 26.40 with the lean loop, ARC_GEMM_XW_PFL=1, without which it was 10 % slower there, #19 / #57) | on with H8 (`gemm_xw` 32 x 64) | in the preset (`gemm_xw8` 32 x 16) | in the preset (`gemm_xw8` 32 x 16) | – |
@@ -59,6 +59,70 @@ them (#124) and takes gate / up at 8 rows a sub-group and the down in 2 groups o
 At exactly 1,280 threads (B580, B60) the precise mode also takes gate / up in 2 groups of its rows and the down launch 8
 rows a sub-group (`moe_hc_rl_gu_2p`, `moe_hc_gr_dn_2p`, since 2026-12-23): +1.3-1.6 % on a B580; not measured on a B60.
 
+## The iGPUs with XMX take the cards' forms (2026-12-26)
+
+An Arc 140T / 130T has the 8-lane XMX cores of Alchemist, an Arc 140V / 130V (Lunar Lake) and a B390 / B370 (Panther
+Lake) the 16-lane ones of the B-series. Since 2026-12-26 a form that was measured on the card is on by default on the
+iGPU with the same XMX: **set by architecture, not measured there**. Where an older row of this page says otherwise for
+these iGPUs, this table is the newer one. The kernels are the cards' own, so what moves the logits has the KL measured
+on the card. A slower one on your iGPU: set its switch to the value in the last column, and please say so in its issue
+(#126 the B390, #127 the 140T, #128 Lunar Lake). `kinds_xmx8` / `kinds_xmx16` in `zero/gemm/kind_defaults.h`.
+
+| Switch | 140T / 130T | 140V / 130V | B390 / B370 | Off |
+|---|---|---|---|---|
+| `ARC_HC_UPMIX_X8` (Qwen4's mixers on 8-lane DPAS, 8 tokens a tile) | 1 | – | – | 0 |
+| `ARC_HC_UPMIX_2D` (their rows in 2D block reads) | – | 1 | 1 | 0 |
+| `ARC_HC_DEC` (one token's mixers and a check's rows) | 2 | 3 | 3 | 0 |
+| XMX itself, without a speed check against DP4a at start (on 8 lanes also outside the preset: MoE models) | on | on | on | `ARC_XMX_SPEED=1`: DP4a where it is faster |
+| `ARC_HC_DOWN2` (both passes of the mixers' down projection in one launch, 8-lane DPAS) | 1 | – | – | 0 |
+| `ARC_HC_CNORM` (on before but on Lunar Lake) | 1 | 1 | 1 | 0 |
+| `ARC_GEMM_XW_DPASW` (the wide prompt tile on the split DPAS) | 1 | – | – | 0 |
+| `ARC_HC_CNORM_VEC` | 1 | 1 | 1 | 0 |
+| `ARC_HC_CNORM_ILP` | – | 1 | 1 | 0 |
+| `ARC_HC_UP1_QUANT` | 1 | 1 | 1 | 0 |
+| `ARC_HC_Q6S` (the mixers' Q6_K rows as 6-bit steps) | 1 | – | – | 0 |
+| `ARC_HC_W8_ONE` (fast mode; other logits) | 1 | – | – | 0 |
+| `ARC_MOE_ONE` (Qwen4's experts with one scale a column; other logits) | precise modes | every mode | every mode | 0 |
+| `ARC_H8_DENSE` (other logits), `ARC_H8_W2` (the precise modes' second plane) | 1, 2 | 1, 2 | 1, 2 | 0, 0 |
+| `ARC_140T_Q8` (other logits) | 1 | – | – | 0 |
+| `ARC_F32_XMX` (a prompt chunk's f32 products) | – | 1 | 1 | 0 |
+| `ARC_W8_FAST` | 3 | 3 | 3 | 0 |
+| `ARC_MOE_Q2_GEMM` (on before but on the B390) | 1 | 1 | 1 | 0 |
+| `ARC_MOE_Q2_DOWN` | 2 | 2 | 2 | 0 |
+| `ARC_MOE_RG_XMX`, `ARC_MOE_RG_FOLD` (on before on the B390) | – | 1, 1 | 1, 1 | 0, 0 |
+| `ARC_MOE_LEAN`, the down in its 2D form (on before on the B390 without that form, 3.02 -> 2.95 ms in its kit) | – | 1 | 1 | 0 |
+| `ARC_MTP_VOCAB` (the drafter's head; with `--mtp` only, about 110 MB on the 35B models, 210 MB on Qwen3.5 9B) | 65536 | 65536 (before) | 65536 | 0 |
+| `ARC_MOE_GEMM_Q8` | – | 1 | 1 | 0 |
+| `ARC_MOE_T1_AHEAD` (Q4_K experts only) | – | 1 | 1 | 0 |
+| `ARC_MOE_RL_GU_S`, `ARC_MOE_RL_DN_S` (a check's 2-8 rows) | 2, 2 | 2, 2 | 2, 2 | 1, 1 |
+| `ARC_MOE_GR_GU` 8, `ARC_MOE_RL_DN` 2 precise; `ARC_MOE_RL_GU` 4 fast (one token of Qwen4, a B50's) | – | on | on | 1, 1, 1 |
+| `ARC_MOE_PLAN=qin` | 1 | – | – | `qin=0` |
+| `ARC_MT_STACK` | 1 | 1 | 1 | 0 |
+| `ARC_ROPE_TAB` | 1 | 1 | 1 | 0 |
+| `ARC_GV_SGNPOP`, `ARC_GEMV_PAIR64`, `ARC_GEMV_MT_Q2F` | 1, 4+ rows, 1 | – | – | 0, 0, 0 |
+| `ARC_DFL_P` (Qwen4's DFlash2) | 0.5 | 0.5 | 0.5 | 0.3 |
+| `ARC_ATTN_PLAN` (`vb` on before on the 140T and the B390) | – | `vb=1`, Qwen4 `qfx=1` | Qwen4 `qfx=1` | `vb=0`, `qfx=0` |
+| Inkling 2: `ARC_INK_SG`, `ARC_INK_F32SG`, its prompt attention on XMX | 3, 2, on | 3, 2, on | 3, 2, on | 0, 0, `ARC_ATTN_XMX=0` |
+| `ARC_VIT_XMX`, `ARC_VIT_ATTN_XMX` (the encoders) | 1 (before), 0 | 1, 1 | 1, 1 | 0, 0 |
+
+Left off on purpose:
+- **Alchemist does not take it either:** `ARC_VIT_ATTN_XMX` on the 140T.
+- **It fills a card's threads:** `ARC_GEMV_ROWS`, `ARC_HC_DOWN_WAVE`, the GEMVs' rows by thread count.
+- **It is about the card's own memory:** the GEMVs' reads ahead (`ARC_GEMV_DB`, `ARC_GEMV_PF`), `ARC_QWEN_DSPLIT_FROM`.
+- **An owner timed it slower with the very kernel of today:** `ARC_ATTN_PLAN`'s `fz=1` on the 140T (1,894 -> 2,253 ms,
+  #127); on the B390 `ARC_GDN_AHEAD` (10.4-11 -> 17.5-18.5 ms a layer, #126; off on Lunar Lake too, not timed there).
+  Both stay off (the user, 2026-12-26) until an owner times them faster.
+
+**On although an owner timed it slower there before.** Those timings came before the wide H8 tile and DPAS / DPASW, so
+they do not keep a form off: `ARC_HC_DOWN2` on the 140T (its DP4a form, `hc_down` +32 %, #127) and `ARC_HC_CNORM` with
+`ARC_HC_UPMIX` on a 130V (622 -> 600 tok/s, #128). If your laptop's prompt got slower, try `ARC_XMX_SPEED=1` first.
+
+**The split DPAS on the 140T / 130T.** Its driver does not list `cl_intel_subgroup_split_matrix_multiply_accumulate`, so
+the kernels declare the function themselves; ocloc 26.40 builds the big tile so for `arl-h` (32 `dpasw`, no `dpas`). An
+owner ran the instruction on a 140T: 0 of 128 values wrong, the same rate as `dpas` (Uzlopak, #127, 2026-12-24). This
+engine's own tile has not run there. The start check compares it with the plain form bit for bit and drops it where it
+differs; `ARC_GEMM_XW_DPASW=0` turns it off. Lunar and Panther Lake have no fused EUs, so no such DPAS.
+
 ## Data Center GPU Max (Xe-HPC) defaults (2026-11-21)
 
 A Data Center GPU Max (Ponte Vecchio, device IDs 0x0BD0-0x0BDB) takes the B-series column above, with these
@@ -88,7 +152,7 @@ All the switches (environment variables; each is read once per process):
 | `ARC_MOE_RG_KQ=1` / `0` | on for Xe-LPG and Alchemist since 2026-12-08, for the 140T since 2026-12-09 (tof06, #127, Qwen4 UD-IQ4_XS precise pp4096 A B B A 203 -> 319 tok/s, +57 %), for Lunar Lake since 2026-12-09 (a 140V, #128, Qwen4 UD-IQ4_XS precise pp4096 147.0 -> 279.0 tok/s, +90 %; with `ARC_HC_W8` 304.2, 2.1x; measured 2026-12-08, missed then), for the B-series and Xe3-LPG since the same day's owners' runs (a B580's experts at 4K 5,767 -> 2,964 ms, #123; a B390 276 -> 460 tok/s, #126) (`=0` off there; gemm::KindEntry::moe_rg_kq); off on the other kinds until measured (`=1` on) | moe_rg for Q4_K / Q5_K experts too, with their mins (`decode_moe.cl` `RG_MIN`), so layers of Unsloth's UD files (Qwen4 35B-A3B UD-IQ4_XS: down Q4_K) take moe_rg instead of the per-tile kernels. DP4a only (not with `ARC_MOE_RG_XMX`'s XMX form). The laptop: Qwen4 precise pp4096 +23 %; KL-checked, not bit for bit (docs/before-after.md 2026-12-08) | – |
 | `ARC_HC_DOWN_GRF=128` / `256` | 128 on the 140T since 2026-12-19 (Qwen4 fast pp4096 622 / 637 -> 653.6 / 653.5 tok/s, +2.7 %, #127), 256 elsewhere (opt-in since 2026-12-18) | Qwen4 / Flash Next prompts: the mixers' down product (`hc_down`) on the DP4a tile with 128 registers a thread, every other product as before. A 140T with every GEMM at 128: `hc_down` 747.5 -> 613.5 ms, the prompt 31 % slower (#127); the switch is for that one product. Bit for bit | [before-after.md](before-after.md) |
 | `ARC_HC_W8=1` / `0` | on for the B-series, Xe3-LPG, Xe-LPG and the 140T since 2026-12-08, Lunar Lake since 2026-12-09 (a 140V, Qwen4 UD-IQ4_XS precise pp4096 147.0 -> 154.9 tok/s, `hc_gemm_f32` 2,336 -> 125 ms, #128), Alchemist since 2026-12-10 (an A770, #125, Qwen4 35B-A3B UD-IQ4_XS precise pp4096 A B B A 809.8 / 809.9 -> 846.9 / 848.4 tok/s, +4.7 %, the mixers 654 -> 432 ms; with `ARC_MOE_Q2_GEMM` 959.1 / 961.6, +18.7 %; a 140T with `ARC_MOE_Q2_GEMM` and the attention plan's vb, Qwen4 precise pp4096 177.2 / 178.9 -> 196.9 / 197.7 tok/s, #127; a B580's mixers at 4K 900 -> 231 ms, #123; a B390 276 -> 289 tok/s, #126; Meteor Lake 125Hs precise pp4096 +10 % and 183.27 -> 199.38 tok/s, #129; gemm::KindEntry::hc_w8; `=0` off), off elsewhere | Qwen4 / Flash Next's mixers of prompt chunks (`hc_down` / `hc_up`, f32 in both modes) as int8 GEMMs on the exact int8 rows (`ARC_HC_Q8EXACT`'s Q8_0 down, Q8S up), the inputs per 256 values in two passes (values, then their rounding residual); `hc_gemm_q8s` for the Q8S rows. DP4a, every GPU. The laptop: precise pp4096 +7 %. KL-checked, not bit for bit (docs/before-after.md 2026-12-08) | – |
-| `ARC_HC_W8_ONE=1` / `0` | on for Alchemist since 2026-12-25 (every Alchemist card with DPAS since 2026-12-26), off elsewhere | fast mode only: the down projection of `ARC_HC_W8`'s mixers in one int8 pass with activation scales per 32 values, not two passes per 256. KL-checked, not bit for bit: an A770's 4K prompt -4.7 % GPU time, the KL level (rwbautech-coder, #125, #307; docs/before-after.md) | – |
+| `ARC_HC_W8_ONE=1` / `0` | on for Alchemist since 2026-12-25 (every Alchemist card with DPAS and the 140T / 130T since 2026-12-26), off elsewhere | fast mode only: the down projection of `ARC_HC_W8`'s mixers in one int8 pass with activation scales per 32 values, not two passes per 256. KL-checked, not bit for bit: an A770's 4K prompt -4.7 % GPU time, the KL level (rwbautech-coder, #125, #307; docs/before-after.md) | – |
 | `ARC_HC_UPMIX=1` / `0` | on for Xe-LPG (a 125H, Qwen4 UD-IQ4_XS fast pp4096 +6.8 %), the Arc 140T, Alchemist and the B-series since 2026-12-15, Panther Lake (B390) since 2026-12-16 (with `ARC_HC_CNORM`: a B390 +25 % fast, +7 % precise; a 140T +14.6 % fast, +6.1 % precise; an A770 +4.1 % fast, +2.1 % precise; a B580 +10.8 % fast, +6.2 % precise; a Pro B60 +9.7 % fast), Lunar Lake since 2026-12-22 without `ARC_HC_CNORM` (a 130V +9 % fast, +1.4 % precise; a 140V +4.5 % / +1.1 %; #128); off elsewhere until a card measures it | Qwen4 only, with `ARC_HC_W8`'s int8 mixers: the up projection's two passes and the gated mean of a prompt chunk in one launch (`zero/kernels/hc_x.cl`), the gates kept in registers; bit for bit, checked at each form's first use. `=8` / `16` / `32`: on, with so many tokens a sub-group (default 32 with 16-lane XMX, 8 on Alchemist since 2026-12-23 and on Xe-LP, 16 with DP4a elsewhere) | – |
 | `ARC_HC_Q6S=1` / `0` | on for Alchemist since 2026-12-24 (`hc_q6s`), off elsewhere | the mixers' Q6_K rows on the GPU as their own 6-bit steps with one f32 and 16 int8 scales (224 bytes a superblock, `-DHC_Q6S` / `-DHX_Q6S`), not as int8 with 16 f32 scales (320): the same sums bit for bit, 60 MiB less for Qwen4 UD-IQ4_XS. An A770: generation +0.7 % fast, +1.0 % in the default mode, prompt -0.1 %. A 245K's iGPU: `hc_up1` 5 % slower. The B-series not measured yet |
 | `ARC_HC_UPMIX_2D=1` / `0` | on for the B-series since 2026-12-23 (`hc_upmix_2d`), off elsewhere | `hc_upmix`'s activation rows in 2D block reads on 16-lane XMX (`-DHX_2D`, 128 registers: 8 tokens fast, 16 precise, `wgy` up to 8), each row's scale read once, bit for bit; a form that does not build or differs keeps the single reads. A B580: `hc_upmix` -30 to -45 %, Qwen4 pp4096 fast +3.4 to +4.8 %, precise about +1 % |
@@ -126,7 +190,7 @@ All the switches (environment variables; each is read once per process):
 | `ARC_W8_RESIDENT=0` | off | MoE models that stream their experts, on one GPU, with experts smaller than the card's memory (not DeepSeek-V4.1 / Inkling 2, and off elsewhere with a message): the dense matrices' W8 copies are decoded just in time and the expert cache takes their room; the prompt runs in chunks of max_chunk with its checkpoints on the server's token path (zero/engine_setup.h `plan_weights`), as with resident weights. A runz call with more tokens than max_chunk still goes layer by layer, as with no switch. Off elsewhere: said once, nothing changes | – |
 | `ARC_X16=1` | off | the f16 XMX GEMM for W8 weights, on discrete cards with XMX and iGPUs with 8-lane DPAS (the 140T: `gemm_x16.cl -DX16_SG8`, since 2026-11-08); taken once its results match DP4a within f16 rounding. `ARC_X16_TRY=1`: on any GPU, DPAS emulated where it has none (tests). **A B60 (manoreken2, 2026-11-14): 27B 4K prompt 1,522 -> 1,522 tok/s, no gain: stays off.** | 6, 8 |
 | `ARC_140T=0` | on, on GPUs with 8-lane DPAS (the 140T, Alchemist) for Qwen dense models with weights decoded just in time | the Arc 140T preset off: per GEMM, chunks of 512+ tokens take XMX + H8 on `gemm_xw8` (32 x 16, 256 registers, packed operands, `WGX=2`, the norm fused), shorter chunks and resident weights the DP4a default (140T 27B 4K: 214 before `gemm_xw8`, 390 tok/s on release .07). `=1` with `ARC_XMX_TRY=2`: the preset on a GPU without XMX, for tests. Alchemist cards (the same XMX as the 140T) take it since 2026-11-16, and since 2026-11-18 also where their decoded weights would fit and stay resident (an A770's 4B 4K prompt 3,600 -> 4,821 tok/s, KL 0.0039, issue #35; `--budget N` keeps resident DP4a, the log says why the preset is off); an A770's 27B 4K prompt 1,223 tok/s (issue #36). Its weights stay decoded just in time (no `ARC_W8_PARTIAL_GB=auto`) | 8 |
-| `ARC_XMX_FORCE=1` | off | on a GPU with 8-lane sub-groups (Arrow Lake H): XMX (gemm_x8.cl), still checked against DP4a bit for bit; off because a 140T measured it 1.6x slower in the 27B's GEMMs. On iGPUs with 16-lane XMX: XMX without the speed check | 8 |
+| `ARC_XMX_FORCE=1` | off | on Alchemist: XMX without the start's speed check, still checked against DP4a bit for bit. The iGPUs with XMX skip that speed check by themselves since 2026-12-26 | 8 |
 | `ARC_X8_W=1` | off | 8-lane GPUs with `ARC_XMX_FORCE=1`: gemm_x8 with one sub-group for both 8-column halves of a 16-column group, the activations loaded once (ocloc `arl-h`: 28 % fewer memory messages and 17 % fewer instructions per DPAS, no spills at 256 registers and 16 tokens); bit-identical | 8 |
 | `ARC_GEMM_GRF=128` on 8-lane GPUs | 256 there | the default register file for gemm_x8 too (no spills at 16 tokens without `ARC_X8_W`; spills with it or with 32 tokens, except H8). Since 2026-11-08 also the DP4a GEMM of iGPUs (it spills there: 6x slower on the 125H) | 8 |
 | `ARC_GEMM_CG` on iGPUs | 1 | since 2026-11-08 also the DP4a GEMM of iGPUs without XMX switches, when set (bit-identical) | 8 |
@@ -135,7 +199,7 @@ All the switches (environment variables; each is read once per process):
 | `ARC_H8_REUSE=0` | on | H8 GEMMs on the same input (q / k / v, gate / up, qkv / z) rotate it before each GEMM again, instead of once (`h8_act`; 2026-11-12, the same results: the 27B on the laptop 400 -> 256 rotations a prompt, -30 % of their time) | 8 |
 | `ARC_H8_FUSE=0` | on | H8's weight rotation after `decode_w8` again, instead of in one pass with the decode (`decode.cl h8r_decode`); the same values | 8 |
 | `ARC_H8_GRF=128` / `256` | 128 on discrete cards with 16-lane registers since 2026-11-17 (a Pro B70's 27B 4K prompt 2,725 -> 2,772 tok/s, `h8_decode` 61.9 -> 43.7 ms, the same logits; issue #27), 256 on iGPUs | the H8 rotation kernels (`h8r_colmax`, `h8r_weights`, `h8r_act`, `h8r_decode`, `rmsnorm_h8r`) at 128 registers, twice the threads per core, on GPUs whose registers hold 16 floats (Xe2 / Xe3: the B-series, Lunar / Panther Lake); ignored on Xe-LPG (the 125H, 140T, 285H), where 128 spills 8-16 KB. ocloc `bmg` / `ptl` (2026-11-17): no spill in any of them at 128. The register file changes no arithmetic; a B60 / B70 / B390 to measure (`--prof`: `h8_decode`, `h8_act`) | – |
-| `ARC_XMX_SPEED=1` | off | the start-time speed check (a model-sized GEMM, XMX against DP4a) on discrete cards too, and under `ARC_XMX_TRY` (tests); iGPUs with XMX always run it | 8 |
+| `ARC_XMX_SPEED=1` | off | the start-time speed check (a model-sized GEMM, XMX against DP4a) on every GPU with XMX, and under `ARC_XMX_TRY` (tests): DP4a then stays where it is faster. Without the switch only Alchemist runs it, for models outside its preset (the iGPUs too until 2026-12-26) | 8 |
 | `ARC_XMX_TRY=1` / `2` / `3` | off | tests on a GPU without XMX (or any GPU): the XMX check and switches as if it had XMX; `2` DP4a in place of DPAS (right), `3` a wrong kernel (the check must refuse it). With `ARC_140T=1`: the 140T preset emulated | 8 |
 | `ARC_NO_SG8=1` | off | the 16-lane kernels on a GPU with 8-lane sub-groups (tests) | – |
 | `ARC_GEMM_2D=0` / `ARC_GEMM_2D_PF=0` | on, where the driver offers them with XMX | the XMX prompt GEMM's activations by 2D block loads (one load for 8 token rows x 64 bytes), with a prefetch of the next 64 bytes; these switches turn them off | 8 |
@@ -162,7 +226,7 @@ All the switches (environment variables; each is read once per process):
 | `ARC_MOE_W8_INLINE=0` / `1` | 0 on every kind | decode + GEMM's expert tile decoding its own weights into local memory, no `decode_w8` pass: 1 the column group's whole K at once (2026-12-19; a Pro B70 slower at every width, #122). Bit for bit with `decode_w8` + the tile (`gemm_check --stage experts` compares them on the card, on a standard MoE model such as Qwen3.6; with `ARC_MOE_RG_MAX=0 ARC_MOE_GEMM_MIN=16` where the card's 1,408-token chunk takes moe_rg). Its slab form (`=2`, 2026-12-21) was deleted the same day (the 140V -13 %, #128); `=2` now takes `=1`. `--prof` prints the tiles per expert |
 | `ARC_MOE_W8_CACHE_GB=auto` / `N` | off on every kind | keeps decoded copies of the prompt chunks' experts in GPU memory that the model, the context and the expert cache leave free: `auto` all of it but 1.5 GiB (discrete cards), `N` at most N GiB. For cards where every expert fits the GPU; not for experts with a residual (the default and precise modes' one-scale form). Bit for bit (WitcherWanderer, #305) |
 | `ARC_MOE_XUNPACK=0` / `1`, `ARC_MOE_XUNPACK_NT=1`..`8` | 0 on every kind; NT 4 | the same expert tile decoding its weights into registers instead of local memory (2026-12-21): each lane decodes its column's superblock once for NT 16-slot tiles of the expert, then their sums run over it in turn; no local copy, no barrier, no K limit. =1 turns the decoding tile on too. Bit for bit with `decode_w8` + the tile (`gemm_check --stage experts` has a row for it, "into registers"). Its gain is capped at `decode_w8`'s share of a prompt (`--prof`: about 8 % on a Pro B50, 13-15 % on a B70); NT trades decodes for registers (256 a thread). 16-lane XMX and the DP4a form; the 8-lane XMX tile (`gemm_x8.cl`, the 140T and Alchemist) has no such form yet. Only where the tile runs on XMX (emulated XMX too, for the checks); on DP4a the plain tile, said once (2026-12-22: every DP4a reading a loss, the Arc 140T's Qwen4 4K prompt 664 tok/s against 595 / 209 / 544 / 473 at XUNPACK_NT 1 / 2 / 4 / 8, #127). A B580 (#123, Qwen4 IQ3_S fast 4K): -5.9 / -7.8 / -15.8 / -14.3 % at NT 1 / 2 / 4 / 8, `decode_w8` 225.7 -> 11.1 ms but the tiles 339 -> 674-863 ms |
-| `ARC_MOE_ONE=0` / `1` / `16` / `32` / `64` | 1 in Qwen4's fast mode on a B580 and a B60 since 2026-12-24, in its precise modes there and on Alchemist since the same day (every Alchemist card with DPAS since 2026-12-26); off elsewhere | the experts of prompt chunks (XMX of 16 or 8 lanes, else DP4a) with one weight scale a column and one activation scale a token (`moe_one.cl`, its weights from `decode_w8_one`): the sums stay in the DPAS accumulators; 16 slots × that many columns a sub-group (1 = 64). Precise mode runs both passes in one tile. Not bit for bit: KL-checked. Extra VRAM: one more copy of a chunk's expert inputs, ~16 MiB at 4K, twice that in precise mode, and `ARC_MOE_ONE_RES`'s 32 MiB |
+| `ARC_MOE_ONE=0` / `1` / `16` / `32` / `64` | 1 in Qwen4's fast mode on a B580 and a B60 since 2026-12-24, in its precise modes there and on Alchemist since the same day (every Alchemist card with DPAS since 2026-12-26); on the iGPUs with XMX since 2026-12-26, in the modes the cards of the same lanes take it; off elsewhere | the experts of prompt chunks (XMX of 16 or 8 lanes, else DP4a) with one weight scale a column and one activation scale a token (`moe_one.cl`, its weights from `decode_w8_one`): the sums stay in the DPAS accumulators; 16 slots × that many columns a sub-group (1 = 64). Precise mode runs both passes in one tile. Not bit for bit: KL-checked. Extra VRAM: one more copy of a chunk's expert inputs, ~16 MiB at 4K, twice that in precise mode, and `ARC_MOE_ONE_RES`'s 32 MiB |
 | `ARC_MOE_ONE_RES=0` / `1` / `2` / `3` | 3 in the precise modes, 0 in the fast mode (with `ARC_MOE_ONE`) | the matrices whose rounding to one scale is kept in a second plane of 4 bits a value and added in the same tile: 1 the gate and up, 2 the down, 3 all, 0 none. Without it the experts are faster and less accurate |
 | `ARC_MOE_XGROUP=0`..`8` | 0 on every kind | decode + GEMM's expert tile after `decode_w8` reading each superblock's decoded words and header into registers once for N 16-slot tiles of the expert, not once a tile (2026-12-21): a work-group per column group and expert, `ARC_MOE_W8I_WY` sub-groups (8). At a 4,096-row chunk an expert has ~8 tiles, so its weights are read up to N times less. Bit for bit with the tile (`gemm_check --stage experts`: its row "the tile groups over decode_w8's words"). 256 registers; not with the decoding tile (`ARC_MOE_W8_INLINE` / `ARC_MOE_XUNPACK` win), situ, the lean tile (`ARC_MOE_LEAN`, on by default on the B-series: it wins, one line), or the 8-lane XMX tile. Only where the tile runs on XMX (emulated XMX too, for the checks); on DP4a the plain tile, said once (2026-12-22: every DP4a reading a loss, the Arc 140T's Qwen4 4K prompt 664 tok/s against 595 / 209 / 544 / 473 at XUNPACK_NT 1 / 2 / 4 / 8, #127). Two B70s (#131, `ARC_MOE_LEAN=0`): -11.9 / -15.5 / -31.9 % at N 2 / 4 / 8; a B580 (#123): -12.6 / -15.2 / -18.3 % at N 2 / 4 / 8, the lean tile alone +4.2 % |
 | `ARC_MOE_ROUTE_EPI=1` / `0` | on Alchemist since 2026-12-24 (an A770: the Qwen3.6 35B 68.7 -> 72.7 tok/s, Qwen4 56.0 -> 57.9); off on every other kind until measured | one token of a MoE model with a shared expert (Qwen3.5 / 3.6, Qwen4) or of Inkling 2, on one GPU: the routing (`moe_route`) runs in the last step of the launch that writes the router's logits, done by the sub-group that finishes last (one launch a MoE layer fewer); bit for bit |
@@ -238,8 +302,8 @@ which changes the numbers and needs a KL check before it could become a default.
 
 The environment switches live in `zero/xe2/` (`engine_xe2.h`, `engine_xw.h`, `engine_moe_xw.h`) and
 `zero/engine_h8.h`. They act on GPUs that offer XMX and pass its start-time checks: discrete cards (one card or the
-multi-GPU shards on them), and iGPUs with XMX whose speed check finds XMX faster (Lunar / Panther Lake, the B390) or
-that run the Arc 140T preset. Most defaults that came from a B60 or B70 test `!zrt::integrated()` and 16-lane XMX, so
+multi-GPU shards on them) and iGPUs with XMX (until 2026-12-26 only where a speed check found XMX faster, or in the
+Arc 140T preset). Most defaults that came from a B60 or B70 test `!zrt::integrated()` and 16-lane XMX, so
 the iGPUs and Alchemist keep their own (the table at the top). On the 125H (no XMX) every kernel is built exactly as
 before (checked: the same kernel builds, bit-identical logits): the tuned iGPU path stays safe from settings meant
 for the B-series. (On the 125H iGPU, forced on with
@@ -948,7 +1012,8 @@ with `-MoeModel` the 35B's `ARC_MOE_CG` / `ARC_MOE_WY` shapes and H8 there.
 | Panther Lake (B390 and others), `ptl-h` | real `dpas.8x8` in all 19 builds (W8 100-103, Q8_0, Q4_K, Q5_K, Q6_K, each with and without per-32 activations, H8R, the MoE tiles at 128 and 256 registers), no DP4a left, 16 2D loads, **no spills** (read 2026-11-07) | yes | 128 |
 | Arrow Lake H (140T), `arl-h` | `gemm_x8.cl`: real `dpas.8x8 (8\|M0)` in all W8 and H8 layouts, no spills (read again 2026-11-07 with the 140T's options, 256 registers: scratch 0 in all ten). For the same 16 DPAS it has ~2,430 instructions against Panther Lake's ~1,890, each DPAS covering 8 columns instead of 16: about 2.5x the vector work per multiply. Native types stay on DP4a | no | 256 (the 16-lane form spilled with 128: its registers are 32 bytes) |
 
-**The start-time speed check on iGPUs with XMX (2026-11-07).** After the bit-for-bit check, an iGPU with 16-lane XMX
+**The start-time speed check on iGPUs with XMX (2026-11-07; no longer by default there since 2026-12-26,
+`ARC_XMX_SPEED=1` runs it).** After the bit-for-bit check, an iGPU with 16-lane XMX
 times a GEMM of a model's size (512 tokens x 17,408 x 5,120, the 27B's gate: 89 MB of weights, past the caches), as the
 engine launches it, 2D loads included. Best of 3 each after a warm-up; XMX is taken only if at least 3 % faster. DP4a is
 timed as it would run without XMX: the GPU's own defaults, not the discrete cards' switches (128 registers made the 125H's
@@ -970,7 +1035,7 @@ DP4a GEMM 4.7x slower in this check, 47 ms against 10). If XMX loses, those swit
   up / down 3.54-3.70 s each against 2.25-2.30 s (1.6x). Generation is the same either way (5.9-6.0 tok/s: GEMVs). With
   H8 on top, 106-112 tok/s. The start-time speed check (a 64 x 64 x 1024 GEMM) had found XMX 17 % faster and taken it:
   that small shape stays in the caches, and with 8 columns per sub-group the real GEMMs read activations twice as often.
-- **Since then XMX is off on 8-lane GPUs** (the GPU runs as with `ARC_NO_XMX=1`, which is the 180 tok/s above);
+- **Since then, until 2026-12-26, XMX was off on 8-lane GPUs** (the GPU runs as with `ARC_NO_XMX=1`, which is the 180 tok/s above);
   `ARC_XMX_FORCE=1` takes it, with the bit-for-bit check. The speed check is gone.
 - **Variants for the 140T's owner to measure (2026-11-07): `bench\igpu_sweep.ps1`.** `ARC_X8_W=1` (both halves in one
   sub-group), `ARC_GEMM_GRF=128`, and the tiles that already applied (`ARC_GEMM_TM` / `_CG` / `_WGY` / `_RG`), all with
@@ -1810,6 +1875,7 @@ user's log could not show whether it ran).
 | `ARC_QSA_ALWAYS=1` | QSA's sparse attention even where every row sees all its blocks (a test of the sparse path) |
 | `ARC_DBG_PLE=file` | Flash Next: the last row's key, value, streams and gated values written to a file, to compare with `tools/ref_forward REF_DBG_PLE` |
 | `ARC_TEST_DRIVER=x.y.z.w` | the driver-version warning checked as if the driver were that one (a test of the warning) |
+| `ARC_HW_THREADS=N` | a developer-only setting on any GPU: `zrt::hw_threads()` reports N GPU threads (EUs x threads per EU), e.g. 1,024 for an A380 on an A750, to the defaults and launch grids that depend on it. It changes no EU, clock, memory or work the GPU runs, so its times are not another card's. Unset, or not a positive integer (a warning line): the GPU's own count. One line says the override |
 | `ARC_DS_LM=n` | DeepSeek-V4.1: the layer-major segment's length (0: the default) |
 | `ARC_HCF_NB=1/2/4` | Flash Next's f32 HC GEMM: output columns a work-item; bit-identical at any value |
 | `ARC_XSPLIT_TAB=0/1/2` | MoE: the split-layer expert table's host wait (1, the default on every GPU since 2026-11-21; 2 only that wait; 0 as before) |

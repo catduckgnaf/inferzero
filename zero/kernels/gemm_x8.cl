@@ -102,7 +102,11 @@ inline int8 x8_mad(int8 a, int8 b, int8 c) {
   }
 #endif
 #if defined(X8_DPASW) && !defined(X8_EMU)
+#ifdef cl_intel_subgroup_split_matrix_multiply_accumulate
 #pragma OPENCL EXTENSION cl_intel_subgroup_split_matrix_multiply_accumulate : enable
+#else  // (the Arc 140T: the driver does not list it, ocloc 26.40 builds it for arl-h once declared, 2026-12-26)
+int8 __attribute__((overloadable)) intel_sub_group_i8_i8_split_matrix_mad_k32(int4 a, int8 b, int8 acc);
+#endif
 #define X8_SPLIT 1
 #define X8_AMAD(a, b, c) intel_sub_group_i8_i8_split_matrix_mad_k32((a), (b), (c))
 #else
