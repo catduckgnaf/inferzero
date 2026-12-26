@@ -97,11 +97,16 @@ That property is what every speed change is held to:
 
   In fast mode the first run of each was still reading experts, so one run each is left: A770 73.00 / 68.16 / 70.26,
   B580 94.27 / 86.22 / 91.23. While drafting (fast), the A770 (every expert on the card): code 101.50, 101.65 ->
-  102.85, 102.48, 23.7-24.0 -> 23.7 ms a check; story 71.81 -> 71.85, 20.9 ms a check both. The B580 (70 % of the
-  experts on the card): code 114.89, 103.99 -> 109.00, 108.48; story, one fixed cache list restored before every run,
-  86.31, 92.28, 86.33 -> 80.50, 86.69, 71.02, 80.88, with the same slots, misses and accepted drafts. That spread
-  follows the reading of the missed experts, 885-1,721 ms of a run: the checks without it take 1,357-1,597 -> 1,177-1,750
-  ms, 1,439 -> 1,410 on average. (One old run at 45 tok/s left out: the box was busy.)
+  102.85, 102.48, 23.7-24.0 -> 23.7 ms a check; story 71.81 -> 71.85, 20.9 ms a check both. The B580 on a quiet box,
+  story, one fixed cache list restored before every run, old and new in turns:
+
+  | B580, story, drafting, tok/s | Before | After |
+  |---|---|---|
+  | Qwen4 UD-IQ2_XXS (70 % of the experts on the card) | 91.16, 91.30, 91.39, 91.33, 89.53, 91.45 | 91.16, 91.33, 91.68, 89.97, 91.59, 91.63 |
+  | Qwen3.5 9B UD-Q4_K_XL (all on the card) | 89.84, 89.86, 89.81, 89.76 | 89.81, 89.81, 89.88, 89.82 |
+
+  Earlier Qwen4 story runs beside other jobs gave 86.3-92.3 -> 71.0-86.7: the time to read the missed experts moved
+  between 885 and 1,721 ms a run there, against 1,098-1,176 here.
 
   What a loaded drafter still costs, about 2.5 % of generation and 3-4 % of a 4K prompt, is its layer's keys and values.
   Launches a token on the B580, fast: 794 without a drafter, 829 -> 812 with one.
