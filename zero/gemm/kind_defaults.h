@@ -643,8 +643,7 @@ inline int batch_default(Kind k, bool integrated, bool sg8, Kmd kmd) {
 // iGPU that has XMX according to their architecture"). The numbers in defaults_for are the cards'. An owner's older
 // "slower" there does not keep a form off (the user, the same day: those timings came before H8 wide and DPAS / DPASW):
 // the 140T's hc_down2 was timed on DP4a (hc_down +32 %, #127), a 130V's hc_cnorm with hc_upmix before today's forms
-// (600
-// against 622 tok/s, #128). Off there all the same:
+// (600 against 622 tok/s, #128). Off there all the same:
 //  - what an owner timed slower with the very kernel of today: attn_fa at fz 1 on the 140T (#127); on a B390 gdn_ahead
 //    (17.5-18.5 against 10.4-11 ms a layer; off on Lunar Lake too, not timed there) and moe_lean_dn2d (2.95 against
 //    2.78 ms) (#126);

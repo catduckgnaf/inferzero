@@ -1283,8 +1283,8 @@
     } catch (const zrt::GpuWaitError&) {
       throw;
     } catch (const std::exception& e) {  // (no room for it: a smaller head only saves time)
-      LOG_WRN("ARC_MTP_VOCAB=%d: no memory for its %.0f MB (%s): the full head drafts\n", want, sub.size() / 1e6,
-          e.what());
+      LOG_WRN("ARC_MTP_VOCAB=%d: no memory for its %.0f MB (%s): the full head drafts\n", want,
+              sub.size() / 1e6, e.what());
       return;
     }
     draft_head_.N = N;
