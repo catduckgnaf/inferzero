@@ -986,7 +986,8 @@
       if (got.slow) xe2_ = false;
     }
     // (ARC_MOE_XW8=1 on an 8-lane iGPU whose XMX is off (its start check refused it): moe_xw8's tiles checked
-    //  alone (xmx_check mode 2) and used by themselves, the dense GEMMs on DP4a as before. Once per kind of GPU in a process. The Researcher's review of 365ef767)
+    //  alone (xmx_check mode 2) and used by themselves, the dense GEMMs on DP4a as before. Once per kind of GPU in
+    //  a process. The Researcher's review of 365ef767)
     // (ARC_MOE_XW8_TEST=2 / 3, a test on an 8-lane iGPU without XMX (the 125H): this path with the DPAS emulated, right
     //  / wrong, as ARC_XMX_TRY=2 / 3 are for the rest, which they would turn on)
     moe_xw8_solo_ = false;

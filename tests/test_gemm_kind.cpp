@@ -125,9 +125,10 @@ int main() {
           d(K::Xe3LPG, 0).moe_rg_fold && d(K::Xe3LPG, 0).moe_rg_kq && d(K::Xe3LPG, 0).hc_upmix &&
           d(K::Xe2LPG, 0).moe_rg_xmx && d(K::Xe2LPG, 0).moe_rg_fold && !d(K::XeLPG, 896).moe_rg_xmx &&
           !d(K::XeLPG, 896).moe_rg_fold && !d(K::XeHPG, 4096).moe_rg_xmx);
-  def("the DeltaNet's products made ahead on the B-series only, in pieces of 2,048",
+  def("the DeltaNet's products made ahead on the 16-lane XMX kinds only, in pieces of 2,048",
       d(K::Xe2HPG, 1280).gdn_ahead == 2048 && d(K::Xe2HPG, 2048).gdn_ahead == 2048 &&
-          d(K::Xe3LPG, 0).gdn_ahead == 2048 && d(K::Xe2LPG, 0).gdn_ahead == 2048 && !d(K::XeHPG, 4096).gdn_ahead && !d(K::XeLPG, 896).gdn_ahead &&
+          d(K::Xe3LPG, 0).gdn_ahead == 2048 && d(K::Xe2LPG, 0).gdn_ahead == 2048 && !d(K::XeHPG, 4096).gdn_ahead &&
+          !d(K::XeLPG, 896).gdn_ahead &&
           !d(K::XeLPGPlus, 1024).gdn_ahead && !d(K::XeLP, 0).gdn_ahead && !d(K::XeHPC, 0).gdn_ahead);
   bool f32x_rest = false;
   for (int k = 0; k < (int)K::Count; ++k) f32x_rest = f32x_rest || (!like_b((K)k) && d((K)k, 0).f32_xmx);
