@@ -198,6 +198,7 @@ struct Dev {
   // (ARC_LAUNCH_STATS: kernels appended since the immediate list's last cut, zrt::cut_note; atomic: the expert cache's
   //  prefetch thread waits on this GPU too)
   std::atomic<uint32_t> ls_k{0};
+  std::atomic<uint64_t> ln_n{0};  // (ARC_LAUNCH_STATS: this GPU's launches in all, a split model's count a card)
   // (host syncs of `cl` that finished: everything appended before one has run. Engine::write_nowait uses its staging
   //  again only once this has moved on since its copy; design-step-waits.md step 2)
   std::atomic<uint64_t> sync_gen{0};
@@ -2282,6 +2283,11 @@ inline void dep_launch(const ZKernel* k) {
   else dep_steps.launch(uses);
 }
 inline std::atomic<uint64_t> launch_n{0}, launch_ns{0}, setarg_ns{0};
+// (the launches of one step of a feature, a picture, a draft, a card of a split: "launches, KEY: N (WHAT)", the lines
+//  tests/test_launch_budget.ps1 and .sh read; nothing without ARC_LAUNCH_STATS)
+inline void print_launches(const std::string& key, double n, const std::string& what) {
+  if (launch_stats) printf("launches, %s: %.0f (%s)\n", key.c_str(), n, what.c_str());
+}
 struct LaunchTimer {
   std::atomic<uint64_t>& acc;
   std::chrono::steady_clock::time_point t0 = launch_stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -2576,7 +2582,10 @@ inline cl_int clEnqueueNDRangeKernel(cl_command_queue, cl_kernel k, cl_uint dim,
     return -54;  // (CL_INVALID_WORK_GROUP_SIZE)
   }
   if (zrt::launch_dry.load(std::memory_order_relaxed)) return CL_SUCCESS;  // (runz --spill-dry: made, not run)
-  if (zrt::launch_stats) zrt::D().ls_k.fetch_add(1, std::memory_order_relaxed);  // (a segment has a kernel: the next cut ends it)
+  if (zrt::launch_stats) {
+    zrt::D().ls_k.fetch_add(1, std::memory_order_relaxed);  // (a segment has a kernel: the next cut ends it)
+    zrt::D().g().ln_n.fetch_add(1, std::memory_order_relaxed);  // (a sum thread's: its GPU's)
+  }
   zrt::last_k = k;
   if (zrt::dep_stats) zrt::dep_launch(k);
   gpufail::last_kernel.store(k->name.c_str(), std::memory_order_relaxed);  // (the failsafe's messages)

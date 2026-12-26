@@ -99,7 +99,9 @@ int main(int argc, char** argv) {
     if (warm) enc.encode(std::vector<float>(16000, 0.0f), n_tok);
     std::vector<float> e = enc.encode(s, n_tok);  // (the first run builds the kernels)
     eng.profile = getenv("ARC_PROF") != nullptr;
+    const uint64_t ln0 = zrt::launch_n;
     e = enc.encode(s, n_tok);
+    zrt::print_launches("audio", (double)(zrt::launch_n - ln0), std::to_string(n_tok) + " tokens");
     printf("encoder: %d tokens, %.1f ms (%.1fx real time); GPU with the encoder %.2f GiB\n", n_tok, enc.encode_ms,
            s.size() / 16.0 / enc.encode_ms, eng.gpu_bytes / 1073741824.0);
     if (eng.profile) {

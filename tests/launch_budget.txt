@@ -100,3 +100,93 @@ Inkling-2-Mini-UD-IQ4_XS.gguf	Intel(R) Arc(TM) A770 Graphics 0x56a0	1219	385	314
 Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) A770 Graphics 0x56a0	886	261	1770	-	2 3 1 8 7	17445696	9534337600	1070
 Nemotron-Labs-Cascade-3-30B-A3B.i1-IQ4_XS.gguf	Intel(R) Arc(TM) A770 Graphics 0x56a0	403	-	672	-	-	7363840	3954088128	1360
 Nemotron-Labs-Cascade-3-30B-A3B.i1-IQ4_XS.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	426	-	742	-	-	7363840	3954088128	810
+#
+# The features of a model: the launches of one step of each, beside the two runs above. Both scripts read these lines:
+#   @run  feature, model file, mode, line, floor, variables, command (tab-separated, "-" for none)
+#   @row  feature, model file, card, mode, launches
+# An @run line is a feature's one run, for every card: the command prints "launches, LINE: N (what)" under
+# ARC_LAUNCH_STATS=1 (zero/clrt.h print_launches), and N is what its @row for the card holds. The same command on
+# several lines runs once. The mode: fast, balanced or precise (--mode), - the default. In the command: {m} the model,
+# {dir} its folder, {f:NAME} another file (beside the model, in the folder above, else the only one of that name),
+# {wav} 30 s of silence, {tmp} a temporary folder. One model a feature where the code is shared; a model with a path of
+# its own gets @run lines of its own. The rows come from test_launch_budget.sh --write, never by hand; a feature with no
+# @row for a card is said and skipped there.
+# The floors are 3.7's table summed, "-" where it has none:
+#   a picture      27 layers x 5 = 135 (Qwen4's encoder; the patches' embedding and the merger are not in the table)
+#   30 s of audio  24 layers x 5 = 120 (Qwen3-ASR's; its convolutions and projector are not in the table)
+#   Whisper        large-v3: 32 layers x 5 = 160 an encoder window, 32 x 8 + the head = 257 a token. model.bin is the
+#                  folder's one Whisper model: with another size (turbo: 4 layers in the decoder) the rows differ
+#   a check        a token's floor: its rows share the launches. The 4B 32 x 5 + 1 = 161, Glimmer 261, Inkling 385
+#   several chats  a token's, 161: the chats' rows share the launches
+#   a split        by tensors every card runs every layer: 161 (the sums are not in the table). By layers the cards
+#                  share 161, each its own layers: no floor a card
+#   the modes      a token's, whatever the mode
+# A drafter's lines give the fewest launches of a step in the run (expert misses and the rows of accepted drafts add
+# some); its check of N rows is N - 1 drafts and the token, unsure drafts kept (--mtp-min-p 0, ARC_DFL_P=0). MTP drafts
+# one token a step at --mtp-drafts 1, DFlash2 and DSpark a block. Both splits run on one GPU (ARC_TP_SIM=1): the sums go
+# the way they do there.
+# prompt-misses: a 512 chunk of real text with 4 GB of expert cache, empty at the start (a prompt without misses prints
+# another line name, so it is an ERROR here and not a row). Qwen4 UD-IQ4_XS does not fit in 12 or 16 GB, so its prompt
+# rows (fast, precise) are prompt-misses lines too.
+@run	picture-300	Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf	-	picture	135	-	vision_testz {m} {f:mmproj-BF16.gguf} bench/small-text.png 300
+@run	picture-1110	Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf	-	picture	135	-	vision_testz {m} {f:mmproj-BF16.gguf} bench/small-text.png 1110
+@run	audio-30s	Qwen3-ASR-1.7B-Q8_0.gguf	-	audio	120	-	asr_testz {m} {f:mmproj-Qwen3-ASR-1.7B-Q8_0.gguf} {wav} --no-text
+@run	whisper-encoder	model.bin	-	whisper-encoder	160	-	transcribez {wav} --model {dir} --lang en --dump-logits {tmp}/whisper.bin
+@run	whisper-token	model.bin	-	whisper-token	257	-	transcribez {wav} --model {dir} --lang en --dump-logits {tmp}/whisper.bin
+@run	mtp-draft	Qwen3.5-4B-UD-Q4_K_XL.gguf	-	draft	-	-	runz {m} --mtp --mtp-min-p 0 --mtp-drafts 1 --text-file tests/draft_prompt_code.txt --ctx 4096 --n 64
+@run	mtp-check-2	Qwen3.5-4B-UD-Q4_K_XL.gguf	-	check-2	161	-	runz {m} --mtp --mtp-min-p 0 --mtp-drafts 1 --text-file tests/draft_prompt_code.txt --ctx 4096 --n 64
+@run	mtp-check-4	Qwen3.5-4B-UD-Q4_K_XL.gguf	-	check-4	161	-	runz {m} --mtp --mtp-min-p 0 --mtp-drafts 3 --text-file tests/draft_prompt_code.txt --ctx 4096 --n 64
+@run	mtp-check-8	Qwen3.5-4B-UD-Q4_K_XL.gguf	-	check-8	161	-	runz {m} --mtp --mtp-min-p 0 --mtp-drafts 7 --text-file tests/draft_prompt_code.txt --ctx 4096 --n 64
+@run	dflash-draft	Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf	-	draft	-	ARC_DFL_P=0	runz {m} --dflash {f:dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf} --mtp-drafts 7 --text-file tests/draft_prompt_code.txt --ctx 4096 --n 64
+@run	dflash-check-2	Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf	-	check-2	261	ARC_DFL_P=0	runz {m} --dflash {f:dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf} --mtp-drafts 1 --text-file tests/draft_prompt_code.txt --ctx 4096 --n 64
+@run	dflash-check-4	Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf	-	check-4	261	ARC_DFL_P=0	runz {m} --dflash {f:dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf} --mtp-drafts 3 --text-file tests/draft_prompt_code.txt --ctx 4096 --n 64
+@run	dflash-check-8	Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf	-	check-8	261	ARC_DFL_P=0	runz {m} --dflash {f:dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf} --mtp-drafts 7 --text-file tests/draft_prompt_code.txt --ctx 4096 --n 64
+@run	dspark-draft	Inkling-2-Mini-UD-IQ4_XS.gguf	-	draft	-	-	runz {m} --dspark {f:dspark-Inkling-2-Mini-Q8_0.gguf} --mtp-drafts 7 --text-file tests/draft_prompt_code.txt --ctx 4096 --n 64
+@run	dspark-check-2	Inkling-2-Mini-UD-IQ4_XS.gguf	-	check-2	385	-	runz {m} --dspark {f:dspark-Inkling-2-Mini-Q8_0.gguf} --mtp-drafts 1 --text-file tests/draft_prompt_code.txt --ctx 4096 --n 64
+@run	dspark-check-4	Inkling-2-Mini-UD-IQ4_XS.gguf	-	check-4	385	-	runz {m} --dspark {f:dspark-Inkling-2-Mini-Q8_0.gguf} --mtp-drafts 3 --text-file tests/draft_prompt_code.txt --ctx 4096 --n 64
+@run	dspark-check-8	Inkling-2-Mini-UD-IQ4_XS.gguf	-	check-8	385	-	runz {m} --dspark {f:dspark-Inkling-2-Mini-Q8_0.gguf} --mtp-drafts 7 --text-file tests/draft_prompt_code.txt --ctx 4096 --n 64
+@run	layers-card-0	Qwen3.5-4B-UD-Q4_K_XL.gguf	-	card-0	-	ARC_TP_SIM=1	runz {m} --gpus 2 --split layer --bench-pp 512 --n 32
+@run	layers-card-1	Qwen3.5-4B-UD-Q4_K_XL.gguf	-	card-1	-	ARC_TP_SIM=1	runz {m} --gpus 2 --split layer --bench-pp 512 --n 32
+@run	tensors-card-0	Qwen3.5-4B-UD-Q4_K_XL.gguf	-	card-0	161	ARC_TP_SIM=1	runz {m} --gpus 2 --split tensor --bench-pp 512 --n 32
+@run	tensors-card-1	Qwen3.5-4B-UD-Q4_K_XL.gguf	-	card-1	161	ARC_TP_SIM=1	runz {m} --gpus 2 --split tensor --bench-pp 512 --n 32
+@run	slots-2	Qwen3.5-4B-UD-Q4_K_XL.gguf	-	slots-2	161	-	runz {m} --bench-batch 4 --text-file tests/draft_prompt_code.txt --n 1
+@run	slots-4	Qwen3.5-4B-UD-Q4_K_XL.gguf	-	slots-4	161	-	runz {m} --bench-batch 4 --text-file tests/draft_prompt_code.txt --n 1
+@run	prompt-misses	Qwen3.6-35B-A3B-UD-IQ4_XS.gguf	-	prompt-misses	-	ARC_XCACHE_GB=4 ARC_XWARM=0 ARC_BENCH_RUNS=1	runz {m} --text-file LICENSE --bench-pp 512 --n 0
+@run	token	Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf	fast	token	403	-	runz {m} --bench-pp 512 --n 32
+@run	prompt	Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf	fast	prompt-misses	-	-	runz {m} --bench-pp 512 --n 32
+@run	token	Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf	precise	token	403	-	runz {m} --bench-pp 512 --n 32
+@run	prompt	Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf	precise	prompt-misses	-	-	runz {m} --bench-pp 512 --n 32
+@run	token	Qwen3.5-9B-UD-Q4_K_XL.gguf	fast	token	161	-	runz {m} --bench-pp 512 --n 32
+@run	prompt	Qwen3.5-9B-UD-Q4_K_XL.gguf	fast	prompt	-	-	runz {m} --bench-pp 512 --n 32
+@run	token	Qwen3.5-9B-UD-Q4_K_XL.gguf	precise	token	161	-	runz {m} --bench-pp 512 --n 32
+@run	prompt	Qwen3.5-9B-UD-Q4_K_XL.gguf	precise	prompt	-	-	runz {m} --bench-pp 512 --n 32
+@row	picture-300	Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	660
+@row	picture-1110	Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	1318
+@row	audio-30s	Qwen3-ASR-1.7B-Q8_0.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	881
+@row	whisper-encoder	model.bin	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	427
+@row	whisper-token	model.bin	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	547
+@row	mtp-draft	Qwen3.5-4B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	20
+@row	mtp-check-2	Qwen3.5-4B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	475
+@row	mtp-check-4	Qwen3.5-4B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	475
+@row	mtp-check-8	Qwen3.5-4B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	475
+@row	dflash-check-2	Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	896
+@row	dflash-check-4	Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	896
+@row	dflash-draft	Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	126
+@row	dflash-check-8	Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	1000
+@row	dspark-check-2	Inkling-2-Mini-UD-IQ4_XS.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	1860
+@row	dspark-check-4	Inkling-2-Mini-UD-IQ4_XS.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	1860
+@row	dspark-draft	Inkling-2-Mini-UD-IQ4_XS.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	89
+@row	dspark-check-8	Inkling-2-Mini-UD-IQ4_XS.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	1860
+@row	layers-card-0	Qwen3.5-4B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	215
+@row	layers-card-1	Qwen3.5-4B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	213
+@row	tensors-card-0	Qwen3.5-4B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	491
+@row	tensors-card-1	Qwen3.5-4B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	491
+@row	slots-2	Qwen3.5-4B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	498
+@row	slots-4	Qwen3.5-4B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	642
+@row	prompt-misses	Qwen3.6-35B-A3B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	1295
+@row	token	Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	fast	775
+@row	token	Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	precise	816
+@row	token	Qwen3.5-9B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	fast	427
+@row	prompt	Qwen3.5-9B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	fast	708
+@row	token	Qwen3.5-9B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	precise	427
+@row	prompt	Qwen3.5-9B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	precise	708

@@ -32,7 +32,7 @@
     InkMat q, k, v, o, gate, rel, sink, kcp, vcp, router;
     cl_mem res_q = nullptr, ffn_res_q = nullptr, an = nullptr, inorm[3] = {nullptr, nullptr, nullptr}, fn = nullptr;
     cl_mem q_clip = nullptr, rel_clip = nullptr, rel_bias = nullptr, k_conv = nullptr, v_conv = nullptr;
-    cl_mem bias_x = nullptr;  // (rel_bias as ink_attn_x reads it, with the plan's tile=3: xe2/engine_ink_x.h)
+    cl_mem bias_x = nullptr;  // (rel_bias as ink_attn_x reads it, with the plan's tile=3: gemm/strategies/ink_attn.h)
     cl_mem post_conv = nullptr, ffn_conv = nullptr, probs_b = nullptr, gu_scale = nullptr, dn_scale = nullptr;
     cl_mem gu = nullptr, dn = nullptr;  // (the experts' raw rows)
     uint32_t gu_type = 0, dn_type = 0;

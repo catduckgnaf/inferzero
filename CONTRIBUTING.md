@@ -168,7 +168,9 @@ saves a round trip; most items take a minute on a small change.
     that spills is fine where it measures faster ([docs/spills.md](docs/spills.md), "The rule");
   - **no more kernel launches than the budget:** `tests/test_launch_budget.ps1` (on Linux
     `tests/test_launch_budget.sh`, the same checks and rows) passes on your card's rows
-    (`tests/launch_budget.txt`: a generated token's launches and a 512-row prompt chunk's, per model). A count above its
+    (`tests/launch_budget.txt`: a generated token's launches and a 512-row prompt chunk's, per model, and one count for
+    each feature: a picture, 30 s of audio, Whisper, the drafters' drafts and checks, a card of each split, several chats
+    at once, a prompt that reads experts, the modes; `-Feature KEY` / `--feature KEY` runs one). A count above its
     row fails (OVER): a launch was added, and a generated token's launches cost time on the B-series even when its
     kernels are tiny. A count below its row is a gain: lower the row in the same commit;
   - a change to `zero/mgpu/` or to what a shard holds: `tests/test_split_sim.cpp` prints ALL OK (a small one-mixer

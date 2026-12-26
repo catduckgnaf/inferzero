@@ -566,6 +566,8 @@ static int run_pp(const std::string& model, const EngineOptions& eo, int gpus, c
   std::vector<int> gen;
   std::vector<double> step_ms;
   MtpRunStats mtp_stats;
+  std::vector<uint64_t> ln0;  // (ARC_LAUNCH_STATS: each card's launches before the generated tokens)
+  for (int r = 0; r < gpus; ++r) ln0.push_back(zrt::devs[r]->ln_n);
   const auto t1 = std::chrono::steady_clock::now();
   if (el.has_mtp && bench_pp <= 0) {
     // Speculative decoding over the stages: the last stage drafts alone, one pass of every stage verifies.
@@ -629,6 +631,10 @@ static int run_pp(const std::string& model, const EngineOptions& eo, int gpus, c
       printf("(tg%zu is plain decoding even with --mtp: MTP's speed comes from a prompt, e.g. "
              "runz <model> \"<text>\" --gpus %d --split layer --n 256 --mtp)\n", step_ms.size(), gpus);
   }
+  if (zrt::launch_stats && step_ms.size() > 0)  // (each card's launches a token, its sums included)
+    for (int r = 0; r < gpus; ++r)
+      zrt::print_launches("card-" + std::to_string(r), (double)(zrt::devs[r]->ln_n - ln0[r]) / step_ms.size(),
+                          "a token, split by layers, " + std::to_string(gpus) + " cards");
   if (prof_gen) {
     const std::string over = mtp_stats.steps
                                  ? "(over " + std::to_string(mtp_stats.steps) + " MTP passes)\n"
@@ -1329,6 +1335,8 @@ static int run_tp(const std::string& model, const EngineOptions& eo, int gpus, c
   std::vector<double> step_ms;
   const uint64_t b0 = read_bytes();
   const auto [w0, n0] = syncs();
+  std::vector<uint64_t> ln0;  // (ARC_LAUNCH_STATS: each card's launches before the generated tokens)
+  for (int r = 0; r < gpus; ++r) ln0.push_back(zrt::devs[r]->ln_n);
   const auto t1 = std::chrono::steady_clock::now();
   if ((eo.mtp || !eo.dspark.empty()) && tp.mtp_drafting() && bench_pp <= 0) {  // (MTP, or Inkling 2's DSpark)
     // Speculative decoding with GPU 0's MTP block, verified by one pass of every shard.
@@ -1384,6 +1392,10 @@ static int run_tp(const std::string& model, const EngineOptions& eo, int gpus, c
     const double gb = (read_bytes() - b0) / 1e9;
     printf("weights read: %.0f MB per token over %d GPUs, %.1f GB/s together\n", gb * 1000 / step_ms.size(), gpus, gb / gms * 1000);
   }
+  if (zrt::launch_stats && step_ms.size() > 0)  // (each card's launches a token, its sums included)
+    for (int r = 0; r < gpus; ++r)
+      zrt::print_launches("card-" + std::to_string(r), (double)(zrt::devs[r]->ln_n - ln0[r]) / step_ms.size(),
+                          "a token, split by tensors, " + std::to_string(gpus) + " cards");
   if (prof_gen) {
     printf("(over %zu generation steps, profiled: slower)\n", step_ms.size());
     shard_tables("generation, GPU");
@@ -2269,11 +2281,14 @@ static int run_main(int argc, char** argv) {
     const int reps = 16;
     for (int B = 1; B <= std::min(NS, eng.batch_rows()); ++B) {
       double best = 1e30, one = 1e30;
+      uint64_t ln_best = UINT64_MAX;  // (ARC_LAUNCH_STATS: a batched step's launches, the round with the fewest)
       std::vector<int> sl, tk;
       for (int b = 0; b < B; ++b) { sl.push_back(b); tk.push_back(toks[b]); }
       for (int round = 0; round < 3; ++round) {
+        const uint64_t ln0 = zrt::launch_n;
         auto t0 = std::chrono::steady_clock::now();
         for (int r = 0; r < reps; ++r) eng.forward_batch(sl, tk);
+        ln_best = std::min<uint64_t>(ln_best, zrt::launch_n - ln0);
         best = std::min(best, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / reps);
         t0 = std::chrono::steady_clock::now();
         for (int r = 0; r < reps; ++r) eng.forward(&tk[0], 1);
@@ -2281,6 +2296,7 @@ static int run_main(int argc, char** argv) {
       }
       printf("B %d: %.1f ms per batched step (%.1f tok/s together) | one slot alone %.1f ms (%.1f tok/s): %.2fx\n", B, best,
              1000.0 * B / best, one, 1000.0 / one, one * B / best);
+      zrt::print_launches("slots-" + std::to_string(B), (double)ln_best / reps, "a batched step");
       if (prof_gen) {  // (--prof-gen: GPU time per kernel of a step, alone and batched, over `reps` steps each)
         std::map<std::string, double> a, b;
         auto run_prof = [&](std::map<std::string, double>& out, bool batched) {
@@ -2777,9 +2793,10 @@ static int run_main(int argc, char** argv) {
       eng.reset();
       eng.prof_clear();
       eng.profile = prof && r == runs - 1;
-      const uint64_t ab0 = gemm::act_bytes_n.load();
+      const uint64_t ab0 = gemm::act_bytes_n.load(), pln0 = zrt::launch_n, prd0 = eng.prompt_expert_reads();
       auto t0 = std::chrono::steady_clock::now();
       const std::vector<float>& lg = eng.forward(bt.data(), bench_pp);
+      const uint64_t pln = zrt::launch_n - pln0, prd = eng.prompt_expert_reads() - prd0;
       double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
       printf("pp%d run %d: %.1f ms  ->  %.1f tokens/s%s\n", bench_pp, r, ms, bench_pp / ms * 1000.0, note);
       if (!toks.empty()) tok = (int)logit_scan::first_max(lg.data(), lg.size());
@@ -2787,6 +2804,9 @@ static int run_main(int argc, char** argv) {
       if (zrt::launch_stats && r == runs - 1)
         printf("activation bytes: %llu a %d-row prompt (the planned products)\n",
                (unsigned long long)(gemm::act_bytes_n.load() - ab0), bench_pp);
+      if (r == runs - 1)  // (a prompt that read experts under a name of its own: a run without misses is not one)
+        zrt::print_launches(prd ? "prompt-misses" : "prompt", (double)pln,
+                            std::to_string(bench_pp) + " rows, " + std::to_string(prd) + " experts read");
     }
     fflush(stdout);
     eng.placement_recheck("after the prompt runs");  // (ARC_XPLACE=3 only, issue #123)
@@ -2854,6 +2874,7 @@ static int run_main(int argc, char** argv) {
         printf("launches: %.0f per token, host waits %.1f; host %.2f ms appending + %.2f ms setting arguments per token (%.1f us per launch)\n",
                (double)(zrt::launch_n - ln0) / n_gen, (double)(zrt::sync_n - sy0) / n_gen, (zrt::launch_ns - lt0) / 1e6 / n_gen, (zrt::setarg_ns - sa0) / 1e6 / n_gen,
                (zrt::launch_ns - lt0 + zrt::setarg_ns - sa0) / 1e3 / std::max<uint64_t>(1, zrt::launch_n - ln0));
+      zrt::print_launches("token", (double)(zrt::launch_n - ln0) / n_gen, "a generated token");
       if (zrt::launch_stats)  // (the planned products' activation bytes a token, gemm_op.h act_bytes)
         printf("activation bytes: %.0f per token (the planned products)\n",
                (double)(gemm::act_bytes_n.load() - ab0) / n_gen);
@@ -3119,10 +3140,14 @@ static int run_main(int argc, char** argv) {
     // (ARC_LAUNCH_STATS=1: each part's launches and host waits; the verification passes by their rows)
     struct StepPart { uint64_t ln = 0, sy = 0; } sp_draft, sp_verify, sp_done;
     std::map<int, int> verify_rows;
+    // (the fewest launches of a step's drafting, and of a check by its rows: those without expert misses)
+    uint64_t draft_low = UINT64_MAX;
+    std::map<int, uint64_t> check_low;
     const auto sp_add = [](StepPart& p, uint64_t& ln, uint64_t& sy) {
-      const uint64_t l = zrt::launch_n, s = zrt::sync_n;
-      p.ln += l - ln, p.sy += s - sy;
+      const uint64_t l = zrt::launch_n, s = zrt::sync_n, n = l - ln;
+      p.ln += n, p.sy += s - sy;
       ln = l, sy = s;
+      return n;
     };
     if (eng.has_mtp) {
       // Speculative decoding with the MTP block: up to two drafts per step, verified by one main-model pass.
@@ -3145,11 +3170,14 @@ static int run_main(int argc, char** argv) {
             pass.drafts = eng.mtp_draft(token, eng.opt.mtp_drafts, &hist);
             pass.copied = eng.last_draft_copy();
             const auto c1 = std::chrono::steady_clock::now();
-            sp_add(sp_draft, part_ln, part_sy);
+            const uint64_t dl = sp_add(sp_draft, part_ln, part_sy);
+            if (!pass.drafts.empty()) draft_low = std::min(draft_low, dl);  // (a step that drafted nothing is not one)
             const std::vector<float>& logits = eng.verify(token, pass.drafts);
             const auto c2 = std::chrono::steady_clock::now();
-            sp_add(sp_verify, part_ln, part_sy);
-            ++verify_rows[1 + (int)pass.drafts.size()];
+            const int rows = 1 + (int)pass.drafts.size();
+            uint64_t& low = check_low.try_emplace(rows, UINT64_MAX).first->second;
+            low = std::min(low, sp_add(sp_verify, part_ln, part_sy));
+            ++verify_rows[rows];
             pass.draft_ms = std::chrono::duration<double, std::milli>(c1 - c0).count();
             pass.verify_ms = std::chrono::duration<double, std::milli>(c2 - c1).count();
             pass.logits = &logits;
@@ -3224,6 +3252,11 @@ static int run_main(int argc, char** argv) {
       printf("per drafted step%s: drafting %.1f launches, %.1f host waits; verification %.1f, %.1f; "
              "verify_done %.1f, %.1f\n", prof_gen ? " (the profile's own waits included)" : "", sp_draft.ln / ns,
              sp_draft.sy / ns, sp_verify.ln / ns, sp_verify.sy / ns, sp_done.ln / ns, sp_done.sy / ns);
+      if (draft_low != UINT64_MAX)  // (none drafted: no line)
+        zrt::print_launches("draft", (double)draft_low, "a step's drafting, the fewest");
+      for (const auto& [r, n] : check_low)
+        zrt::print_launches("check-" + std::to_string(r), (double)n,
+                            "a check of " + std::to_string(r) + " rows, the fewest");
     }
     if (prof_gen) eng.collect_profile_pub(), prof_steps = steps;  // (the last verify_done's launches)
     if (eng.dsp_on() && eng.dsp_cmp_n_)  // (ARC_DSP_CMP=1: the GPU chain's drafts against the host's)

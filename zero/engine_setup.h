@@ -606,12 +606,12 @@
       if (attnfx16_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/attn_fx16.cl");
       attnfx16_src_ = tile_src() + attnfx16_src_;
     }
-    if (which == "inkx" && inkx_src_.empty()) {  // (Inkling 2's prompt attention on XMX, xe2/engine_ink_x.h)
+    if (which == "inkx" && inkx_src_.empty()) {  // (Inkling 2's prompt attention on XMX, gemm/strategies/ink_attn.h)
       inkx_src_ = read_file(opt.kernel_dir + "/ink_attn_x.cl");
       if (inkx_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/ink_attn_x.cl");
       inkx_src_ = tile_src() + inkx_src_;
     }
-    if (which == "inkx8" && inkx8_src_.empty()) {  // (the same on 8-lane XMX, xe2/engine_ink_x.h)
+    if (which == "inkx8" && inkx8_src_.empty()) {  // (the same on 8-lane XMX, gemm/strategies/ink_attn.h)
       inkx8_src_ = read_file(opt.kernel_dir + "/ink_attn_x8.cl");
       if (inkx8_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/ink_attn_x8.cl");
       inkx8_src_ = tile_src() + inkx8_src_;

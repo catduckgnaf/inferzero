@@ -1,6 +1,6 @@
 // Inkling 2's prompt attention as flash attention on 16-lane XMX (zero/kernels/ink_attn_x.cl), the attention plan's
 // tile=3 (zero/gemm/attn_plan.h), in place of ink_attn_pt for prompt chunks of more than 8 rows. A part of class Engine
-// (zero/engine.h), included inside the class body like zero/xe2/engine_xe2.h: not a header of its own.
+// (zero/engine.h), included inside the class body like the other strategies: not a header of its own.
 //
 // The B-series' default since 2026-12-18 (a Pro B60 and a B580 timed it, zero/gemm/kind_defaults.h); tile=2 is the form
 // before, and other GPUs with 16-lane XMX take it by hand, ARC_ATTN_PLAN=tile=3. K and V are read from the cache's
