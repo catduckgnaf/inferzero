@@ -665,7 +665,8 @@
   // (on by default since 2026-11-23 on discrete 8-lane cards, Alchemist: skipzx-lab's A770, the 27B 4K 1,703.7-1,715.0 ->
   //  1,774.4 / 1,772.1 tok/s (+3.6 %), gate + up 584.7 -> 538.9 ms, down 360.5 -> 343.5, the start check passing on his
   //  card, #45. Not without 8-lane XMX; ARC_GEMM_XW_DPASW=0 / 1 decides. On the Arc 140T / 130T since 2026-12-26, by
-  //  architecture: an owner reports that a 140T has it (#127, 2026-12-24). Its driver does not list the extension, so
+  //  architecture: an owner ran dpasw.8x8 on one, 0 of 128 values wrong (#127, 2026-12-24); this tile not yet. Its
+  //  driver does not list the extension, so
   //  gemm_xw8.cl declares the function itself; ocloc 26.40 builds that for arl-h, 32 dpasw and no dpas)
   bool xw_dpasw_env() const {
     static const char* e = getenv("ARC_GEMM_XW_DPASW");

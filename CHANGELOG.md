@@ -5,7 +5,10 @@
 - **Laptops with XMX get the graphics cards' faster kernels by default:** the Arc 140T / 130T those of Alchemist, the
   Arc 140V / 130V and the B390 / B370 those of the B-series, for prompts, generation and drafting of Qwen4 and the
   other MoE models, Inkling 2 and dense models. These defaults follow the architecture and were **not measured on these
-  laptops**. XMX is used there without the start's speed check against DP4a. Each switch, and the value that turns it off:
+  laptops**. XMX is used there without the start's speed check against DP4a. The Arc 140T / 130T take the split DPAS
+  in the wide prompt tile; this tile has not run on one yet (`ARC_GEMM_XW_DPASW=0` turns it off). With drafting, the
+  140T / 130T and the B390 / B370 draft from the 65,536 most common tokens, for about 110 MB of memory: +12.6 % in fast
+  mode and +6.7 % in the default one on a 140T, not measured on a B390 (`ARC_MTP_VOCAB=0` turns it off). Each switch, and the value that turns it off:
   [docs/xe2-tuning.md](docs/xe2-tuning.md#the-igpus-with-xmx-take-the-cards-forms-2026-12-26). In every mode Qwen4's
   text can differ from the last release's: its experts and larger products take the forms whose KL was measured on the
   cards.

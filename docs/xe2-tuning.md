@@ -76,7 +76,6 @@ on the card. A slower one on your iGPU: set its switch to the value in the last 
 | XMX itself, without a speed check against DP4a at start (on 8 lanes also outside the preset: MoE models) | on | on | on | `ARC_XMX_SPEED=1`: DP4a where it is faster |
 | `ARC_HC_DOWN2` (both passes of the mixers' down projection in one launch, 8-lane DPAS) | 1 | – | – | 0 |
 | `ARC_HC_CNORM` (on before but on Lunar Lake) | 1 | 1 | 1 | 0 |
-| `ARC_GDN_AHEAD` (other logits) | – | 2048 | 2048 | 0 |
 | `ARC_GEMM_XW_DPASW` (the wide prompt tile on the split DPAS) | 1 | – | – | 0 |
 | `ARC_HC_CNORM_VEC` | 1 | 1 | 1 | 0 |
 | `ARC_HC_CNORM_ILP` | – | 1 | 1 | 0 |
@@ -91,7 +90,8 @@ on the card. A slower one on your iGPU: set its switch to the value in the last 
 | `ARC_MOE_Q2_GEMM` (on before but on the B390) | 1 | 1 | 1 | 0 |
 | `ARC_MOE_Q2_DOWN` | 2 | 2 | 2 | 0 |
 | `ARC_MOE_RG_XMX`, `ARC_MOE_RG_FOLD` (on before on the B390) | – | 1, 1 | 1, 1 | 0, 0 |
-| `ARC_MOE_LEAN`, the down in its 2D form (on before on the B390 without that form) | – | 1 | 1 | 0 |
+| `ARC_MOE_LEAN` (on before on the B390, there without the down's 2D form) | – | 1 | 1 | 0 |
+| `ARC_MTP_VOCAB` (the drafter's head; about 110 MB, with `--mtp` only) | 65536 | 65536 (before) | 65536 | 0 |
 | `ARC_MOE_GEMM_Q8` | – | 1 | 1 | 0 |
 | `ARC_MOE_T1_AHEAD` (Q4_K experts only) | – | 1 | 1 | 0 |
 | `ARC_MOE_RL_GU_S`, `ARC_MOE_RL_DN_S` (a check's 2-8 rows) | 2, 2 | 2, 2 | 2, 2 | 1, 1 |
@@ -101,7 +101,7 @@ on the card. A slower one on your iGPU: set its switch to the value in the last 
 | `ARC_ROPE_TAB` | 1 | 1 | 1 | 0 |
 | `ARC_GV_SGNPOP`, `ARC_GEMV_PAIR64`, `ARC_GEMV_MT_Q2F` | 1, 4+ rows, 1 | – | – | 0, 0, 0 |
 | `ARC_DFL_P` (Qwen4's DFlash2) | 0.5 | 0.5 | 0.5 | 0.3 |
-| `ARC_ATTN_PLAN` (`vb` on before on the 140T and the B390) | `fz=1` | `vb=1`, Qwen4 `qfx=1` | Qwen4 `qfx=1` | `fz=16`, `vb=0`, `qfx=0` |
+| `ARC_ATTN_PLAN` (`vb` on before on the 140T and the B390) | – | `vb=1`, Qwen4 `qfx=1` | Qwen4 `qfx=1` | `vb=0`, `qfx=0` |
 | Inkling 2: `ARC_INK_SG`, `ARC_INK_F32SG`, its prompt attention on XMX | 3, 2, on | 3, 2, on | 3, 2, on | 0, 0, `ARC_ATTN_XMX=0` |
 | `ARC_VIT_XMX`, `ARC_VIT_ATTN_XMX` (the encoders) | 1 (before), 0 | 1, 1 | 1, 1 | 0, 0 |
 
@@ -109,19 +109,19 @@ Left off on purpose:
 - **Alchemist does not take it either:** `ARC_VIT_ATTN_XMX` on the 140T.
 - **It fills a card's threads:** `ARC_GEMV_ROWS`, `ARC_HC_DOWN_WAVE`, the GEMVs' rows by thread count.
 - **It is about the card's own memory:** the GEMVs' reads ahead (`ARC_GEMV_DB`, `ARC_GEMV_PF`), `ARC_QWEN_DSPLIT_FROM`.
-- **It needs more memory:** `ARC_MTP_VOCAB=65536` on the 140T and the B390, about 110 MB with `--mtp`. A 140T gained
-  12.6 % in fast mode and 6.7 % in the default one with it (#127).
+- **An owner timed it slower with the very kernel of today:** `ARC_ATTN_PLAN`'s `fz=1` on the 140T (1,894 -> 2,253 ms,
+  #127); on the B390 `ARC_GDN_AHEAD` (10.4-11 -> 17.5-18.5 ms a layer; off on Lunar Lake too, not timed there) and the
+  2D form of `ARC_MOE_LEAN`'s down (2.78 -> 2.95 ms) (#126).
 
 **On although an owner timed it slower there before.** Those timings came before the wide H8 tile and DPAS / DPASW, so
-they do not keep a form off: `ARC_HC_DOWN2` on the 140T (its DP4a form, `hc_down` +32 %, #127), `ARC_ATTN_PLAN`'s
-`fz=1` there (1,894 -> 2,253 ms, #127), `ARC_HC_CNORM` with `ARC_HC_UPMIX` on a 130V (622 -> 600 tok/s, #128),
-`ARC_GDN_AHEAD` (10.4-11 -> 17.5-18.5 ms a layer) and the 2D form of `ARC_MOE_LEAN`'s down (2.78 -> 2.95 ms) on the B390
-(#126). If your laptop's prompt got slower, try these first, `ARC_GDN_AHEAD=0` and `ARC_XMX_SPEED=1` above all.
+they do not keep a form off: `ARC_HC_DOWN2` on the 140T (its DP4a form, `hc_down` +32 %, #127) and `ARC_HC_CNORM` with
+`ARC_HC_UPMIX` on a 130V (622 -> 600 tok/s, #128). If your laptop's prompt got slower, try `ARC_XMX_SPEED=1` first.
 
-**The split DPAS on the 140T.** Its driver does not list `cl_intel_subgroup_split_matrix_multiply_accumulate`, so
-`gemm_xw8.cl` declares the function itself; ocloc 26.40 builds that for `arl-h` (32 `dpasw`, no `dpas`). An owner reports
-that a 140T has it (#127, 2026-12-24). The start check compares it with the plain form bit for bit and drops it where it
-differs. Lunar and Panther Lake have no such DPAS.
+**The split DPAS on the 140T / 130T.** Its driver does not list `cl_intel_subgroup_split_matrix_multiply_accumulate`, so
+the kernels declare the function themselves; ocloc 26.40 builds the big tile so for `arl-h` (32 `dpasw`, no `dpas`). An
+owner ran the instruction on a 140T: 0 of 128 values wrong, the same rate as `dpas` (Uzlopak, #127, 2026-12-24). This
+engine's own tile has not run there. The start check compares it with the plain form bit for bit and drops it where it
+differs; `ARC_GEMM_XW_DPASW=0` turns it off. Lunar and Panther Lake have no fused EUs, so no such DPAS.
 
 ## Data Center GPU Max (Xe-HPC) defaults (2026-11-21)
 

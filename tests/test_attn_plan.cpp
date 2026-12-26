@@ -444,11 +444,10 @@ int main() {
                                                          std::to_string(q0) + " / " + std::to_string(qa) + " / " +
                                                          std::to_string(qb) + " / " + std::to_string(qc));
     // (attn_fa's sub-groups a work-group, 2026-12-11: the kind's default (1 on Xe-LPG and Alchemist since
-    //  2026-12-11, on the 140T since 2026-12-26, 16 on every other kind), fz=1 / 2 / 4 / 8 / 16 taken, any other
-    //  value left out with a note. A prompt
+    //  2026-12-11, 16 on every other kind), fz=1 / 2 / 4 / 8 / 16 taken, any other value left out with a note. A prompt
     //  chunk's, fa_fz_pp: 16 on every kind, or the hand-set value)
     const int fz0 = gemm::plan_attention(in, env_of(Sw{})).fa_fz;
-    const bool fz1 = in.kind == gemm::Kind::XeLPG || in.kind == gemm::Kind::XeHPG || in.kind == gemm::Kind::XeLPGPlus;
+    const bool fz1 = in.kind == gemm::Kind::XeLPG || in.kind == gemm::Kind::XeHPG;
     bool fz_ok = fz0 == gemm::kind_entry(in.kind).attn.fa_fz && fz0 == (fz1 ? 1 : 16) &&
                  gemm::plan_attention(in, env_of(Sw{})).fa_fz_pp == 16;
     // (a prompt chunk by the keys at its end: past 4,096 Xe-LPG's as one token's, 16 on every other kind)
