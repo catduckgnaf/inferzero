@@ -1127,7 +1127,9 @@
           if (ch == 2) LOG_INF("[%s] slot %d: drafting on again (%.1f ms a token plain)\n", id.c_str(), my_slot, dg.p_per());
         }
         dg_have = false;
-        if (st.max_drafts > 0 && !dg.draft_now()) {
+        // (more conversations generate than this model drafts for: a plain step, which they share)
+        const bool shared = eng_.hp.draft_chats > 0 && gen_active_ > eng_.hp.draft_chats && eng_.batch_ok();
+        if (st.max_drafts > 0 && (shared || !dg.draft_now())) {
           st.max_drafts = 0;
           ++n_plain_auto;
         }

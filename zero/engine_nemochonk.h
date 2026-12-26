@@ -29,6 +29,7 @@
     hp.eps = (float)f_.get_float(a + ".attention.layer_norm_rms_epsilon", 1e-5);
     // the streams
     hp.hc_lin = true;
+    hp.draft_chats = 1;  // (#283: B60 + 4x B50, one conversation 43 tok/s drafted, 29 plain; two to six 36-41, 47-51)
     hp.hc_n = I("hyper_connection.count");
     // the layers
     hp.rec_layers.assign(blocks, 0);
