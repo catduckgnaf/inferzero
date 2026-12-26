@@ -1086,7 +1086,10 @@
           if (ch == 2) LOG_INF("[%s] slot %d: drafting on again (%.1f ms a token plain)\n", id.c_str(), my_slot, dg.p_per());
         }
         dg_have = false;
-        if (st.max_drafts > 0 && !dg.draft_now()) {
+        // (NemoChonk, several conversations generating: its drafts are checked one conversation at a time, while plain
+        //  steps share a pass. B60 + 4x B50, two to six conversations: 36-41 tok/s drafted, 47-51 plain, #283)
+        const bool shared = gen_active_ > 1 && eng_.hp.hc_lin && eng_.batch_ok() && !eng_.batch_verify_ok();
+        if (st.max_drafts > 0 && (shared || !dg.draft_now())) {
           st.max_drafts = 0;
           ++n_plain_auto;
         }
