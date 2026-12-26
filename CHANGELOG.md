@@ -11,6 +11,10 @@
   Qwen model's weights are decoded just in time (the 27B on a 12 GB card), the points the server can go back to were
   8,192 to 16,384 tokens apart, so a shorter prompt had none: another last question in a 5,100-token chat read 5,072
   tokens again. Now one is taken near the prompt's end while it runs, and one in the middle from 8,192 tokens on.
+- **The first prompt waits less for the SSD where the RAM holds every expert of a MoE model.** With that much RAM only the
+  experts in the GPU's cache were loaded at the start, and the first prompts read the others. The server now reads them
+  in the background after the start, in small steps while no request runs (`ARC_XTIER_FILL=0` turns it off). Graphics
+  cards only.
 - **Stopping the server keeps the open chat.** With a session cache on (the launchers' default), Ctrl+C, `docker stop`,
   a closed console window and the Linux launcher ended the server without saving the chat it held, so the next start
   read it all again; and with `--no-webui` `zero-server stop` and `restart` could not save it either, without a word.

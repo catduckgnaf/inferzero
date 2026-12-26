@@ -133,6 +133,37 @@ That property is what every speed change is held to:
 
   The B580's UD-IQ2_XXS leaves out one prompt read while its expert cache was still filling (1,844).
 
+- **2026-12-26, a RAM tier that holds every expert, filled by the server while no request runs** (`ARC_XTIER_FILL`, on;
+  `=0` turns it off). Before, only the experts in the GPU's cache were in it after the load, and the first prompts read
+  the others from the SSD. Now the server reads them after "ready", about 32 MiB at a time, 0.5 s after the last
+  request at the earliest. Qwen4 UD-IQ4_XS, fast mode, Linux, a tier of 16.8 GiB; the first request (9,481 tokens of
+  prompt, 64 of answer), two runs each (before / filled / filled / before); every answer the same:
+
+  | The first request | Before | Filled while idle |
+  |---|---|---|
+  | B580, sent 12 s after "ready" (4.6 GB filled) | 7.5 s (22.7 s in the other run, cause not known) | 6.3, 6.5 s |
+  | B580, sent at once (nothing filled yet) | 7.9, 7.1 s | 7.0, 6.8 s |
+  | A770, sent 12 s after "ready" (1.4 GB filled) | 14.2, 10.3 s | 10.2, 11.8 s: no gain to be seen |
+  | A770, sent at once | 9.9, 12.6 s | 14.0, 10.3 s |
+
+  So about a second on the B580, against one run before. "Ready" comes no later. A request waits for the step
+  that runs: 17 ms at most where no new pinned RAM
+  was needed, 84-94 ms where it was taken, a GiB at a time (278 and 378 ms once each). Short
+  requests 0.55-0.95 s apart on the B580 while the fill runs: 314-379 ms, without it 314-323 ms.
+  The fill was first tried inside the load (2026-12-25, 8,192 tokens of code, chunks of 4,096 / 2,048):
+
+  | | Ready after | First prompt | Later prompts, tok/s | Generation, tok/s |
+  |---|---|---|---|---|
+  | B580, before | 5.6 / 6.4-6.5 s | 3.39-3.47 / 3.58-3.78 s | 4,001-4,003 / 3,271-3,273 | 64.7-64.8 / 66.2-66.3 |
+  | B580, filled | 11.2-11.3 / 11.0-11.1 s | 2.09 / 2.53 s | 4,004-4,008 / 3,270-3,277 | 64.6-64.8 / 66.2 |
+  | A770, before | 11.2 / 11.7-11.9 s | 4.21-4.26 / 4.71-4.76 s | 2,099-2,112 / 1,856-1,858 | 50.7-51.1 / 52.2-52.5 |
+  | A770, filled | 14.2-14.5 / 14.5-14.9 s | 4.02 / 4.52-4.53 s | 2,109-2,111 / 1,856-1,858 | 50.7-51.1 / 52.0-52.7 |
+
+  The fill reads 9.3-10.0 GB (B580) or 5.0-5.7 GB (A770) in 2.8-5.6 s, more than the first prompt gains by it: it pays
+  only for somebody whose first prompt comes later than that. The logits are the same with and without (11,240 tokens,
+  both cards), the least free RAM too (about 25.6 GiB: the first prompt filled the tier anyway), nothing was swapped out.
+  With the expert file in the page cache instead (`ARC_XBUF=1`, a 2 GB tier): ready after 2.7-5.6 s, the first prompt
+  2.14-2.15 / 2.57 s on the B580, but later prompts 1-9 % and generation 13-19 % slower than with the full tier.
 - **2026-12-26, Q4_K / Q5_K one-token GEMVs of 64 values a lane, by default on Alchemist from 4 rows a sub-group**
   (`ARC_GEMV_PAIR64`, lact-lab's PR #315; the kernel is iluebbe's, #296). Below 4 rows a sub-group it lost (Gemma 4
   E4B -1.0 %), so those matrices keep their loop. Not bit for bit: the same integer sums, the float sums grouped

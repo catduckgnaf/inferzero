@@ -795,6 +795,31 @@ struct ExpertStore {
     }
     for (Req& r : reqs) if (to_dst || !r.src) r.src = r.dst;
   }
+  // Experts (layer, expert) read from the SSD into new records of the tier, for no request (XCache::tier_idle_step; on
+  // the caller's read slots, so never beside a read() with set 0). Returns how many of them, from the first, the tier
+  // holds after it (or another call reads now): fewer than asked when it takes no more. A failed read throws, and none
+  // of this call's records is published.
+  size_t tier_add(const std::vector<std::pair<int, int>>& ex) {
+    if (!ram_rec_ || comp_) return 0;
+    std::vector<Req> todo;
+    size_t n = 0;
+    for (; n < ex.size(); ++n) {
+      std::atomic<char*>& slot = ram_rec_[(size_t)ex[n].first * n_expert + ex[n].second];
+      if (slot.load(std::memory_order_acquire)) continue;
+      char* home = ram_take(slot, layers[ex[n].first].rec);
+      if (home) todo.push_back({ex[n].first, ex[n].second, home});
+      else if (!slot.load(std::memory_order_acquire)) break;  // (full, or no more pinned memory)
+    }
+    auto slot_of = [&](const Req& r) -> std::atomic<char*>& { return ram_rec_[(size_t)r.layer * n_expert + r.expert]; };
+    try {
+      read_ssd(todo, slots_);
+    } catch (...) {
+      for (const Req& r : todo) slot_of(r).store(nullptr, std::memory_order_release);  // (the memory stays unused)
+      throw;
+    }
+    for (const Req& r : todo) slot_of(r).store((char*)r.dst, std::memory_order_release);
+    return n;
+  }
 
  private:
   static inline char* const kPending = (char*)1;  // (a record being read into the tier by a read() call)

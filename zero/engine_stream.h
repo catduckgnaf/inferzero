@@ -343,7 +343,7 @@
       // (ARC_XTIER_COMP, issue #133: the tier holds what the GPU's cache does not, ExpertStore::complement. The default
       //  wherever there is a tier (discrete cards; iGPUs have none) since 2026-12-04: three owners' runs read 60-97 %
       //  less from the SSD (CHANGELOG); =0 the old tier. Only where the tier alone cannot hold this GPU's share of the
-      //  experts: where it can, the cache's fill at load puts every expert in it already, xcache.h warm)
+      //  experts: where it can, the cache's fill at load and the server's while idle put every expert in it, xcache.h)
       const uint64_t share = xtier_share(*xc_);
       xc_->st.set_complement(xtier_complement(*xc_, ram));
       if (XCache::xhost_env() && xc_->st.complement())
@@ -363,7 +363,8 @@
   // that is lowered to it: RAM the tier would never use stays the system's; one below it grows towards it
   // (xram::grow). A size the user set is kept.
   // Where the tier is short of it, one line says by how much: those experts are read from the SSD. A tier that holds
-  // every expert (not complement mode: the cache's fill at load puts them all in) is left as it is
+  // every expert (not complement mode: the server fills it, tier_idle_step) is left as it is.
+
   // The RAM the tier leaves free as it grows, the margin its size was taken with: 4 GiB under the engine's own size,
   // 2 under one the user set, the prompt checkpoints' RAM, and a split's other GPUs' next pieces
   uint64_t tier_grow_floor() const {
@@ -393,6 +394,9 @@
  public:
   // (a layer split's stage loop, zero/mgpu/engine_pp.h: whether this engine streams experts, and the RAM tier it kept)
   bool has_expert_stream() const { return xc_ != nullptr; }
+  // One step of filling a RAM tier that holds every expert (XCache::tier_idle_step), on every GPU of a split: false
+  // when nothing is left. For the server, between requests: the engine must not run meanwhile
+  bool tier_idle_step();  // (zero/mgpu/engine_pp.h)
   uint64_t ram_tier_cap_bytes() const { return xc_ ? xc_->st.ram_capacity() : 0; }
  private:
   void fit_tier_to_complement(XCache& x) {

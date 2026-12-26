@@ -781,6 +781,7 @@ static std::unique_ptr<Loaded> load_model(const std::string& model, const std::s
     srv.open_sessions(dir + "/" + mp.stem().string() + "-" + std::to_string(std::filesystem::file_size(mp, ec)) + layout,
                       so.sess_gb);
   }
+  srv.fill_tier_idle();
   zlog::eprintf("serving %s as \"%s\"\n", model.c_str(), alias.c_str());
   return L;
 }
