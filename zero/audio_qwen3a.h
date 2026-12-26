@@ -12,7 +12,7 @@
 //    frames, 104 tokens); a final LayerNorm and the projector (1024 -> GELU -> 2048). 13 tokens per second of audio.
 // The windows never see each other, so the encoder runs on groups of windows one after the other.
 #pragma once
-#include "../src/audio_gemma4.h"
+#include "../src/audio_encoder.h"
 #include "../src/whisper.h"
 #include "encoder.h"
 #include <chrono>
@@ -20,7 +20,7 @@
 #include <string>
 #include <vector>
 
-class AudioQwen3A : public GemmaAudioEncoder, public Encoder {
+class AudioQwen3A : public AudioEncoder, public Encoder {
  public:
   static constexpr int kChunk = 100;     // mel frames per convolution chunk (n_window * 2)
   static constexpr int kChunkTok = 13;   // tokens of a full chunk (100 -> 50 -> 25 -> 13)

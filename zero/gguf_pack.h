@@ -20,7 +20,7 @@
 namespace zpack {
 
 inline bool is_expert_tensor(const std::string& name) {
-  // (blk.N.ffn_{gate,up,down}_exps.weight, Gemma 4 ffn_gate_up_exps.weight; not its ffn_down_exps.scale)
+  // (blk.N.ffn_{gate,up,down,gate_up}_exps.weight; not ffn_down_exps.scale)
   return name.find("_exps.weight") != std::string::npos;
 }
 inline std::string packages_dir() {

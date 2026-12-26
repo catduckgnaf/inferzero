@@ -1455,7 +1455,7 @@ inline std::string find_model() {
 #else
   if (const std::string h = plat::hf_home_hub(); !h.empty()) roots.push_back(h);  // ($XDG_CACHE_HOME or ~/.cache)
 #endif
-  // (large-v3 first since 2026-10-28: the user's choice of transcript models is Qwen3-ASR, Gemma 4 E4B and
+  // (large-v3 first since 2026-10-28: the user's choice of transcript models is Qwen3-ASR and
   //  large-v3; turbo when it is the only one)
   for (const char* name : {"models--Systran--faster-whisper-large-v3", "models--mobiuslabsgmbh--faster-whisper-large-v3-turbo",
                            "models--deepdml--faster-whisper-large-v3-turbo-ct2"}) {

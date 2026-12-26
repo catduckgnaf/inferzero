@@ -27,10 +27,10 @@ one command. Built and tuned on a Core Ultra 5 125H with 32 GB of RAM: no discre
 - **Built for agents and long documents**: prompt and session caches (a new message only processes itself), system
   prompts kept on disk per project, images and audio input, schema-constrained tool calls, model switching from
   inside Pi, two Pi sessions at once on one model (`--slots 2`): when both are writing, their next tokens run in
-  one engine pass (27B prose 7.3 -> 10.5 tok/s together, 35B 20.2 -> 24.7, Gemma 4 26B 19.8 -> 26.2).
+  one engine pass (27B prose 7.3 -> 10.5 tok/s together, 35B 20.2 -> 24.7).
 - **A web UI that searches and talks**: the model can search the web and read pages (the server fetches them,
-  public addresses only), and you can talk to it: the microphone stays open (Gemma 4 E4B / 12B hear the audio
-  themselves; with `--whisper auto` Qwen3-ASR writes it down for any model), it answers aloud sentence by sentence,
+  public addresses only), and you can talk to it: the microphone stays open (with
+  `--whisper auto` Qwen3-ASR writes your speech down for any model), it answers aloud sentence by sentence,
   can be interrupted, and looks things up while it talks. Speech to text also fills the **Transcripts** menu:
   audio and video files, recordings, and meetings (your microphone and the meeting's sound, written as Me / Others),
   each with a summary. From a phone or anywhere it works through a Cloudflare Tunnel with a password, installable as
@@ -40,8 +40,7 @@ one command. Built and tuned on a Core Ultra 5 125H with 32 GB of RAM: no discre
   kept whole) into notes saved with the chat. Answers say which page they come from.
 - **OCR of PDFs and images** with Xiaomi-OCR-0: a PDF read page by page to its last page, saved to a Markdown
   file, tables as tables; a chat model reads that file afterwards.
-- **Conversations that keep their cache**, Gemma 4 too: after a 20K-token tool result a one-line follow-up takes
-  0.8 s on Gemma 4 E4B, not 38 s.
+- **Conversations that keep their cache**: after a long tool result a one-line follow-up only processes itself.
 
 The whole tour, with how to use each feature: **[docs/features.md](docs/features.md)**.
 
@@ -50,7 +49,7 @@ The whole tour, with how to use each feature: **[docs/features.md](docs/features
 You need:
 - Windows 11 (64-bit) and Intel's graphics driver;
 - an Intel Core Ultra with Arc integrated graphics;
-- 16 GB of RAM for the 4B / E4B models, 32 GB for the 12B-35B ones and Inkling 2 Mini.
+- 16 GB of RAM for the 4B / 9B models, 32 GB for the 27B-35B ones and Inkling 2 Mini.
 
 Discrete Arc cards work too, experimentally: the B-series (Xe2: B580, B570, Pro B50 / B60 / B65 / B70), the
 A-series (Alchemist: A770, A750, A580, A380) and the Data Center GPU Max. Users run one to four of them in a PC, and
@@ -105,9 +104,7 @@ apart with the same program; the cause is not known.
 | Qwen3.6 35B-A3B (MoE, experts on the SSD) | 737-875 (9.4-11 s) | 590-679 (48-56 s) | 324 (6.7 min) | 21.2-22.0 | 36.0-39.7 (DFlash2) | 0.0040 |
 | Qwen3.8 Flash Next (MoE, 52 GB of experts on the SSD) | 205 (40 s)* | 174 (3.1 min)* | 146 (15 min) | 6.3* | 7.6 (DFlash2)* | 0.0117 |
 | Qwen3.8 27B (dense) | 134-137 (60-61 s) | 117-123 (4.4-4.7 min) | 81 (27 min) | 4.9-5.3 | 14.0-14.2 (DFlash2) | 0.0005 |
-| Gemma 4 26B-A4B (MoE) | 232 (35 s)* | 124 (4.4 min)* | 44 (50 min) | 19.8* | – | 0.0048 |
 | Qwen3.5 9B | 428-473 (17-19 s) | 367-396 (83-89 s) | 278 (7.8 min) | 10.3-10.7 | 19.8-20.3 (MTP) | 0.0014 |
-| Gemma 4 E4B | 707 (12 s)* | 494 (66 s)* | 222 (9.8 min) | 19.1* | 41.8 (drafter)* | 0.0027 |
 | Qwen3.5 4B | 772-883 (9.3-11 s) | 619-734 (45-53 s) | 366 (6.0 min) | 18.8-21.0 | 33.2-34.5 (MTP) | 0.0010 |
 
 Flash Next's row is its Fast mode. Its default since 2026-11-22 is Precise (KL 0.0033), whose prompts ran at
@@ -205,7 +202,6 @@ The B-series rows ran the XMX attention (`ARC_ATTN_PLAN=tile=3`), a switch in 20
 | 2 × Arc Pro B70, Linux, Qwen3.8 27B Q6_K_L | 2,770 / 20.3 | by tensors 3,329 / 35.0-35.1 | 2026.12.16.06 |
 | 2 × Arc Pro B70, Linux, Qwen3.6 35B-A3B UD-Q6_K | 2,001 / 111.5-115.5 | by tensors 4,630 / 137.2-138.2 | 2026.12.16.06 |
 | 2 × Arc Pro B70, Linux, Qwen4 UD-IQ4_XS | 1,992 / 88.0-88.6 | by tensors 2,591 / 89.2-90.0 | 2026.12.16.06 |
-| 2 × Arc Pro B50, Linux, Gemma 4 31B (on one card part of it in RAM) | – / 1.1 | by layers 154-155 / 9.7-9.9, 22.6 with its drafter | in 2026.12.24.01 |
 
 On a slow link, split by layers (`--split layer`): two A770s, one in a PCIe 3.0 x4 slot, generate Qwen4 at 42.0 tok/s
 by layers against 16.9 by tensors. MTP drafting runs on both kinds of split (`--mtp`): by layers on two
@@ -222,7 +218,6 @@ How each number was measured, and every change with its before and after: **[doc
 | Qwen3.5 / 3.6 / 3.8 | 0.8B-27B dense, 35B-A3B MoE, Flash Next (512 experts) | text, images (`mmproj`) | MTP block, DFlash2 |
 | Qwen4 (experimental) | 35B-A3B MoE (unsloth's UD-IQ4_XS), on Flash Next's path; three modes: Fast, Balanced (the default), Precise | text, images (`mmproj-BF16`) | MTP block, DFlash2 on request |
 | DeepSeek-V4.1 | Flash (384 experts: ISTA's GSQ-RCO IQ2_XS, Unsloth's UD-Q8_K_XL), one GPU or several | text | |
-| Gemma 4 | E4B, 12B, 26B-A4B MoE, 31B (Google's QAT Q4_0) | text, images, audio | Gemma 4 assistant drafters |
 | Inkling 2 | Mini (26B looped MoE, 128 experts; every quant type, NVFP4 UD files included) | text, images (`mmproj`, one GPU) | DSpark drafter (both file layouts) |
 | Muse Glimmer | 1.5 30B, a dense 28B | text, images (`mmproj`, one GPU or several) | DFlash2 (its `.gguf` drafter) |
 | Nemotron-H | Nemotron-Labs Cascade 3 30B-A3B: Mamba-2 and MoE layers, 128 experts | text | DFlash2 |
@@ -233,12 +228,14 @@ GGUF files as they are (IQ1-IQ4, Q2_K-Q6_K, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, 
 model's experts in quantized types only: a BF16 MoE GGUF is refused before its expert file is written); the architectures, weight types and each
 model's details: [docs/models.md](docs/models.md).
 
+Gemma 4 does not run in this version: its code is being written anew. Releases up to 2026.12.25.01 run it.
+
 ## The engine
 
 **inferzero** (`zero/`, `bin\serverz.exe`, `bin\runz.exe`) runs OpenCL-compiled kernels through **Level
 Zero**. It streams mixture-of-experts weights from the SSD (only the experts in use stay in GPU memory; the next
 layer's missing experts are read while the GPU computes the current one), and drafts with the MTP block, a DFlash2
-drafter or both. The automatic context gives the 35B and Flash Next 131,072 tokens, Gemma 4 26B 90K-131K. On GPUs
+drafter or both. The automatic context gives the 35B and Flash Next 131,072 tokens. On GPUs
 without 8-lane sub-groups (Xe2 / Xe3) it builds its 8-lane kernels with 16 lanes, and where the GPU has XMX matrix
 engines the prompt GEMMs run on them after a start-up check against the DP4a kernels. A dense model that nearly
 fills a discrete card's memory keeps part of its weights in RAM, read over PCIe (`ARC_HOST_KEEP_GB` sets the room
@@ -260,7 +257,7 @@ take them by number (`--main-gpu 1 --gpus 0,2`).
 
 A GPU that hangs makes the request fail and `/health` answer 503 with `"status": "error"`; the server itself stays
 up, and new chat requests get a 503 at once, before anything streams (2026.12.20.02, #242). Qwen, Inkling 2 and Muse
-Glimmer split both ways, Gemma 4 by layers only, DeepSeek-V4.1 by tensors only. Images work on a split model (but
+Glimmer split both ways, DeepSeek-V4.1 by tensors only. Images work on a split model (but
 Inkling 2's), and so does drafting with MTP, DFlash2 or the model's own drafter.
 
 How to measure on such a card, and every switch: [docs/xe2-tuning.md](docs/xe2-tuning.md). The split model and

@@ -1201,26 +1201,127 @@
     return !hp.one_mixer && !hp.hc_lin && f_.find("blk." + std::to_string(hp.n_layer) + ".nextn.eh_proj.weight");
   }
 
+  // GEMV-only matrix (raw rows; single tokens only), requantized to Q8_0 when the GEMV has no kernel for its type
+  GpuWeight gemv_weight(const GgufFile& g, const std::string& name) {
+    const GgufTensor& t = mat(g.get(name));  // (a malformed drafter file rejected like the main model's)
+    GpuWeight w;
+    w.K = (int)t.dims[0];
+    w.N = (int)t.dims[1];
+    if (t.type == GGML_Q8_0 || is_w8_type(t.type)) {
+      w.type = t.type;
+      w.raw = upload_padded(t.type, t.data, t.nbytes);
+      w.host = up_host_;
+      return w;
+    }
+    const HostRows q8 = host_rows(matrix_bytes(GGML_Q8_0, w.N, w.K), [&] {
+      std::vector<uint8_t> rows;
+      const size_t rb = t.nbytes / w.N;
+      std::vector<float> v;
+      for (int r0 = 0; r0 < w.N; r0 += 8192) {  // in row chunks (a drafter's own head can be large)
+        const int n = std::min(8192, w.N - r0);
+        v.resize((size_t)n * w.K);
+#pragma omp parallel for
+        for (int r = 0; r < n; ++r) dequant_row(t.type, t.data + (size_t)(r0 + r) * rb, w.K, &v[(size_t)r * w.K]);
+        auto q = quantize_rows_q8_0(v.data(), n, w.K);
+        rows.insert(rows.end(), q.begin(), q.end());
+      }
+      return rows;
+    });
+    w.type = GGML_Q8_0;
+    w.raw = upload_padded(GGML_Q8_0, q8.data(), q8.size());
+    w.host = up_host_;
+    return w;
+  }
+  cl_mem f32_from(const GgufFile& g, const std::string& name) {
+    const GgufTensor& t = g.get(name);
+    std::vector<float> v(t.nelements());
+    dequant_row(t.type, t.data, (int)v.size(), v.data());
+    return buf(v.size() * 4, v.data());
+  }
+
+  void load_ple_table() {
+    ple_table_ = &f_.get("per_layer_token_embd.weight");
+    if ((int)ple_table_->dims[0] != hp.ple_dim) throw std::runtime_error("unexpected PLE table shape");
+    // (every hash column inside the table: a vocab of 0 divided by zero, one past the rows read past the file;
+    //  as DeepSeek's Engram check, audit 2026-11-18)
+    const uint64_t rows = ple_table_->dims.size() > 1 ? (uint64_t)ple_table_->dims[1] : 0;
+    for (int h = 0; h < (hp.ple_ng - 1) * hp.ple_per; ++h)
+      if (hp.ple_voc[h] <= 0 || hp.ple_off[h] < 0 || (uint64_t)hp.ple_off[h] + (uint64_t)hp.ple_voc[h] > rows)
+        throw std::runtime_error("PLE hash columns past the table");
+    plat::mapped_rows_at_random(ple_table_->data, ple_table_->nbytes);
+  }
+
+  void load_head() {
+    if (hp.hc) {
+      out_hc_norm_ = load_f32("output_hc_norm.weight");
+      out_hc_down_ = load_hc_down("output_hc_down.weight", "");
+      out_hc_up_ = load_hc_up("output_hc_up.weight");
+    } else {
+      if (hp.hc_lin) out_hcl_ = load_stream_read("hc_head_read.weight");
+      // (Hparams::logit_scale, Muse Glimmer's: in the norm's weights, so the head's input and its logits are scaled)
+      out_norm_ = hp.one_mixer ? load_norm_pad("output_norm.weight") : load_f32("output_norm.weight", hp.logit_scale);
+    }
+    // lm_head is only ever a GEMV on the last token: keep just the raw rows.
+    const GgufTensor& lt_full = f_.find("output.weight") ? f_.get("output.weight") : *tok_embd_;
+    std::vector<uint8_t> lt_rows;
+    GgufTensor lt_pad;  // (rows of n_embd_file values padded to n_embd)
+    if (hp.n_embd_file) lt_pad = padded_tensor(tp_head(lt_full), lt_rows);
+    const GgufTensor& lt = hp.n_embd_file ? lt_pad : tp_head(lt_full);
+    lm_head_.N = (int)lt.dims[1];
+    lm_head_.K = (int)lt.dims[0];
+    // (ARC_HEAD_Q=q4_0 / q5_0, 2026-11-24, Inkling 2's I2 step 5, opt-in with its own KL run: the head requantized
+    //  to 4.5 / 5.5 bits from any type it has, 0.49 -> 0.26 / 0.32 GB on Inkling 2 Mini, read once a token;
+    //  ARC_HEAD_Q4 = q4_0, float heads only as before)
+    static const std::string hq = getenv("ARC_HEAD_Q") ? getenv("ARC_HEAD_Q") : "";
+    const uint32_t want = hq == "q4_0" ? GGML_Q4_0 : hq == "q5_0" ? GGML_Q5_0 : 0;
+    if (!hq.empty() && !want) throw std::runtime_error("ARC_HEAD_Q: q4_0 or q5_0");
+    if (want && lt.type != want && lm_head_.K % 32 == 0) {
+      const HostRows qh = host_rows(matrix_bytes(want, lm_head_.N, lm_head_.K), [&] {
+        std::vector<float> v((size_t)lm_head_.N * lm_head_.K);
+        dequant_row(lt.type, lt.data, (int)v.size(), v.data());
+        return want == GGML_Q4_0 ? quantize_rows_q4_0(v.data(), lm_head_.N, lm_head_.K)
+                                 : quantize_rows_q5_0(v.data(), lm_head_.N, lm_head_.K);
+      });
+      lm_head_.type = want;
+      lm_head_.raw = upload_padded(want, qh.data(), qh.size());
+      lm_head_.host = up_host_;  // (before load_draft_head's own upload)
+      load_draft_head(want, qh.data(), qh.size());
+      LOG_INF("output head: %s requantized to %s (ARC_HEAD_Q), %.2f GB\n", ggml_type_name(lt.type), ggml_type_name(want),
+              qh.size() / 1e9);
+    } else if (lt.type == GGML_F32 || lt.type == GGML_F16 || lt.type == GGML_BF16) {
+      const bool q4 = getenv("ARC_HEAD_Q4") != nullptr;
+      lm_head_.type = q4 ? GGML_Q4_0 : GGML_Q8_0;
+      const HostRows q8 = host_rows(matrix_bytes(lm_head_.type, lm_head_.N, lm_head_.K), [&] {
+        std::vector<float> v((size_t)lm_head_.N * lm_head_.K);
+        dequant_row(lt.type, lt.data, (int)v.size(), v.data());
+        return q4 ? quantize_rows_q4_0(v.data(), lm_head_.N, lm_head_.K)
+                  : quantize_rows_q8_0(v.data(), lm_head_.N, lm_head_.K);
+      });
+      lm_head_.raw = upload_padded(lm_head_.type, q8.data(), q8.size());
+      lm_head_.host = up_host_;  // (before load_draft_head's own upload)
+      load_draft_head(lm_head_.type, q8.data(), q8.size());  // (ARC_MTP_VOCAB: engine_drafters.h)
+    } else {
+      lm_head_.type = lt.type;
+      lm_head_.raw = upload_padded(lt.type, lt.data, lt.nbytes);
+      lm_head_.host = up_host_;  // (before load_draft_head's own upload)
+      load_draft_head(lt.type, lt.data, lt.nbytes);
+    }
+    host_cpu_head_off();  // (a head with a logit softcap: on the GPU, zero/cpu/engine_hostcpu.h)
+  }
+
   void load_weights() {
     // The output head first: the GPU reads a large buffer allocated late in the load (after gigabytes of other
-    // weights) at about half the speed (Gemma 4 12B's 826 MB head: 14 ms per token first, 21-28 ms last).
+    // weights) at about half the speed (an 826 MB head: 14 ms per token first, 21-28 ms last).
     // (a layer split's stage, opt.pp_begin / pp_end: its layers only, in layers_ from 0 with each layer's own il; the
     //  head and the MTP block on the last stage only; Qwen's dense, standard MoE and Flash Next / Qwen4 models (each
     //  stage its own expert cache for its layers, open_experts), Inkling 2 (2026-12-18: its stage's layers, its
-    //  visits in segments, engine_inkling.h) and Gemma 4 (its rings by stage, pp_enter), not DeepSeek yet)
+    //  visits in segments, engine_inkling.h), not DeepSeek yet)
     const int lb = std::max(0, opt.pp_begin), le = opt.pp_end < 0 ? hp.n_layer : std::min(opt.pp_end, hp.n_layer);
-    if ((lb > 0 || le < hp.n_layer) && (hp.ds41 || (hp.moe && !hp.moe_std && !hp.inkling && !hp.gemma) || lb >= le))
+    if ((lb > 0 || le < hp.n_layer) && (hp.ds41 || (hp.moe && !hp.moe_std && !hp.inkling) || lb >= le))
       throw std::runtime_error("--split layer: every model but DeepSeek-V4.1 (and GSQ MoE files), and a range of "
                                "layers that is not empty");
-    // (Gemma 4 drafts with its own drafter (--mtp-model), never DFlash2: --dflash returned unread before 2026-11-27,
-    //  since load_weights_gemma4 returns before load_dflash. Refused, as DeepSeek-V4.1 and Inkling 2 refuse it. The
-    //  server's automatic search skips Gemma, so only a drafter given by hand reaches here)
-    if (hp.gemma && !opt.dflash.empty())
-      throw std::runtime_error("--dflash: Gemma 4 does not take a DFlash2 drafter (its own drafter: --mtp with "
-                               "--mtp-model, or the drafter next to the model)");
     if (pp_last()) load_head();
     if (hp.hc && has_ple()) load_ple_table();
-    if (hp.gemma) return load_weights_gemma4();
     if (hp.ds41) return load_weights_ds41();
     if (hp.inkling) return load_weights_inkling();
     layers_.resize(le - lb);
@@ -1277,7 +1378,7 @@
         L.ssm_norm = load_f32(p + "ssm_norm.weight");
         L.conv_state = buf(conv_bytes());
         L.S = buf(state_bytes());
-        if ((opt.mtp || copy_on()) && !hp.gemma) {
+        if ((opt.mtp || copy_on())) {
           const size_t g0 = gpu_bytes, rows = 1 + kMaxDrafts;
           L.S_next = buf(state_bytes());
           L.conv_pre = buf(conv_bytes());
@@ -1327,7 +1428,7 @@
     struct MtpBytes { Engine& e; size_t g0; ~MtpBytes() { e.mem_mtp_ += e.gpu_bytes - g0; } } mtp_bytes{*this, g_mtp};
     bool mtp_here = opt.mtp && opt.mtp_block && pp_last() && has_nextn();
     if (mtp_here && opt.tp_size > 1) mtp_here = mtp_split_place(mp);  // (a split: GPU 0 only, if it fits)
-    if (mtp_here && opt.tp_size > 1 && !opt.dry && !hp.gemma) {  // (its attention for its whole head counts, #131)
+    if (mtp_here && opt.tp_size > 1 && !opt.dry) {  // (its attention for its whole head counts, #131)
       MtpDims mtp_dims(*this);
       if (attn_hpg_differs()) {
         try {

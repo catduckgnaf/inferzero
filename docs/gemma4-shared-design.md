@@ -1,5 +1,8 @@
 # Gemma 4 on the shared design
 
+**2026-12-26: the code this page describes is taken out of the engine, to be written anew on the shared layers
+(QUEUE.md, "Gemma 4 from scratch").** The page stays for what it measured and learned.
+
 What is left to move, and the open bugs. The project does this itself since 2026-12-24; most of what is done so far is
 catduckgnaf's work (#274-#277, #285, #286). Tested on a B580 (16-lane XMX) and an A770 (8-lane).
 

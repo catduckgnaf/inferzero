@@ -17,8 +17,8 @@ $root = Split-Path $PSScriptRoot -Parent
 Set-Location $root
 $hub = Join-Path $env:USERPROFILE ".cache\huggingface\hub"
 if (-not $Models.Count) {
-  $names = "Qwen3.5-4B-UD-Q4_K_XL.gguf", "Qwen3.5-9B-UD-Q4_K_XL.gguf", "gemma-4-E4B_q4_0-it.gguf",
-    "gemma-4-12b-it-qat-q4_0.gguf", "Qwen3.6-35B-A3B-UD-Q3_K_M.gguf", "Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf"
+  $names = "Qwen3.5-4B-UD-Q4_K_XL.gguf", "Qwen3.5-9B-UD-Q4_K_XL.gguf",
+    "Qwen3.6-35B-A3B-UD-Q3_K_M.gguf", "Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf"
   foreach ($n in $names) {
     $f = Get-ChildItem -Recurse $hub -Filter $n -ErrorAction SilentlyContinue |
       Where-Object { $_.FullName -notmatch "MTP-GGUF\\snapshots\\5bc3" -and $_.FullName -notmatch "ukisai" } | Select-Object -First 1

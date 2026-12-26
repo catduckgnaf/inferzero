@@ -650,10 +650,14 @@ function New-InfoMark([string]$t) {
 }
 $draftPanel = New-Choice "Drafting"; $draftWhy = New-Reason
 $draftRow = Add-Opt "Drafting" $draftPanel -Advanced; [void]$draftRow.Controls.Add($draftWhy)
-[void]$draftRow.Controls.Add((New-InfoMark "Drafting: small, fast guesses of the next tokens, each checked by the model itself, so the text stays the same and comes faster. MTP: the model's own draft block (a Gemma drafter on Gemma). DFlash2: a separate drafter, found next to the model. MTP + DFlash2: both, picked per step. DSpark: Inkling 2's drafter (dspark-*.gguf, found next to the model), for answers at temperature 0."))
+[void]$draftRow.Controls.Add((New-InfoMark ("Drafting: small, fast guesses of the next tokens, each checked by " +
+  "the model itself, so the text stays the same and comes faster. MTP: the model's own draft block. DFlash2: a " +
+  "separate drafter, found next to the model. MTP + DFlash2: both, picked per step. DSpark: Inkling 2's drafter " +
+  "(dspark-*.gguf, found next to the model), for answers at temperature 0.")))
 $imgChk = New-Check "on"; $imgWhy = New-Reason
 $imgRow = Add-Opt "Images" $imgChk -Advanced; [void]$imgRow.Controls.Add($imgWhy)
-[void]$imgRow.Controls.Add((New-InfoMark "Images (and audio on Gemma E4B): the model's image encoder is loaded, which takes GPU memory from the context. Off: a longer context."))
+[void]$imgRow.Controls.Add((New-InfoMark ("Images: the model's image encoder is loaded, which takes GPU " +
+  "memory from the context. Off: a longer context.")))
 $attnPanel = New-Choice "Attention"; $attnWhy = New-Reason
 $attnRow = Add-Opt "Attention" $attnPanel -Advanced; [void]$attnRow.Controls.Add($attnWhy)
 Add-Span (New-Head "Speed and accuracy") -Advanced
@@ -764,7 +768,7 @@ foreach ($id in $script:advSw) { $o = Get-SwRow $script:catalog $id; if ($o) { A
 [void](Add-Opt "MTP drafts per step" $draftBox -Advanced)
 [void](Add-Opt "Thinking budget (tokens)" $thinkBox "-1 = no limit" -Advanced)
 [void](Add-Opt "Session cache (GB on disk)" $sessBox "whole conversations, kept when switching sessions; all models together (default 8); 0 = off" -Advanced)
-[void](Add-Opt "NPU" $npuBox "part of each prompt chunk on the NPU (27B, Gemma 12B); kept on a restart" -Advanced)
+[void](Add-Opt "NPU" $npuBox "part of each prompt chunk on the NPU (27B); kept on a restart" -Advanced)
 Hook-Tip $chunkBox ("How many tokens of a prompt are read at a time. Automatic: the server's choice (Inkling 2 on an " +
   "integrated GPU: 4,096, the start line says it; 512 = the old per-tile path). Larger: long prompts faster, more " +
   "GPU memory. Smaller: slower prompts, more room for context and a mixture-of-experts model's experts (Qwen4, " +
@@ -916,7 +920,7 @@ function Get-DraftMode($e) {
   return "both"
 }
 function Get-DraftLabel([string]$d, $e) {
-  switch ($d) { "off" { "Off" } "mtp" { $(if ("$($e.arch)" -eq "gemma4") { "Drafter" } else { "MTP" }) } "both" { "MTP + DFlash2" } "dspark" { "DSpark" } default { "DFlash2" } }
+  switch ($d) { "off" { "Off" } "mtp" { "MTP" } "both" { "MTP + DFlash2" } "dspark" { "DSpark" } default { "DFlash2" } }
 }
 # the row for the file's Drafting and Images; Images off with no row of its own: a row with images, and Start
 # passes -Vision off (zero-server then takes the file's row without them, and passes the drafter itself)
@@ -1794,7 +1798,9 @@ function Start-Pack {
   if ($grid.SelectedRows.Count -eq 0) { $msg.Text = "Select a MoE model first."; return }
   $m = $grid.SelectedRows[0].Tag
   if (-not $m.supported) { Show-Bar "This model cannot be packed: inferzero cannot load it." "warn"; return }
-  if (-not $m.moe) { Show-Bar "Packages are for MoE models (35B-A3B, Flash Next, Gemma 4 26B): $($m.file) is a dense model." "warn"; return }
+  if (-not $m.moe) {
+    Show-Bar "Packages are for MoE models (35B-A3B, Flash Next): $($m.file) is a dense model." "warn"; return
+  }
   if (Is-Package $m) { Show-Bar "$($m.file) is a package already." "info"; return }
   if ($script:packing) { Show-Bar "A model is being packed already." "info"; return }
   $q = ("Pack $($m.file) ({0:N1} GB) as an inferzero package?`n`nIt reads the whole model once (a few minutes; Flash Next about 10) and writes a package of about the same size to {1}.`n`n" +

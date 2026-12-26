@@ -53,7 +53,7 @@ constexpr uint32_t kDense = op_bit(OpKind::Dense), kGateUp = op_bit(OpKind::Gate
   {Route::ExpertSmall, "decode_moe.cl moe_gateup_q, moe_down_q", kExperts, TAny},                                      \
   {Route::ExpertTile, "moe.cl moe_gateup, moe_down (GSQ experts)", kExperts, TAny},                                    \
   {Route::ExpertCpu, "the CPU (zero/cpu/engine_xcpu.h)", kExperts, TAny},                                              \
-  {Route::F32, "decode.cl gemv_bf16, gemv_f32; ops_flashnext.cl hc_gemm_f32; Inkling's ink_mm_f32", kF32, TAny},       \
+  {Route::F32, "decode.cl gemv_bf16; ops_flashnext.cl hc_gemm_f32; Inkling's ink_mm_f32", kF32, TAny},       \
   {Route::VitF16, "ops_vit.cl vit_gemm_f16; on XMX vit_x.cl vit_gemm_x", kF16, TAny},                                  \
   {Route::AttnQ8, "ops_attn.cl attn_q8 (DP4a; -DQSA with sparse masks)", kAttn, TChunk},                               \
   {Route::AttnPs, "ops_attn.cl attn_ps", kAttn, TChunk},                                                               \

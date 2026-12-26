@@ -5,7 +5,7 @@
 // (fn_ab32). The caller describes the product (gemm::F32In); plan_f32 picks the form and its values (gemm::F32Params)
 // with the rules the callers had; mm_f32 runs them. Before (Phase 1) each caller ran its own code inside linear_f32's
 // body; the kernels, options, grids and launch names are the same, so the results are bit for bit as before.
-// The other f32 products (Gemma 4's router, Inkling's controllers, DSpark's) still pass their code as a body.
+// The other f32 products (Inkling's controllers, DSpark's) still pass their code as a body.
 
 // One f32 / BF16 product: planned and run here with the layer off and on alike (as matmul1 runs a dense matrix); with
 // the layer on it goes through gemm_run, which notes its route. name: the profile's row of the gemv_bf16 form (the

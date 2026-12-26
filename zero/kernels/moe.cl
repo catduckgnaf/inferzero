@@ -97,7 +97,7 @@ inline float ds_sp(float g) { return sqrt(g > 20.0f ? g + log1p(exp(-g)) : log1p
 inline float sig_p(float g) { return 1.0f / (1.0f + exp(-g)); }
 #endif
 
-// -DESCALE (Gemma 4): each chosen expert's weight times its scale (escale [NE]), after the normalization
+// -DESCALE (Inkling 2): each chosen expert's weight times its scale (escale [NE]), after the normalization
 #ifdef ESCALE
 #define ESCALE_ARG , __global const float* escale
 #define ESCALE_PASS , escale
@@ -565,18 +565,14 @@ __kernel void moe_quant(__global const float* h, int F, int S, __global char* hq
 #endif
 }
 
-// (two-pass mode) h = gelu_tanh(gate) * up over the first fv columns of n rows of stride F: the gate in h, the up
+// (two-pass mode) h = silu(gate) * up over the first fv columns of n rows of stride F: the gate in h, the up
 // projection in u (moe_rg wrote both in two passes each). grid (F, n).
-__kernel void moe_gelu_mul(__global float* h, __global const float* u, int F, int fv) {
+__kernel void moe_silu_mul(__global float* h, __global const float* u, int F, int fv) {
   const int c = get_global_id(0), r = get_global_id(1);
   if (c >= fv) return;
   const size_t i = (size_t)r * F + c;
   const float g = h[i];
-#ifdef SILU  // (SwiGLU experts: Flash Next's precise mode)
   h[i] = g / (1.0f + exp(-g)) * u[i];
-#else
-  h[i] = 0.5f * g * (1.0f + tanh(0.7978845608f * (g + 0.044715f * g * g * g))) * u[i];
-#endif
 }
 
 // y[slot][N] = weight(slot) * (h[slot] W_down^T) for one tile and 16 columns. grid (N, max_tiles), local (16, 1)

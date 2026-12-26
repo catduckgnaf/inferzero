@@ -1,6 +1,6 @@
 // Renders a GGUF chat template as written, with minja (Google's C++ implementation of the Jinja subset used by
 // Hugging Face chat templates, third_party/minja), after two rewrites minja needs (below). Used for model families
-// whose template is not implemented natively in chat.h (Gemma 4).
+// whose template is not implemented natively (the tests compare the native ones with it).
 #pragma once
 #include "json.h"
 #include <minja/chat-template.hpp>
@@ -11,8 +11,8 @@ class JinjaChat {
   JinjaChat(const std::string& source, const std::string& bos, const std::string& eos)
       : t_(join_adjacent_strings(source), bos, eos) {}
 
-  // Jinja2 concatenates adjacent string literals ("a " "b"); minja does not parse them (Google's Gemma 4 template
-  // of 2026-07-09 uses them in raise_exception calls). Inside {{ }} / {% %} blocks, `"x" "y"` (same quote, only
+  // Jinja2 concatenates adjacent string literals ("a " "b"); minja does not parse them (Google's templates
+  // of 2026-07-09 use them in raise_exception calls). Inside {{ }} / {% %} blocks, `"x" "y"` (same quote, only
   // whitespace between) becomes `"xy"`; text outside the blocks is left alone.
   static std::string join_adjacent_strings(const std::string& s) {
     std::string out;

@@ -6,6 +6,15 @@
   kernels, which the start of the server said ("slower expert kernels"). They now take the same path as the other types
   with one scale per 32 values. NemoChonk UD-Q4_K_XL on a B60 and four B50s (`--split layer`): a 12K prompt from 449 to
   762 tokens/s. `ARC_MOE_GEMM_Q8=0` turns it off. The precise mode is as before.
+- **Gemma 4's code is taken out, to be written anew.** This version does not run Gemma 4: runz, the server and the model
+  list say so for such a file, in one line, and a chat request that names a Gemma 4 model gets a 400 instead of another
+  model's answer. With it go its drafter, its image and audio encoders, its chat format, its entries in the launchers
+  and in `setup`, Gemma 4 E4B as a transcript model, and the switches `ARC_G4_*`. The releases before this one keep
+  running it. Every other model computes what it did.
+- **An MTP drafter that is loaded but not drafting costs less.** Its block was run in full for every token and every
+  prompt chunk to keep its cache up to date, although only its keys and values were needed. Now it stops there: Qwen4
+  35B UD-IQ2_XXS in balanced mode generates 3 % faster on an A770 and 2 % on a B580, and reads a 4K prompt 4 and 5 %
+  faster, the same text. That is about half of what a loaded drafter costs. Drafting itself is as fast as before.
 - **A change in a chat of a few thousand tokens no longer reads it all again on a card the model barely fits.** Where a
   Qwen model's weights are decoded just in time (the 27B on a 12 GB card), the points the server can go back to were
   8,192 to 16,384 tokens apart, so a shorter prompt had none: another last question in a 5,100-token chat read 5,072

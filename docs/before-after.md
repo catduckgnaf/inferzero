@@ -81,6 +81,36 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-26, the MTP block's upkeep ends at its keys and values** (`kv_only_`, `zero/engine_drafters.h`). With a
+  drafter loaded, every token and prompt chunk of the main model also runs through the MTP block, so that its cache is
+  ready when drafting starts. Nobody reads that pass's output, but its attention and experts were computed; now the
+  layer ends once its K / V (and the sparse attention's pooled keys) are written. A drafting step runs whole, as before.
+  Bit for bit: the drafts, the accepted ones and all logits of 256 tokens, code and story, are the same on both cards,
+  and on the 27B with MTP on the A770. Memory: none.
+
+  | Qwen4 UD-IQ2_XXS, Linux, tok/s, two runs each in turns | No drafter | Loaded, before | Loaded, after |
+  |---|---|---|---|
+  | A770, balanced, generation | 55.14, 54.73 | 52.03, 51.62 | 53.72, 53.57 |
+  | A770, balanced, 4K prompt | 2,023, 2,032 | 1,897, 1,892 | 1,971, 1,973 |
+  | B580, balanced, generation | 76.07, 75.27 | 71.97, 71.79 | 73.58, 73.64 |
+  | B580, balanced, 4K prompt | 3,043, 3,044 | 2,785, 2,766 | 2,923, 2,911 |
+
+  In fast mode the first run of each was still reading experts, so one run each is left: A770 73.00 / 68.16 / 70.26,
+  B580 94.27 / 86.22 / 91.23. While drafting (fast), the A770 (every expert on the card): code 101.50, 101.65 ->
+  102.85, 102.48, 23.7-24.0 -> 23.7 ms a check; story 71.81 -> 71.85, 20.9 ms a check both. The B580 on a quiet box,
+  story, one fixed cache list restored before every run, old and new in turns:
+
+  | B580, story, drafting, tok/s | Before | After |
+  |---|---|---|
+  | Qwen4 UD-IQ2_XXS (70 % of the experts on the card) | 91.16, 91.30, 91.39, 91.33, 89.53, 91.45 | 91.16, 91.33, 91.68, 89.97, 91.59, 91.63 |
+  | Qwen3.5 9B UD-Q4_K_XL (all on the card) | 89.84, 89.86, 89.81, 89.76 | 89.81, 89.81, 89.88, 89.82 |
+
+  Earlier Qwen4 story runs beside other jobs gave 86.3-92.3 -> 71.0-86.7: the time to read the missed experts moved
+  between 885 and 1,721 ms a run there, against 1,098-1,176 here.
+
+  What a loaded drafter still costs, about 2.5 % of generation and 3-4 % of a 4K prompt, is its layer's keys and values.
+  Launches a token on the B580, fast: 794 without a drafter, 829 -> 812 with one.
+
 - **2026-12-26, how much of a MoE model's KL is its router's near-ties (measured, no change to the engine)**
   (`tools/ref_forward` `REF_ROUTES_IN`: the f32 reference takes the experts the engine chose, from
   `ARC_DUMP_ROUTES`; it prints how many choices differ from its own and how far each lies below its cut;
@@ -97,6 +127,7 @@ That property is what every speed change is held to:
   A larger error elsewhere stays visible with the same experts. That KL does not replace the plain one, which is what
   a user gets: 36 choices that miss by 0.0005 at most make the precise mode's whole 0.00438. Give the two together,
   with the line of distances.
+
 - **2026-12-26, prompt checkpoints inside a just-in-time prompt call** (DeltaNet models whose weights are decoded as
   the layers run; reported by the Optimizer's 27B runs). Between two of the engine's segments of 8,192-16,384 tokens the
   server had no point to go back to, so a changed last message in a shorter chat read all of it again. Now each

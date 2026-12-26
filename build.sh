@@ -15,7 +15,6 @@
 #                              bit for bit, two sources and the weight forms, bench/hc_up1_check.cpp;
 #                              make_tiny_nemochonk: a small random NemoChonk of any weight types, for its checks;
 #                              make_tiny_nemotron: the same for Nemotron-H MoE;
-#                              make_tiny_gemma4: a small random Gemma 4, tools/make_tiny_gemma4.cpp;
 #                              make_tiny_flashnext: a small random Flash Next, tools/make_tiny_flashnext.cpp;
 #                              asr_testz, transcribez: Qwen3-ASR and Whisper on a recording, zero/;
 #                              ref_whisper: Whisper on the CPU in f32, what the engine is compared with)
@@ -36,7 +35,6 @@ declare -A SRC=([runz]=zero/runz.cpp [serverz]=zero/serverz.cpp [mgpu_probe]=zer
                 [pp_kit]=bench/pp_kit.cpp [vision_testz]=zero/vision_testz.cpp [hc_up1_check]=bench/hc_up1_check.cpp
                 [make_tiny_nemochonk]=tools/make_tiny_nemochonk.cpp
                 [make_tiny_nemotron]=tools/make_tiny_nemotron.cpp
-                [make_tiny_gemma4]=tools/make_tiny_gemma4.cpp
                 [make_tiny_flashnext]=tools/make_tiny_flashnext.cpp [coop_probe]=bench/coop_probe.cpp
                 [asr_testz]=zero/asr_testz.cpp [transcribez]=zero/transcribez.cpp
                 [ref_whisper]=tools/ref_whisper.cpp

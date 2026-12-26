@@ -285,7 +285,7 @@ int gemv1_rows(const GpuWeight& w, bool& vk) const {
   vk = gemv_v_ok(w) || (gv_iq3s && w.type == GGML_IQ3_S && !w.iq3t);  // (tiled IQ3_S: gemv only, IQ3T)
   // (Q4_K / Q5_K through gemv_v, the weights straight into registers, 2026-11-26; bit-identical to gemv: gemv_bench
   //  GB_CMP, the 4B's and 9B's logits over 128 steps. One token only: gemv_mt keeps them. Models in two-pass mode
-  //  (q2mm_: Qwen3 dense, Gemma 4) stay on gemv: Q5_K's -DQ2F form spills on Meteor Lake with ocloc 26.40.
+  //  (q2mm_: Qwen3 dense) stay on gemv: Q5_K's -DQ2F form spills on Meteor Lake with ocloc 26.40.
   //  By default only where it measured faster: tall Q5_K matrices (N >= 8,192 and N >= 2K: the 4B's / 9B's gate / up,
   //  the 9B's q) at 2 rows a sub-group, on an iGPU without XMX (the 125H, Xe-LPG). The 9B's Q5_K gate / up 16-18 %
   //  faster; Q4_K (gate / up equal or 2-5 % slower, down / qkv 2-4 % slower) and Q5_K z / down stay on gemv.
