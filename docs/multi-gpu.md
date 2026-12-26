@@ -171,8 +171,8 @@ between two GPUs per chunk or token.
   - **Serial as before:** an expert cache that does not hold every expert, a dense model's weights decoded just in time,
     DFlash2 drafters, `ARC_TP_SIM=1`. The start's log says which.
   - **Smaller pieces, `ARC_PP_PIPE=512`** (a multiple of 128 that divides the chunk): more stages are at work at once in
-    a prompt of a few chunks, and the buffers are smaller. The logits are those of `--chunk 512`, not of the default
-    chunk: the experts' kernels depend on the rows of a call and do not round alike, so an answer can change.
+    a prompt of a few chunks, and the buffers are smaller. The logits are those of `--chunk 512`. On one of
+    two 30K prompts they were not those of the default chunk, and the answer changed.
   - **Several `--slots`:** a call takes up to 8 chunks while no other conversation runs, and a request that arrives waits
     for its end; beside another conversation calls stay short.
   - **A cancel** stops the first stage's next chunk; the chunks begun go through every stage, so all stop at one place.
