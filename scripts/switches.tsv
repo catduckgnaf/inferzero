@@ -238,6 +238,7 @@ ARC_HOST_CPU_THREADS	the host CPU	yes	kind	registry row
 ARC_HOST_GEMV_MB	the host CPU	yes	docs	catalog + tuner
 ARC_HOST_KEEP_GB	memory and the memory plan	no	kind,userdoc	stays: a user option
 ARC_HOST_WEIGHTS_GB	memory and the memory plan	no	kind,test	registry row
+ARC_HW_THREADS	tests	no	kind	stays hidden: test / log / profile
 ARC_IGNORE_HANG	the failsafe	no	kind,userdoc	stays: the failsafe
 ARC_IGPU_RAM_CHECK	memory and the memory plan	no	kind	registry row
 ARC_INK_ATTN_DEC	a model's own path: Inkling 2	yes	docs	decide in item 7: an opt-in form, kept or deleted with its check
