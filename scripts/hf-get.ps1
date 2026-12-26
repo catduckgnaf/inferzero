@@ -2,7 +2,7 @@
 # (<hub>\models--<org>--<name>\snapshots\<commit>\<file>, refs\main = the commit), downloaded with curl.exe (part of
 # Windows 10 / 11), resumed where a cut download stopped (<file>.part), each file's size and, for LFS files (the
 # models), its SHA256 checked against the repository's before it takes its name. A token, for repositories that ask
-# you to accept their terms first (Gemma): $env:HF_TOKEN, or the file %USERPROFILE%\.cache\huggingface\token that
+# you to accept their terms first: $env:HF_TOKEN, or the file %USERPROFILE%\.cache\huggingface\token that
 # `hf auth login` writes. Dot-sourced by setup.ps1; also on its own:
 #   powershell -File scripts\hf-get.ps1 unsloth/Qwen3.5-4B-MTP-GGUF Qwen3.5-4B-UD-Q4_K_XL.gguf mmproj-F16.gguf
 # A folder of the repository downloads every file in it, as a split model's parts are kept (no merging needed):

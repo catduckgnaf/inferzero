@@ -165,7 +165,7 @@ static void top_k(const std::vector<float>& logits, int k, std::vector<std::pair
 }
 
 // Other processes on the iGPU (serverz / another runz, llama.cpp) share its time and its memory, so speeds measured while one of
-// them runs are not representative: Gemma 4 E4B generated 8 tok/s with --mtp (23 alone) while a 27B server
+// them runs are not representative: a small model generated 8 tok/s with --mtp (23 alone) while a 27B server
 // processed a prompt, and its load took 10-40 s instead of 2 s with an idle 27B server loaded.
 static void warn_gpu_neighbours() {
 #ifndef _WIN32
@@ -946,7 +946,7 @@ static int run_slots_check(Engine& eng, const std::vector<int>& toks, int n_gen)
   return ok ? 0 : 2;
 }
 
-// --snap-test (DeepSeek-V4.1, or any model with snapshots; Gemma: the device snapshot only, as the server): the prompt
+// --snap-test (DeepSeek-V4.1, or any model with snapshots): the prompt
 // to an odd position a, a snapshot (the device one, then the host one), an even number of other tokens fed past it,
 // at least a window's worth (they overwrite every window-ring slot, the pending compressor rows, the token history),
 // the snapshot restored, then the prompt's next tokens: their logits against the same pieces fed after a fresh
@@ -975,8 +975,8 @@ static int run_snap_test(Engine& eng, const std::vector<int>& toks, bool split) 
   feed(toks.data(), a);
   const std::vector<float> want = feed(toks.data() + a, tail);
   bool all = true;
-  // (Gemma 4's rings: no host snapshot; the shared attention's, Muse Glimmer: one carrying their window)
-  for (int host = 0; host < (eng.hp.swa_rings ? 1 : 2); ++host) {
+  // (with the shared attention's rings, Muse Glimmer: the host snapshot carries their window)
+  for (int host = 0; host < 2; ++host) {
     eng.reset();
     feed(toks.data(), a);
     if (host) eng.snapshot_host(); else eng.snapshot(0);
@@ -1041,73 +1041,71 @@ static int run_snap_test(Engine& eng, const std::vector<int>& toks, bool split) 
   }
   // a saved conversation: the prompt to a and a snapshot there, saved to a file; the engine's caches then overwritten
   // by other tokens (reset() leaves the caches' contents), reset, the file loaded: the next tokens, then the loaded
-  // snapshot restored after other tokens and the next tokens again. A file cut in half must be refused. (Gemma: a
-  // loaded snapshot has no ring copy, so not for it; a model whose state cannot be saved: skipped)
+  // snapshot restored after other tokens and the next tokens again. A file cut in half must be refused. (A
+  // model whose state cannot be saved: skipped)
   if (split) {
     printf("saved conversation: not on a split (serverz --gpus keeps none), skipped\n");
     return all ? 0 : 1;
   }
-  if (!eng.hp.swa_rings) {
-    eng.reset();
-    feed(toks.data(), a);
-    eng.snapshot(0);
-    if (att) eng.snapshot_host();  // (the shared attention's rings: the host snapshot carries their window, saved too)
-    const std::string tmp = (std::filesystem::temp_directory_path() / "runz_snap_test.state").string();
-    FILE* fo = fopen(tmp.c_str(), "wb");
-    const bool saved = fo && eng.save_state(fo, a);
-    if (fo) fclose(fo);
-    if (!saved) {
-      printf("saved conversation: not supported here, skipped\n");
-      std::remove(tmp.c_str());
-      return all ? 0 : 1;
-    }
-    std::vector<int> scramble(toks.rbegin(), toks.rbegin() + std::min(n, a + mid));
-    eng.reset();
-    feed(scramble.data(), (int)scramble.size());
-    eng.reset();
-    eng.drop_snapshot(0);
-    bool cut_refused = false;
-    {  // (the first half of the file: refused, the engine left at position 0)
-      std::vector<char> all_bytes;
-      if (FILE* fr = fopen(tmp.c_str(), "rb")) {
-        char buf[65536];
-        for (size_t k; (k = fread(buf, 1, sizeof buf, fr)) > 0;) all_bytes.insert(all_bytes.end(), buf, buf + k);
-        fclose(fr);
-      }
-      const std::string half = tmp + ".half";
-      if (FILE* fh = fopen(half.c_str(), "wb")) {
-        fwrite(all_bytes.data(), 1, all_bytes.size() / 2, fh);
-        fclose(fh);
-      }
-      FILE* fh = fopen(half.c_str(), "rb");
-      cut_refused = fh && !eng.load_state(fh) && eng.pos == 0;
-      if (fh) fclose(fh);
-      std::remove(half.c_str());
-    }
-    FILE* fi = fopen(tmp.c_str(), "rb");
-    const bool loaded = fi && eng.load_state(fi) && eng.pos == a;
-    if (fi) fclose(fi);
+  eng.reset();
+  feed(toks.data(), a);
+  eng.snapshot(0);
+  if (att) eng.snapshot_host();  // (the shared attention's rings: the host snapshot carries their window, saved too)
+  const std::string tmp = (std::filesystem::temp_directory_path() / "runz_snap_test.state").string();
+  FILE* fo = fopen(tmp.c_str(), "wb");
+  const bool saved = fo && eng.save_state(fo, a);
+  if (fo) fclose(fo);
+  if (!saved) {
+    printf("saved conversation: not supported here, skipped\n");
     std::remove(tmp.c_str());
-    const std::vector<float> g1 = loaded ? feed(toks.data() + a, tail) : std::vector<float>();
-    bool ok2 = false;
-    std::vector<float> g2;
-    // (the shared attention's rings: a loaded device snapshot holds no copy of their window, as Gemma's; the loaded
-    //  host snapshot does)
-    if (loaded) {
-      feed(other.data(), mid);
-      ok2 = (att ? eng.restore_host() : eng.restore(0)) && eng.pos == a;
-      if (ok2) g2 = feed(toks.data() + a, tail);
-    }
-    auto eq = [&](const std::vector<float>& g) {
-      return g.size() == want.size() && memcmp(g.data(), want.data(), g.size() * 4) == 0;
-    };
-    const bool s1 = loaded && eq(g1), s2 = ok2 && eq(g2);
-    printf("saved conversation at %d: half the file %s; load %s; the next %d tokens %s; ", a,
-           cut_refused ? "refused" : "ACCEPTED", loaded ? "ok" : "FAILED", tail, s1 ? "bit-identical" : "DIFFER");
-    printf("its %s snapshot restored after %d other tokens %s, the next tokens %s\n", att ? "host" : "device", mid,
-           ok2 ? "ok" : "FAILED", s2 ? "bit-identical" : "DIFFER");
-    all = all && s1 && s2 && cut_refused;
+    return all ? 0 : 1;
   }
+  std::vector<int> scramble(toks.rbegin(), toks.rbegin() + std::min(n, a + mid));
+  eng.reset();
+  feed(scramble.data(), (int)scramble.size());
+  eng.reset();
+  eng.drop_snapshot(0);
+  bool cut_refused = false;
+  {  // (the first half of the file: refused, the engine left at position 0)
+    std::vector<char> all_bytes;
+    if (FILE* fr = fopen(tmp.c_str(), "rb")) {
+      char buf[65536];
+      for (size_t k; (k = fread(buf, 1, sizeof buf, fr)) > 0;) all_bytes.insert(all_bytes.end(), buf, buf + k);
+      fclose(fr);
+    }
+    const std::string half = tmp + ".half";
+    if (FILE* fh = fopen(half.c_str(), "wb")) {
+      fwrite(all_bytes.data(), 1, all_bytes.size() / 2, fh);
+      fclose(fh);
+    }
+    FILE* fh = fopen(half.c_str(), "rb");
+    cut_refused = fh && !eng.load_state(fh) && eng.pos == 0;
+    if (fh) fclose(fh);
+    std::remove(half.c_str());
+  }
+  FILE* fi = fopen(tmp.c_str(), "rb");
+  const bool loaded = fi && eng.load_state(fi) && eng.pos == a;
+  if (fi) fclose(fi);
+  std::remove(tmp.c_str());
+  const std::vector<float> g1 = loaded ? feed(toks.data() + a, tail) : std::vector<float>();
+  bool ok2 = false;
+  std::vector<float> g2;
+  // (the shared attention's rings: a loaded device snapshot holds no copy of their window; the loaded
+  //  host snapshot does)
+  if (loaded) {
+    feed(other.data(), mid);
+    ok2 = (att ? eng.restore_host() : eng.restore(0)) && eng.pos == a;
+    if (ok2) g2 = feed(toks.data() + a, tail);
+  }
+  auto eq = [&](const std::vector<float>& g) {
+    return g.size() == want.size() && memcmp(g.data(), want.data(), g.size() * 4) == 0;
+  };
+  const bool s1 = loaded && eq(g1), s2 = ok2 && eq(g2);
+  printf("saved conversation at %d: half the file %s; load %s; the next %d tokens %s; ", a,
+         cut_refused ? "refused" : "ACCEPTED", loaded ? "ok" : "FAILED", tail, s1 ? "bit-identical" : "DIFFER");
+  printf("its %s snapshot restored after %d other tokens %s, the next tokens %s\n", att ? "host" : "device", mid,
+         ok2 ? "ok" : "FAILED", s2 ? "bit-identical" : "DIFFER");
+  all = all && s1 && s2 && cut_refused;
   return all ? 0 : 1;
 }
 
@@ -1495,17 +1493,15 @@ static int run_main(int argc, char** argv) {
             "  --dump-logits F       write the prompt logits and every generation step's (f32) to F, to compare runs bitwise\n"
             "                        (plain decoding writes one row more, its last token's: a drafted run's rows are\n"
             "                        the plain run's first N, so compare those)\n"
-            "  --ring-snap-test      Gemma 4: a snapshot's ring copy restored after the rings moved on (a 7,600+ token\n"
-            "                        prompt), the next tokens' logits against a fresh run, bit for bit\n"
             "  --snap-test           a snapshot (device, then host) restored after other tokens, the next tokens' logits\n"
             "                        against a fresh run, bit for bit (DeepSeek-V4.1's rings and pending rows; the\n"
             "                        shared attention's rings, Muse Glimmer: the window copied, put back; a rewind).\n"
             "                        With --gpus N (either split): on every GPU, as serverz --gpus drives them\n"
-            "  --mtp                 speculative decoding (MTP block / Gemma drafter)\n"
+            "  --mtp                 speculative decoding (the model's MTP block)\n"
             "  --mtp-drafts N        drafts per step, 2..7 (default: 27B 7 on iGPUs, 4 on the A770 / B60 / B65 / B580, 3 on\n"
             "                        the B70; 35B-A3B 5; Qwen 4B and smaller, Qwen4, Flash Next 3; 9B 2; with\n"
-            "                        --dflash 7); Gemma 4's drafter always drafts 3\n"
-            "  --mtp-model F         the MTP head or drafter in a file of its own (Gemma 4 drafter; Qwen3.8 Flash Next's\n"
+            "                        --dflash 7)\n"
+            "  --mtp-model F         the MTP head in a file of its own (Qwen3.8 Flash Next's\n"
             "                        mtp-*.gguf head; for a dense Qwen3.5 / 3.8 fine-tune without an MTP block, the\n"
             "                        base model's .gguf, whose block must match it; Qwen4: in place of the file's own\n"
             "                        block); default: an mtp-*.gguf next to the model\n"
@@ -1543,8 +1539,8 @@ static int run_main(int argc, char** argv) {
             "                        balanced: nearly as exact as precise, faster, with less memory; Qwen4's default.\n"
             "                        precise: the closest to full precision; Flash Next's default. Other models have\n"
             "                        one mode (ARC_FN_PRECISE=0, 2, 1)\n"
-            "  --npu on|off|force    the NPU computes part of each prompt chunk next to the GPU (27B, Gemma 12B; force: any\n"
-            "                        Qwen3.5 / 3.6 / 3.8 or Gemma 4 model; default off, or ARC_NPU)\n"
+            "  --npu on|off|force    the NPU computes part of each prompt chunk next to the GPU (27B; force: any\n"
+            "                        Qwen3.5 / 3.6 / 3.8 model; default off, or ARC_NPU)\n"
             "profiling:\n"
             "  --prof                time to first token and per-kernel profile of the prompt\n"
             "  --kernel-kit          each kernel's forms this GPU builds (register files, reads ahead, ...) timed\n"
@@ -1593,7 +1589,7 @@ static int run_main(int argc, char** argv) {
             "command line to ~32K characters).\n"
             "environment (tests): ARC_NO_XMX=1 DP4a instead of XMX (Xe2 / Xe3), ARC_XMX_TRY=1 the XMX check on any GPU (=2 / =3: a\n"
             "  right / wrong DP4a variant in the XMX slot, the check must pass / fail),\n"
-            "  ARC_NO_SG8=1 the 16-lane kernels, ARC_G4_Q2MM=1 Gemma E4B on two passes, ARC_FN_Q2=1 Flash Next's dense\n"
+            "  ARC_NO_SG8=1 the 16-lane kernels, ARC_FN_Q2=1 Flash Next's dense\n"
             "  matmuls on two passes, ARC_ZE_KPROPS=1 register spills per kernel (ARC_NO_KCACHE=1: build them again),\n"
             "  ARC_KLIST=1 each kernel's cache file and build options (for ocloc disasm),\n"
             "  ARC_VIT_Q2=0 / 1 the Qwen vision encoder's int8 matmuls off / on, A/B switches of the 2026-10-27 kernel\n"
@@ -1643,7 +1639,6 @@ static int run_main(int argc, char** argv) {
   int bench_batch = 0;
   std::string split_mode = "tensor";  // (--split tensor | layer: zero/mgpu/engine_tp.h or engine_pp.h)
   std::vector<double> split_shares;   // (--tensor-split a,b,...: each GPU's share of the layers with --split layer)
-  bool ring_snap_test = false;  // Gemma: a snapshot's ring copy restored after the rings moved on, logits bitwise
   bool snap_test = false;       // (--snap-test: a snapshot restored after other tokens, logits bitwise)
   bool spill_scan = false;      // (--spill-scan: every kernel form a load and short passes create, with its spill bytes)
   int spill_depth = 20000;      // (--spill-depth N: the scan's passes at position N too, the forms past 16K; 0: none)
@@ -1715,7 +1710,6 @@ static int run_main(int argc, char** argv) {
     else if (a == "--slots-check") slots_check = true;
     else if (a == "--sample-check") sample_check = true;
     else if (a == "--bench-batch") bench_batch = atoi(next());
-    else if (a == "--ring-snap-test") ring_snap_test = true;
     else if (a == "--snap-test") snap_test = true;
     else if (a == "--spill-scan") spill_scan = true;
     else if (a == "--spill-depth") spill_depth = std::max(0, atoi(next()));
@@ -1750,7 +1744,7 @@ static int run_main(int argc, char** argv) {
     if (gpus > 1) {
       const std::pair<bool, const char*> one[] = {
           {!ppl_file.empty(), "--perplexity"}, {ckpt_check, "--ckpt-check"}, {sample_check, "--sample-check"},
-          {ring_snap_test, "--ring-snap-test"}, {feed_step > 0, "--feed-step"},
+          {feed_step > 0, "--feed-step"},
           {layers && !kl_ref.empty(), "--kl-ref"}, {layers && kl_decode, "--kl-decode"},
           {layers && slots_check, "--slots-check"}, {layers && bench_batch > 1, "--bench-batch"}};
       for (const auto& [on, name] : one)
@@ -1764,7 +1758,7 @@ static int run_main(int argc, char** argv) {
       const std::pair<bool, const char*> silent[] = {
           {gpus == 1 && bench_pp > 0, "--bench-pp"}, {gpus == 1 && kl_decode, "--kl-decode"},
           {bench_batch > 1, "--bench-batch"}, {!ppl_file.empty(), "--perplexity"}, {ckpt_check, "--ckpt-check"},
-          {sample_check, "--sample-check"}, {ring_snap_test, "--ring-snap-test"}, {snap_test, "--snap-test"},
+          {sample_check, "--sample-check"}, {snap_test, "--snap-test"},
           {slots_check, "--slots-check"}};
       for (const auto& [on, name] : silent)
         if (on) {
@@ -1799,8 +1793,8 @@ static int run_main(int argc, char** argv) {
 #else
   ClRt::use_sysman() = sysman_vram::enabled();
 #endif
-  // (a model that expects BOS, Gemma, gets it first, like llama.cpp's tokenizer: without it the KL against ref_forward
-  //  measured an off-distribution prompt, Gemma 26B 0.093 instead of 0.004. Every text prompt since 2026-11-23: it was
+  // (a model that expects BOS gets it first, like llama.cpp's tokenizer: without it the KL against ref_forward
+  //  measured an off-distribution prompt, 0.093 instead of 0.004. Every text prompt since 2026-11-23: it was
   //  added for --dump-ids only, so a run of the same text went without it (mejoudeh's 140T, #84: "prompt: 19529
   //  tokens" for 19,530 dumped ids). Ids given with --tokens stay as given, but --dump-ids, as before)
   auto bos_first = [&]() {
@@ -1848,7 +1842,7 @@ static int run_main(int argc, char** argv) {
   //  run starts alike, and a benchmark does not cost the next chat's first prompt its experts)
   eo.expert_list_fixed = bench_pp > 0 || bench_batch > 1 || !kl_ref.empty() || !dump_logits.empty() ||
                          !ppl_file.empty() || spill_scan || kernel_kit || ckpt_check || slots_check || sample_check ||
-                         snap_test || ring_snap_test;
+                         snap_test;
   std::vector<std::string> scan_dropped;  // (--spill-scan: what the memory plan left out, said as "not reached")
   bool scan_slots = false;
   if (spill_scan) {
@@ -2209,83 +2203,6 @@ static int run_main(int argc, char** argv) {
     spill_report(s, eng.max_chunk, eng.ctx, Ts, dry, eng.has_mtp, scan_slots && eng.batch_ok(),
                  spill_depth > 0 && spill_depth + eng.max_chunk + 2 <= eng.ctx ? spill_depth : 0, not_reached);
     return 0;
-  }
-  // --ring-snap-test (Gemma): the prompt to a, a snapshot, 6,000 more tokens (the sliding-window rings move on, so
-  // rewind() to a fails), the snapshot restored, 600 tokens from a: their logits against the same tokens fed after a
-  // fresh start (the same pieces), bit for bit
-  if (ring_snap_test) {
-    // (a past every Gemma 4 window, 512-1024: below it the copy covers position 0 on, and a rewind there is right;
-    //  mid past the rings' reach: the copy taken on the way)
-    const int a = 2000, mid = eng.ring_cap() + 1000, tail = 600;
-    if (!eng.hp.swa_rings || (int)toks.size() < a + mid + tail) {
-      zlog::eprintf("--ring-snap-test: a Gemma 4 model and a prompt of at least %d tokens\n", a + mid + tail);
-      return 1;
-    }
-    auto feed = [&](int from, int to) {
-      std::vector<float> l;
-      for (int p = from; p < to;) {
-        const int n = std::min(eng.max_chunk, to - p);
-        l = eng.forward(toks.data() + p, n);
-        p += n;
-      }
-      return l;
-    };
-    eng.reset();
-    feed(0, a);
-    const auto t0 = std::chrono::steady_clock::now();
-    eng.snapshot(0);
-    const double snap_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    const size_t before = eng.snapshot_host_bytes(0);  // (none yet: the copy waits until the rings reach it)
-    const auto tm = std::chrono::steady_clock::now();
-    feed(a, a + mid);
-    const double mid_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tm).count();
-    const bool rew = eng.rewind(a);
-    const auto t1 = std::chrono::steady_clock::now();
-    const bool ok = !rew && eng.restore(0) && eng.pos == a;
-    const double rest_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
-    const std::vector<float> got = feed(a, a + tail);
-    // (after the restore the rings hold only the window before a: a rewind to just before a must be refused, its
-    //  slots still hold the 6,000 tokens fed since; audit 2026-10-31)
-    const bool below = eng.rewind(a - 16);
-    const size_t host = eng.snapshot_host_bytes(0);
-    eng.reset();
-    feed(0, a);
-    const std::vector<float> want = feed(a, a + tail);
-    const bool same = ok && got.size() == want.size() && memcmp(got.data(), want.data(), got.size() * 4) == 0;
-    printf("ring snapshot at %d: rewind after %d more %s, restore %s; logits of %d tokens after it %s; a rewind below it "
-           "%s (snapshot %.1f ms with %zu bytes copied, the copy on the way: %.1f MB host memory; the %d tokens %.0f ms; "
-           "restore %.1f ms)\n", a, mid, rew ? "worked (test not valid)" : "refused", ok ? "ok" : "FAILED", tail,
-           same ? "bit-identical" : "DIFFER", below ? "ACCEPTED (stale slots)" : "refused", snap_ms, before,
-           host / 1048576.0, mid, mid_ms, rest_ms);
-    // batched passes (--slots) raise the bound the rings can go back to as single ones do: slot 0 past the rings'
-    // reach, then K batched steps with slot 1. A rewind lower than the K rows they took must be refused; one to the
-    // lowest position left gives the logits of the same rewind before those steps, bit for bit
-    const int K = 32, p = eng.ring_cap() + 500;
-    eng.add_slots(2);
-    if (!eng.batch_ok()) {
-      printf("ring rewind after batched steps: no batched decoding for this model, skipped\n");
-      return same && !below && before == 0 && host > 0 ? 0 : 1;
-    }
-    eng.bind(1);
-    eng.reset();
-    feed(0, 16);
-    eng.bind(0);
-    eng.reset();
-    feed(0, p);
-    const int f0 = eng.rewind_floor(), f = f0 + K;
-    const std::vector<float> ref = eng.rewind(f) ? feed(f, f + tail) : std::vector<float>();
-    eng.reset();
-    feed(0, p);
-    for (int k = 0; k < K; ++k) eng.forward_batch({0, 1}, {toks[k], toks[k + 1]});
-    const int f1 = eng.rewind_floor();
-    const bool stale = eng.rewind(f - 1);
-    const std::vector<float> after = eng.rewind(f) ? feed(f, f + tail) : std::vector<float>();
-    const bool same_b = !ref.empty() && ref.size() == after.size() &&
-                        memcmp(ref.data(), after.data(), ref.size() * 4) == 0;
-    printf("ring rewind after %d batched steps at %d: the lowest position %d -> %d (%s), one below it %s; %d tokens' "
-           "logits from it %s\n", K, p, f0, f1, f1 == f ? "right" : "WRONG",
-           stale ? "ACCEPTED (stale slots)" : "refused", tail, same_b ? "bit-identical" : "DIFFER");
-    return same && !below && before == 0 && host > 0 && f1 == f && !stale && same_b ? 0 : 1;
   }
   if (snap_test) return run_snap_test(eng, toks, false);  // (--snap-test: run_snap_test, above)
   if (bench_batch > 1) {  // batched decoding (forward_batch) over 1..N slots holding the prompt, against one slot alone

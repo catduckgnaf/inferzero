@@ -346,7 +346,7 @@ inline Result transcribe_ranges(Engine& eng, AudioQwen3A& enc, const Tokenizer& 
         eng.forward(pre.data(), (int)pre.size());
         for (int r0 = 0; r0 < n_tok; r0 += eng.max_chunk) {
           const int n = std::min(eng.max_chunk, n_tok - r0);
-          eng.forward_embd(emb.data() + (size_t)r0 * E, n, false, false);
+          eng.forward_embd(emb.data() + (size_t)r0 * E, n, false);
         }
         u.l = eng.forward(post_ids.data(), (int)post_ids.size());
         u.room = std::min(o.max_new, eng.ctx - eng.pos - 1);

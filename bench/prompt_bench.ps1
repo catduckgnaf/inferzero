@@ -3,8 +3,9 @@
 # generation speed and draft acceptance. Saves the raw answer and the HTML page it contains.
 # The PowerShell port of the former prompt_bench.py (2026-11-21, the user: no Python in the repository): the same
 # requests, files and summary records. Windows PowerShell 5.1 or 7.
-#   powershell -File bench\prompt_bench.ps1 [-Models 35b,g12,9b,4b,e4b,27b] [-Out bench\results\landing] [-Port 8090] [-MaxTokens 6144]
-param([string[]]$Models = @("35b,g12,9b,4b,e4b,27b"), [string]$Out = "", [int]$Port = 8090, [int]$MaxTokens = 6144)
+#   powershell -File bench\prompt_bench.ps1 [-Models 35b,9b,4b,27b] [-Out bench\results\landing] [-Port 8090]
+#  [-MaxTokens 6144]
+param([string[]]$Models = @("35b,9b,4b,27b"), [string]$Out = "", [int]$Port = 8090, [int]$MaxTokens = 6144)
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Net.Http
 $prompt = "buat html landing page professional toko coklat enak di pondok gede dalam satu file yang ringkas, " +

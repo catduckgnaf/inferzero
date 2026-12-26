@@ -24,7 +24,6 @@
 #include <memory>
 #include <string>
 #include <vector>
-#include "pp_cut.h"
 
 class PpEngine {
  public:
@@ -96,19 +95,15 @@ class PpEngine {
   // shares); core_ends: a loop core's cuts moved to its ends (the automatic shares: no shares given)
   static std::vector<int> cut(const std::string& path, int n, const std::vector<double>& shares, bool core_ends) {
     if (n < 2 || n > 64) throw std::runtime_error("--split layer: 2 to 64 GPUs");
-    int NL = 0, tail = -1;
+    int NL = 0;
     Loop l;
     {
       GgufFile g(path);
       const std::string a = g.get_str("general.architecture");
       NL = (int)g.get_int(a + ".block_count", 0) - (int)g.get_int(a + ".nextn_predict_layers", 0);  // (not the MTP layer)
       l = loop_of(g);
-      if (a == "gemma4") tail = pp_cut::gemma4_tail(NL, (int)g.get_int(a + ".attention.shared_kv_layers", 0));
     }
     std::vector<int> c = cut_layers(NL, n, shares.empty() ? auto_shares(n) : shares);
-    if (tail >= 0 && !pp_cut::last_stage_from(c, tail))
-      throw std::runtime_error("--split layer: this Gemma 4 splits over " + std::to_string(tail + 1) +
-                               " GPUs at most (its last layers share their K / V caches)");
     if (core_ends && l.start < l.end) cut_at_core_ends(c, l);
     return c;
   }
@@ -562,6 +557,24 @@ class PpEngine {
   std::function<bool()> cancel_saved_;  // (the last stage's cancel, off during a mirrored call)
 };
 
+// (one GPU's cache a call, so a step stays ~32 MiB on a split too; a GPU that has none of its own, or a split model
+//  that broke, has nothing to fill)
+inline bool Engine::tier_idle_step() {
+  auto one = [](Engine& e) { return e.xc_ && e.xc_->tier_idle_step(); };
+  if (tp_front_) {
+    if (tp_front_->broken()) return false;
+    for (int r = 0; r < tp_front_->gpus(); ++r)
+      if (one(tp_front_->shard(r))) return true;
+    return false;
+  }
+  if (pp_front_) {
+    if (pp_front_->broken()) return false;
+    for (int r = 0; r < pp_front_->stages(); ++r)
+      if (one(pp_front_->stage(r))) return true;
+    return false;
+  }
+  return one(*this);
+}
 inline size_t Engine::warm_reads(bool zeros, std::string& why) {
   size_t n = 0;
   auto one = [&](Engine& e) {

@@ -55,8 +55,8 @@ bool host_cpu_on() const {
   return e < 0 ? !zrt::integrated() : e == 1;
 }
 // (load_head: an output head with a logit softcap stays on the GPU, which reads it from host memory and caps it in
-//  its GEMV's epilogue; the CPU's copy is freed. The CPU's GEMV has no cap: Gemma 4 E2B / E4B (one pass) and Muse
-//  Glimmer with the head in host memory and ARC_HOST_CPU=1 got logits without it, Glimmer's KL 1.12 (the user,
+//  its GEMV's epilogue; the CPU's copy is freed. The CPU's GEMV has no cap: Muse Glimmer with
+//  the head in host memory and ARC_HOST_CPU=1 got logits without it, KL 1.12 (the user,
 //  2026-12-20: "make them run on GPU no CPU anymore")
 void host_cpu_head_off() {
   if (hp.softcap <= 0.0f || !lm_head_.raw) return;

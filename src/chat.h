@@ -670,7 +670,7 @@ inline size_t calls_at_end(const std::string& text, const Json& tools, bool fina
   return h < text.size() ? h : std::string::npos;
 }
 
-// Interface of the per-model-family output parsers (Qwen here, Gemma 4 in chat_gemma4.h).
+// Interface of the per-model-family output parsers (Qwen here; the others in their chat_*.h).
 class OutputParserBase {
  public:
   virtual ~OutputParserBase() = default;

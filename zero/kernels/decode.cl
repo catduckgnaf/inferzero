@@ -1513,7 +1513,7 @@ __kernel void decode_w8_sl(__global const uchar* raw, int N, int K, __global con
 #ifndef GROWS
 #define GROWS 4
 #endif
-// -DSOFTCAP=c (output head of Gemma): results are soft-capped, c * tanh(v / c)
+// -DSOFTCAP=c (an output head with a logit softcap: Muse Glimmer): results are soft-capped, c * tanh(v / c)
 #ifdef SOFTCAP
 #define HEAD_OUT(v) (SOFTCAP * tanh((v) * (1.0f / SOFTCAP)))
 #else
@@ -1558,7 +1558,7 @@ __kernel void amax_probe(__global const float* v, int n, __global ulong* amax) {
 #define AMAX_END
 #endif
 
-// -DQ2F (Gemma 4 two-pass mode, one token): the second pass fused in. Next to the activations' int8 values the
+// -DQ2F (two-pass mode, one token): the second pass fused in. Next to the activations' int8 values the
 // buffers hold their rounding residuals at fixed offsets (-DQ2_AQ bytes into aq, -DQ2_SC floats into asc, -DQ2_AB
 // halves into absum, as ops.cl's quant_store16 writes them); each weight block read is dotted with both and kept in
 // two accumulators. The output is what the two launches gave, value pass then residual pass (accumulate = 1):
@@ -2230,9 +2230,9 @@ static inline __global float* mt_dst(__global float* C, int ldc, int c_off, int 
 // half the instructions per weight, which matters where decoding, not memory, was the limit. IQ4_XS's 16 codebook
 // values come from four local tables pre-shifted into byte 0..3, so a packed int8x4 word is four lookups ORed
 // together. Same arithmetic as gemv / gemv_mt: bit-identical results. Measured (gemv_bench, weights streaming from
-// memory): E4B IQ4_XS matrices 44-65 -> 67-70 GB/s, Q6_K output heads 66-67 -> 72 GB/s; Q4_K / Q5_K matrices were
+// memory): IQ4_XS matrices of a 4B 44-65 -> 67-70 GB/s, Q6_K output heads 66-67 -> 72 GB/s; Q4_K / Q5_K matrices were
 // as fast or faster with gemv (their decoding is cheap and every lane would reload the shared header), so they
-// stay there. Q4_0 (Google's QAT Gemma 4) in its regrouped GPU form: one 16-byte vector load per block.
+// stay there. Q4_0 in its regrouped GPU form: one 16-byte vector load per block.
 #if QT == IQ4_XS || QT == IQ4_NL || QT == MXFP4 || (QT == NVFP4 && NV16_ON)
 #define VB_TABLES 64
 #if QT == MXFP4 || QT == NVFP4  // (NVFP4: the same E2M1 values, kvalues_mxfp4)

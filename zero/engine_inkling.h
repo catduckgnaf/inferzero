@@ -633,8 +633,8 @@
   // Mini), and the sliding rings' window before p: the 40 sliding slots' K / V and the drafter's sliding layers,
   // positions [p - W, p). The global slots keep every position, as Qwen's caches. The window is copied to host
   // memory only when a pass is about to overwrite it (ink_ring_guard; ~168 MB on Inkling 2 Mini at a window of
-  // 1,024): a turn whose answer and next prompt stay within the rings' spare chunk never copies it, as Gemma's
-  // rings (Engine::ring_guard)
+  // 1,024): a turn whose answer and next prompt stay within the rings' spare chunk never copies it
+  // rings (Engine::att_guard)
   size_t ink_conv_bytes() const {  // (the arena's bytes, by load_weights_inkling's layout)
     const int E = hp.n_embd, KG = hp.n_head_kv * hp.head_dim, ch[4] = {KG, KG, E, E};
     size_t n = 0;

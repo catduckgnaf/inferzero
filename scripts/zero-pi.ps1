@@ -6,7 +6,7 @@
 #   zero-pi                          the running / last model (the first time: choose from the list)
 #   zero-pi --pick                   choose from the list
 #   zero-pi 35b  /  zero-pi -Model swift   a shortcut (27b 35b 35b-s 35b-m 35b-mtp qwen4 inkling glimmer nemotron
-#                                   flash 9b 4b g12 e4b g26 g31, with -mtp / -vision / -std / -nodf / -df for a variant)
+#                                   flash 9b 4b, with -mtp / -vision / -std / -nodf / -df for a variant)
 #                                   or part of a model's name
 #   zero-pi -c  /  zero-pi -r         continue the last Pi session in this folder / choose one (Pi's options)
 #   zero-pi --think off              no reasoning (fastest answers); also minimal / low (default) / medium / high /
@@ -21,8 +21,8 @@
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "modes.ps1")
 $shortcuts = @("27b", "35b", "35b-s", "35b-m", "35b-mtp", "qwen4", "inkling", "glimmer", "nemotron",
-  "flash", "9b", "4b", "g12", "e4b", "g26", "g31")
-# (a shortcut with a variant suffix: 27b-std, 9b-vision, 35b-mtp-std, g12-mtp, ...; an option variant last: flash-fast,
+  "flash", "9b", "4b")
+# (a shortcut with a variant suffix: 27b-std, 9b-vision, 35b-mtp-std, ...; an option variant last: flash-fast,
 #  27b-precise-prompt (scripts/options.tsv's variant column))
 function Test-Shortcut([string]$s) {
   $s = $s.ToLower()
@@ -93,14 +93,12 @@ MODEL
                                  by full name (e.g. ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF); Enter keeps the
                                  model that is already running. Image projectors (mmproj-*) and drafters
                                  (mtp-*) next to a model are loaded with it, not listed.
-  27b 35b 35b-s 35b-m 35b-mtp qwen4 inkling glimmer nemotron flash 9b 4b g12 e4b g26 g31
+  27b 35b 35b-s 35b-m 35b-mtp qwen4 inkling glimmer nemotron flash 9b 4b
                                  shortcuts, as the first argument: Qwen3.8 27B; Qwen3.6 35B-A3B (35b: UD-IQ4_XS
                                  from Unsloth's MTP repository, or UD-Q3_K_M / the GSQ file when that is the one
                                  downloaded; 35b-m: the same as 35b; 35b-s: UD-Q3_K_S, longer context; 35b-mtp:
                                  UD-Q3_K_M of the MTP repository); qwen4: Qwen4 35B-A3B (experimental);
-                                 inkling: Inkling 2 Mini (text only); flash: Qwen3.8 Flash Next; Qwen3.5 9B / 4B;
-                                 Gemma 4 12B / E4B / 26B-A4B (g26: mixture of experts on the SSD, reads images) /
-                                 31B (g31: Google's largest dense Gemma, slow, with its drafter)
+                                 inkling: Inkling 2 Mini (text only); flash: Qwen3.8 Flash Next; Qwen3.5 9B / 4B
   <id or shortcut>-fast / -full / -precise-prompt   an option's variant of a model (Qwen4 / Flash Next's fast mode, full
                                  attention; more precise prompt reading where H8 runs), as zero-server --list shows
   <shortcut>-mtp / -vision / -std  a variant of the same file: MTP without images, images without MTP, neither
@@ -118,17 +116,17 @@ LAUNCHER OPTIONS
                                  thinking budget per level: minimal = reasoning off on inferzero, low 2,048,
                                  medium 8,192, high / xhigh / max 16,384 tokens; the <think> block is closed there.
   --no-stream                    MoE models without the SSD expert cache: every expert on the GPU (a smaller
-                                 context). Normally MoE models (35B, Flash Next, Gemma 4 26B) keep their experts,
+                                 context). Normally MoE models (35B, Flash Next) keep their experts,
                                  MTP layer included, on the SSD and the most used ones in a GPU cache, and read the
                                  next layer's missing experts while the GPU computes: 131,072 tokens of context by
-                                 default, up to 262,144 with --ctx. The expert file (35B: 16 GB, Flash Next: 56 GB,
-                                 Gemma 4 26B: 13 GB) is written once and reused.
+                                 default, up to 262,144 with --ctx. The expert file (35B: 16 GB, Flash Next: 56 GB)
+                                 is written once and reused.
   --vision on|off, --no-vision   image / audio input (default on); off: the projector is not loaded and the
                                  automatic context is longer (Qwen3.5 9B: ~143K -> ~217K tokens)
   --preserve-thinking            Qwen3.6 35B: earlier turns keep their reasoning in the prompt (Qwen3.8 27B always
                                  does). The model sees why it took its earlier steps; the context fills sooner.
   --no-mtp, -NoMtp               no speculative decoding (default: on when the model has an MTP block or a
-                                 Gemma drafter; same output, faster generation)
+                                 drafter; same output, faster generation)
   --ctx <N|auto>, -Ctx           context size in tokens, or auto = the largest that fits the GPU memory
                                  currently set (bin\clinfo.exe, "global mem") less 0.5 GiB for the driver,
                                  at most the model's max context length. Computed for every model in
@@ -141,11 +139,10 @@ LAUNCHER OPTIONS
                                  with --ctx 32768).
   --chunk <N>, -Chunk            prompt chunk size in tokens (default per model: 27B 4096; the 35B 8192 where that
                                  keeps its context and weights on the GPU, else 4096; Flash Next 4096 on 20 GB or
-                                 more (iGPU 15) or a split, else 2048; Gemma 4 26B 2048; 512 when the decoded weights
-                                 stay resident, as on the 4B / 9B / E4B (4096 on a discrete card of 12 GB or more);
-                                 Gemma with images at least 2048; with MTP 2048 / 1024 where the context would be
-                                 under 32K). Smaller chunks need less GPU
-                                 memory, which the auto context turns into more context: 27B with
+                                 more (iGPU 15) or a split, else 2048; 512 when the decoded weights
+                                 stay resident, as on the 4B / 9B (4096 on a discrete card of 12 GB or more);
+                                 with MTP 2048 / 1024 where the context would be under 32K). Smaller chunks need
+                                 less GPU memory, which the auto context turns into more context: 27B with
                                  --chunk 1024 -> ~65K tokens at 17.4 GiB, 118,784 at 18.3 GiB; ~11K-token
                                  prompts ~4 % slower, long prompts the same speed.
   --session-cache <GB>           keep conversations on disk (%USERPROFILE%\.inferzero\zero\sessions) when you switch
@@ -157,9 +154,9 @@ LAUNCHER OPTIONS
                                  keeps its own KV cache and they take turns step by step; while both write their
                                  answers, their next tokens run in one pass (27B prose 7.3 -> 10.5 tok/s together,
                                  35B 20.2 -> 24.7). Each slot gets the context that fits N of them (27B: 2 x 49,152
-                                 tokens, 35B: 2 x 65,536, g26: 2 x 32,768)
+                                 tokens, 35B: 2 x 65,536)
   --npu on|off, -Npu             the NPU (Intel AI Boost) computes part of each prompt chunk next to the GPU
-                                 (Qwen3.8 27B +15 %, Gemma 4 12B +10 %; other models stay off). Kept when you switch
+                                 (Qwen3.8 27B +15 %; other models stay off). Kept when you switch
                                  models (/model, zero-pi on another model) and on a restart; off after zero-server stop
   --mode <name>, -Mode           speed against accuracy, for the models with more than one mode (Qwen4 and Flash Next;
                                  NemoChonk: fast or precise). Kept when you switch models and on a restart; /model
@@ -171,7 +168,7 @@ LAUNCHER OPTIONS
                                  Not given: a running server keeps the mode it was started or switched to
   --gpus <N>, -Gpus              one model split over N GPUs (1-64; tensor parallel: Qwen3.5 / 3.6 / 3.8, Qwen4,
                                  Flash Next, Inkling 2, DeepSeek-V4.1; by layers, zero-server -Opt split_layer: Qwen
-                                 dense, the 35B-A3B, Qwen4, Flash Next and Inkling 2; Gemma 4 on neither; a split has
+                                 dense, the 35B-A3B, Qwen4, Flash Next and Inkling 2; a split has
                                  no DFlash2 drafting or saved conversations yet; MTP works on both splits;
                                  docs/multi-gpu.md). Not given: a running split server keeps its GPUs
   --port <N>, -Port              the server's port (default 8090): zero-server's -Port, and Pi's model list points there
@@ -217,15 +214,15 @@ SERVER COMMANDS (zero-server)
   zero-server list                the models on this PC (id, shortcut, size, auto context); -Json for scripts
   zero-server logs [-Follow]      the server's log      zero-server doctor   a check to paste into a GitHub issue
   zero-server version [-Check]    this package, and whether a newer one is out
-  zero-server pull <keys>         download models (4b 9b 35b 27b qwen4 inkling glimmer nemotron flash g12 g31 e4b
-                                  asr whisper; pull alone lists them)
+  zero-server pull <keys>         download models (4b 9b 35b 27b qwen4 inkling glimmer nemotron flash asr whisper;
+                                  pull alone lists them)
   zero-server presets             saved option sets; save-preset -Preset <name> [options]; start -Preset <name>
   zero-server start ... -DryRun   check the options, print the serverz.exe command and a GPU memory estimate
   zero-server help [options|writing|errors|all]   its own help; its options:
     -Model <shortcut|text|path>  -Ctx <N|auto>  -Chunk <N>  -SessionCacheGb <N>  -NoMtp  -Vision on|off  -NoStream
     -Slots <N>  -Npu on|off  -Mode fast|balanced|precise  -Whisper auto|on|off|<folder>
     -WhisperDevice gpu|npu  -Asr auto|off|<file>
-    -WhisperMaxMinutes <N>  (speech to text: Qwen3-ASR by default, Whisper large-v3, Gemma 4 E4B; for the web
+    -WhisperMaxMinutes <N>  (speech to text: Qwen3-ASR by default, Whisper large-v3; for the web
     UI's Transcripts / Meetings tabs, voice messages and /v1/audio/transcriptions; kept until stop)
     -Port <N> (default 8090)  -MtpDrafts <2..7>  -ThinkBudget <N>  -ImageMinTokens / -ImageMaxTokens <N>
     -BudgetGb <GB>  -AttnF32  -NoPrefixCache  -PrefixCacheGb <N>  -NoSwap  -ListenHost <addr>  -SessionDir <dir>
@@ -244,7 +241,7 @@ bin\serverz.exe --help all)
   --alias <name>                 model id in the API     --mtp               speculative decoding
   --mtp-drafts <N>               drafts per step (default: Qwen 27B-class 7, on discrete cards 4 (Alchemist, B60 /
                                  B65 / B580) or 3 (B70 and others); 7 with DFlash2; Qwen MoE 5; 4B, Qwen4 and Flash
-                                 Next 3; 9B 2; Gemma 4's drafter 3)
+                                 Next 3; 9B 2)
   --mtp-model <file>             an MTP head in a .gguf of its own (Flash Next's mtp-*.gguf; implies --mtp)
   --draft auto|mtp|dflash        with a DFlash2 drafter: both (auto), the MTP block only, DFlash2 only (the
                                  -nodf / -df variants)
@@ -261,7 +258,7 @@ bin\serverz.exe --help all)
   --gpus <N>                     one model split over N GPUs (Qwen3.5 / 3.6 / 3.8, Qwen4, Flash Next, Inkling 2,
                                  DeepSeek-V4.1)
   --mode fast|balanced|precise   speed against accuracy (Qwen4, Flash Next; NemoChonk: fast or precise)
-  --npu on|off|force             the NPU next to the GPU for prompt chunks (on: 27B, Gemma 4 12B; force: all)
+  --npu on|off|force             the NPU next to the GPU for prompt chunks (on: 27B; force: all)
   --whisper auto|on|<dir>|off    speech to text (Whisper large-v3; turbo when large-v3 is not cached; <dir>: the
                                  folder that holds model.bin)
   --whisper-device gpu|npu       Whisper's encoder on the iGPU or the NPU
@@ -327,7 +324,7 @@ zero-pi: the Pi coding agent on the local inferzero server (Intel Arc iGPU).
 
   zero-pi                         start Pi on the model the server runs, else the one used last
   zero-pi -c                      continue the last Pi session in this folder (zero-pi -r: choose a session)
-  zero-pi 35b                     start on a model: 35b, 27b, flash (Qwen3.8 Flash Next), 9b, 4b, g12, e4b, g26
+  zero-pi 35b                     start on a model: 35b, 27b, flash (Qwen3.8 Flash Next), 9b, 4b
   zero-pi 35b-nodf / 35b-df       drafting with the MTP block only (prose, Indonesian) / DFlash2 only (code)
   zero-pi --pick                  choose from the list of every model on disk
   zero-pi --mode fast             speed against accuracy on Qwen4, Flash Next and NemoChonk: fast (the fastest, less
@@ -336,7 +333,7 @@ zero-pi: the Pi coding agent on the local inferzero server (Intel Arc iGPU).
   zero-pi -p "summarize x.md"     answer one message and exit (any other Pi option works too)
   zero-server stop                stop the background server (frees the GPU memory)
   zero-server start -Whisper auto speech to text too: the web UI's Transcripts / Meetings tabs and voice messages
-                                 (Qwen3-ASR by default, Whisper large-v3, Gemma 4 E4B; ~8 GB of GPU memory)
+                                 (Qwen3-ASR by default, Whisper large-v3; ~8 GB of GPU memory)
   zero-server record -App Zoom.exe   record a meeting (record-stop: transcribed in the Meetings tab)
   web UI                         http://127.0.0.1:8090/ while the server runs
 

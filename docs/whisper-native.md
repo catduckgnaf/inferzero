@@ -247,8 +247,8 @@ library's files take up to 6 hours, or this when it is more); `zero-server -Whis
   | `ass` | `ttml` | `md` | `csv` | `tsv`; `language` = `auto` or a list (`id,en`); `beam_size` 1..5 (default 5);
   `terms` (a glossary kept before every window); `dual_language` (0..1, default 0.8);
   `condition_on_previous_text=true` (off by default); `transcript.progress` events (`done`, `total` seconds) while streaming.
-- Which model answers (since 2026-10-28): Qwen3-ASR by default, Whisper large-v3 when `model` names it, Gemma 4 E4B
-  for `gemma4-e4b`; any other chat model (Gemma 4 12B included) gets a 400: [qwen3-asr.md](qwen3-asr.md#using-it).
+- Which model answers (since 2026-10-28): Qwen3-ASR by default, Whisper large-v3 when `model` names it; a
+  chat model gets a 400: [qwen3-asr.md](qwen3-asr.md#using-it).
   Without `--whisper`, a `model` naming `whisper` or `qwen3-asr` gets a 400 that says so.
 - Translation: large-v3-turbo was not trained for the translate task and mostly answers in the spoken language; a
   chat model translating the transcript is the better route.

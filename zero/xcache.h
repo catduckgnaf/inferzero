@@ -223,7 +223,7 @@ struct XCache {
   // (the context of the GPU it was made for, the stage's own on a layer split over two drivers: Dev::zctx in
   //  zero/clrt.h; what it allocates there, it frees there)
   ze_context_handle_t zc = zrt::C();
-  zrt::Dev* dev_ = &zrt::D();  // (that GPU, for a call from another thread: zero_failed_reads)
+  zrt::Dev* dev_ = &zrt::D();  // (that GPU, for a call from another thread: tier_idle_step, zero_failed_reads)
   ExpertStore st;
   int NE = 0, NL = 0;
   // the experts this cache holds: [lo_, hi_) (multi-GPU MoE: a shard's own, zero/mgpu/engine_tp_shard.h; all
@@ -982,6 +982,64 @@ struct XCache {
     return on;
   }
   uint64_t tier_floor = 4ull << 30;
+  // A RAM tier that holds every expert (not complement mode): the cache's fill at load puts only its own experts there,
+  // and the first prompt read the others from the SSD (2026-12-25, an A770, Qwen4: 2.4 of the 5.4 s to its first
+  // token). The server reads them while no request runs (Server::fill_tier_idle), one call here a step of ~32 MiB:
+  // false when there is nothing left to do. A failed read leaves its experts to the normal path. ARC_XTIER_FILL=0: off
+  struct IdleFill {
+    std::vector<int> keys;  // (by layer, then expert: the file's order)
+    size_t at = 0, n = 0;
+    double bytes = 0, longest = 0;  // (longest: ms of one step, the most a request waits for it)
+    bool listed = false, done = false;
+  } idle_fill;
+  bool tier_idle_step() {
+    IdleFill& f = idle_fill;
+    if (f.done) return false;
+    if (!f.listed) {
+      f.listed = true;
+      const uint64_t share = NE > 0 ? (uint64_t)((double)st.file_bytes * nloc() / NE) : st.file_bytes;
+      if (tier_fill_on() && !comp() && st.ram_capacity() > 0 && st.ram_capacity() >= share)
+        for (int l = 0; l < NL; ++l)
+          for (int e = lo_; pool_of[l] >= 0 && e < hi_; ++e)
+            if (where[(size_t)l * NE + e] < 0 && !st.ram_src(l, e)) f.keys.push_back(l * NE + e);
+    }
+    const char* why = nullptr;
+    std::vector<std::pair<int, int>> part;
+    uint64_t b = 0;
+    for (; f.at < f.keys.size() && b < (32ull << 20); ++f.at) {
+      const int l = f.keys[f.at] / NE, e = f.keys[f.at] % NE;
+      if (st.ram_src(l, e)) continue;  // (a request read it meanwhile)
+      part.push_back({l, e}), b += st.layers[l].rec;
+    }
+    // (a step may start a new piece of 1 GiB: the RAM left free first, as warm_tier)
+    if (!part.empty() && plat::ram_available_gpu() < tier_floor + (1ull << 30)) {
+      why = "; stopped to leave the system's RAM free";
+    } else if (!part.empty()) {
+      zrt::Dev* const was = std::exchange(zrt::cur, dev_);  // (the tier's guard reads this GPU's budget)
+      size_t got = 0;
+      const auto t0 = std::chrono::steady_clock::now();
+      try {
+        got = st.tier_add(part);
+      } catch (const std::exception& ex) {
+        LOG_WRN("filling the RAM tier: %s; the experts left are read when a request needs them\n", ex.what());
+        why = "; stopped at a failed read";
+      }
+      zrt::cur = was;
+      f.longest = std::max(
+          f.longest, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+      for (size_t i = 0; i < got; ++i) f.bytes += (double)st.layers[part[i].first].rec;
+      f.n += got;
+      if (!why && got < part.size()) why = "; stopped because no more pinned memory could be allocated";
+    }
+    if (!why && f.at < f.keys.size()) return true;
+    f.done = true;
+    if (!f.keys.empty())
+      zlog::eprintf("inferzero: RAM tier filled from the SSD while idle: %.2f GB, %zu of the %zu experts the GPU's "
+                    "cache did not hold, the longest step %.0f ms%s (ARC_XTIER_FILL=0: off)\n",
+                    f.bytes / 1e9, f.n, f.keys.size(), f.longest, why ? why : "");
+    std::vector<int>().swap(f.keys);
+    return false;
+  }
   void warm_tier(const std::vector<std::vector<int>>& want) {
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<uint8_t> have((size_t)NL * NE, 0);

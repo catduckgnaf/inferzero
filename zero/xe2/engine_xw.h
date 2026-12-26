@@ -512,7 +512,7 @@
   // chunk a stage, and ARC_GEMM_RG 2 for chunks of 2,048+ tokens and 8 below (its best at 4K and at 512: 4K 405.0 ->
   // 469.9 tok/s, +16 %; 512 247.8 -> 268.8). ARC_GEMM_XW_BIG=1 alone lost 10 % there: it took Alchemist's settings.
   // Confirmed on two more machines before it became the default: mejoudeh's 255H (#84, Windows, driver 9030), the 27B
-  // Q4_K_S +13 % / +14 % at 4K / 8K, Gemma 4 mxfp4 unchanged; tof06's 285H (#11, Linux, driver 26.40), +8.5 % (329.6 ->
+  // Q4_K_S +13 % / +14 % at 4K / 8K; tof06's 285H (#11, Linux, driver 26.40), +8.5 % (329.6 ->
   // 357.7; the big tile alone -7 %, EPI2 alone -3 %: the pair is the gain), generation unchanged in every run (5.23-5.26
   // tok/s: the prompt GEMMs only). Each of these switches set by hand still wins. Bit for bit, checked at start as every
   // big-tile form. Only the 140T preset takes it (p140_big: p140_, an iGPU with 8-lane sub-groups); no other GPU changes

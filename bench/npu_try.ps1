@@ -1,7 +1,7 @@
 # The NPU next to the GPU for prompts (--npu on, docs/npu-experiment.md) on this machine: the prompt speed with the NPU
 # off, on, and at other shares, and the KL against NPU-off. Made for Core Ultra laptops with a newer NPU than the one it
 # was tuned on (Lunar Lake, Panther Lake: Arc 140V / B390 and their NPUs); paste the whole output into a GitHub issue.
-#   .\bench\npu_try.ps1 -Model <a dense model: Qwen3.8 27B, Gemma 4 12B> [-Tokens 4096,8192]
+#   .\bench\npu_try.ps1 -Model <a dense model: Qwen3.8 27B> [-Tokens 4096,8192]
 # The shares were set on a Core Ultra 5 125H, whose GPU does ~8.6 int8 TOPS: 1/3 of the FFN gate / up columns, 27.5 %
 # of down, 29 % of DeltaNet's qkv go to the NPU, where both finish together. A GPU with matrix engines (XMX) is several
 # times faster, so with those shares it would wait for the NPU: the sweep scales all three together (scale 1 = those

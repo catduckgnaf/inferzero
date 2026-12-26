@@ -59,9 +59,6 @@ CATALOG=(
 "mradermacher/Nemotron-Labs-Cascade-3-30B-A3B-i1-GGUF|18.0|35|32|0|"\
 "Nemotron-Labs-Cascade-3-30B-A3B.i1-IQ4_XS.gguf||||||moe"
 "flash|Qwen3.8 Flash Next (512 experts on the SSD; reads images)|ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF|84.5|141|32|0|IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf mmproj-Qwen3.8-Flash-Next-f16.gguf|||bartowski/Qwen3.8-Flash-Next-GGUF|mmproj-Qwen3.8-Flash-Next-f16.gguf|IQ3_S|moe qsa flashnext vision df=Qwen3.8-Flash-Next"
-"g12|Gemma 4 12B (reads images; drafter)|google/gemma-4-12B-it-qat-q4_0-gguf|7.4||32|1|gemma-4-12b-it-qat-q4_0.gguf mmproj-gemma-4-12b-it-qat-q4_0.gguf mtp-gemma-4-12B-it.gguf|unsloth/gemma-4-12B-it-qat-GGUF|mtp-gemma-4-12B-it.gguf||||dense mtp vision"
-"g31|Gemma 4 31B (Google's largest dense Gemma; slow; drafter)|google/gemma-4-31B-it-qat-q4_0-gguf|19.1||32|1|gemma-4-31B_q4_0-it.gguf gemma-4-31B-it-mmproj.gguf mtp-gemma-4-31B-it.gguf|unsloth/gemma-4-31B-it-qat-GGUF|mtp-gemma-4-31B-it.gguf||||dense mtp vision"
-"e4b|Gemma 4 E4B (images, audio; drafter)|google/gemma-4-E4B-it-qat-q4_0-gguf|6.2||16|1|gemma-4-E4B_q4_0-it.gguf gemma-4-E4B-it-mmproj.gguf mtp-gemma-4-E4B-it.gguf|unsloth/gemma-4-E4B-it-qat-GGUF|mtp-gemma-4-E4B-it.gguf||||dense mtp vision"
 )
 # the cache variables the server and the downloader read (a systemd unit gets them too); never HF_TOKEN
 CACHE_ENV=(HF_HUB_CACHE HF_HOME XDG_CACHE_HOME HF_TOKEN_PATH)
@@ -171,9 +168,10 @@ run_check() {
   done
   local r; r=$(ram_gb)
   # (#99: a 14.3 GiB box with an A380 failed this at 15 GB, so plain ./zero-launcher.sh would not start; a discrete
-  #  card holds the 4B / 9B / E4B's weights itself, and 8 GB of RAM is enough for those)
+  #  card holds the 4B / 9B's weights itself, and 8 GB of RAM is enough for those)
   local rneed=15; [ "$(sw_discrete)" -ge 1 ] 2>/dev/null && rneed=8  # (an integrated GPU's weights are in that RAM)
-  [ "${r:-0}" -ge "$rneed" ]; _c $? "RAM ${r} GB (the 4B / 9B / E4B: 8 GB with a discrete card, 16 GB on an integrated GPU; 32 GB for the others)"
+  [ "${r:-0}" -ge "$rneed" ]; \
+    _c $? "RAM ${r} GB (the 4B / 9B: 8 GB with a discrete card, 16 GB on an integrated GPU; 32 GB for the others)"
   return $bad
 }
 print_check() { local rc=0; run_check || rc=1; printf '%s\n' "${CHECK_LINES[@]}"; return $rc; }
@@ -326,7 +324,7 @@ download() {  # KEY YES
   for f in $files; do [ "$f" = "$df" ] || [ "$f" = "$xf" ] || own+=("$f"); done
   snap=$(hf_get "$repo" "${own[@]}" | tail -1) || return 1
   [ -d "$snap" ] || return 1
-  # (a file from another repository copied next to the model, where the engine looks for it: Gemma's drafter, Flash
+  # (a file from another repository copied next to the model, where the engine looks for it: a drafter, Flash
   #  Next's image projector)
   if [ -n "$dr" ]; then
     xs=$(hf_get "$dr" "$df" | tail -1) || return 1

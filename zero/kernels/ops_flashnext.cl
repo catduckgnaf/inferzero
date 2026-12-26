@@ -160,13 +160,10 @@ __kernel void hc_norm_quant(__global float* res, int r0, __global const float* w
   }
 }
 
-// out[t][n] = W[n] . x[t] in f32 (rows of K floats; K a multiple of 64): a router whose choice int8 inputs would
-// change (Gemma 4 26B-A4B: int8 router inputs alone move the reference by KL 0.035). One sub-group per (row, token).
-// grid (16 * N, T), local (16, 1). (Defined after gemv_bf16.)
 // A router in f32: f32 input rows x [T][K] against BF16 weight rows (Flash Next's precise mode) (the file's own, exact in f32), RT rows x TT tokens
-// per sub-group so that each weight and input load serves several products (one row x one token per sub-group, as
-// gemv_f32, re-read the weights for every token: 744 ms of a 4K prompt). grid (16 * N / RT, ceil(T / TT)), local (16, 1)
-// -DW_F32: f32 weight rows (Gemma 4 26B's router, F32 in its file)
+// per sub-group so that each weight and input load serves several products (one row x one token per sub-group re-reads
+// the weights for every token: 744 ms of a 4K prompt). grid (16 * N / RT, ceil(T / TT)), local (16, 1)
+// -DW_F32: f32 weight rows (a router that is F32 in its file: Qwen4's)
 #ifdef W_F32
 #define GW_T float
 #else
@@ -217,21 +214,6 @@ __kernel void gemv_bf16(__global const float* x, int K, __global const GW_T* w, 
       if (lane == 0 && n0 + r < N && t0 + t < T) out[(size_t)(t0 + t) * ldo + n0 + r] = s;
     }
   MR_EPI(out, n0, RT)
-}
-
-__attribute__((intel_reqd_sub_group_size(16)))  // (gemv_f32: one 16-lane sub-group per row, see above gemv_bf16)
-__kernel void gemv_f32(__global const float* x, int K, __global const float* w, int N, __global float* out, int ldo) {
-  const int n = get_global_id(0) / 16, t = get_global_id(1), lane = get_sub_group_local_id();
-  if (n >= N) return;
-  __global const float4* xr = (__global const float4*)(x + (size_t)t * K);
-  __global const float4* wr = (__global const float4*)(w + (size_t)n * K);
-  float acc = 0.0f;
-  for (int i = lane; i < K / 4; i += 16) {
-    const float4 a = xr[i], b = wr[i];
-    acc += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
-  }
-  acc = sub_group_reduce_add(acc);
-  if (lane == 0) out[(size_t)t * ldo + n] = acc;
 }
 
 // silu(lo / HC) of the low-rank activations ([M][LR], row stride LD), padded with zeros to KP (a multiple of 256) and quantized

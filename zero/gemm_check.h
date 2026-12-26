@@ -517,7 +517,7 @@
         stage_q_[role] = sq, stage_h_[role] = sh;
         // (their sizes too: matmul checks a weight's W8 form against them (2026-12-02). Before 2026-12-03 they kept
         //  the engine's own, so every case larger than the model's role-7 matrices was an ERROR "larger than the
-        //  staging buffers": 440 rows with Gemma 4 26B on a B50, #125)
+        //  staging buffers": 440 rows with one model on a B50, #125)
         stage_have_q_[role] = w8_bytes_q(N, Kp), stage_have_h_[role] = w8_bytes_h(N, Kp) + 64;
       }
     } catch (const std::exception& e) {
@@ -592,10 +592,10 @@
       aq = gc_read<int8_t>(aq_, (size_t)Mp * Kp);
       B = a32 ? 32 : 256;
       asc = gc_read<float>(asc_, (size_t)(Kp / B) * Mp);
-      // (two-pass activations, q2mm_: Gemma 4 26B / 31B, Qwen3 dense, Qwen3-ASR; matmul's second pass reads the
+      // (two-pass activations, q2mm_: Qwen3 dense, Qwen3-ASR, the precise modes; matmul's second pass reads the
       //  residual plane and its scales at q2_aq_ / q2_sc_ in the same layout, engine.h matmul. Before 2026-12-03 these
       //  references took the first plane alone, and every raw-rows / W8 row FAILed by about the residual's size: 784
-      //  rows of 2e-3 - 7e-3 with Gemma 4 26B on a B50, #125, as the H8R rows did before 2026-12-02)
+      //  rows of 2e-3 - 7e-3 on a B50, #125, as the H8R rows did before 2026-12-02)
       if (q2mm_ && !q2_off_) {
         const std::vector<int8_t> a2 = gc_read<int8_t>(aq_, q2_aq_ + (size_t)Mp * Kp);
         aq2.assign(a2.begin() + q2_aq_, a2.end());
@@ -748,8 +748,7 @@
         e->stage_q_[role] = sq, e->stage_h_[role] = sh;
         // (their sizes too, as the single-matrix case since 2026-12-03: matmul checks a weight's W8 form against them.
         //  Without them the stacked-rows case's prompt rows were an ERROR "larger than the staging buffers of its role
-        //  0" whenever the stacked matrix was larger than the model's role-0 matrices: 2 rows with Gemma 4 26B on a
-        //  B50, #125)
+        //  0" whenever the stacked matrix was larger than the model's role-0 matrices: #125)
         e->stage_have_q_[role] = w8_bytes_q(N, Kp), e->stage_have_h_[role] = w8_bytes_h(N, Kp) + 64;
       }
     }
@@ -869,7 +868,7 @@
   }
   std::vector<GcRow> gemm_check_moe(const GcOptions& o) {
     std::vector<GcRow> rows;
-    if (!hp.moe || !hp.moe_std || hp.gemma || hp.hc || hp.ds41 || hp.inkling || layers_.empty()) return rows;
+    if (!hp.moe || !hp.moe_std || hp.hc || hp.ds41 || hp.inkling || layers_.empty()) return rows;
     if (o.stage != "all" && o.stage != "experts") return rows;
     gc_gen_.gc_rng_ = o.seed * 0x9E3779B97F4A7C15ull + 7;
     const int E = hp.n_embd, NE = hp.n_expert, NU = hp.n_expert_used, tm = 16;
@@ -1100,9 +1099,9 @@
         if (Mp > mmax || F > kmax) continue;
         GcRow r = row("SwiGLU in the up GEMM", type, F, E, T);
         GcRow r3 = row("down GEMM rotating the SwiGLU (H8_SWI)", type, E, F, T);
-        // (two-pass activations (q2mm_: Gemma 4, ARC_Q2; ARC_H8_Q2): the engine never fuses the SwiGLU into the up
+        // (two-pass activations (q2mm_, ARC_Q2; ARC_H8_Q2): the engine never fuses the SwiGLU into the up
         //  GEMM there (engine_qwen.h layer_ffn, engine_moe.h: fused needs !q2mm_ && !h8_q2()), and matmul refuses the
-        //  fused epilogue with two passes. Not taken, not an error: catduckgnaf's B50, Gemma 4 26B, #117, 12 rows)
+        //  fused epilogue with two passes. Not taken, not an error: #117, 12 rows)
         if (q2mm_ || h8_q2()) {
           r.status = "not taken";
           r.note = "two-pass activations: the engine keeps gate and up apart (no fused SwiGLU epilogue)";
@@ -1118,8 +1117,8 @@
           cur_T_ = T;
           const int a32 = act32_for(false);
           auto swiglu = [&](cl_mem src, int fused) {
-            int FF = F, MM = Mp, TT = T, a = a32, fu = fused, gelu = 0;
-            set_args(k_swiglu_, 0, src, FF, MM, TT, aq_, asc_, absum_, a, fu, gelu);
+            int FF = F, MM = Mp, TT = T, a = a32, fu = fused;
+            set_args(k_swiglu_, 0, src, FF, MM, TT, aq_, asc_, absum_, a, fu);
             size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
             run("swiglu_quant", k_swiglu_, 2, gws, lws);
           };
@@ -1315,68 +1314,11 @@
       rows.push_back(r1);
       rows.push_back(r2);
     }
-    // 5. the residual add, its norm and the next input's norm and quantization in one kernel (add_norm_quant, Gemma 4's
-    //    sandwich) against add_rmsnorm + rmsnorm_quant: x_ and the next input, on the model's row length
-    for (int i = 0; i < reps && hp.n_embd % 256 == 0 && hp.n_embd > 0; ++i) {
-      const int E = hp.n_embd, T = 1 + (int)gc_below(8), Mp = mp_of(T);
-      GcRow r = row("add + norm + norm + quant (add_norm_quant)", 0, E, E, T);
-      try {
-        const std::vector<float> xv = gc_randf((size_t)Mp * E, -2, 2), bv = gc_randf((size_t)Mp * E, -2, 2),
-                                 w1 = gc_randf(E, 0.5f, 1.5f), w2 = gc_randf(E, 0.5f, 1.5f);
-        GcBuf nw1(this, w1.size() * 4, w1.data()), nw2(this, w2.size() * 4, w2.data());
-        const float s = 0.5f + gc_uniform();
-        cur_T_ = T;
-        const int a32 = act32_for(false);
-        auto load = [&] {
-          CL_CHECK(clEnqueueWriteBuffer(cl_.queue, x_, CL_TRUE, 0, xv.size() * 4, xv.data(), 0, nullptr, nullptr));
-          CL_CHECK(clEnqueueWriteBuffer(cl_.queue, big_, CL_TRUE, 0, bv.size() * 4, bv.data(), 0, nullptr, nullptr));
-        };
-        load();
-        add_norm_quant(nw1.m, T, Mp, s, nw2.m, true, a32);
-        std::vector<uint8_t> fused = gc_act_bytes(E, Mp, T, a32);
-        {
-          const std::vector<float> xf = gc_read<float>(x_, (size_t)T * E);
-          fused.insert(fused.end(), (const uint8_t*)xf.data(), (const uint8_t*)(xf.data() + xf.size()));
-        }
-        load();
-        add_rmsnorm(nw1.m, T, s);
-        rmsnorm_quant(x_, 0, nw2.m, E, Mp, T, a32);
-        std::vector<uint8_t> plain = gc_act_bytes(E, Mp, T, a32);
-        {
-          const std::vector<float> xf = gc_read<float>(x_, (size_t)T * E);
-          plain.insert(plain.end(), (const uint8_t*)xf.data(), (const uint8_t*)(xf.data() + xf.size()));
-        }
-        // (the f32 copy for H8R is not add_norm_quant's: the GEMV path reads only the int8 rows; compared without it)
-        if (h8f_off_) {
-          const size_t f32 = (size_t)T * E * 4;
-          fused.erase(fused.end() - (long long)(f32 + (size_t)T * E * 4), fused.end() - (long long)((size_t)T * E * 4));
-          plain.erase(plain.end() - (long long)(f32 + (size_t)T * E * 4), plain.end() - (long long)((size_t)T * E * 4));
-        }
-        gc_cmp(fused, plain, r);
-        if (r.status == "differs") {  // (which part: the residual x_, or the next input made from it)
-          const size_t xb = (size_t)T * E * 4;
-          const std::vector<uint8_t> fx(fused.end() - (long long)xb, fused.end()), px(plain.end() - (long long)xb, plain.end()),
-              fa(fused.begin(), fused.end() - (long long)xb), pa(plain.begin(), plain.end() - (long long)xb);
-          GcRow rx, ra;
-          gc_cmp(fx, px, rx);
-          gc_cmp(fa, pa, ra);
-          std::vector<float> xf(T * (size_t)E), xp(T * (size_t)E);
-          memcpy(xf.data(), fx.data(), xb), memcpy(xp.data(), px.data(), xb);
-          GcRow rxf;
-          gc_cmpf(xf, xp, rxf);
-          r.note = "x_: " + (rx.status == "ok" ? std::string("equal") : rxf.note) + "; the next input: " +
-                   (ra.status == "ok" ? std::string("equal") : ra.note);
-        }
-      } catch (const std::exception& e) {
-        r.status = "ERROR", r.note = e.what();
-      }
-      rows.push_back(r);
-    }
     // 8. fused two-pass gemv_mt (-DQ2F, ARC_GEMV_MT_Q2F), plain and -DMT_SPLIT, T = 2..4, vs two unfused passes
     if (!q2mm_ || q2_off_) {
       GcRow r = row("two-pass gemv_mt (-DQ2F, plain / mt_split)", 0, 0, 0, 2);
       r.status = "not taken";
-      r.note = "not a two-pass model (needs q2mm_ on, e.g. Gemma 4 with ARC_G4_Q2MM=1)";
+      r.note = "not a two-pass model (needs q2mm_ on, e.g. Qwen3 dense)";
       rows.push_back(r);
     } else {
       struct Q2Back {

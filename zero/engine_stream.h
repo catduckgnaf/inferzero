@@ -19,7 +19,7 @@
   // (x: the cache whose staging counts, the load's when not given; the plan calculator's own, plan_expert_cache)
   uint64_t xram_known_mapped(const XCache* x = nullptr) const {
     if (!x) x = xc_.get();
-    const uint64_t chunk = (uint64_t)std::max(opt.chunk > 0 ? opt.chunk : 8192, opt.min_chunk);
+    const uint64_t chunk = (uint64_t)(opt.chunk > 0 ? opt.chunk : 8192);
     if ((pp_shared_ctx() || pp_iso_ctx()) && !tp_on())
       return (uint64_t)opt.pp_size * ((x ? x->stage_bytes : 0) + (64ull << 20));
     return xram::known_mapped(opt.tp_size, tp_on(), x ? x->stage_bytes : 0, chunk, (uint64_t)hp.n_embd);
@@ -343,7 +343,7 @@
       // (ARC_XTIER_COMP, issue #133: the tier holds what the GPU's cache does not, ExpertStore::complement. The default
       //  wherever there is a tier (discrete cards; iGPUs have none) since 2026-12-04: three owners' runs read 60-97 %
       //  less from the SSD (CHANGELOG); =0 the old tier. Only where the tier alone cannot hold this GPU's share of the
-      //  experts: where it can, the cache's fill at load puts every expert in it already, xcache.h warm)
+      //  experts: where it can, the cache's fill at load and the server's while idle put every expert in it, xcache.h)
       const uint64_t share = xtier_share(*xc_);
       xc_->st.set_complement(xtier_complement(*xc_, ram));
       if (XCache::xhost_env() && xc_->st.complement())
@@ -363,7 +363,8 @@
   // that is lowered to it: RAM the tier would never use stays the system's; one below it grows towards it
   // (xram::grow). A size the user set is kept.
   // Where the tier is short of it, one line says by how much: those experts are read from the SSD. A tier that holds
-  // every expert (not complement mode: the cache's fill at load puts them all in) is left as it is
+  // every expert (not complement mode: the server fills it, tier_idle_step) is left as it is.
+
   // The RAM the tier leaves free as it grows, the margin its size was taken with: 4 GiB under the engine's own size,
   // 2 under one the user set, the prompt checkpoints' RAM, and a split's other GPUs' next pieces
   uint64_t tier_grow_floor() const {
@@ -393,6 +394,9 @@
  public:
   // (a layer split's stage loop, zero/mgpu/engine_pp.h: whether this engine streams experts, and the RAM tier it kept)
   bool has_expert_stream() const { return xc_ != nullptr; }
+  // One step of filling a RAM tier that holds every expert (XCache::tier_idle_step), on every GPU of a split: false
+  // when nothing is left. For the server, between requests: the engine must not run meanwhile
+  bool tier_idle_step();  // (zero/mgpu/engine_pp.h)
   uint64_t ram_tier_cap_bytes() const { return xc_ ? xc_->st.ram_capacity() : 0; }
  private:
   void fit_tier_to_complement(XCache& x) {
@@ -953,7 +957,7 @@
   //      with layer l's routing read (the queue is idle then: no wait of its own).
   //   =stats: a diagnostic. Layer l+1's split path compares the prediction's top 8 / 16 with the experts it chose:
   //      the misses it would have caught, the reads it would have wasted, per layer (expert_stats). Any standard
-  //      router family (not Gemma 4, Inkling, DeepSeek-V4.1, multi-GPU); how a family joins the read-ahead's list.
+  //      router family (not Inkling, DeepSeek-V4.1, multi-GPU); how a family joins the read-ahead's list.
   //   =1: the read-ahead, for the families whose stats passed (>= 50 % of the misses caught, <= ~1 wasted read a
   //      caught one): qwen35moe (the 35B-A3B at 4 GB, the laptop: 69 % caught, 0.63 wasted a caught one). Qwen4 /
   //      qwen4exp did not (47-49 % at 2.1-2.7 wasted): refused with a note. After ensure(l), the top 8 of layer
@@ -984,7 +988,7 @@
   //  B60 / B580's Qwen4, its blocking reads of the prediction)
   bool xpredict_ok() const {
     const int m = xpredict_mode();
-    if (!m || !xc_ || !hp.moe_std || hp.gemma || hp.inkling || hp.ds41 || tp_moe()) return false;
+    if (!m || !xc_ || !hp.moe_std || hp.inkling || hp.ds41 || tp_moe()) return false;
     if (m == 1 && !xpredict_fam()) {
       static bool said = false;
       if (!said) {
@@ -1434,7 +1438,7 @@
       const uint64_t K = t.dims.empty() ? 0 : t.dims[0];  // (the shape tested below before anything else of it)
       if (t.dims.size() != 3 || t.dims[2] != (uint64_t)hp.n_expert || t.nelements() != per_expert * hp.n_expert ||
           K != (i == 2 ? (uint64_t)hp.n_ff_exp : Ef) ||
-          // (every 32-value block type: rows padded with zero blocks as for Gemma 4 26B's (pad_small_block_rows, the
+          // (every 32-value block type: rows padded with zero blocks (pad_small_block_rows, the
           //  expert file and pin_mtp_experts alike). Flash Next's MTP head files have Q4_0 or Q8_0 experts; Q8_0 was
           //  refused here, "unexpected expert tensor blk.48.ffn_down_exps.weight" (gee456, issue #31, 2026-11-17))
           (K % 256 && !is_per32_type(type)))
@@ -1636,69 +1640,6 @@
             ggml_type_name(li.type[0]));
   }
 
-  // Gemma 4 26B-A4B experts of layer L (see gemma_experts): router rows padded to router_rows() (zeros past the
-  // experts), the norms and scales, the experts (streamed: the expert file; else gate / up taken apart from
-  // ffn_gate_up_exps, the down rows padded to whole superblocks)
-  void load_moe_gemma(Layer& L, const std::string& p) {
-    const int E = hp.n_embd, NR = hp.router_rows(), NE = hp.n_expert, F = hp.n_ff_exp;
-    const GgufTensor& r = f_.get(p + "ffn_gate_inp.weight");
-    if (r.nelements() != (uint64_t)NE * E) throw std::runtime_error("unexpected Gemma 4 router shape");
-    // (f32 rows, read by gemv_f32 with f32 inputs; router_rows() of them, zeros past the experts)
-    std::vector<float> v((size_t)NR * E, 0.0f);
-    dequant_row(r.type, r.data, NE * E, v.data());
-    L.router_f32 = buf(v.size() * 4, v.data());
-    L.router.N = NR;
-    L.router.K = E;
-    {
-      const GgufTensor& t = f_.get(p + "ffn_gate_inp.scale");
-      if (t.nelements() != (uint64_t)E) throw std::runtime_error("unexpected tensor shape: " + p + "ffn_gate_inp.scale");
-      std::vector<float> w(E);
-      dequant_row(t.type, t.data, E, w.data());
-      for (float& x : w) x /= std::sqrt((float)E);  // (llama.cpp gemma4: rms_norm(x) / sqrt(n_embd) * scale)
-      L.rnorm = buf((size_t)E * 4, w.data());
-    }
-    {
-      const GgufTensor& t = f_.get(p + "ffn_down_exps.scale");
-      if (t.nelements() != (uint64_t)NE) throw std::runtime_error("unexpected tensor shape: " + p + "ffn_down_exps.scale");
-      std::vector<float> w(NE);
-      dequant_row(t.type, t.data, NE, w.data());
-      L.escale = buf((size_t)NE * 4, w.data());
-    }
-    L.post_ffw1 = load_f32(p + "post_ffw_norm_1.weight");
-    L.ffn_norm2 = load_f32(p + "pre_ffw_norm_2.weight");
-    L.post_ffw2 = load_f32(p + "post_ffw_norm_2.weight");
-    for (int i = 0; i < 3; ++i) {
-      const ExpertStore::Src m = ExpertStore::src(f_, p, i);
-      const GgufTensor& t = *m.t;
-      const int K = (int)t.dims[0];
-      if (t.dims.size() != 3 || t.dims[2] != (uint64_t)NE || m.rows != (uint64_t)(i == 2 ? E : F) || K != (i == 2 ? F : E) ||
-          !is_w8_type(t.type))
-        throw std::runtime_error("unexpected Gemma 4 expert tensor " + t.name);
-      L.ex_type[i] = t.type;
-      const size_t rows = (size_t)NE * m.rows, prow = (size_t)padded_k(K) / 256 * gguf_sb_bytes(t.type);
-      if (stream_) {
-        stream_bytes_ += rows * (padded_k(K) / 256) * raw_padded_sb_bytes(t.type);
-        continue;
-      }
-      if (opt.dry) {
-        gpu_bytes += rows * (padded_k(K) / 256) * raw_padded_sb_bytes(t.type) + kRawSlack;
-        continue;
-      }
-      int blk = 0, bytes = 0;
-      ggml_block_info(t.type, blk, bytes);
-      const size_t rb = (size_t)K / blk * bytes;  // (GGUF row bytes)
-      std::vector<uint8_t> all(rows * prow);
-      for (int e = 0; e < NE; ++e) {
-        const uint8_t* src = t.data + ((size_t)e * m.per + m.row0) * rb;
-        uint8_t* dst = all.data() + (size_t)e * m.rows * prow;
-        if (K % 256) pad_small_block_rows(t.type, src, (int)m.rows, K, dst);
-        else memcpy(dst, src, m.rows * rb);
-      }
-      L.ex_q[i] = upload_padded(t.type, all.data(), all.size());
-    }
-    if (L.ex_type[0] != L.ex_type[1]) throw std::runtime_error("MoE: gate and up experts of different types");
-  }
-
   void load_attn(Layer& L, const std::string& p) {
     {
       // (Qwen3 dense: q, k, v as one stack, its output rows [q | k | v] as layer_float_attn lays them out; L.wk / L.wv
@@ -1735,10 +1676,6 @@
         }
         if (float_attn_model()) {  // (float attention: f16 K / V rows [kv head][ctx][hd], no int8 copy; see q2_init)
           const size_t kvb = (size_t)hp.n_head_kv * ctx * hp.head_dim;
-          L.nkv = hp.n_head_kv;
-          L.hd = hp.head_dim;
-          L.cap = ctx;
-          L.i8 = false;
           L.kq = buf(64);
           L.vq = buf(64);
           L.ksc = buf(64);

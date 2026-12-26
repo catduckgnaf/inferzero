@@ -171,7 +171,7 @@ class Json {
     while (i < s.size() && s[i] != '"') {
       char c = s[i++];
       // (a raw control character is not JSON; tab / LF / CR stay accepted: models write them unescaped in tool-call
-      //  arguments, which chat.h / chat_gemma4.h parse with try_parse; dump() escapes all of them)
+      //  arguments, which chat.h parses with try_parse; dump() escapes all of them)
       if ((unsigned char)c < 0x20 && c != '\t' && c != '\n' && c != '\r') throw std::runtime_error("json: control character in string");
       if (c != '\\') { o.push_back(c); continue; }
       if (i >= s.size()) break;

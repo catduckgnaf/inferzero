@@ -7,7 +7,7 @@
 #   [-Quick]  512 and 4096 only
 #   [-Emulate]  also the XMX kernels with DPAS emulated (a GPU without XMX: correctness, not speed)
 #   [-OldRunz <path to another build's runz.exe>]  the default path's logits against that build, bit for bit
-# DeltaNet modes (ARC_GDN_CHUNK; models without DeltaNet, e.g. Gemma 4, skip them):
+# DeltaNet modes (ARC_GDN_CHUNK; models without DeltaNet skip them):
 #   0  gdn_recur, the sequential kernel (the default)
 #   1  gdn_chunk: chunks of 32 tokens, 4 work-items per state row, local rows read element by element
 #   2  gdn_chunk, local rows read 16 floats at a time

@@ -443,7 +443,7 @@
     const std::string file = sess_dir_ + "/" + std::to_string((uint64_t)time(nullptr)) + "-" +
                              std::to_string(plat::process_id()) + "-" + std::to_string(++use_clock_) + ".arcs";
     const std::vector<int> res = current_resume();
-    // resumable from the last prompt's assistant turn on (Gemma keeps the sliding-window K/V from n_swa before it)
+    // resumable from the last prompt's assistant turn on (a sliding-window model keeps its K/V from n_swa before it)
     const int floor = eng_.saved_floor(last_gen_cut_);
     std::vector<int32_t> head = {kConvMagic, 1, (int32_t)cached_.size()};
     head.insert(head.end(), cached_.begin(), cached_.end());

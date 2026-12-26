@@ -141,7 +141,7 @@ void experts(const char* name, const gemm::Plan& plan, gemm::Route route, Fn&& f
              const std::source_location from = std::source_location::current()) {
   gemm_body(gemm::OpKind::Experts, name, route, std::forward<Fn>(fn), from, &plan);
 }
-// (a product whose code is still a body: Gemma 4's router, Inkling's controllers, DSpark's; the ones on the f32
+// (a product whose code is still a body: Inkling's controllers, DSpark's; the ones on the f32
 //  strategy pass a gemm::F32In instead, zero/gemm/strategies/f32.h)
 template <class Fn>
   requires std::is_invocable_v<Fn&>
@@ -344,4 +344,4 @@ std::set<std::string> gemm_outside_;
 #include "strategies/mixer.h"  // (the HC mixers' up projection and gated mean in one launch: hc_upmix)
 #include "strategies/expert.h"  // (the expert strategy: a MoE layer's routes, tiles and kernels; ExpertTiles)
 #include "strategies/attn.h"  // (the attention strategy: the Qwen models' attention plan, ARC_ATTN_PLAN)
-#include "strategies/attn_float.h"  // (the float attention: Gemma 4, Qwen3 dense)
+#include "strategies/attn_float.h"  // (the float attention: Qwen3 dense, Nemotron-H)

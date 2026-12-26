@@ -63,8 +63,8 @@
     for (const Layer& L : layers_)
       if (L.qr > 0 && kv8_sb(hp.head_dim) == 1) attnfxq_kernel(L.qr);
   }
-  // (the MTP layer or Gemma 4's drafter is loaded here: on a split, GPU 0 only)
-  bool mtp_placed() const { return mtp_block_ || gemma_mtp_; }
+  // (the MTP layer is loaded here: on a split, GPU 0 only)
+  bool mtp_placed() const { return mtp_block_; }
   int n_logits() const { return lm_head_.N; }  // this engine's logits per row (its vocabulary rows when split)
   const std::vector<float>& logits_host() const { return logits_host_; }
   const std::vector<float>& batch_logits_host() const { return batch_logits_host_; }  // (rows of n_logits())
@@ -298,11 +298,11 @@
                                "ARC_INK_RESIDENT=1 and ARC_ZERO_NO_STREAM run on one GPU");
     if ((hp.arch != "qwen35" && !(hp.arch == "qwen35moe" && moe) && !fn && !ds && !ink && !glim && !lat) ||
         (hp.hc && !fn) ||
-        hp.gemma || hp.qwen3)
+        hp.qwen3)
       throw std::runtime_error("multi-GPU (--gpus) runs Qwen3.5 / 3.6 / 3.8 models (dense, the 35B-A3B MoE, Flash "
                                "Next), DeepSeek-V4.1, Inkling 2 (its experts streamed), Muse Glimmer, NemoChonk "
                                "and Nemotron-H MoE only for now (this is " + hp.arch + ")" +
-                               (hp.gemma ? "; Gemma 4 splits by layers: --split layer" : ""));
+                               (""));
     if (r < 0 || r >= N) throw std::runtime_error("tensor parallel: bad rank");
     tpg_ = {hp.ssm_nk, hp.ssm_nv, hp.n_head, hp.n_head_kv, hp.n_ff, hp.n_ff_shexp, hp.n_vocab};
     auto need = [&](bool ok, const char* what) {
@@ -388,7 +388,7 @@
     tpk_ = lat ? TpRange{0, hp.ssm_nk} : hp.ssm_nk > 0 ? tp_range(hp.ssm_nk, 2, N, r) : TpRange{0, 0};
     tpf_sh_ = {0, tpg_.ffs};
     static const bool want_sh_split = getenv("ARC_TP_SH_SPLIT") && atoi(getenv("ARC_TP_SH_SPLIT")) != 0;
-    if (want_sh_split && moe && !hp.gemma && !hp.inkling && !lat && tpg_.ffs >= 512 && tpg_.ffs % 256 == 0) {
+    if (want_sh_split && moe && !hp.inkling && !lat && tpg_.ffs >= 512 && tpg_.ffs % 256 == 0) {
       tp_sh_split_ = true;
       tpf_sh_ = tp_sh_range(tpg_.ffs, N, r);
       hp.n_ff_shexp = (int)(tpf_sh_.second - tpf_sh_.first);

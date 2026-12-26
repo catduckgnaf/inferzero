@@ -1,5 +1,5 @@
-// Qwen3-ASR and Gemma 4 E4B in the speech service: loading Qwen3-ASR (zero/asr_qwen3.h), which model a request names,
-// and running either into a whisper::Result. A part of class srvwh::Service (tools/server_whisper.h), included inside
+// Qwen3-ASR in the speech service: loading Qwen3-ASR (zero/asr_qwen3.h), which model a request names,
+// and running it into a whisper::Result. A part of class srvwh::Service (tools/server_whisper.h), included inside
 // the class body (its private part): not a header of its own. docs/qwen3-asr.md.
 
  public:
@@ -80,24 +80,6 @@
     for (char& c : m) c = (char)tolower((unsigned char)c);
     // (id is empty with Qwen3-ASR alone: a request without a model is not one naming Whisper)
     return m == "whisper" || (!id.empty() && m == id) || m.rfind("whisper-large", 0) == 0 || m.rfind("faster-whisper", 0) == 0;
-  }
-
-  // ---------------------------------------------------------------- Gemma 4 E4B as a transcript model
-  // The server's chat model that hears audio (tools/server_speech.h attach_e4b sets chat_asr: a chat request to it
-  // with the clip through the server's dispatch, marked as the speech service's own; the server loads that model if
-  // another one is loaded). The clip goes in parts of up to kChatPartSeconds, cut at the quietest point near each; one
-  // segment per part.
-  static constexpr double kChatPartSeconds = 120;
-  // (a transcript or meeting through E4B: parts cut at the first pause after about this long, a segment each, so its
-  //  timeline keeps times as the live draft's utterances had them; one per 2 minutes before, 2026-11-04)
-  static constexpr double kChatPauseParts = 10, kChatPauseMax = 30;
-  std::string chat_asr_id;  // its model id ("gemma-4-e4b..."); empty: none
-  std::function<std::string(const std::string& wav, double secs, const std::string& language, const std::string& context)>
-      chat_asr;
-  std::function<int()> chat_asr_slots;  // (the server's --slots: chat_run's parts at a time; none: 1)
-  bool names_chat_asr(std::string m) const {
-    for (char& c : m) c = (char)tolower((unsigned char)c);
-    return !m.empty() && (m == chat_asr_id || m == "e4b" || m == "gemma-4-e4b" || m == "gemma4-e4b");
   }
 
  private:
@@ -229,99 +211,6 @@
       }
     } done{*this};
     f();
-  }
-
-  // Gemma 4 E4B on 16 kHz samples (chat_asr) as a whisper::Result: parts of up to kChatPartSeconds, a segment each
-  // (language: the request's when it names one); the progress callback after each part (false stops before the next
-  // group). With the server's --slots N, up to N parts at a time (a thread each: the server batches them in its
-  // slots), joined in part order. A part that fails is tried once more; then, with error, the segments before it are
-  // returned and error says what failed (else it throws). pause_parts > 0: parts cut at pauses once about that long
-  // (a transcript or meeting: kChatPauseParts, a segment every ~10 s on its timeline instead of one per 2 minutes).
-  whisper::Result chat_run(const std::vector<float>& audio, const whisper::Options& opt, const whisper::Progress& cb,
-                           std::string* error = nullptr, double pause_parts = 0) {
-    whisper::Result r;
-    r.duration = (double)audio.size() / 16000;
-    const std::string lang = opt.language == "auto" || opt.language.find(',') != std::string::npos ? "" : opt.language;
-    std::string context = opt.terms;
-    if (!opt.initial_prompt.empty()) context += (context.empty() ? "" : "\n") + opt.initial_prompt;
-    struct Job {
-      whisper::Segment g;
-      std::string err;  // (the second attempt's error; empty: done)
-    };
-    // one part: its WAV, then chat_asr (tried twice)
-    auto one_part = [&](size_t a, size_t b, Job& j) {
-      std::string wav = "RIFF0000WAVEfmt ";  // (16 kHz 16-bit mono PCM)
-      auto u32 = [&](uint32_t v) { wav.append((const char*)&v, 4); };
-      auto u16 = [&](uint16_t v) { wav.append((const char*)&v, 2); };
-      u32(16); u16(1); u16(1); u32(16000); u32(32000); u16(2); u16(16);
-      wav += "data";
-      u32((uint32_t)((b - a) * 2));
-      for (size_t i = a; i < b; ++i) u16((uint16_t)(int16_t)std::lround(std::clamp(audio[i], -1.0f, 1.0f) * 32767));
-      const uint32_t riff = (uint32_t)wav.size() - 8;
-      memcpy(&wav[4], &riff, 4);
-      whisper::Segment& g = j.g;
-      g.start = a / 16000.0;
-      g.end = b / 16000.0;
-      g.lang = lang;
-      for (int attempt = 0;; ++attempt) {
-        try {
-          g.text = whisper::trim_copy(chat_asr(wav, g.end - g.start, lang, context));
-          return;
-        } catch (const std::exception& e) {
-          LOG_WRN("Gemma 4 E4B transcript: %.1f-%.1f s of the audio failed%s: %s\n", g.start, g.end, attempt ? "" : " (trying once more)", e.what());
-          if (attempt == 0) continue;
-          j.err = e.what();
-          if (j.err.empty()) j.err = "failed";
-          return;
-        }
-      }
-    };
-    // (on its own thread: anything it throws, out of memory building the WAV too, is the part's error, never an
-    //  exception leaving a std::thread, which would end the server)
-    auto one = [&](size_t a, size_t b, Job& j) {
-      try {
-        one_part(a, b, j);
-      } catch (const std::exception& e) {
-        j.err = *e.what() ? e.what() : "failed";
-      } catch (...) {
-        j.err = "failed";
-      }
-    };
-    // (with pause_parts at most kChatPauseMax seconds too: speech without a pause (a voice message: 163 s in parts of
-    //  117 and 46 s) cut at its quietest 100 ms near each)
-    const auto cuts = q3asr::parts_at_pauses(audio, pause_parts, pause_parts > 0 ? kChatPauseMax : kChatPartSeconds);
-    const size_t n = (size_t)std::clamp(chat_asr_slots ? chat_asr_slots() : 1, 1, 8);
-    for (size_t g0 = 0; g0 < cuts.size(); g0 += n) {
-      std::vector<Job> jobs(std::min(cuts.size(), g0 + n) - g0);
-      if (jobs.size() == 1) {
-        one(cuts[g0].first, cuts[g0].second, jobs[0]);
-      } else {
-        std::vector<std::thread> th;
-        try {
-          for (size_t k = 0; k < jobs.size(); ++k) th.emplace_back(one, cuts[g0 + k].first, cuts[g0 + k].second, std::ref(jobs[k]));
-        } catch (...) {  // (a thread that could not start: the started ones joined first, not left to std::terminate)
-          for (std::thread& t : th) t.join();
-          throw;
-        }
-        for (std::thread& t : th) t.join();
-      }
-      for (Job& j : jobs) {
-        if (!j.err.empty()) {
-          if (!error) throw std::runtime_error(j.err);
-          char at[64];
-          snprintf(at, sizeof at, "at %.0f-%.0f s: ", j.g.start, j.g.end);
-          *error = at + j.err;
-          return r;
-        }
-        const double end = j.g.end;
-        if (!j.g.text.empty()) {
-          j.g.text = " " + j.g.text;
-          r.segments.push_back(std::move(j.g));
-        }
-        if (cb && !cb(end, r.duration, r.segments)) return r;
-      }
-    }
-    return r;
   }
 
   std::unique_ptr<Engine> asr_eng_;

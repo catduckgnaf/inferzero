@@ -217,7 +217,7 @@ function Add-GpuCell($t, $c, [int]$col, [int]$row, [int]$left = 3) {
   $t.Controls.Add($c, $col, $row)
 }
 # (the layer split's models run on real cards so far: docs/multi-gpu.md)
-$script:layerRun = "On real cards so far: Qwen4 35B, Qwen3.8 27B, Gemma 4 E4B; other models on simulated ones."
+$script:layerRun = "On real cards so far: Qwen4 35B, Qwen3.8 27B; other models on simulated ones."
 $script:splitText = @{ tensor = "Every card works on every token: for alike cards on fast links."
   layer = "Each card holds some of the layers: for unlike cards or slow links." }
 # the cards' rows, built once a list; Update-GpuRows then sets what they say
