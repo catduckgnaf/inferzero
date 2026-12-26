@@ -98,9 +98,8 @@ int main() {
         off && !d(K::XeLPGPlus, 1024).vit_attn_xmx);
     def("forms an owner's older timing had slower are on by architecture too (2026-12-26)",
         d(K::XeLPGPlus, 1024).hc_down2 && d(K::Xe2LPG, 0).hc_cnorm);
-    def("off where an owner timed today's kernel slower: fz 1 on the 140T, gdn_ahead and dn2d on the B390",
-        gemm::kind_entry(K::XeLPGPlus).attn.fa_fz == 16 && !d(K::Xe3LPG, 0).gdn_ahead && !d(K::Xe2LPG, 0).gdn_ahead &&
-            !d(K::Xe3LPG, 0).moe_lean_dn2d);
+    def("off where an owner timed today's kernel slower: fz 1 on the 140T, gdn_ahead on the B390",
+        gemm::kind_entry(K::XeLPGPlus).attn.fa_fz == 16 && !d(K::Xe3LPG, 0).gdn_ahead && !d(K::Xe2LPG, 0).gdn_ahead);
   }
   def("B60 (1,280 threads): R 4 for every type", d(K::Xe2HPG, 1280).moe_hc_rl_gu_any);
   def("B70 (2,048 threads): not", !d(K::Xe2HPG, 2048).moe_hc_rl_gu_any && d(K::Xe2HPG, 2048).moe_hc_rl_gu_1p == 4);
@@ -281,11 +280,11 @@ int main() {
       d(K::Xe2HPG, 2048).moe_tile_ahead_gu16 && d(K::Xe2HPG, 2048).moe_lean_dn2d &&
           !d(K::Xe2HPG, 2048).moe_tile_ahead &&
           !d(K::XeHPG, 4096).moe_tile_ahead_gu16 && !d(K::XeHPG, 4096).moe_lean_dn2d &&
-          !d(K::XeLPG, 896).moe_tile_ahead_gu16 && !d(K::XeLPG, 896).moe_lean_dn2d && !d(K::Xe3LPG, 0).moe_lean_dn2d);
+          !d(K::XeLPG, 896).moe_tile_ahead_gu16 && !d(K::XeLPG, 896).moe_lean_dn2d && d(K::Xe3LPG, 0).moe_lean_dn2d);
   {  // (2026-12-20: Xe3-LPG's lean expert tile, form a + b with the rows ahead, at 128 registers in every pass)
     const gemm::GpuDefaults nod = gemm::defaults_for(K::Xe3LPG, false, 0, false);
     def("the lean expert tile ahead at 128 registers on Xe3-LPG, the B-series' rule kept (2026-12-20)",
-        d(K::Xe3LPG, 0).moe_lean && d(K::Xe3LPG, 0).moe_tile_ahead && !d(K::Xe3LPG, 0).moe_lean_dn2d && !nod.moe_lean &&
+        d(K::Xe3LPG, 0).moe_lean && d(K::Xe3LPG, 0).moe_tile_ahead && d(K::Xe3LPG, 0).moe_lean_dn2d && !nod.moe_lean &&
             gemm::moe_lean_grf128(K::Xe3LPG, true, false) && gemm::moe_lean_grf128(K::Xe3LPG, false, false) &&
             !gemm::moe_lean_grf128(K::Xe2HPG, true, false) && gemm::moe_lean_grf128(K::Xe2HPG, false, false) &&
             !d(K::XeHPG, 4096).moe_tile_ahead && !d(K::XeLPG, 896).moe_tile_ahead);

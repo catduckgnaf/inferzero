@@ -90,7 +90,7 @@ on the card. A slower one on your iGPU: set its switch to the value in the last 
 | `ARC_MOE_Q2_GEMM` (on before but on the B390) | 1 | 1 | 1 | 0 |
 | `ARC_MOE_Q2_DOWN` | 2 | 2 | 2 | 0 |
 | `ARC_MOE_RG_XMX`, `ARC_MOE_RG_FOLD` (on before on the B390) | – | 1, 1 | 1, 1 | 0, 0 |
-| `ARC_MOE_LEAN` (on before on the B390, there without the down's 2D form) | – | 1 | 1 | 0 |
+| `ARC_MOE_LEAN`, the down in its 2D form (on before on the B390 without that form, 3.02 -> 2.95 ms in its kit) | – | 1 | 1 | 0 |
 | `ARC_MTP_VOCAB` (the drafter's head; with `--mtp` only, about 110 MB on the 35B models, 210 MB on Qwen3.5 9B) | 65536 | 65536 (before) | 65536 | 0 |
 | `ARC_MOE_GEMM_Q8` | – | 1 | 1 | 0 |
 | `ARC_MOE_T1_AHEAD` (Q4_K experts only) | – | 1 | 1 | 0 |
@@ -110,8 +110,7 @@ Left off on purpose:
 - **It fills a card's threads:** `ARC_GEMV_ROWS`, `ARC_HC_DOWN_WAVE`, the GEMVs' rows by thread count.
 - **It is about the card's own memory:** the GEMVs' reads ahead (`ARC_GEMV_DB`, `ARC_GEMV_PF`), `ARC_QWEN_DSPLIT_FROM`.
 - **An owner timed it slower with the very kernel of today:** `ARC_ATTN_PLAN`'s `fz=1` on the 140T (1,894 -> 2,253 ms,
-  #127); on the B390 `ARC_GDN_AHEAD` (10.4-11 -> 17.5-18.5 ms a layer; off on Lunar Lake too, not timed there) and the
-  2D form of `ARC_MOE_LEAN`'s down (2.78 -> 2.95 ms) (#126).
+  #127); on the B390 `ARC_GDN_AHEAD` (10.4-11 -> 17.5-18.5 ms a layer, #126; off on Lunar Lake too, not timed there).
 
 **On although an owner timed it slower there before.** Those timings came before the wide H8 tile and DPAS / DPASW, so
 they do not keep a form off: `ARC_HC_DOWN2` on the 140T (its DP4a form, `hc_down` +32 %, #127) and `ARC_HC_CNORM` with

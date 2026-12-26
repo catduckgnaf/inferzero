@@ -645,8 +645,7 @@ inline int batch_default(Kind k, bool integrated, bool sg8, Kmd kmd) {
 // the 140T's hc_down2 was timed on DP4a (hc_down +32 %, #127), a 130V's hc_cnorm with hc_upmix before today's forms
 // (600 against 622 tok/s, #128). Off there all the same:
 //  - what an owner timed slower with the very kernel of today: attn_fa at fz 1 on the 140T (#127); on a B390 gdn_ahead
-//    (17.5-18.5 against 10.4-11 ms a layer; off on Lunar Lake too, not timed there) and moe_lean_dn2d (2.95 against
-//    2.78 ms) (#126);
+//    (17.5-18.5 against 10.4-11 ms a layer, #126; off on Lunar Lake too, not timed there);
 //  - what fills a card's threads (an A770 has 4,096, a 140T 1,024, a B390 fewer than a B60): gemv_v_rows and
 //    gemv_rows 2, hc_down_wave, the GEMVs' rows by thread count;
 //  - what is about a card's own memory or its link: the GEMVs' reads ahead (gemv_pf, ink_gemv_pf), attn_dsplit from
@@ -803,7 +802,8 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   //  story 19.23 / 22.09 / 22.21 / 20.40; the same text in every run. Lunar Lake since 2026-12-22: a1ex4's 140V, Qwen4
   //  UD-IQ4_XS fast, --mtp, 256 tokens, code 42.3 -> 48.0 tok/s, chat 26.7 -> 30.2, tool call 33.4 -> 40.7, the same
   //  drafts accepted (#128). The 140T / 130T and the B390 / B370 since 2026-12-26 (the user), with drafting about
-  //  110 MB (the 35B models; Qwen3.5 9B 210): a 140T +12.6 % in fast mode, +6.7 % in the default one (pengsolaris, #127), the B390 not measured. The
+  //  110 MB (the 35B models; Qwen3.5 9B 210): a 140T +12.6 % in fast mode, +6.7 % in the default one (pengsolaris,
+  //  #127), the B390 not measured. The
   //  other kinds unmeasured: the full head)
   d.mtp_vocab = x16 || k == Kind::XeLPG || k == Kind::XeLPGPlus ? 65536 : 0;
   // (gdn_state's state rows a sub-group, ARC_GDN_ROWS: 4 doubles its sub-groups, the same bits; 8 on every kind until a
@@ -930,7 +930,9 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   d.moe_tile_ahead_gu16 = k == Kind::Xe2HPG || k == Kind::Xe2LPG;  // (Xe3-LPG: every tile, moe_tile_ahead)
   // (2026-12-19, bit for bit: the down's lean tile with 2D block reads, c + b. On on the B-series: pp_kit moe on a B70,
   //  0.771 against a + b's 0.794 ms and 0.824 against 0.850 in its two sections (WitcherWanderer, #122, .04))
-  d.moe_lean_dn2d = k == Kind::Xe2HPG || k == Kind::Xe2LPG;
+  // (the B390 since 2026-12-26: n005's kit, #126, the per-16 down that takes the lean tile 3.02 -> 2.95 ms; the per-32
+  //  one, which does not by default, 2.78 -> 2.95)
+  d.moe_lean_dn2d = x16;
   // (bit for bit: two A770s +2.3-5.5 % with MTP on the 35B MoE models, #228; on the B-series since 2026-12-22, two
   //  Pro B70s with Qwen4 --mtp, 256 tokens, off / on / on / off: 172.6 / 177.6 / 177.7 / 173.8 tok/s (Chief-Parrott)
   //  and 167.0 / 168.9 / 169.3 / 167.8 (WitcherWanderer), the same text and drafts, #122)
