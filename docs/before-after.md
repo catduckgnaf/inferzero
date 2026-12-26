@@ -81,6 +81,22 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-26, NemoChonk runs one int8 pass with the int8 cache in every mode, its fast mode of before**
+  (feat/nemochonk-features; `zero/gemm/modes.h` `kNemoChonk`). The rule of docs/design-three-modes.md: a mode runs the
+  fastest form inside its limits, KL <= 0.015 with 98 % the same top token (Precise) or about 97 % (Balanced). Speed: one
+  Pro B60, UD-IQ2_XXS, real text, a 4K prompt and 128 tokens, in the order before, after, after, before (catduckgnaf,
+  #283, build 399004bd). KL against the f32 reference, prose / code, 2,304 positions, a B580 and an A770 (2026-12-23),
+  the top token without near-ties.
+
+  | | Prompt, tok/s | Generation, tok/s | KL | Same top token |
+  |---|---|---|---|---|
+  | before: two passes, f16 cache (now `ARC_FN_Q2=1`) | 337, 337 | 30.97, 30.82 | 0.0002 / 0.0004 | 99.9 / 99.9 % |
+  | after: one pass, int8 cache | 1,015, 1,015 | 36.11, 36.13 | 0.0027 / 0.0029 | 99.0 / 98.9 % |
+
+  UD-Q4_K_XL in one pass on the Pro B60 (catduckgnaf, #283): 480 tokens 0.0030 / 0.0025, 2,048 tokens 0.0025 / 0.0022,
+  98.9-99.4 %; token by token 0.0029 / 0.0024. The lowest reading of all: 98.0 % (446 of 455, a B580, 480 tokens of prose
+  on UD-IQ2_XXS). The image encoder keeps its f16 products. Not measured: the B580's and the A770's speed, UD-IQ2_XXS
+  token by token, a picture and a drafted answer in one pass. Way back: `ARC_FN_Q2=1`.
 - **2026-12-26, NemoChonk's image encoder on XMX by default on the B-series** (`VisionPixtral::kind_xmx`; the form for
   heads of 128 is from 2026-12-25). One Pro B60, UD-IQ2_XXS with the BF16 projector, two int8 passes, `serverz`, build
   399004bd, 924 x 924 pictures of text (1,121 tokens), the order off, on, on, off, a new server each (catduckgnaf,
@@ -92,8 +108,8 @@ That property is what every speed change is held to:
   | both 1 (the default now) | 840 / 817 / 821, 839 / 817 / 823 | 11.9 / 11.2 / 10.4, 12.0 / 11.3 / 10.9 |
 
   The five lines of each picture were read right in all 16 answers. The start checks against the old forms: within
-  8.0e-04 (products) and 5.7e-04 (attention) of a row's size. Not bit for bit. In fast mode the products are int8, so
-  only the attention changes there: not timed. Not on 8-lane cards. Way back: both switches `=0`.
+  8.0e-04 (products) and 5.7e-04 (attention) of a row's size. Not bit for bit. Where the products are int8
+  (`ARC_VIT_Q2=1`) only the attention changes: not timed. Not on 8-lane cards. Way back: both switches `=0`.
 - **2026-12-26, three of NemoChonk's opt-in switches measured on a card: no default changes** (feat/nemochonk-features,
   no code change). One Pro B60, Xeon E5-2697A v4, UD-IQ2_XXS, two int8 passes (that build's default), build 399004bd,
   the order off, on, on, off with the same `.lru` file (catduckgnaf, #283). tok/s, both runs of each:

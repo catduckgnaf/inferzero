@@ -174,7 +174,7 @@ $overrides = @{
   # (retired with their old kernels or as aliases)
   CT = $ret; FA_GH = $ret
   DS_ATTN_GH = $ret; DS_ATTN1 = $ret; DS_IX1 = $ret; DS_MIX1 = $ret; CONV_GRF = $ret; RG_IMUL = $ret; NVFP4_FOLD = $ret
-  NO_GU_FLT = $ret; NO_QKV_FLT = $ret; NO_QZ_FLT = $ret; NO_QZAB16 = $ret; FN_Q2 = $ret
+  NO_GU_FLT = $ret; NO_QKV_FLT = $ret; NO_QZ_FLT = $ret; NO_QZAB16 = $ret
   INK_STACK = "retire (after the pilot)"
   QSA_DENSE = "retire (an alias of ARC_QSA=0)"; TP_LM = "retire (an alias of ARC_TP_OVERLAP)"
   # (what users set: never hidden or retired)
@@ -194,6 +194,7 @@ $overrides["VIT_XMX"] = "B-series on (Qwen images, 2026-12-18; NemoChonk's, 2026
   "and Alchemist since 2026-12-22 (Qwen's encoder -27 % / -15 %, #127 / #125); others to measure (KindEntry::vit_xmx)"
 $overrides["VIT_ATTN_XMX"] = "B-series on (Qwen images, 2026-12-18; NemoChonk's, 2026-12-26); others to measure " +
   "(KindEntry::vit_attn_xmx)"
+$overrides["FN_Q2"] = "stays: NemoChonk's two-pass form, no mode's since 2026-12-26 (docs/design-three-modes.md)"
 $overrides["VIT_XMX_LANES"] = $hid  # (ARC_VIT_XMX=2's lanes, tests)
 $overrides["INK_SG"] =
   "3 on Meteor Lake / Arrow Lake without XMX, the B-series and Alchemist (2026-12-16), else opt-in (bit for bit)"

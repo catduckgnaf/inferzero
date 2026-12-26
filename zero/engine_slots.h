@@ -62,6 +62,13 @@
     return on;
   }
   bool q4_forms() const { return hp.qwen4 || (hp.hc && fn_qwen4_env()); }
+  // ARC_FN_Q2=1: a model of streams or of one mixer a layer runs its dense products in two int8 passes in any mode.
+  // NemoChonk gets its whole two-pass form of before 2026-12-26 back: the experts' second pass, the K/V cache in f16,
+  // the router and the small matrices as the file has them (mode_form)
+  static bool fn_q2() {
+    static const bool on = getenv("ARC_FN_Q2") && atoi(getenv("ARC_FN_Q2")) > 0;
+    return on;
+  }
   // (precise mode with the int8 K/V cache, Qwen4 and Flash Next: ARC_FN_PRECISE=2, Qwen4's default since 2026-12-22,
   //  Flash Next's when asked for or with ARC_FN_QWEN4=1; not with ARC_FN_KV16, and kv8_precise_on not with
   //  --attn-f32 either)

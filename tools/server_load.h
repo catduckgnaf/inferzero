@@ -761,8 +761,8 @@ static std::unique_ptr<Loaded> load_model(const std::string& model, const std::s
   // (precise mode with the int8 KV cache, Qwen4's default since 2026-12-22: its own saved states, apart from the
   //  f16 ones (ARC_FN_PRECISE=1) and the fast mode's)
   if (L->eng->kv8_precise_on()) layout += "-kv8";
-  // (the engine's own attention mode, not eo's: the precise modes of Flash Next and NemoChonk turn int8 attention off
-  //  in the engine. Their f16 caches in a folder of their own: a state of the other mode there would be deleted as
+  // (the engine's own attention mode, not eo's: the precise mode of Flash Next, and NemoChonk's ARC_FN_Q2=1, turn int8
+  //  attention off in the engine. Their f16 caches in a folder of their own: a state of the other mode there would be deleted as
   //  unreadable, audit 2026-11-14)
   layout += L->eng->f16_layout();
   if (so.prefix_cache) {  // %USERPROFILE%\.inferzero\prefix\<model>-<size>[<layout>]

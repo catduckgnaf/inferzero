@@ -93,7 +93,7 @@ ARC_FN_AB32	a model's own path: Flash Next	yes	docs	registry row
 ARC_FN_HCBF16	a model's own path: Flash Next	yes	docs	registry row
 ARC_FN_KV16	a model's own path: Flash Next	yes	docs	stays hidden: test / log / profile
 ARC_FN_PRECISE	a model's own path: Flash Next	yes	sweep,kind,test	catalog + tuner
-ARC_FN_Q2	a model's own path: Flash Next	yes	docs	retire
+ARC_FN_Q2	a model's own path: Flash Next	yes	kind	stays: NemoChonk's two-pass form, no mode's since 2026-12-26 (docs/design-three-modes.md)
 ARC_FN_QWEN4	a model's own path: Flash Next	yes	kind	opt-in since 2026-12-24 (Flash Next with the settings held to Qwen4: the int8 KV cache in precise mode, hc_cnorm, gdn_ahead, h8_dense, qfx, the DFlash2 mix); the default once owners' KL passes
 ARC_FN_RT32	a model's own path: Flash Next	yes	docs	registry row
 ARC_G4_ATT8	a model's own path: Gemma 4	yes	docs	registry row

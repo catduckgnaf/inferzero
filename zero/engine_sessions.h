@@ -421,7 +421,7 @@
     cl_mem b;
     size_t off, n;
   };
-  // (a float attention's cache, f16 K and V rows alone: the precise modes of Flash Next and NemoChonk, Qwen4's with
+  // (a float attention's cache, f16 K and V rows alone: Flash Next's precise mode, NemoChonk's ARC_FN_Q2=1, Qwen4's with
   //  ARC_FN_PRECISE=1, --attn-f32; load_attn's kc / vc, kq .. vsc then stand-ins of 64 bytes. Gemma 4 and Qwen3 dense
   //  keep rows of their own, frows_)
   bool kv_f16_rows() const { return !opt.attn_int8 && !hp.gemma && !frows_; }

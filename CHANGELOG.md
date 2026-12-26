@@ -176,8 +176,12 @@
 - **First step of NemoChonk (Mistral 5 Nano) on the GPU: the text path, on one GPU or split over several.** The
   shared layers gained what it needs: three linear residual streams, a DeltaNet with three updates a token, latent
   experts without a gate, and the sparse attention without rotation. The real UD-IQ2_XXS file on a B580, 480 tokens
-  of prose / code against the f32 reference: KL 0.0003 / 0.0004 in the precise modes, 0.0031 / 0.0042 in fast mode.
+  of prose / code against the f32 reference: KL 0.0031 / 0.0042, 98.0 / 98.9 % the same top token.
   `--gpus N` splits its experts (everything else whole on every GPU), `--split layer` its layers.
+- **NemoChonk runs one int8 pass in every mode: prompts three times as fast.** On a Pro B60 a 4K prompt runs at 1,015
+  tok/s instead of 337, and generation at 36 instead of 31 (catduckgnaf, #283). KL against full precision is 0.003, 99 %
+  the same top token, which is inside the limits of Precise too, so the model has one mode and no choice in the menus.
+  `ARC_FN_Q2=1` brings the two passes back (KL 0.0004). Images keep the encoder's f16 products (`ARC_VIT_Q2=1`: int8).
 - **NemoChonk: its drafter, images, saved chats, and a place in the launchers.** Built and checked on the CPU only so
   far; its GPU runs are still to come.
   - Its drafter (`mtp-NemoChonk-*.gguf` next to the model, or `--mtp-model FILE`) drafts up to 3 tokens a step, also
@@ -192,8 +196,8 @@
 - **Flash Next's chats and system prompts are saved to disk.** Its default mode never saved them before, so a restart or
   a switch between chats made it read everything again. A chat of 64K tokens takes about 1.8 GiB, more with `--mtp`,
   so the launchers' 8 GB hold about four of that length; the oldest go first. `--session-cache-gb N` changes the
-  limit, 0 turns it off for chats; `--no-prefix-cache` does for system prompts. The same now works for NemoChonk's
-  precise mode, for Qwen4 with `ARC_FN_PRECISE=1` and for `--attn-f32`. Qwen4's other modes saved chats already.
+  limit, 0 turns it off for chats; `--no-prefix-cache` does for system prompts. The same now works for NemoChonk
+  with `ARC_FN_Q2=1`, for Qwen4 with `ARC_FN_PRECISE=1` and for `--attn-f32`. Qwen4's other modes saved chats already.
 - **Qwen4 and Flash Next: chats saved with `--mtp` are dropped once.** They missed the drafter layer's sparse
   attention keys, so its drafts after a restored chat could be worse; the answers were not affected.
 - **The server and the web UI speak NemoChonk's chat format**: its text split (llama.cpp's `tekken-num3`), its
@@ -242,8 +246,8 @@
   only). A record is then the up rows and the down rows; other models' files keep their layout, so none is written
   again.
 - **The CPU can compute NemoChonk's and Nemotron-H's experts** (`ARC_XCPU=1` / `--opt xcpu`, opt-in): the experts the
-  card misses, from RAM, as for the other models. Before, the switch did nothing on experts without a gate matrix. In
-  precise mode the CPU runs both int8 passes (`ARC_XCPU_Q2=0`: one).
+  card misses, from RAM, as for the other models. Before, the switch did nothing on experts without a gate matrix. Where
+  the model runs two int8 passes, the CPU does too (`ARC_XCPU_Q2=0`: one).
 - **CPU experts take every weight type**: new are IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, Q4_0, Q4_1, Q8_1 and NVFP4, and
   NemoChonk's BF16 / F16 / F32 experts, kept as Q8_0. All checked on the CPU against the exact values. Where CPU experts
   are on without being asked for (Flash Next on the B-series), the new types stay on the GPU until they are measured.

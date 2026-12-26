@@ -359,8 +359,8 @@ elseif (-not (Test-Path .\bin\make_tiny_nanbeige.exe) -or -not (Test-Path .\bin\
     Remove-Item -LiteralPath $tiny, $tref -Force -ErrorAction SilentlyContinue
   }
 }
-# NemoChonk on a small model of random weights (tools/make_tiny_nemochonk.cpp): the prompt's KL in both modes and token
-# by token, the same with the experts on the CPU, slots, snapshots; two shards. Every weight type and form, on Linux:
+# NemoChonk on a small model of random weights (tools/make_tiny_nemochonk.cpp): the prompt's KL and token by token in
+# its one form and in the two passes of ARC_FN_Q2=1, the same with the experts on the CPU, slots, snapshots; two shards. Every weight type and form, on Linux:
 # tests/test_tiny_nemochonk.sh
 if ($SkipGpu) { Skip "NemoChonk on a small model" "-SkipGpu" }
 elseif (-not (Test-Path .\bin\make_tiny_nemochonk.exe) -or -not (Test-Path .\bin\ref_forward.exe)) {
@@ -374,13 +374,14 @@ elseif (-not (Test-Path .\bin\make_tiny_nemochonk.exe) -or -not (Test-Path .\bin
   $tids = (@(1..96 | ForEach-Object { 3 + ($_ * 37) % 480 }) -join ",")
   $xcpu = @("ARC_XCPU", "ARC_XCPU_GGUF", "ARC_XWARM", "ARC_XALL")
   $before = @{}
-  foreach ($v in ($xcpu + "ARC_TP_SIM")) { $before[$v] = [Environment]::GetEnvironmentVariable($v) }
+  foreach ($v in ($xcpu + "ARC_TP_SIM", "ARC_FN_Q2")) { $before[$v] = [Environment]::GetEnvironmentVariable($v) }
   try {
     New-Item -ItemType Directory -Force $tdir | Out-Null
     Run-Exe .\bin\make_tiny_nemochonk.exe @($tiny, "--seed", "4", "--byte-vocab") | Out-Null
     Make-Ref $tiny $tids $tref
-    foreach ($f in @(@("precise", @(), 0.015), @("fast", @("--fast"), 0.05))) {
-      $a = @($tiny, "--tokens", $tids) + $f[1]
+    foreach ($f in @(@("one pass", "0", 0.05), @("two passes", "1", 0.015))) {
+      $env:ARC_FN_Q2 = $f[1]
+      $a = @($tiny, "--tokens", $tids)
       $kl = Get-KL (Run-Exe .\bin\runz.exe ($a + @("--n", "4", "--kl-ref", $tref)))
       Check "tiny NemoChonk, $($f[0]): KL, prompt" ($null -ne $kl -and $kl -lt $f[2]) "KL = $kl"
       $kl = Get-KL (Run-Exe .\bin\runz.exe ($a + @("--n", "4", "--kl-ref", $tref, "--kl-decode")))
@@ -404,7 +405,7 @@ elseif (-not (Test-Path .\bin\make_tiny_nemochonk.exe) -or -not (Test-Path .\bin
         ($script:exitCode -eq 0 -and $o -match "bit-identical" -and $o -notmatch "DIFFER|FAILED")
     }
   } finally {
-    foreach ($v in ($xcpu + "ARC_TP_SIM")) { [Environment]::SetEnvironmentVariable($v, $before[$v]) }
+    foreach ($v in $before.Keys) { [Environment]::SetEnvironmentVariable($v, $before[$v]) }
     Remove-Item -LiteralPath $tdir -Recurse -Force -ErrorAction SilentlyContinue
   }
 }

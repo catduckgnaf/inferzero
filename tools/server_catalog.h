@@ -20,7 +20,7 @@ struct ModelInfo {
   bool supported = false, vision = false, mtp = false, dflash_only = false;
   bool moe = false;  // routed experts (inferzero streams them from the SSD)
   bool audio = false;  // the image projector also holds a Gemma 4 audio encoder (loaded with it: vision variants only)
-  // (the catalog's applies words: a precise and a fast mode (Qwen4, Flash Next, NemoChonk); a trained QSA attention
+  // (the catalog's applies words: a precise and a fast mode (Qwen4, Flash Next); a trained QSA attention
   //  indexer)
   bool flashnext = false, qsa = false;
   std::string projector;  // the file behind the vision variant, for comparison with --mmproj
@@ -502,7 +502,7 @@ static std::vector<ModelInfo> scan_models(const std::string& only = "") {
       nextn = g.get_int(m.arch + ".nextn_predict_layers", 0);
       qwen4 = m.qwen4 = qwen4_file(g);
       m.moe = g.get_int(m.arch + ".expert_count", 0) > 0;
-      m.flashnext = m.arch == "qwen4exp" || m.arch == "nemochonk";
+      m.flashnext = m.arch == "qwen4exp";
       m.qsa = g.get_int(m.arch + ".attention.indexer.head_count", 0) > 0;  // (a trained attention indexer: the QSA 27B, Flash Next)
     } catch (const std::exception& e) {
       // (a file from before the rename, keyed arcinferzero.*: listed as unsupported, and the log says why)
@@ -937,8 +937,8 @@ static bool device_integrated() {
 static std::string ctx_cache_file() {
   return plat::path_narrow(app_dir()) + ARC_DATA "ctx-auto.txt";
 }
-// (Flash Next's and NemoChonk's precise mode, whose f16 K/V rows take about twice the bytes of int8 ones: Flash
-//  Next's default since 2026-11-22
+// (Flash Next's precise mode, and NemoChonk with ARC_FN_Q2=1, whose f16 K/V rows take about twice the bytes of int8
+//  ones: Flash Next's default since 2026-11-22
 //  (ARC_FN_PRECISE=0 / --mode fast); in the context key, so a size
 //  worked out in one mode is not reused in the other. Audit 2026-11-14. Only these files: the mode is theirs, and
 //  the other models' keys stay as they were now that it is on by default)
@@ -947,7 +947,8 @@ static bool precise_model(const std::string& model, int opt_precise = -1) {  // 
   try {
     const GgufFile g(model);
     const std::string arch = g.get_str("general.architecture", "");
-    if (arch != "qwen4exp" && arch != "nemochonk") return false;
+    if (arch == "nemochonk") return Engine::fn_q2();  // (its modes are one form: gemm::mode_form)
+    if (arch != "qwen4exp") return false;
   } catch (const std::exception&) {
     return false;
   }
@@ -1729,11 +1730,10 @@ static std::map<std::string, bool> model_words(const ModelInfo& m) {
           {"h8", !m.moe && m.arch == "qwen35"}, {"by_layers", m.supported && m.arch != "deepseek41"}};
 }
 // The modes a model really has, by Engine::mode_name's names (docs/design-three-modes.md): Qwen4 and Flash Next all
-// three; NemoChonk one int8 pass (fast) or two with its K/V cache in f16 (precise); the others one form, so none
+// three; the others one form, so none
 static std::vector<int> model_modes(const ModelInfo& m) {
   if (!m.supported) return {};
   if (m.flashnext) return {0, 2, 1};
-  if (m.arch == "nemochonk") return {0, 1};
   return {};
 }
 // the mode an entry loads in: `opt` (EngineOptions::fn_precise), else the server's --mode, else the model's own
@@ -1777,7 +1777,8 @@ static std::vector<ModelVariant> variants_of(const ModelInfo& m, const srvstart:
       const size_t c = e.find(':');
       if (c == std::string::npos || c == 0) continue;
       ModelVariant v{e.substr(0, c), r.at("id"), e.substr(c + 1)};
-      if (v.option == "qsa" && v.value == (m.flashnext ? "1" : "0")) continue;  // (the model's own attention)
+      if (v.option == "qsa" && v.value == (m.flashnext || m.arch == "nemochonk" ? "1" : "0"))
+        continue;  // (the model's own attention)
       out.push_back(v);
     }
   }
@@ -1931,7 +1932,7 @@ static int list_models(size_t speech = 0, int gpus = 1, const std::filesystem::p
       const int hc = prompt_plan::hc_chunk(qwen4, gpus > 1, igpu, gm, zrt::pci_device_id());
       int chunk = a.chunk > 0 ? a.chunk : m.arch == "deepseek41" ? 1024
                   : m.arch == "inkling2" || m.arch == "inkling2_loop" ? 512
-                  : gemma && moe ? 2048 : m.flashnext ? hc : moe ? 4096
+                  : gemma && moe ? 2048 : m.flashnext || m.arch == "nemochonk" ? hc : moe ? 4096
                   : a.host_gb > 0 ? 1024 : a.resident && !res_long ? 512 : 4096;
       if (gemma && m.vision) chunk = std::max(chunk, 2048);  // (an image is one chunk)
       d.set("chunk", chunk);
@@ -1939,7 +1940,8 @@ static int list_models(size_t speech = 0, int gpus = 1, const std::filesystem::p
       //  7 on a discrete XMX card: 4 on Alchemist and cards of 1,280 threads or fewer (B60 / B65 / B580), 3 on the
       //  others (the B70); a DFlash2 drafter 7. The repair list A2, 2026-11-22: Flash Next was counted as MoE (5) and
       //  the 27B's 7 shown on every card)
-      int drafts = !m.mtp ? 0 : !eo.dflash.empty() ? 7 : gemma ? (moe ? 3 : 2) : m.flashnext ? 3 : moe ? 5
+      int drafts = !m.mtp ? 0 : !eo.dflash.empty() ? 7 : gemma ? (moe ? 3 : 2)
+                   : m.flashnext || m.arch == "nemochonk" ? 3 : moe ? 5
                    : n_embd >= 5120 ? 7 : n_embd <= 2560 ? 3 : 2;
       if (drafts == 7 && eo.dflash.empty() && !igpu && g_dev_xmx)
         drafts = g_dev_sg8 || (zrt::hw_threads() > 0 && zrt::hw_threads() <= 1280) ? 4 : 3;

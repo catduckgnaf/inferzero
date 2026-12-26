@@ -5,7 +5,7 @@
 #   bash tests/test_tiny_nemochonk.sh --types "q4_k bf16"    the weight types named ("" : none)
 # What must hold:
 #   - each weight type on every matrix, then on the real file's mix: the KL against the f32 reference of the prompt and
-#     of the same tokens one by one, in precise and in fast mode;
+#     of the same tokens one by one, in one pass (every mode's form) and in two (ARC_FN_Q2=1);
 #   - the experts on the CPU (ARC_XCPU=1): the same limits, and the CPU did compute some;
 #   - the DeltaNet with its products made ahead (ARC_GDN_AHEAD=1); two and four shards on one GPU, both splits;
 #   - two slots, snapshots and a rewind, prompt checkpoints, batched decoding: runz's own checks.
@@ -17,7 +17,7 @@ set -u
 cd "$(dirname "$0")/.." || exit 2
 TYPES="q2_k q3_k q4_k q5_k q6_k iq1_s iq1_m iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq4_xs iq4_nl q4_0 q4_1 q5_0 q5_1 q8_0
   q8_1 q2_0 mxfp4 nvfp4 bf16 f16 f32"
-RUNNER="bin/runz" KEEP=0 PRECISE=0.015 FAST=0.05
+RUNNER="bin/runz" KEEP=0 TWO=0.015 ONE=0.05  # (random weights round worse than a real model's: one pass has 0.05 here)
 while [ $# -gt 0 ]; do
   case "$1" in
     --types) TYPES="${2:-}"; shift 2 ;;
@@ -73,11 +73,12 @@ type_checks() {
   local t="$1" m="$work/$1.gguf" r="$work/$1.ref"; shift
   bin/make_tiny_nemochonk "$m" --seed 4 --byte-vocab "$@" > "$work/make.log" 2>&1 && make_ref "$m" "$IDS" "$r" ||
     { check "$t: the small model and its reference" 0 ""; return; }
-  run -- "$m" --tokens "$IDS" --n 4 --kl-ref "$r"; kl "$t, precise: the prompt" $PRECISE
-  run -- "$m" --tokens "$IDS" --n 4 --kl-ref "$r" --kl-decode; kl "$t, precise: token by token" $PRECISE
-  run -- "$m" --tokens "$IDS" --n 4 --kl-ref "$r" --fast; kl "$t, fast: the prompt" $FAST
-  run "${XCPU[@]}" -- "$m" --tokens "$IDS" --n 4 --kl-ref "$r" --kl-decode
-  kl "$t, precise, CPU experts: token by token" $PRECISE
+  run ARC_FN_Q2=1 -- "$m" --tokens "$IDS" --n 4 --kl-ref "$r"; kl "$t, two passes: the prompt" $TWO
+  run ARC_FN_Q2=1 -- "$m" --tokens "$IDS" --n 4 --kl-ref "$r" --kl-decode; kl "$t, two passes: token by token" $TWO
+  run -- "$m" --tokens "$IDS" --n 4 --kl-ref "$r"; kl "$t, one pass: the prompt" $ONE
+  run -- "$m" --tokens "$IDS" --n 4 --kl-ref "$r" --kl-decode; kl "$t, one pass: token by token" $ONE
+  run ARC_FN_Q2=1 "${XCPU[@]}" -- "$m" --tokens "$IDS" --n 4 --kl-ref "$r" --kl-decode
+  kl "$t, two passes, CPU experts: token by token" $TWO
   # (float experts are kept as Q8_0 in the expert file, which the CPU reads from the RAM tier alone: a small model may
   #  have no tier, so their count is printed, not checked)
   run "${XCPU[@]}" ARC_XRAM_GB=1 -- "$m" --tokens "$IDS" --n 16
@@ -92,27 +93,27 @@ type_checks mix
 for t in $TYPES; do type_checks "$t" --mats-type "$t"; done
 m="$work/mix.gguf" r="$work/mix.ref"
 if [ -s "$r" ]; then
-  for f in "" --fast; do
-    n="precise"; l=$PRECISE
-    [ -n "$f" ] && n="fast" && l=$FAST
+  for q in 0 1; do
+    n="one pass"; l=$ONE
+    [ $q = 1 ] && n="two passes" && l=$TWO
     for g in 2 4; do
       for s in tensor layer; do
-        run ARC_TP_SIM=1 -- "$m" --tokens "$IDS" --n 4 --kl-ref "$r" --gpus $g --split $s $f
+        run ARC_FN_Q2=$q ARC_TP_SIM=1 -- "$m" --tokens "$IDS" --n 4 --kl-ref "$r" --gpus $g --split $s
         kl "$n, $g shards, $s split: the prompt" "$l"
       done
     done
-    run -- "$m" --tokens "$IDS" --n 9 --slots-check $f; said "$n: two slots" 'slots check: passed'
-    run -- "$m" --tokens "$LONG" --snap-test $f; said "$n: snapshots and a rewind" 'bit-identical'
+    run ARC_FN_Q2=$q -- "$m" --tokens "$IDS" --n 9 --slots-check; said "$n: two slots" 'slots check: passed'
+    run ARC_FN_Q2=$q -- "$m" --tokens "$LONG" --snap-test; said "$n: snapshots and a rewind" 'bit-identical'
     check "$n: no snapshot differs" "$(grep -Eq 'DIFFER|FAILED|skipped' "$work/log" || echo 1)" ""
-    run -- "$m" --tokens "$LONG" --chunk 256 --ckpt-check $f
+    run ARC_FN_Q2=$q -- "$m" --tokens "$LONG" --chunk 256 --ckpt-check
     check "$n: prompt checkpoints" "$([ $rc = 0 ] && ! grep -q skipped "$work/log" && echo 1)" "$(tail -1 "$work/log")"
-    run -- "$m" --tokens "$LONG" --bench-batch 4 $f
+    run ARC_FN_Q2=$q -- "$m" --tokens "$LONG" --bench-batch 4
     check "$n: batched decoding" "$([ $rc = 0 ] && ! grep -Eq 'DIFFER|FAILED' "$work/log" && echo 1)" ""
   done
   if make_ref "$m" "$LONG" "$work/long.ref"; then
-    run -- "$m" --tokens "$LONG" --n 4 --kl-ref "$work/long.ref"; kl "600 tokens, sparse attention" $PRECISE
-    run ARC_GDN_AHEAD=1 -- "$m" --tokens "$LONG" --n 4 --kl-ref "$work/long.ref"
-    kl "600 tokens, the DeltaNet's products made ahead" $PRECISE
+    run ARC_FN_Q2=1 -- "$m" --tokens "$LONG" --n 4 --kl-ref "$work/long.ref"; kl "600 tokens, sparse attention" $TWO
+    run ARC_FN_Q2=1 ARC_GDN_AHEAD=1 -- "$m" --tokens "$LONG" --n 4 --kl-ref "$work/long.ref"
+    kl "600 tokens, the DeltaNet's products made ahead" $TWO
     check "the products made ahead passed their check" \
       "$(grep -Eq 'differs from|does not build' "$work/log" || echo 1)" ""
   fi

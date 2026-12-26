@@ -8,7 +8,7 @@
 // mmproj holds: a picture is gw x gh + gh - 1 rows of the model.
 // The picture: its longer side at most 1,540 pixels (the mmproj's), then stretched to whole groups with OpenCV's
 // bicubic, which does not round to bytes. At most max_tokens tokens, the breaks not counted.
-// The products on the engine's int8 GEMM in two passes, as Muse Glimmer's (ARC_VIT_Q2=0: f16).
+// The products in f16; ARC_VIT_Q2=1: on the engine's int8 GEMM in two passes, as Muse Glimmer's.
 // Matches llama.cpp tools/mtmd (models/pixtral.cpp, mtmd_image_preprocessor_longest_edge). The f32 reference:
 // tools/pixtral_vit_ref.cpp.
 #pragma once
@@ -170,8 +170,8 @@ class VisionPixtral : public ImageGridEncoder {
  private:
   // the GPU kind's defaults for the XMX forms, on 16-lane cards only: the B-series since 2026-12-26 (a Pro B60, a
   // 924 x 924 picture, two-pass mode: 4,622 -> 821 ms with both, catduckgnaf, #283). On 8 lanes (the A770, the 140T)
-  // the switches ask for them until they are timed there. The products are f16 only where the engine runs two passes
-  // itself or with ARC_VIT_Q2=0 (int8() below); else int8, on XMX through the shared GEMM layer
+  // the switches ask for them until they are timed there. The products are f16, but with
+  // ARC_VIT_Q2=1 (int8() below) int8, on XMX through the shared GEMM layer
   bool kind_xmx() const override { return e_.f16x_lanes() == 16; }
   bool loaded_ = false;
   float mean_[3] = {0.5f, 0.5f, 0.5f}, std_[3] = {0.5f, 0.5f, 0.5f};
@@ -194,11 +194,11 @@ class VisionPixtral : public ImageGridEncoder {
     }
     return b;
   }
-  // (as Muse Glimmer's, zero/vision_glimmer.h: half the memory of f16. The KL against the f32 reference's rows is
-  //  still to be measured on this model)
+  // (as Muse Glimmer's, zero/vision_glimmer.h: half the memory of f16. Opt-in: the answers checked on cards read f16
+  //  rows, and the int8 ones' KL against the f32 reference is still to be measured on this model)
   bool int8() const {
     if (e_.q2mm_) return false;
-    static const bool on = !getenv("ARC_VIT_Q2") || atoi(getenv("ARC_VIT_Q2")) != 0;
+    static const bool on = getenv("ARC_VIT_Q2") && atoi(getenv("ARC_VIT_Q2")) != 0;
     return on;
   }
   // the rotary positions: the first half of a head the row, the second the column, their frequencies taken in turn

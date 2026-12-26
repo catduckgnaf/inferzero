@@ -55,7 +55,7 @@ B580 and an A770, prose and code: mode 0 KL 0.021-0.028 and 94.8-95.5 %; mode 1 
 | Qwen3.6 35B | measure: experts with one scale a column and a token, with or without the 4-bit residual | the same without the residual | today's form if it reads 98 %, else two passes |
 | Qwen3.8 27B, Qwen3.5 9B / 4B | today's form (H8) until a faster one passes | new: 4-bit weights on one scale | today's form (KL 0.0005-0.0014 at 480 positions) |
 | Nemotron-H | measure: both passes in one launch, one scale with the residual | one int8 pass, its speed to be measured | today's form |
-| NemoChonk | measure: both passes in one launch | today's (`--fast`: one int8 pass), its KL to be measured | today's form |
+| NemoChonk | one int8 pass, its fast mode of before (KL 0.0027 / 0.0029, 99.0 / 98.9 %) | the same | the same; the two passes by `ARC_FN_Q2=1` only |
 | Inkling 2 | today's form (97.8-98.5 %) | new: the one-scale tile for its experts | today's form where it reads 98 %, else no H8 |
 | Qwen3 dense (text) | measure: one int8 pass (72 tokens: KL 0.0064 prompt, 0.0093 decode; a 2K prompt 901 -> 1,376 tok/s) | the same | today's form (two passes) |
 | Spark-X | with its merge, from its own measurements | the same | the same |
@@ -128,6 +128,23 @@ without it every number is the plain fast mode's again.
 
 Nemotron-H 30B IQ4_XS, 480 tokens of code: one int8 pass, attention in float: 0.0405, 92.2 %; mode 0's candidate.
 
+NemoChonk. The prompt speeds are 4,096 tokens of real text on a Pro B60 (catduckgnaf, #283), tok/s, UD-IQ2_XXS:
+
+| Form | File, positions | Prose | Code | Where | Prompt | Mode |
+|---|---|---|---|---|---|---|
+| one int8 pass, int8 cache | UD-IQ2_XXS, 2,304 | 0.0027, 99.0 % | 0.0029, 98.9 % | B580, A770 | 1,015 | 0, 1 and 2 |
+| ... only the 256 after 2,048 (sparse attention) | the same | 0.0016-0.0018, 98.3-99.2 % | (both texts) | B580, A770 | - | the same |
+| ... | UD-IQ2_XXS, 480 | 0.0031, **98.0 %** / 0.0030, 99.1 % | 0.0042, 98.9 % / 0.0046, 98.7 % | B580 / A770 | - | the same |
+| ... | UD-Q4_K_XL, 2,048 | 0.0025, 98.9 % | 0.0022, 99.1 % | Pro B60 | - | the same |
+| ... | UD-Q4_K_XL, 480 | 0.0030, 99.3 % | 0.0025, 99.4 % | Pro B60 | - | the same |
+| ... token by token | UD-Q4_K_XL | 0.0029 | 0.0024 | Pro B60 | - | the same |
+| two passes, f16 cache, exact router (`ARC_FN_Q2=1`) | UD-IQ2_XXS, 2,304 | 0.0002, 99.9 % | 0.0004, 99.9 % | B580, A770 | 337 | none: a third of the speed |
+
+The 98.0 % is 446 of 455 positions, right at mode 1's floor: it passes, and the same text at 2,304 positions reads
+99.0 %. A change that costs this model more is checked there first. Its opt-in switches, measured on the Pro B60 in the
+two-pass form: `ARC_GDN_AHEAD=1` (337 -> 336 tok/s) and `ARC_XCPU=1` (32.5 -> 31.3 tok/s generation) are not faster and
+stay off; `ARC_MTP_VOCAB=65536` is not settled (27.6 against 27.3 / 28.8 tok/s drafting).
+
 ## 5. How it is built
 
 - **One table** beside the accuracy classes (`zero/gemm/accuracy.h`): model kind and mode -> the KV format, the passes,
@@ -154,7 +171,7 @@ Nemotron-H 30B IQ4_XS, 480 tokens of code: one int8 pass, attention in float: 0.
    KL column is from 480.
 2. The table with every model's form of today in it: no logits change, checked bit for bit.
 3. Qwen3.6 35B's experts on one scale, on a B580 and an A770.
-4. Nemotron-H's and NemoChonk's two passes in one launch.
+4. Nemotron-H's two passes in one launch (NemoChonk runs one pass since 2026-12-26).
 5. Mode 1 for the one-pass models that miss 98 % today (H8's parts off, then the f16 cache).
 6. The 27B's faster form for mode 0, if the kit shows one; the forms dropped before today (`docs/before-after.md`, "not
    merged" and "off") looked through once for ones a mode can use.

@@ -162,9 +162,9 @@ LAUNCHER OPTIONS
   --npu on|off, -Npu             the NPU (Intel AI Boost) computes part of each prompt chunk next to the GPU
                                  (Qwen3.8 27B +15 %, Gemma 4 12B +10 %; other models stay off). Kept when you switch
                                  models (/model, zero-pi on another model) and on a restart; off after zero-server stop
-  --mode <name>, -Mode           speed against accuracy, for the models with more than one mode (Qwen4 and Flash Next;
-                                 NemoChonk: fast or precise). Kept when you switch models and on a restart; /model
-                                 changes it for one model (its id with -fast or -precise)
+  --mode <name>, -Mode           speed against accuracy, for the models with more than one mode (Qwen4 and Flash Next).
+                                 Kept when you switch models and on a restart; /model changes it for one model (its
+                                 id with -fast or -precise)
                                    fast      about 1.7x the prompt speed, less exact on code and tables
                                    balanced  Pi's default: nearly as exact as precise, faster, with less memory (on
                                              Flash Next its accuracy is not measured yet)
@@ -261,7 +261,7 @@ bin\serverz.exe --help all)
   --slots <N>                    hold N conversations at once, taking turns step by step
   --gpus <N>                     one model split over N GPUs (Qwen3.5 / 3.6 / 3.8, Qwen4, Flash Next, Inkling 2,
                                  DeepSeek-V4.1)
-  --mode fast|balanced|precise   speed against accuracy (Qwen4, Flash Next; NemoChonk: fast or precise)
+  --mode fast|balanced|precise   speed against accuracy (Qwen4, Flash Next)
   --npu on|off|force             the NPU next to the GPU for prompt chunks (on: 27B, Gemma 4 12B; force: all)
   --whisper auto|on|<dir>|off    speech to text (Whisper large-v3; turbo when large-v3 is not cached; <dir>: the
                                  folder that holds model.bin)
@@ -331,7 +331,7 @@ zero-pi: the Pi coding agent on the local inferzero server (Intel Arc iGPU).
   zero-pi 35b                     start on a model: 35b, 27b, flash (Qwen3.8 Flash Next), 9b, 4b, g12, e4b, g26
   zero-pi 35b-nodf / 35b-df       drafting with the MTP block only (prose, Indonesian) / DFlash2 only (code)
   zero-pi --pick                  choose from the list of every model on disk
-  zero-pi --mode fast             speed against accuracy on Qwen4, Flash Next and NemoChonk: fast (the fastest, less
+  zero-pi --mode fast             speed against accuracy on Qwen4 and Flash Next: fast (the fastest, less
                                  exact on code), balanced (Pi's default) or precise; /model has them too
   zero-pi --think off             no reasoning (fastest answers); minimal / low (default) / medium / high
   zero-pi -p "summarize x.md"     answer one message and exit (any other Pi option works too)

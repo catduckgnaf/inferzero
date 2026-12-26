@@ -41,14 +41,17 @@ struct ModeForm {
   bool one_scale;  // the prompt's experts with one weight scale a column, where the GPU kind's defaults have it
 };
 
-inline ModeForm mode_form(ModeKind k, int mode) {
+// (nc_two: ARC_FN_Q2=1 on NemoChonk, its two-pass form of before 2026-12-26, no mode's any more)
+inline ModeForm mode_form(ModeKind k, int mode, bool nc_two = false) {
   constexpr ModeForm kQwen4[3] = {
       {0, KvForm::Own, false, true}, {1, KvForm::F16, true, true}, {2, KvForm::Int8Blocks, true, true}};
   // (not one_scale: its experts are padded to 768 rows, which that tile does not take)
   constexpr ModeForm kFlashNext[3] = {
       {0, KvForm::Own, false, false}, {1, KvForm::F16, true, false}, {2, KvForm::Int8Blocks, true, false}};
-  constexpr ModeForm kNemoChonk[3] = {
-      {0, KvForm::Own, false, false}, {2, KvForm::F16, true, false}, {2, KvForm::F16, true, false}};
+  // (NemoChonk: one pass passes mode 1's limits too, so it is every mode's form. UD-IQ2_XXS, 2,304 positions, a B580 and
+  //  an A770: KL 0.0027 prose, 0.0029 code, 99.0 / 98.9 % the same top token; the two passes 0.0002-0.0004)
+  constexpr ModeForm kNemoChonk = {2, KvForm::Own, false, false};
+  constexpr ModeForm kNemoChonkTwo = {2, KvForm::F16, true, false};
   // (Nemotron-H: one pass gave KL 0.0405 on 480 tokens of code, 92.2 % the same top token; mode 0's candidate)
   constexpr ModeForm kNemotronH = {2, KvForm::Own, true, false};
   constexpr ModeForm kOther = {2, KvForm::Own, false, false};
@@ -56,7 +59,7 @@ inline ModeForm mode_form(ModeKind k, int mode) {
   switch (k) {
     case ModeKind::Qwen4: return kQwen4[i];
     case ModeKind::FlashNext: return kFlashNext[i];
-    case ModeKind::NemoChonk: return kNemoChonk[i];
+    case ModeKind::NemoChonk: return nc_two ? kNemoChonkTwo : kNemoChonk;
     case ModeKind::NemotronH: return kNemotronH;
     default: return kOther;
   }

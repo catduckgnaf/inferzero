@@ -172,7 +172,7 @@ and free memory, PCIe link. It also serves the launchers of a PC whose driver li
 
 ## Choosing the mode (built 2026-12-25)
 
-A model with more than one mode (serverz `--list-models`, `"modes"`: Qwen4, Flash Next, NemoChonk) has a **Mode** row
+A model with more than one mode (serverz `--list-models`, `"modes"`: Qwen4, Flash Next) has a **Mode** row
 above the context: Fast, Balanced, Precise. Nothing is chosen for the user (the user, 2026-12-25): Start reads "Choose
 a mode" until there is a choice, which is kept for that model (`~/.inferzero/mode-choice.tsv` on Windows, the fourth
 word of `launcher-models` on Linux). Starts that have nobody to ask (a service, Docker, `--yes`) take the model's

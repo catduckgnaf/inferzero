@@ -57,7 +57,7 @@ CATALOG=(
 "||||||dense dflash vision"
 "nemochonk|NemoChonk Nano 95B-A7B (new; Mistral's licence; drafter, reads images)|"\
 "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF|33.7|58|32|1|NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf "\
-"mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf mmproj-F16.gguf||||||moe qsa flashnext mtp vision"
+"mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf mmproj-F16.gguf||||||moe qsa mtp vision"
 "nemotron|Nemotron Cascade 3 30B-A3B (new; mixture of experts; text only)|"\
 "mradermacher/Nemotron-Labs-Cascade-3-30B-A3B-i1-GGUF|18.0|35|32|0|"\
 "Nemotron-Labs-Cascade-3-30B-A3B.i1-IQ4_XS.gguf||||||moe"
@@ -521,7 +521,7 @@ sw_or() {  # words joined "a, b or c"
 sw_mword() { case "$1" in dense) printf 'dense models';; moe) printf 'MoE models';;
   moe_std) printf 'standard MoE models';;
   qsa) printf 'QSA models';;
-  flashnext) printf 'Qwen4, Flash Next, NemoChonk';;
+  flashnext) printf 'Qwen4, Flash Next';;
   mtp) printf 'models with MTP';; h8) printf 'dense Qwen3.5 / 3.8 models';;
   by_layers) printf 'models other than DeepSeek';; esac; }
 sw_pword() { case "$1" in b-series) printf 'Arc B-series';; alchemist) printf 'Arc A-series';; igpu-140t) printf 'Arc 140T';;
@@ -564,7 +564,7 @@ sw_names_v() {  # KIND WORD...: the words' names joined "a, b or c" in SW_NAMES,
     if [ "$kind" = m ]; then
       case "$w" in dense) nm='dense models';; moe) nm='MoE models';; moe_std) nm='standard MoE models';;
         qsa) nm='QSA models';;
-        flashnext) nm='Qwen4, Flash Next, NemoChonk';;
+        flashnext) nm='Qwen4, Flash Next';;
         mtp) nm='models with MTP';; h8) nm='dense Qwen3.5 / 3.8 models';; by_layers) nm='models other than DeepSeek';;
         *) nm=$w;; esac
     else

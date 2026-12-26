@@ -1721,7 +1721,7 @@ static int server_main(int argc, char** argv) {
             "  --mtp                 faster answers with the model's own drafts, the same text\n"
             "  --gpus N              one model over N GPUs (--split layer: by layers; docs/multi-gpu.md)\n"
             "  --slots N             N conversations at once (1..8)\n"
-            "  --mode NAME           fast, balanced or precise: speed against accuracy (Qwen4, Flash Next, NemoChonk;\n"
+            "  --mode NAME           fast, balanced or precise: speed against accuracy (Qwen4, Flash Next;\n"
             "                        --help all says what each does)\n"
             "  --think-budget N      at most N reasoning tokens a reply\n"
             "  --alias NAME          the model's id in the API (default: the file name)\n"
@@ -1876,10 +1876,9 @@ static int server_main(int argc, char** argv) {
             "  --act256              one activation scale per 256 values in the prompt GEMMs (not 32; faster on XMX\n"
             "                        GPUs perhaps, less accurate: check the KL first)\n"
             "  --mode fast|balanced|precise   speed against accuracy, for the models with more than one mode: Qwen4\n"
-            "                        and Flash Next (all three) and NemoChonk (fast and precise; balanced is its\n"
-            "                        precise); the others have one. Kept over a model switch. The web UI's model menu\n"
-            "                        changes it for one model; an API client writes -fast, -balanced or -precise\n"
-            "                        after the model's id.\n"
+            "                        and Flash Next; the others have one. Kept over a model switch. The web UI's\n"
+            "                        model menu changes it for one model; an API client writes -fast, -balanced or\n"
+            "                        -precise after the model's id.\n"
             "                        fast: one int8 pass, about 1.7x the prompt speed, less exact on code and tables\n"
             "                        (Flash Next's KL on markdown 0.0033 -> 0.0415, prose 0.0073 -> 0.0109).\n"
             "                        balanced: two int8 passes, keys and values in int8 with the last 128 tokens' in\n"
@@ -2113,7 +2112,7 @@ static int server_main(int argc, char** argv) {
     if (started)
       if (const ModelInfo* e = variant_entry(*started, want)) return e;
     // (a mode after the name of a model that has no such mode, "qwen3.5-4b-fast": that model in the form it has, not
-    //  the loaded one; and after an org/repo or a file name. NemoChonk's balanced is its precise, as in serverz --mode)
+    //  the loaded one; and after an org/repo or a file name)
     for (const char* mode : {"fast", "balanced", "precise"}) {
       const std::string suffix = std::string("-") + mode;
       if (want.size() <= suffix.size() || want.compare(want.size() - suffix.size(), suffix.size(), suffix)) continue;
@@ -2123,8 +2122,6 @@ static int server_main(int argc, char** argv) {
         if (!b && m.supported && (alias_is(m, name) || m.name == name || m.file == name || m.shortcut == name)) b = &m;
       if (!b) continue;
       if (const ModelInfo* e = variant_entry(*b, b->alias + suffix)) return e;
-      if (suffix == "-balanced")
-        if (const ModelInfo* e = variant_entry(*b, b->alias + "-precise")) return e;
       return b;
     }
     return nullptr;

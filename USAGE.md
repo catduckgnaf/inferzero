@@ -358,7 +358,7 @@ reads images with its projector next to it (bartowski's `mmproj-Qwen3.8-Flash-Ne
 file in `%USERPROFILE%\.inferzero\zero\models` works too.
 
 **Modes: Fast, Balanced, Precise.** Qwen4 35B-A3B (experimental) and Flash Next can run in three ways, speed against
-accuracy (NemoChonk has two, Fast and Precise). Every other model has one.
+accuracy. Every other model has one.
 
 | Mode | What it is | Good for |
 |---|---|---|

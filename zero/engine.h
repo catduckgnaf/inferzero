@@ -953,7 +953,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
         LOG_WRN("inferzero: this model runs in precise mode only (the fast mode is too coarse for it): "
                 "--mode fast ignored\n");
     }
-    if (mode_kind() == gemm::ModeKind::Other && mode_asked() >= 0 && mode_asked() != mode_form().runs && !opt.dry &&
+    const bool one_form = mode_kind() == gemm::ModeKind::Other || mode_kind() == gemm::ModeKind::NemoChonk;
+    if (one_form && mode_asked() >= 0 && mode_asked() != mode_form().runs && !opt.dry &&
         first_for_device("one-form"))
       LOG_WRN("inferzero: this model has one form for all modes so far: --mode %s runs its default\n",
               mode_name(mode_asked()));
@@ -2361,7 +2362,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     acc_need_ = gemm::accuracy_run(accuracy_model(), ae);  // (its class, two where a switch asks, one under a test's)
     if (test && !opt.dry && first_for_device("accuracy"))
       LOG_WRN("inferzero: %s, a test switch: one int8 pass, too coarse for this model (KL)\n", test);
-    q2mm_ = two || fn_precise() || (two_pass_model() && getenv("ARC_FN_Q2") && atoi(getenv("ARC_FN_Q2")) > 0);
+    q2mm_ = two || fn_precise() || (two_pass_model() && fn_q2());
     g4_att8_ = q2_ && hp.gemma && hp.n_ple > 0 && !(getenv("ARC_G4_ATT8") && atoi(getenv("ARC_G4_ATT8")) == 0);
     if (!q2mm_) return;
     const size_t M = max_chunk;

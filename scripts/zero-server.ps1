@@ -569,7 +569,7 @@ Common options for start / restart:
   -Slots <N>         conversations at once          -Host 0.0.0.0   reachable from other computers
   -Gpus <N>          one model split over N GPUs (Qwen3.5 / 3.6 / 3.8, Qwen4, Flash Next, Inkling 2, DeepSeek-V4.1;
                      not Gemma 4)
-  -Mode fast|balanced|precise   speed against accuracy (Qwen4, Flash Next; NemoChonk: fast or precise)
+  -Mode fast|balanced|precise   speed against accuracy (Qwen4, Flash Next)
   -DryRun           check the options, print the server's command line and a GPU memory estimate; start nothing
 
 More: zero-server help options (every option) | help writing (values, paths) | help errors (what a message means)
@@ -674,9 +674,8 @@ Options for start / restart:
   -Npu on|off                    the NPU (Intel AI Boost) computes part of each prompt chunk next to the GPU
                                  (Qwen3.8 27B +15 %, Gemma 4 12B +10 %, 0.4 GB of RAM; other models stay off). Kept when
                                  the model changes (zero-pi, Pi's /model) and on a restart; off again after stop
-  -Mode fast|balanced|precise    speed against accuracy, for the models with more than one mode: Qwen4 and Flash Next
-                                 (all three), NemoChonk (fast and precise; balanced is its precise). The others are
-                                 unchanged. Kept like -Npu; the web UI's model menu changes it too
+  -Mode fast|balanced|precise    speed against accuracy, for the models with more than one mode: Qwen4 and
+                                 Flash Next. The others are unchanged. Kept like -Npu; the web UI's model menu changes it too
                                    fast      about 1.7x the prompt speed, less exact on code and tables (Flash Next's
                                              KL on markdown 0.0033 -> 0.0415, prose 0.0073 -> 0.0109)
                                    balanced  nearly as exact as precise, faster, with less memory (keys and values

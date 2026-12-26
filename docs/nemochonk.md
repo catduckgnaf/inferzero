@@ -20,13 +20,17 @@ GGUF architecture `nemochonk`; the graph is llama.cpp's `src/models/nemochonk.cp
 ## What runs
 
 - **Weight types:** every type the engine reads, on every matrix. BF16 / F16 / F32 experts are kept as Q8_0.
-- **Modes:** precise by default (two int8 passes, float attention); `--fast` is one pass with int8 attention.
+- **Modes:** one form, one int8 pass with an int8 K/V cache: it passes the limits of all three modes
+  ([design-three-modes.md](design-three-modes.md), section 4). `ARC_FN_Q2=1`: the two passes with an f16 cache of before
+  2026-12-26, closer to f32 and a third of the prompt speed.
 - **Memory:** the expert file, the RAM tier, the GPU's expert cache, CPU experts (`ARC_XCPU=1`, opt-in), `--ctx auto`.
 - **Several GPUs:** `--gpus N` divides the experts, `--split layer` the layers; the drafter and images on both.
-- **Server:** slots, prompt checkpoints, saved chats in both modes, packages, tool calls held to their schemas,
+- **Server:** slots, prompt checkpoints, saved chats, packages, tool calls held to their schemas,
   thinking levels low / high / max. It always reasons: thinking "off" is answered with `low`.
 
 ## Opt-in until measured
+
+The Pro B60's speeds here are the two-pass form's.
 
 | Switch | What it does |
 |---|---|
@@ -37,13 +41,16 @@ GGUF architecture `nemochonk`; the graph is llama.cpp's `src/models/nemochonk.cp
 
 ## Checked and not
 
-- **Measured, B580, UD-IQ2_XXS, 480 tokens of prose / code against f32:** KL 0.0003 / 0.0004 precise, 0.0031 / 0.0042
-  fast.
+- **Measured, B580, UD-IQ2_XXS, 480 tokens of prose / code against f32:** KL 0.0031 / 0.0042 in one pass, 0.0003 / 0.0004
+  in two.
+- **Measured by catduckgnaf (#283), a Pro B60, UD-Q4_K_XL, one pass, prose / code:** 480 tokens 0.0030 / 0.0025, 2,048
+  tokens 0.0025 / 0.0022, 98.9-99.4 % the same top token; token by token 0.0029 / 0.0024.
 - **Checked on the CPU:** the new kernels' text, the encoder's and drafter's f32 references, the CPU experts' row sums in
   every type, the chat format.
-- **The image encoder's products** are f16 in the two-pass modes and int8 in fast mode, so `ARC_VIT_XMX` changes the
-  first only; its attention is the same in both.
-- **Not run on our cards yet:** the drafter, images (read right on a Pro B60 by catduckgnaf, #283), saved chats in precise mode, both on splits, the opt-in switches; the KL
-  of UD-Q4_K_XL; speeds.
+- **The image encoder's products** are f16, the form the pictures were read with. `ARC_VIT_Q2=1`: int8 in two passes,
+  half the memory, its accuracy not measured; `ARC_VIT_XMX` changes the f16 form only.
+- **Not run on our cards yet:** the drafter, images (read right on a Pro B60 by catduckgnaf, #283), saved chats, both on splits, the opt-in
+  switches; one pass's speed on a B580 and an A770, its KL token by token on UD-IQ2_XXS, a picture and a drafted answer
+  in it.
 - **Tests:** `tests/test_tiny_nemochonk.sh` (every type and form), `tests/test_split_features.sh` (drafts and pictures on
   splits), both on small random models from `tools/make_tiny_nemochonk`.
