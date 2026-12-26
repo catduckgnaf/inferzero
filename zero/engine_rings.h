@@ -3,9 +3,9 @@
 // sliding layers; their rows Engine::att_cap, the window and a prompt chunk). Which positions they still hold, a
 // rewind into them, a snapshot's window copied to host memory before the rings overwrite it and put back by position,
 // and the window a saved conversation keeps. The engine's own functions call these (rewind, snapshot, restore,
-// ring_guard, rewind_floor, the saved state's layout); every state is per engine, so each shard of a split keeps its
-// own through the mirrored calls. Gemma 4 (swa_rings, ring_segs) and Inkling 2 (ink_ring_*) keep their own until
-// they move onto this one (QUEUE, Muse Glimmer's G4).
+// rewind_floor, the saved state's layout); every state is per engine, so each shard of a split keeps its
+// own through the mirrored calls. Inkling 2 (ink_ring_*) keeps its own until it moves onto this one (QUEUE, Muse
+// Glimmer's G4).
 
   int att_hi_ = 0;  // positions written to the ring layers + 1 (a verification pass's drafts, a cancelled chunk's)
   int att_lo_ = 0;  // the rings hold nothing of this sequence below it (a snapshot's window put back: att_restore)
@@ -78,7 +78,7 @@
     s.att_ok = false;
     s.att_want = att_rings() && slot != 1 && pos > 0 && pos >= att_floor();
   }
-  // before a pass writes positions [pos, pos + T) (ring_guard): a snapshot whose window those writes would overwrite
+  // before a pass writes positions [pos, pos + T): a snapshot whose window those writes would overwrite
   // gets its copy now, if the rings still hold it (else it is no longer usable)
   void att_guard(int T) {
     if (!att_rings()) return;

@@ -81,8 +81,8 @@
   // ...its second half: big_'s F columns squared where positive, quantized into aq_, and the down product
   void relu2_down(const GpuWeight& down, int F, int T, int Mp, const char* nd) {
     if (!k_relu2_) k_relu2_ = kernel("ops", hp.relu2_plain ? "-DSWI_RELU2=2" : "-DSWI_RELU2", "swiglu_quant");
-    int fused = 1, gelu = 0, a32 = 1;
-    set_args(k_relu2_, 0, big_, F, Mp, T, aq_, asc_, absum_, a32, fused, gelu);
+    int fused = 1, a32 = 1;
+    set_args(k_relu2_, 0, big_, F, Mp, T, aq_, asc_, absum_, a32, fused);
     size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
     if (wide_rows(T)) run_rows_wide("swiglu_quant", k_relu2_, F, T);
     else run("swiglu_quant", k_relu2_, 2, gws, lws);

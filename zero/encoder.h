@@ -8,15 +8,11 @@
 // A layer, rows [N][E] in x_:
 //   hn = ln1(x); h = [q | k | v] = hn . W (one matrix or three), their bias; heads(): h -> q_, k_, v_ in f16 per head
 //   x += attention . W_out, + bias; hn = ln2(x); h = act(hn . W_up + bias); x += h . W_down, + bias
-// Gemma 4's (Desc::clamped): RMS norms for LayerNorm, no biases, every matrix's input and output clamped to the ranges
-// in its mmproj, a gated FFN (gate's GELU times up), and each block's output normed before it joins x:
-//   x += rms(clamp(y)) * post
 #pragma once
 #include "engine.h"
 #include "../src/gguf.h"
 #include "../src/image.h"
 #include "../src/quants.h"
-#include <cfloat>
 #include <cstring>
 #include <functional>
 #include <initializer_list>
@@ -34,7 +30,6 @@ class Encoder {
     const char* who;                                    // "the vision encoder (Qwen3-VL)", the log
     const char *gemm, *attn, *ln, *bias, *add;          // the steps' names in --prof
     int act;                                            // the FFN's GELU: 1 tanh, 2 erf
-    bool clamped = false;                               // Gemma 4's layer
     bool pairs = false;  // the file's rotary pairs are neighbouring dims (0, 1), not a half head apart (0, hd / 2)
   };
   Encoder(const std::string& path, Engine& eng, const Desc& d) : f_(path), e_(eng), d_(d) {}
@@ -46,10 +41,6 @@ class Encoder {
     cl_mem w = nullptr;
     int N = 0, K = 0;
     GpuWeight q8;
-    float in_lo = -FLT_MAX, in_hi = FLT_MAX, out_lo = -FLT_MAX, out_hi = FLT_MAX;  // (Desc::clamped)
-  };
-  struct alignas(32) F8 {  // an OpenCL float8 kernel argument (clamp ranges)
-    float v[8];
   };
   struct Layer {
     cl_mem ln1w = nullptr, ln1b = nullptr, ln2w = nullptr, ln2b = nullptr;
@@ -57,8 +48,6 @@ class Encoder {
     FW qkv;      // q, k and v in one matrix [3 E][E], or
     FW q, k, v;  // a matrix each
     FW out, up, down;
-    cl_mem post_attn = nullptr, post_ffw = nullptr, qn = nullptr, kn = nullptr;  // (Desc::clamped: the blocks' and
-    FW gate;                                                                     //  q's and k's norms, the FFN's gate)
   };
   struct Span {  // rows that see each other: a picture's, or one window's of a clip
     int m0, n;
@@ -67,7 +56,6 @@ class Encoder {
   // the layers' rows: the residual, the normed rows, the products' wide rows (3 E, F), the attention's output, and
   // q / k / v in f16, 64 bytes longer than their rows (the attention kernels read a block past the last one)
   cl_mem x_ = nullptr, hn_ = nullptr, h_ = nullptr, o_ = nullptr, q_ = nullptr, k_ = nullptr, v_ = nullptr;
-  cl_mem g_ = nullptr, t_ = nullptr;  // (Desc::clamped: the gated FFN's rows, a block's output before its norm)
 
   // h_'s q / k / v rows into q_, k_, v_ ([nh][Mp][hd], q scaled), with the model's rotary positions
   virtual void heads(const Layer& l, int Mp, int N) = 0;
@@ -87,8 +75,7 @@ class Encoder {
     for (size_t il = 0; il < L_.size(); ++il) {
       const Layer& l = L_[il];
       const std::vector<Span>& spans = spans_of((int)il);
-      if (d_.clamped) rms(x_, l.ln1w, l.q.in_lo, l.q.in_hi, hn_, N);
-      else ln(x_, l.ln1w, l.ln1b, N, hn_);
+      ln(x_, l.ln1w, l.ln1b, N, hn_);
       if (l.qkv.N) {
         gemm(hn_, E, l.qkv, h_, 3 * E, 0, false, Mp, N);
       } else {
@@ -104,10 +91,6 @@ class Encoder {
         a.n = s.n, a.Mp = Mp, a.nh = n_head, a.hd = hd, a.keys = keys, a.kind_xmx = kind_xmx();
         e_.vit_attention(d_.attn, a);
       }
-      if (d_.clamped) {
-        clamped_rest(l, Mp, N);
-        continue;
-      }
       gemm(o_, E, l.out, x_, E, 0, true, Mp, N);
       add(x_, E, l.out_b, false, N);
       ln(x_, l.ln2w, l.ln2b, N, hn_);
@@ -118,26 +101,7 @@ class Encoder {
     }
   }
 
-  // Gemma 4's layer after its attention
-  void clamped_rest(const Layer& l, int Mp, int N) {
-    const int E = n_embd, F = n_ff;
-    clamp(o_, E, E, l.out.in_lo, l.out.in_hi, N);
-    gemm(o_, E, l.out, t_, E, 0, false, Mp, N);
-    rms_add(t_, l.post_attn, l.out.out_lo, l.out.out_hi, N);
-    rms(x_, l.ln2w, l.gate.in_lo, l.gate.in_hi, hn_, N);
-    gemm(hn_, E, l.gate, h_, 2 * F, 0, false, Mp, N);
-    gemm(hn_, E, l.up, h_, 2 * F, F, false, Mp, N);
-    cl_kernel k = kern("g4v_geglu");
-    const F8 cl = {{l.gate.out_lo, l.gate.out_hi, l.up.out_lo, l.up.out_hi, l.down.in_lo, l.down.in_hi, 0.0f, 0.0f}};
-    set_args(k, 0, h_, F, cl, g_);
-    size_t g[2] = {(size_t)F, (size_t)N};
-    e_.run("g4v_geglu", k, 2, g, nullptr);
-    gemm(g_, F, l.down, t_, E, 0, false, Mp, N);
-    rms_add(t_, l.post_ffw, l.down.out_lo, l.down.out_hi, N);
-  }
-
   // ---- the weights
-  float scalar(const std::string& name, float dflt) const { return f_.find(name) ? host(name)[0] : dflt; }
   std::vector<float> host(const std::string& name) const {
     const GgufTensor& t = f_.get(name);
     std::vector<float> v(t.nelements());
@@ -167,14 +131,6 @@ class Encoder {
     const int N = (int)t.dims.back();
     return f16(host(name), N, (int)(t.nelements() / N), i8_ && int8_takes(name));
   }
-  FW clamped(const std::string& p) {  // p: "v.blk.N.attn_q", its matrix and its ranges
-    FW w = f16(p + ".weight");
-    w.in_lo = scalar(p + ".input_min", -FLT_MAX);
-    w.in_hi = scalar(p + ".input_max", FLT_MAX);
-    w.out_lo = scalar(p + ".output_min", -FLT_MAX);
-    w.out_hi = scalar(p + ".output_max", FLT_MAX);
-    return w;
-  }
   // An encoder's load, whole or not at all: one that fails (no GPU memory, a shape) gives back what it had made. Its
   // layers stayed before 2026-12-24: the next load added its own to them, and every picture ran through both sets
   template <class Load>
@@ -195,36 +151,13 @@ class Encoder {
   }
   void drop_layers() {
     for (Layer& l : L_) {
-      for (cl_mem* m : {&l.ln1w, &l.ln1b, &l.ln2w, &l.ln2b, &l.qkv_b, &l.out_b, &l.up_b, &l.down_b, &l.post_attn,
-                        &l.post_ffw, &l.qn, &l.kn})
+      for (cl_mem* m : {&l.ln1w, &l.ln1b, &l.ln2w, &l.ln2b, &l.qkv_b, &l.out_b, &l.up_b, &l.down_b})
         e_.free_buf(*m);
-      for (FW* w : {&l.qkv, &l.q, &l.k, &l.v, &l.out, &l.up, &l.down, &l.gate})
+      for (FW* w : {&l.qkv, &l.q, &l.k, &l.v, &l.out, &l.up, &l.down})
         for (cl_mem* m : {&w->w, &w->q8.raw, &w->q8.wq, &w->q8.wh}) e_.free_buf(*m);
     }
     L_.clear();
     for (cl_mem* m : {&vaq_, &vasc_, &vab_}) e_.free_buf(*m);
-  }
-  void load_layer_clamped(const std::string& root, int il) {
-    const std::string p = root + ".blk." + std::to_string(il) + ".";
-    Layer& l = L_.emplace_back();  // (in the list at once: a load that fails here drops it too)
-    l.ln1w = f32(p + "ln1.weight");
-    l.ln2w = f32(p + "ln2.weight");
-    l.post_attn = f32(p + "attn_post_norm.weight");
-    l.post_ffw = f32(p + "ffn_post_norm.weight");
-    l.qn = f32(p + "attn_q_norm.weight");
-    l.kn = f32(p + "attn_k_norm.weight");
-    l.q = clamped(p + "attn_q");
-    l.k = clamped(p + "attn_k");
-    l.v = clamped(p + "attn_v");
-    l.out = clamped(p + "attn_out");
-    l.gate = clamped(p + "ffn_gate");
-    l.up = clamped(p + "ffn_up");
-    l.down = clamped(p + "ffn_down");
-    // q / k / v share their input clamp (one normed copy), as do gate / up
-    if (l.k.in_lo != l.q.in_lo || l.k.in_hi != l.q.in_hi || l.v.in_lo != l.q.in_lo || l.v.in_hi != l.q.in_hi ||
-        l.up.in_lo != l.gate.in_lo || l.up.in_hi != l.gate.in_hi)
-      throw std::runtime_error("mmproj: " + std::string(d_.who) + ": layer " + std::to_string(il) +
-                               " has differing input clamps");
   }
   // a layer's matrix or bias, with what the file keeps apart worked into its rows: a block's output scale (ls1 / ls2:
   // x += ls * (y . W + b)), and Desc::pairs: q's and k's rows in the order that puts a rotary pair half a head apart
@@ -394,30 +327,6 @@ class Encoder {
     set_args(k, 0, x, N, a, pr);
     size_t g[2] = {(size_t)N, (size_t)n};
     e_.run(d_.add, k, 2, g, nullptr);
-  }
-  // out = clamp(rms(x) * w, lo, hi), the n valid rows
-  void rms(cl_mem x, cl_mem w, float lo, float hi, cl_mem out, int n) {
-    cl_kernel k = kern("g4v_norm");
-    int E = n_embd;
-    float ep = eps;
-    set_args(k, 0, x, E, E, w, ep, lo, hi, out, E);
-    size_t g[2] = {256, (size_t)n}, lw[2] = {256, 1};
-    e_.run("g4v_norm", k, 2, g, lw);
-  }
-  // x_ += rms(clamp(y, lo, hi)) * w
-  void rms_add(cl_mem y, cl_mem w, float lo, float hi, int n) {
-    cl_kernel k = kern("g4v_norm_add");
-    int E = n_embd;
-    float ep = eps;
-    set_args(k, 0, y, E, w, ep, lo, hi, x_);
-    size_t g[2] = {256, (size_t)n}, lw[2] = {256, 1};
-    e_.run("g4v_norm", k, 2, g, lw);
-  }
-  void clamp(cl_mem x, int ld, int N, float lo, float hi, int n) {
-    cl_kernel k = kern("g4v_clamp");
-    set_args(k, 0, x, ld, lo, hi);
-    size_t g[2] = {(size_t)N, (size_t)n};
-    e_.run("g4v_clamp", k, 2, g, nullptr);
   }
   bool path_said_ = false;  // (E0: the GEMM path's log line written)
 };

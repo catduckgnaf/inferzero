@@ -5,7 +5,7 @@
 // 1024 values along K, both rounded to int8 with one scale per 256-superblock: the GEMM is then pure int8 dot
 // products, one float multiply-add per superblock (DP4a on the iGPU, int8 DPAS with -DXMX on Xe2 cards; the same
 // kernel and launch as the W8 GEMM). Accuracy simulated against f32 (tools/ref_forward REF_HAD, per-row scales, so
-// coarser than these per-256 ones): Qwen3.8 27B KL 0.00057 (the engine's own level), Gemma 4 E4B 0.00198.
+// coarser than these per-256 ones): Qwen3.8 27B KL 0.00057 (the engine's own level).
 //
 // The weights come from the W8 / Q8_0 forms the engine already makes (decode_w8 just in time, or resident), converted
 // in place once per decode (h8_weights); their H8 superblock scales go to a header buffer of their own (a resident
@@ -18,10 +18,11 @@
 // (h8_col_, N floats) and each token's scale in the rotation's one pass (h8_asc_[token]), the rotations in registers,
 // and a GEMM's dot products over the whole of K are one integer sum. See h8_float for the activations' source.
 //
-// Off unless ARC_H8=1 until it is measured; never with ARC_NPU (shared weight buffers); never with a two-pass model (q2mm_: Gemma 4 26B / 12B, Qwen3 ASR's text
-// model), never for a mixture of experts' expert GEMMs (their own kernels) or the vision / audio encoders (only the
-// text model's named matrix roles). On a split model each shard rotates in blocks dividing its own K: the rotation is
-// per matrix input, so the shards' parts still sum to the product. ARC_H8_HB=256 / 512: smaller blocks (tests).
+// Off unless ARC_H8=1 until it is measured; never with ARC_NPU (shared weight buffers); never with a two-pass model
+// (q2mm_: Qwen3 ASR's text model), never for a mixture of experts' expert GEMMs (their own kernels) or the vision /
+// audio encoders (only the text model's named matrix roles). On a split model each shard rotates in blocks dividing its
+// own K: the rotation is per matrix input, so the shards' parts still sum to the product. ARC_H8_HB=256 / 512: smaller
+// blocks (tests).
 
   bool h8_ = false;
   // (mxw8: zero/kernels/moe_xw8.cl, ARC_MOE_XW8; one: moe_one.cl, ARC_MOE_ONE; f32x: f32_x.cl, ARC_F32_XMX)
@@ -103,13 +104,13 @@
   // H8R rotates a Qwen model's activations as they are before their first rounding: quant_store16 keeps a float copy
   // after the int8 rows of aq_, in the four kernels of build_kernels (rmsnorm_quant, swiglu_quant, gated_norm_quant,
   // attn_gate_quant; not the encoders', whose aq is a buffer of their own). Their int8 rows stay for the GEMMs H8 does
-  // not cover and the generation path. Gemma and Flash Next have quantization kernels of their own and rotate the
+  // not cover and the generation path. Flash Next has quantization kernels of its own and rotates the
   // int8 form. ARC_H8_INT=1: the int8 form here too.
   std::string h8f_defs_;
   size_t h8f_off_ = 0;
   bool h8_float() const {
     static const bool i8 = getenv("ARC_H8_INT") && atoi(getenv("ARC_H8_INT")) != 0;
-    return h8_row() && !i8 && !hp.hc && !hp.gemma && !h8p_;  // (h8p_: from the int8 rows, Inkling's too)
+    return h8_row() && !i8 && !hp.hc && !h8p_;  // (h8p_: from the int8 rows, Inkling's too)
   }
   // (q2_init has run: q2mm_ known)
   void h8_init() {
@@ -123,7 +124,7 @@
     }
     if (h8_env() && (q2mm_ || !h8_model_ok()) && !opt.dry)
       zlog::eprintf("inferzero: ARC_H8 is not for %s: its prompt GEMMs stay as they are\n",
-                    q2mm_ ? "a two-pass model" : "Gemma 4 or Qwen3 dense");
+                    q2mm_ ? "a two-pass model" : "Qwen3 dense");
     if (h8_env() && !q2mm_ && h8_model_ok() && npu_wanted() && !opt.dry)
       zlog::eprintf("inferzero: ARC_H8 is off with ARC_NPU (both convert the same weights)\n");
     // (H8 is this GPU's default, and the NPU turns it off: a B390's 27B 4K prompt 628 tok/s alone, 194-330 with the
@@ -458,7 +459,9 @@
   void h8_e2e_check() {
     zrt::LaunchReal real_;  // (run for real under runz --spill-dry: zero/clrt.h)
     static const bool off = getenv("ARC_H8_E2E") && atoi(getenv("ARC_H8_E2E")) == 0;
-    if (off || !h8_ || opt.dry || opt.no_weights || layers_.empty() || hp.moe || hp.hc || hp.gemma || hp.ds41 || hp.inkling || !hp.n_embd) return;
+    if (off || !h8_ || opt.dry || opt.no_weights || layers_.empty() || hp.moe || hp.hc ||
+        hp.ds41 || hp.inkling || !hp.n_embd)
+      return;
     Layer& L = layers_[0];
     const GpuWeight* w = L.qkv.N ? &L.qkv : L.wq.N ? &L.wq : nullptr;
     const int Mp = std::min(max_chunk, 256) / 32 * 32, E = hp.n_embd;

@@ -176,7 +176,7 @@ __kernel void moe_gateup_q(__global const uchar* rg, __global const uchar* ru, i
     const int nsb = swq_F / 256, nsg = get_num_groups(0) * get_num_sub_groups();
     for (int j = get_group_id(0) * get_num_sub_groups() + get_sub_group_id(); j < nsb * swq_M; j += nsg) {
       const int m = j / nsb, s = j % nsb;
-      swiglu_sb(swq_gu + (size_t)m * 2 * swq_F, swq_F, s, m, swq_M, m < swq_Mv, 0, 0, swq_aq, swq_asc, swq_ab, 1);
+      swiglu_sb(swq_gu + (size_t)m * 2 * swq_F, swq_F, s, m, swq_M, m < swq_Mv, 0, swq_aq, swq_asc, swq_ab, 1);
     }
     return;
   }
@@ -355,9 +355,6 @@ __kernel void moe_gateup_q(__global const uchar* rg, __global const uchar* ru, i
             const float es = esc_gu[e];
             h[(size_t)(r0 + m) * HLD + n] = situ_act(g * es, u * es);
           }
-#elif defined(MOE_GELU)
-          if (lane == 0 && n < F && m < nr)
-            h[(size_t)(r0 + m) * HLD + n] = 0.5f * g * (1.0f + tanh(0.7978845608f * (g + 0.044715f * g * g * g))) * u;
 #elif defined(SWI_CLAMP)
           if (lane == 0 && n < F && m < nr) {
             const float gc = fmin(g, SWI_CLAMP), uc = clamp(u, -SWI_CLAMP, SWI_CLAMP);
@@ -448,9 +445,6 @@ __kernel void moe_gateup_q(__global const uchar* rg, __global const uchar* ru, i
         const float es = esc_gu[e];
         h[(size_t)(r0 + m) * HLD + n] = situ_act(g * es, u * es);
       }
-#elif defined(MOE_GELU)  // (Gemma 4 experts: gelu_tanh(gate) * up)
-      if (lane == 0 && n < F && m < nr)
-        h[(size_t)(r0 + m) * HLD + n] = 0.5f * g * (1.0f + tanh(0.7978845608f * (g + 0.044715f * g * g * g))) * u;
 #elif defined(SWI_CLAMP)  // (DeepSeek-V4.1: the gate clamped from above, the up both ways)
       if (lane == 0 && n < F && m < nr) {
         const float gc = fmin(g, SWI_CLAMP), uc = clamp(u, -SWI_CLAMP, SWI_CLAMP);
@@ -873,7 +867,7 @@ __kernel void moe_down_q(__global const uchar* rd, int N, int K, __global const 
 #define RG_B(x, i) intel_sub_group_shuffle((x), (i))
 // (Q4_0 / Q8_0: each 32-block read straight from global memory with vblock, gemv_v's decoder, instead of copying the
 // whole superblock into registers first: that copy (36 / 68 words per lane) made moe_rg spill 2.6 KB per thread on
-// Gemma 4's Q4_0 experts. The same bytes and the same weights: bit-identical. -DRG_COPY: the copy, for A/B)
+// Q4_0 experts. The same bytes and the same weights: bit-identical. -DRG_COPY: the copy, for A/B)
 // (IQ4_XS in the 32 / 64-slot tiles too: its superblock copy (34 words a lane) beside 32 / 64 slots' sums spilled)
 #if (QT == Q4_0 || QT == Q8_0 || RG_MIN || (RG_TK > 1 && QT == IQ4_XS)) && !defined(RG_COPY)
 #define RG_VB 1

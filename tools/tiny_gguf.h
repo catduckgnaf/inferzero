@@ -1,4 +1,4 @@
-// The tiny synthetic models' shared parts (tools/make_tiny_inkling2.cpp, _glimmer.cpp, _gemma4.cpp): random numbers,
+// The tiny synthetic models' shared parts (tools/make_tiny_inkling2.cpp, _glimmer.cpp): random numbers,
 // an encoder for every GGUF type the engine reads (real quantizers for Q4_K / Q6_K / IQ4_XS / Q8_0 / IQ4_NL / NVFP4,
 // random codes at the block's rms for the others), and the GGUF writer. Moved out of make_tiny_inkling2 on 2026-12-21,
 // its files byte for byte the same.

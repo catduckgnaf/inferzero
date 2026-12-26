@@ -37,7 +37,7 @@
   void load_hparams() {
     const std::string a = f_.get_str("general.architecture");
     hp.arch = a;
-    if (a == "gemma4") return load_hparams_gemma4();
+    if (a == "gemma4") throw std::runtime_error(kNoGemma4);
     if (a == "qwen3" || a == "qwen3vl") return load_hparams_qwen3();
     if (a == "deepseek41") return load_hparams_ds41();
     if (a == "inkling2" || a == "inkling2_loop") return load_hparams_inkling();  // (zero/engine_inkling.h)
@@ -270,79 +270,6 @@
     if (!opt.attn_int8) throw std::runtime_error("f32 attention (--attn-f32) does not support Qwen3 dense models");
   }
 
-  void load_hparams_gemma4() {
-    const std::string a = "gemma4";
-    auto I = [&](const std::string& k, int64_t def = -1) {
-      int64_t v = f_.get_int(a + "." + k, def);
-      if (v < 0) throw std::runtime_error("missing hparam " + k);
-      return (int)v;
-    };
-    hp.gemma = true;
-    hp.swa_rings = true;
-    hp.post_norms = true;  // (at the file's eps)
-    hp.geglu = true;
-    // the float attention's K rows in f16 instead of f32 (as Qwen3 dense has them; ARC_G4_KF16=0: f32 as before
-    // 2026-11-11): half the K memory, so more context. The same speed on the laptop (its prompt attention is bound by
-    // instructions, not bytes); KL against f32 as before: 20 tokens 12B 0.00000, E4B 0.00395 (0.00389), 26B 0.01013
-    // (0.01014); after an 8,839-token prompt the 12B's next 33 tokens KL 0.00007 against f32 K, every top token equal
-    kf16_ = !(getenv("ARC_G4_KF16") && atoi(getenv("ARC_G4_KF16")) == 0);
-    hp.n_layer = I("block_count");
-    if (hp.n_layer <= 0 || hp.n_layer > 4096) throw std::runtime_error("invalid block_count in the GGUF");
-    hp.n_embd = I("embedding_length");
-    hp.n_ff = I("feed_forward_length");
-    hp.n_head = I("attention.head_count");
-    hp.hd_full = I("attention.key_length");
-    hp.hd_swa = I("attention.key_length_swa", hp.hd_full);
-    hp.head_dim = std::max(hp.hd_full, hp.hd_swa);
-    hp.n_swa = I("attention.sliding_window", 0);
-    hp.post_eps = hp.eps = (float)f_.get_float(a + ".attention.layer_norm_rms_epsilon", 1e-6);
-    hp.rope_base = (float)f_.get_float(a + ".rope.freq_base", 1e6);
-    hp.rope_base_swa = (float)f_.get_float(a + ".rope.freq_base_swa", 1e4);
-    hp.softcap = (float)f_.get_float(a + ".final_logit_softcapping", 0.0);
-    hp.n_ple = (int)f_.get_int(a + ".embedding_length_per_layer_input", 0);
-    hp.n_layer_kv = hp.n_layer - (int)f_.get_int(a + ".attention.shared_kv_layers", 0);
-    if (hp.n_ple != 0 && hp.n_ple != 256) throw std::runtime_error("unsupported Gemma 4 per-layer embedding size");
-    if (hp.n_layer_kv < 2) throw std::runtime_error("unsupported Gemma 4 KV sharing");
-    if (hp.n_layer <= 0) throw std::runtime_error("invalid Gemma 4 shape in the GGUF");
-    hp.swa.assign(hp.n_layer, 0);
-    hp.kv_heads.assign(hp.n_layer, 0);
-    const auto* pat = f_.get_ints(a + ".attention.sliding_window_pattern");
-    const auto* kvh = f_.get_ints(a + ".attention.head_count_kv");
-    for (int il = 0; il < hp.n_layer; ++il) {
-      hp.swa[il] = pat && il < (int)pat->size() ? (int)(*pat)[il] : 0;
-      hp.kv_heads[il] = kvh && il < (int)kvh->size() ? (int)(*kvh)[il] : I("attention.head_count_kv");
-    }
-    hp.n_head_kv = *std::max_element(hp.kv_heads.begin(), hp.kv_heads.end());
-    if (hp.n_embd <= 0 || hp.n_head <= 0 || hp.n_head_kv <= 0 || hp.n_layer_kv > hp.n_layer)
-      throw std::runtime_error("invalid Gemma 4 shape in the GGUF");
-    tok_embd_ = &f_.get("token_embd.weight");
-    if (tok_embd_->dims.size() < 2 || tok_embd_->dims[1] <= 0) throw std::runtime_error("invalid Gemma 4 shape in the GGUF");
-    if (tok_embd_->dims[0] != (uint64_t)hp.n_embd)  // (embed() reads n_embd values a row: a narrower table is read past)
-      throw std::runtime_error("token_embd.weight is not n_embd wide in the GGUF");
-    hp.n_vocab = (int)tok_embd_->dims[1];
-    for (int il = 0; il < hp.n_layer; ++il) {
-      const int hd = hp.swa[il] ? hp.hd_swa : hp.hd_full;
-      if ((hd != 256 && hd != 512) || hp.kv_heads[il] <= 0 || hp.n_head <= 0 || hp.n_head % hp.kv_heads[il])
-        throw std::runtime_error("unsupported Gemma 4 attention shape");
-    }
-    // (26B-A4B: the dense FFN is 2112 wide; its gate / up get zero rows and its down rows zero columns up to whole
-    //  superblocks, 2304: the extra values are gelu(0) * 0 = 0, the results the same)
-    hp.n_ff = padded_k(hp.n_ff);
-    if (hp.n_embd % 256) throw std::runtime_error("unsupported Gemma 4 dimensions");
-    // Gemma 4 26B-A4B: every layer has the dense FFN and routed experts next to it (expert gate and up in one tensor,
-    // GELU, a router of its own input norm, a scale per expert)
-    hp.n_expert = (int)f_.get_int(a + ".expert_count", 0);
-    if (hp.n_expert > 0) {
-      hp.moe = hp.moe_std = true;
-      hp.n_expert_used = I("expert_used_count");
-      hp.n_ff_exp = I("expert_feed_forward_length");
-      hp.n_ff_exp_pad = padded_k(hp.n_ff_exp);
-      hp.n_ff_shexp = 0;
-      if (hp.n_expert % 16 || hp.n_expert_used < 1 || hp.n_expert_used > std::min(16, hp.n_expert) || hp.n_ff_exp % 32 || hp.n_ple)
-        throw std::runtime_error("unsupported Gemma 4 expert shape");
-    }
-  }
-
   // q heads per attention sub-group: the largest of 4,3,2,1 dividing the GQA ratio.
   // int8 attention tiling: each sub-group handles hs of the q heads sharing a kv head (nsp = hpg / hs sub-groups
   // per token, a power of two), and a work-group covers tpw tokens with 512 work-items.
@@ -350,10 +277,9 @@
   // spilled registers: 16384-token prompt (bench/attn_bench), 8 q heads per kv head (Qwen3.6 35B) 544 -> 479 ms per
   // layer, 4 per kv head (Qwen3.5 9B) 531 -> 468 ms; 6 per kv head (27B) stays at 3 (6 per sub-group spills: slower)
   // (the Qwen models' values are the attention plan's since 2026-12-05: zero/gemm/attn_plan.h, ARC_ATTN_PLAN's hs /
-  //  tpw keys; Gemma 4 keeps the rule of 3, 2, 1 here. The plan's default for Qwen is the 4 above)
+  //  tpw keys; the plan's default is the 4 above)
   int attn_hs() const {
     const int hpg = hp.n_head / hp.n_head_kv;
-    if (hp.gemma) return attn_hs_for(hpg);
     const int hs = attn_plan().hs;
     // (the precise KV8 cache's SB=4 path spills attn_q8 at HS=4 even at 256 registers (1,408-1,664 B a thread on the
     //  A750); two q heads a sub-group has no spill and keeps the 512 work-item group with tpw 32 / nsp. Flash Next has
@@ -368,21 +294,21 @@
   //  ARC_QWEN_PS="pns,phg,ptt,tpw[,from]" (bench/attn_bench ATT_PS / ATT_TPW for the search))
   // (tokens a work-group: 32 / nsp by default, 512 work-items; the plan's tpw key for Qwen)
   int attn_tpw() const {
-    return hp.gemma || (kv8_sb(hp.head_dim) > 1 && attn_plan().hs > 2) ? 32 / attn_nsp() : attn_plan().tpw;
+    return (kv8_sb(hp.head_dim) > 1 && attn_plan().hs > 2) ? 32 / attn_nsp() : attn_plan().tpw;
   }
-  // int8 attention scale blocks per row: Gemma 4 and the precise KV8 cache one per 64 dims, other Qwen caches one a row
+  // int8 attention scale blocks per row (kv8_sb)
   std::string sb_opt(int hd) const { return " -DSB=" + std::to_string(kv8_sb(hd)); }
   std::string kv8_ring_opt() const { return kv8_ring() > 0 ? " -DKV8_RING=" + std::to_string(kv8_ring()) : ""; }
   // ARC_KV_V4R=1 (opt-in, KL-checked): the int8 cache's V rotated per head (a fixed sign per dim, then Walsh-Hadamard)
   // and stored in 4 bits, half its bytes (kernels/ops_attn.cl -DV4R): K / V 520 -> 392 bytes a position and kv head.
   // Only where V is the int8 cache of the Qwen attention with one scale a row and 256-dim heads: Qwen3.5 / 3.6 / 3.8
   // and Qwen4's / Flash Next's fast mode (not the precise mode's int8 cache, four scale blocks a row); not Qwen3
-  // dense, Gemma 4, DeepSeek-V4.1 or Inkling 2, whose caches are their own. Every program builds the same choice (the
+  // dense, DeepSeek-V4.1 or Inkling 2, whose caches are their own. Every program builds the same choice (the
   // switch read once, the rest from the model), the shards of a split model included. With it unset every build option
   // and buffer is as before
   bool kv_v4r() const {
     static const bool on = getenv("ARC_KV_V4R") && atoi(getenv("ARC_KV_V4R")) != 0;
-    return on && opt.attn_int8 && !hp.gemma && !hp.swa_rings && !hp.qwen3 && !hp.ds41 && !hp.inkling &&
+    return on && opt.attn_int8 && !hp.qwen3 && !hp.ds41 && !hp.inkling &&
            hp.head_dim == 256 && kv8_sb(hp.head_dim) == 1;
   }
   std::string v4r_opt() const { return kv_v4r() ? " -DV4R" + v4w_opt() : ""; }
@@ -459,7 +385,7 @@
       const bool h8d = !wr && h8p_gpu();
       if ((wr && atoi(wr) == 0) || h8d) {
         const bool one_gpu = !tp_on() && opt.pp_size <= 1;
-        if (hp.moe_std && opt.stream_experts && one_gpu && zrt::D().global_mem && !hp.gemma && !hp.ds41 &&
+        if (hp.moe_std && opt.stream_experts && one_gpu && zrt::D().global_mem && !hp.ds41 &&
             (h8d || !hp.inkling) && ex <= zrt::D().global_mem) {
           w8_resident = false;
           w8_jit_chunked = true;
@@ -468,7 +394,7 @@
         static std::once_flag said;
         if (!h8d) std::call_once(said, [] {  // (h8d: h8p_wanted says it)
           LOG_WRN("ARC_W8_RESIDENT=0: off here (only MoE models with streamed experts on one GPU whose experts fit its "
-                  "memory, not Gemma / DeepSeek-V4.1 / Inkling 2)\n");
+                  "memory, not DeepSeek-V4.1 / Inkling 2)\n");
         });
       }
       static const bool keep = wr && atoi(wr) != 0;
@@ -546,7 +472,7 @@
     return gdn_conv_src_;
   }
   std::string gdn_conv_src_;
-  // (moe_gateup_q -DGU_SWQ, ARC_MOE_GU_SWQ: ops.cl's swq block, silu / gelu_tanh / quant_store16 / swiglu_sb, in front
+  // (moe_gateup_q -DGU_SWQ, ARC_MOE_GU_SWQ: ops.cl's swq block, silu / quant_store16 / swiglu_sb, in front
   //  of decode.cl, so the shared expert's quantization is swiglu_quant's own code)
   const std::string& swq_src() {
     if (swq_src_.empty()) {

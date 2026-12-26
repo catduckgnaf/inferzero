@@ -304,9 +304,7 @@ has_flash_next() {  # a model of the list is a Flash Next file already
 if [ ${#MODELS[@]} -eq 0 ]; then
   names=("Qwen3.5-4B-UD-Q4_K_XL.gguf" "Qwen3.5-9B-UD-Q4_K_XL.gguf" "Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf"
          "Qwen3.6-35B-A3B-UD-IQ4_XS.gguf" "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S.gguf"
-         "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf" "gemma-4-E4B_q4_0-it.gguf"
-         "gemma-4-12b-it-qat-q4_0.gguf" "gemma-4-26b-a4b-it-qat-q4_0.gguf" "gemma-4-26B_q4_0-it.gguf"
-         "gemma-4-31B_q4_0-it.gguf"
+         "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf"
          # (DeepSeek-V4.1-Flash, ISTA's IQ2_XS: the first of six parts; runz finds the others next to it)
          "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-00001-of-00006.gguf")
   # (every .gguf of the data folder, then of the Hugging Face cache, in name order: the first one of a name is taken,

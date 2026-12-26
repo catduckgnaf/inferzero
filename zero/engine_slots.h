@@ -3,8 +3,8 @@
 // slots (QUEUE 20.4).
 
   // ---------------------------------------------------------------- sizing the context (server --ctx auto)
-  // GPU bytes that depend on the context size (same formulas as the allocations: the KV caches of load_attn and
-  // load_weights_gemma4, the decode partials and the layer-major residual stream of alloc_buffers); the rest of
+  // GPU bytes that depend on the context size (same formulas as the allocations: the KV caches of load_attn,
+  // the decode partials and the layer-major residual stream of alloc_buffers); the rest of
   // gpu_bytes does not change with ctx.
   // (the part of the context's memory that is working buffers, allocated with the others: decode partials, the
   // residual stream of layer-major prompt segments)
@@ -29,6 +29,9 @@
   static int mode_by_name(const std::string& s) {
     return s == "fast" ? 0 : s == "precise" ? 1 : s == "balanced" ? 2 : -1;
   }
+  // a Gemma 4 file: refused with these words wherever one is named (load_hparams, the server's model list and switch)
+  static constexpr const char* kNoGemma4 =
+      "Gemma 4 does not run in this version: its code is being written anew (the releases before this one run it)";
   static const char* mode_name(int m) { return m == 0 ? "fast" : m == 1 ? "precise" : "balanced"; }
   // (what to write for a switch of before 2026-12-25; null: not one of them)
   static const char* old_mode_flag(const std::string& a) {
@@ -67,11 +70,8 @@
   //  --attn-f32 either)
   bool kv8_hc() const { return mode_form().kv == gemm::KvForm::Int8Blocks && !fn_kv16(); }
   bool kv8_precise_on() const { return kv8_hc() && opt.attn_int8; }
-  // int8 attention scale blocks per row: Gemma 4's rings and the precise KV8 cache use one per 64 dims; other Qwen
-  // int8 caches keep one a row
-  int kv8_sb(int hd) const {
-    return hp.swa_rings ? hd / 64 : (kv8_precise_on() ? 4 : 1);
-  }
+  // int8 attention scale blocks per row: the precise KV8 cache one per 64 dims, the others one a row
+  int kv8_sb(int) const { return kv8_precise_on() ? 4 : 1; }
   // KV8 decode: the last 128 tokens' K/V stay in f16 in a ring of 1024 rows per kv head (single-slot only;
   // multiple conversation slots keep int8 only, slots added after the load too: the ring is not a slot's state, and
   // two conversations shared it; runz --slots-check, 2026-12-22)
@@ -120,36 +120,22 @@
   // (the resident decoded W8 copy of a dense model's layer matrices, bytes (0: decoded just in time, or a MoE model):
   //  the server's start line says it, the user's rule of 2026-12-02 ("user must be aware of this"), item 3 C)
   double w8_resident_bytes() const { return w8_resident && !hp.moe ? w8_plan_bytes_ : 0.0; }
-  // (a sliding-window model's KV, shared with plan_tight's estimate so the two do not drift (the Researcher's review of
-  //  71d3fa0): the bytes a head and position, the int8 rows with their scales (one f32 per 64 values, for K and V)
-  //  and attn_fa_g's float rows (f32 or f16 K, f16 V); and a sliding layer's ring length for a chunk and margin)
-  size_t ring_pos_bytes(bool i8, bool frows, int hd) const {
-    return (i8 ? 2 * (size_t)hd + 2 * (size_t)(hd / 64) * 4 : 0) + (frows ? (size_t)(kc_bytes() + 2) * hd : 0);
-  }
+  // (Inkling 2: a sliding layer's ring length for a chunk and margin)
   int swa_ring_cap(int c, int chunk, int margin) const { return std::min(c, (hp.n_swa + chunk + margin + 255) / 256 * 256); }
   size_t ctx_bytes(int c) const {
     c = (c + 15) / 16 * 16;
     size_t n = ctx_buf_bytes(c);
     if (hp.ds41) return n + ds_ctx_cache_bytes(c);
     if (hp.inkling) return n + ink_ctx_cache_bytes(c);  // (zero/engine_inkling.h)
-    if (hp.swa_rings) {
-      const int swa_cap = swa_ring_cap(c, max_chunk, swa_margin());
-      for (const Layer& L : layers_)
-        if (L.kv_src < 0) {
-          const size_t cap = L.swa ? swa_cap : c;
-          n += (size_t)L.nkv * cap * ring_pos_bytes(L.i8, frows_, L.hd);
-        }
-    } else {
-      // (a layer's rows: c, or its ring's, att_cap: Muse Glimmer's sliding layers; the MTP block's c. An idle shard:
-      //  none, #202)
-      size_t nl = mtp_block_ ? 1 : 0, rows = mtp_block_ ? (size_t)c : 0;
-      for (const Layer& L : layers_)
-        if (hp.attends(L.il) && !tp_att_idle_) ++nl, rows += (size_t)att_cap(L.att, c);
-      n += rows * hp.n_head_kv * kv_pos_bytes() + nl * v4w_bytes();  // (+ ARC_KV_V4R_WIN's window)
-      // (a tensor split's MTP block, on GPU 0, keeps the whole model's kv-heads; the layers hold this shard's)
-      if (mtp_block_ && mtp_g_nkv_ > hp.n_head_kv) n += (size_t)c * (mtp_g_nkv_ - hp.n_head_kv) * kv_pos_bytes();
-      n += (size_t)stage_qsa_count() * qsa_blocks(c) * hp.qsa_dim * 4;  // QSA pooled keys
-    }
+    // (a layer's rows: c, or its ring's, att_cap: Muse Glimmer's sliding layers; the MTP block's c. An idle shard:
+    //  none, #202)
+    size_t nl = mtp_block_ ? 1 : 0, rows = mtp_block_ ? (size_t)c : 0;
+    for (const Layer& L : layers_)
+      if (hp.attends(L.il) && !tp_att_idle_) ++nl, rows += (size_t)att_cap(L.att, c);
+    n += rows * hp.n_head_kv * kv_pos_bytes() + nl * v4w_bytes();  // (+ ARC_KV_V4R_WIN's window)
+    // (a tensor split's MTP block, on GPU 0, keeps the whole model's kv-heads; the layers hold this shard's)
+    if (mtp_block_ && mtp_g_nkv_ > hp.n_head_kv) n += (size_t)c * (mtp_g_nkv_ - hp.n_head_kv) * kv_pos_bytes();
+    n += (size_t)stage_qsa_count() * qsa_blocks(c) * hp.qsa_dim * 4;  // QSA pooled keys
     return n;
   }
   size_t qsa_tail_bytes() const { return qsa_host() < 0 ? (size_t)stage_qsa_count() * 4096 : 0; }
@@ -384,18 +370,9 @@
     return best;
   }
 
-  // The first position rewind() accepts (swa_rings): the sliding-window rings must still hold the n_swa positions before it.
-  int rewind_floor() const {
-    if (att_rings()) return att_floor();  // (the shared attention's rings, engine_rings.h)
-    if (!hp.swa_rings) return 0;
-    const int full = written_hi_ > swa_cap_ ? written_hi_ - swa_cap_ + hp.n_swa : 0;  // (nothing overwritten: 0)
-    return std::max(full, swa_lo_ > 0 ? swa_lo_ + hp.n_swa : 0);
-  }
-  // The first position the sliding layers read for a query at P, and whether the rings have lost it. A window that
-  // reaches before position 0 starts at 0: counted from P - n_swa until 2026-12-23, so a rewind below n_swa was
-  // refused while every slot was still there (the 12B with a context under its 7,168-row ring: every one)
-  int swa_window_lo(int P) const { return std::max(0, P - hp.n_swa); }
-  bool swa_window_gone(int P) const { return written_hi_ - swa_cap_ > swa_window_lo(P); }
+  // The first position rewind() accepts: the shared attention's rings must still hold the window before it
+  // (engine_rings.h; 0 without rings)
+  int rewind_floor() const { return att_floor(); }
 
   // A recurrent-state snapshot kept in host memory (no GPU memory): the server takes it where every conversation
   // of a client shares the prompt (the end of the system prompt), so a new conversation resumes there.
@@ -689,9 +666,8 @@
   // so the weights are read once per step instead of once per slot; the parts that follow a sequence (DeltaNet conv
   // and recurrence, RoPE and the K/V write, attention) run per slot on its rows with its state (point_to). Then each
   // slot's MTP block KV / hidden state and DFlash2 context take their row. Returns the logits rows (row b: slot b).
-  // Dense and MoE Qwen models, Gemma 4 (its drafter's verification not batched: batch_verify_ok) and Flash Next
-  // (Flash Next without a drafter: its PLE token ids, conv and history and its QSA blocks per sequence too); every
-  // slot's drafts settled; up to 1 + max(drafts, slots - 1) rows.
+  // Dense and MoE Qwen models and Flash Next (Flash Next without a drafter: its PLE token ids, conv and history and its
+  // QSA blocks per sequence too); every slot's drafts settled; up to 1 + max(drafts, slots - 1) rows.
   // The bound slot stays bound.
   // (float attention: Qwen4 / Flash Next's precise mode, hp.hc with attn_int8 off, engine.h. The batched pass runs it
   //  per sequence (qsa_float_attention, layer_attn's batch_ branch, since the precise repair of 2026-11-13), but this
@@ -707,7 +683,7 @@
   // (not the QSA 27B yet: its tails would need the roll-back per row of the batched pass)
   // (nor a model of residual streams, Flash Next / Qwen4 and NemoChonk: hp.streams)
   bool batch_verify_ok() const {
-    return batch_ok() && has_mtp && !gemma_mtp_ && !hp.streams() && !hp.qsa_own && !pp_front_;
+    return batch_ok() && has_mtp && !hp.streams() && !hp.qsa_own && !pp_front_;
   }
   const std::vector<float>& forward_batch(const std::vector<int>& slots, const std::vector<int>& toks) {
     TP_MIRROR_ROWS(forward_batch(slots, toks), TpMirror::kBatch, (int)slots.size());
@@ -719,7 +695,7 @@
     for (int b = 0; b < B; ++b) {  // (pending MTP rows of accepted drafts first, each in its slot)
       bind(slots[b]);
       if (has_mtp) flush_mtp_pending();
-      ring_guard(1);
+      att_guard(1);
     }
     bind(guard.bound);
     clFinish(cl_.queue);
@@ -733,7 +709,7 @@
     const int Mp = 16;
     if (pp_first()) embed(toks.data(), B, Mp);
     else {
-      pp_enter(toks.data(), 0, B, Mp);  // (a layer split's later stage: the stage before's rows, zero/mgpu/engine_pp.h)
+      pp_enter(0, B, Mp);  // (a layer split's later stage: the stage before's rows, zero/mgpu/engine_pp.h)
       if (has_ple()) ple_embed(toks.data(), B);
     }
     // (DFlash2: every row's features go to the first accumulator; each slot's ring takes its row below)
@@ -870,7 +846,7 @@
     for (int b = 0; b < B; ++b) {
       bind(slots[b]);
       flush_mtp_pending();
-      ring_guard(n[b]);
+      att_guard(n[b]);
     }
     bind(guard.bound);
     clFinish(cl_.queue);
@@ -985,8 +961,7 @@
     mtp_tier_ = g.mtp_tier;
     last_drafts_ = std::move(g.last_drafts);
     point_to(s);
-    attn_in_ready_ = ffn_in_ready_ = false;
-    rt_pos_[0] = rt_pos_[1] = -1;
+    rt_pos_ = -1;
   }
   // the state buffers at slot s's memory (device addresses only; inside a batched pass, every slot parked)
   void point_to(int s) {
@@ -1028,7 +1003,7 @@
   //  drafts also S_next, conv_pre, xin, qkvin, abin; hlast_ / hpend_ / hver_; DFlash2's rings and rows)
   size_t slot_bytes(int c) const {
     size_t n = ctx_bytes(c) - ctx_buf_bytes(c);
-    const bool spec = (opt.mtp || copy_on()) && !hp.gemma;
+    const bool spec = (opt.mtp || copy_on());
     for (const Layer& L : layers_)
       if (hp.recurrent(L.il)) {
         n += state_bytes() + conv_bytes();

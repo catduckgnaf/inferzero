@@ -92,7 +92,7 @@ static Got before(const Hw& h, bool xmx, bool xmx_ok, int hpg, const Sw& s) {
   // attn_hs, attn_tpw
   g.hs = hpg % 4 == 0 && hpg / 4 <= 32 && ((hpg / 4) & (hpg / 4 - 1)) == 0 ? 4 : hs_for(hpg);
   g.tpw = 32 / (hpg / g.hs);
-  // qwen_ps (hd 256, not Gemma)
+  // qwen_ps (hd 256)
   {
     int pns = 0, phg = 0, ptt = 0, tpw = 0, from = 0;
     if (s.qwen_ps) {
@@ -596,7 +596,7 @@ int main() {
   // The prep (2026-12-19, Muse Glimmer): heads other than 256 dims, NORM RoPE or layers without RoPE take attn_prep
   // sized to the heads, whose prompt route is attn_q8 (attn_ps and the XMX forms left out, a route set by hand to one
   // of them said and dropped); attn_q8's and the decode's values are those of 256-dim heads. Qwen3.5's heads keep the
-  // fixed form, and Gemma 4, Inkling 2 and Qwen3 dense (their own preps) are never planned for the sized one. (A gate
+  // fixed form, and Inkling 2 and Qwen3 dense (their own preps) are never planned for the sized one. (A gate
   // of its own, 2026-12-19: also the sized prep, at 256 dims too)
   for (const Hw& hw : hws) {
     for (int hpg : {1, 2, 4, 8, 16}) {
@@ -653,13 +653,12 @@ int main() {
                         std::string::npos,
                 std::string("the sized prep with ARC_ATTN_PLAN=") + r + ", " + at + " (notes: " + notes + ")");
         }
-        gemm::AttnIn gem = g128, ink = g128, q3 = g128, q4 = g128;
-        gem.gemma = true, ink.inkling = true, q3.qwen3 = true, q4.qwen4 = true;
-        check(gemm::plan_attention(gem, env_of(Sw{})).prep == gemm::AttnPrep::Fixed &&
-                  gemm::plan_attention(ink, env_of(Sw{})).prep == gemm::AttnPrep::Fixed &&
+        gemm::AttnIn ink = g128, q3 = g128, q4 = g128;
+        ink.inkling = true, q3.qwen3 = true, q4.qwen4 = true;
+        check(gemm::plan_attention(ink, env_of(Sw{})).prep == gemm::AttnPrep::Fixed &&
                   gemm::plan_attention(q3, env_of(Sw{})).prep == gemm::AttnPrep::Fixed &&
                   !gemm::plan_attention(q4, env_of(Sw{})).qfx,
-              "Gemma 4, Inkling 2 and Qwen3 dense not planned for the sized prep, " + at);
+              "Inkling 2 and Qwen3 dense not planned for the sized prep, " + at);
       }
     }
   }

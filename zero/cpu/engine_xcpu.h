@@ -50,7 +50,7 @@ int xcpu_prev_il_ = 1 << 30;      // (the last MoE layer of the step)
 // model it was measured faster on. Andr010's B580 (Linux, #123, Qwen4 GSQ IQ3_S, streamed experts): with it the GPU
 // sat idle 8.86 ms a token in 36 "XCPU: tiles read" waits (ARC_LAUNCH_STATS), against 1.93 ms without; tg256 41.3 ->
 // 56.9 tok/s off. Their B60 at ARC_XCACHE_GB=8: 44.45 -> 54.68 off. Other models (Qwen3.6 / Qwen4 35B-A3B,
-// DeepSeek-V4.1, Inkling and Gemma 4 do not take it): not measured faster, off; --opt xcpu / ARC_XCPU=1 turn it on
+// DeepSeek-V4.1 and Inkling do not take it): not measured faster, off; --opt xcpu / ARC_XCPU=1 turn it on
 mutable int xcpu_def_ = -1;
 bool xcpu_on() const {
   static const int e = getenv("ARC_XCPU") ? (atoi(getenv("ARC_XCPU")) != 0 ? 1 : 0) : -1;
@@ -83,7 +83,7 @@ static int xcpu_threads() {
 // layers keep every expert on the GPU, and before this nothing said so: a Q3_K_M / Q4_K_M MoE file got no CPU experts
 // at all on the B-series, where the switch is on by default (#146, 2026-12-09)
 void xcpu_report() {
-  if (!xcpu_on() || !hp.moe_std || hp.gemma || hp.inkling) return;
+  if (!xcpu_on() || !hp.moe_std || hp.inkling) return;
   if (!hp.expert_gate()) {  // (xcpu_layer_ok takes none of its layers)
     LOG_INF("CPU experts (ARC_XCPU): off for this model: its experts have no gate matrix, which the CPU's kernels do "
             "not cover yet (they stay on the GPU)\n");
@@ -120,10 +120,10 @@ bool xcpu_gguf_test(const Layer& L) const {
 }
 // (this layer's experts all have CPU kernels, separate gate / up, a down width the activations' blocks divide)
 bool xcpu_layer_ok(const Layer& L) {
-  // (DeepSeek-V4.1 since 2026-11-19: its MXFP4 / Q5_1 / Q8_0 experts and its SwiGLU clamp; Gemma 4 not: gate_up fused)
+  // (DeepSeek-V4.1 since 2026-11-19: its MXFP4 / Q5_1 / Q8_0 experts and its SwiGLU clamp)
   // (Inkling 2: not yet; its situ, the gate-up scales and NVFP4's CPU dot come with I2, docs/inkling2.md)
   // (experts without a gate matrix: not yet, their activation is on the GPU alone)
-  if (!xcpu_on() || !hp.moe_std || hp.gemma || hp.inkling || !hp.expert_gate()) return false;
+  if (!xcpu_on() || !hp.moe_std || hp.inkling || !hp.expert_gate()) return false;
   if (xcpu_l_.empty()) xcpu_l_.resize(hp.n_layer + 1);
   if (L.il < 0 || L.il >= (int)xcpu_l_.size()) return false;
   XcpuLayer& X = xcpu_l_[L.il];

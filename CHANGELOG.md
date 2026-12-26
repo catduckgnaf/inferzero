@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Gemma 4's code is taken out, to be written anew.** This version does not run Gemma 4: runz, the server and the model
+  list say so for such a file, in one line, and a chat request that names a Gemma 4 model gets a 400 instead of another
+  model's answer. With it go its drafter, its image and audio encoders, its chat format, its entries in the launchers
+  and in `setup`, Gemma 4 E4B as a transcript model, and the switches `ARC_G4_*`. The releases before this one keep
+  running it. Every other model computes what it did.
 - **A change in a chat of a few thousand tokens no longer reads it all again on a card the model barely fits.** Where a
   Qwen model's weights are decoded just in time (the 27B on a 12 GB card), the points the server can go back to were
   8,192 to 16,384 tokens apart, so a shorter prompt had none: another last question in a 5,100-token chat read 5,072

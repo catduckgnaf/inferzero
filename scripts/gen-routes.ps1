@@ -47,9 +47,12 @@ $rules = @(
   @('^attn_x\.cl$|^attn_fx(16|q)?\.cl$', '.', 'Phase 2 (discrete)',
     'attention on XMX, stays its own kernel', 'contributors, golden at depth'),
   @('^ops_attn_g\.cl$', '^(rope_table|softcap_rows)$', 'Phase 2 (shared by every model)', 'a prologue / epilogue (RoPE table, the head''s softcap)', 'golden'),
-  @('^ops_attn_g\.cl$', '.', 'Phase 3: Gemma 4 (and Spark-X re-checked then)', 'Gemma''s attention, stays its own kernel; norms and PLE as prologue / epilogue', 'contributor with Gemma 4, tiny Gemma 4 model'),
+  @('^ops_attn_g\.cl$', '.', 'done (zero/gemm/strategies/attn_float.h)',
+    'the shared float attention''s kernels (Glimmer, Qwen3 dense, Nemotron-H); norms as prologue / epilogue',
+    'golden of those models'),
   @('^ops_vit\.cl$', '^vit_gemm_f16$', 'Phase 3: encoders', '`f16_encoder` strategy', 'contributor with vision models'),
-  @('^ops_vit\.cl$', '.', 'Phase 3: encoders', 'stays the vision / audio tower''s own kernel (`vit_*`, Gemma 4 vision `g4v_*`, Gemma 4 audio `a4_*`)', 'contributor with vision / audio models'),
+  @('^ops_vit\.cl$', '.', 'Phase 3: encoders', 'stays the vision / audio tower''s own kernel (`vit_*`)',
+    'contributor with vision / audio models'),
   @('^whisper\.cl$', '.', 'Phase 3: encoders', 'stays Whisper''s own kernel (its GEMM: `f16_encoder`)', 'contributor with Whisper'),
   @('^asr\.cl$', '.', 'Phase 3: encoders', 'stays Qwen3-ASR''s own kernel', 'contributor with Qwen3-ASR'),
   # (Qwen4-35B-A3B, Phase 2's pilot since 2026-12-04, has Flash Next's blocks: their turn is the pilot's,
@@ -78,7 +81,6 @@ $hostPaths = @(
   @('engine_xcpu.h (CPU)', 'xcpu_run', 'item 7', 'ExpertTiles'' `cpu_experts` strategy: the experts the GPU cache misses, computed by the CPU (`ARC_XCPU`)', 'golden 35B with `ARC_XCPU=1`, gemm_check experts'),
   @('engine_npu.h (NPU)', 'npu_rows', 'Phase 2 (the 27B''s `mtl-npu` setup)', 'the `npu` strategy: a dense product''s rows on the Meteor Lake NPU', 'laptop (Meteor Lake NPU), golden with the NPU on'),
   @('engine_npu.h (NPU)', 'npu_qkv_start', 'Phase 2 (the 27B''s `mtl-npu` setup)', 'the `npu` strategy for q / k / v, overlapped with the GPU', 'laptop (Meteor Lake NPU), golden with the NPU on'),
-  @('engine_npu.h (NPU)', 'npu_gemma_ffn', 'Phase 3: Gemma 4', 'the `npu` strategy for Gemma 4''s FFN', 'laptop (Meteor Lake NPU), golden Gemma 4 with the NPU on'),
   @('whisper_npu.h (NPU)', 'WhisperNpuEncoder', 'Phase 3: encoders', 'stays Whisper''s encoder graphs on the NPU (`transcribez --device npu`)', 'laptop (Meteor Lake NPU), Whisper''s transcript against the GPU''s')
 )
 $sb = New-Object Text.StringBuilder

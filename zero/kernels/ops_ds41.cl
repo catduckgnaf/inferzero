@@ -629,9 +629,9 @@ __kernel void ds_attn_comb(__global const float* part, int S, __global const flo
   for (int i = 0; i < 32; ++i) out[i] = o[i];
 }
 
-// Prompt chunks: ds_attn's arithmetic arranged as Gemma's attn_fa_gh (ops_attn_g.cl), for 16 heads at once: a
-// work-group = one row x 16 heads, GH_FS sub-groups. Per step each sub-group takes a block of 16 keys of the row's
-// list (window then selected rows, ds_attn's order), lane = key: its score for the 16 heads (each head's query
+// Prompt chunks: ds_attn's arithmetic arranged as the float attention's attn_fa_gh (ops_attn_g.cl), for 16 heads at
+// once: a work-group = one row x 16 heads, GH_FS sub-groups. Per step each sub-group takes a block of 16 keys of the
+// row's list (window then selected rows, ds_attn's order), lane = key: its score for the 16 heads (each head's query
 // broadcast from a block read), into local memory; then every sub-group runs the blocks' softmax updates in order for
 // the 16 heads and P.V (V = K) for its 512 / GH_FS dims. The sink starts each head's running max and lane 0's sum.
 // One sub-group per (row, head) re-read the keys for each head and paid a 16-lane reduction and an exp per key and

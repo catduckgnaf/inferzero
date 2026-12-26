@@ -67,9 +67,8 @@ int main() {
   // (Nemotron-H on one pass: KL 0.0405, so never in modes 1 and 2; its class is OnePass, the table asks for two)
   for (int mode = 1; mode <= 2; ++mode)
     check(mode_form(ModeKind::NemotronH, mode).two_pass, "Nemotron-H", "one pass outside mode 0", mode, 0);
-  // (the models whose class asks for two passes, Gemma 4 and Qwen3 dense, are "other": no mode lowers them)
-  for (const AccuracyModel& m : {AccuracyModel{true, false, false}, AccuracyModel{false, false, true}})
-    check(accuracy_of(m) == Accuracy::TwoPass, "Gemma 4, Qwen3 dense", "their class", -1, 0);
+  // (the model whose class asks for two passes, Qwen3 dense, is "other": no mode lowers it)
+  check(accuracy_of(AccuracyModel{true}) == Accuracy::TwoPass, "Qwen3 dense", "its class", -1, 0);
   printf("test_modes: %d cases, %d failed\n%s\n", cases, fails, fails ? "FAILED" : "ALL OK");
   return fails != 0;
 }

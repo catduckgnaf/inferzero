@@ -5,28 +5,11 @@
 #include "../src/chat_nemochonk.h"
 #include "../src/chat_nemotron.h"
 #include "../src/chat_inkling.h"
-#include "../src/chat_jinja.h"
 #include "../src/log.h"
 #include "../src/tokenizer.h"
 #include <atomic>
 
 namespace chatinput {
-  // Gemma 4 omits reasoning from assistant messages that call tools.
-  inline Json gemma_history(const Json& messages) {
-    Json out = Json::array();
-    for (const Json& m : messages.items()) {
-      if (m["role"].str() == "assistant" && m["tool_calls"].is_array() && m["tool_calls"].size() &&
-          (m.has("reasoning_content") || m.has("reasoning") || m.has("thinking"))) {
-        Json c = Json::object();
-        for (const auto& [k, v] : m.entries())
-          if (k != "reasoning_content" && k != "reasoning" && k != "thinking") c.set(k, v);
-        out.push(c);
-      } else {
-        out.push(m);
-      }
-    }
-    return out;
-  }
   // The messages with the special tokens written in the contents of user and tool messages made plain text
   // (Tokenizer::defuse_specials): the prompt is tokenized with special tokens recognized, for the template's own
   // markup, so a user's text, a fetched web page or a document read by a tool could otherwise write
@@ -122,7 +105,6 @@ namespace chatinput {
   };
 
   struct ModelTemplate {
-    const JinjaChat* gemma = nullptr;
     bool inkling = false, ds41 = false;
     bool glimmer = false;  // (Muse Glimmer, src/chat_glimmer.h)
     bool chonk = false;    // (NemoChonk, src/chat_nemochonk.h)
@@ -144,7 +126,7 @@ namespace chatinput {
     // single token: its tools are left out
     const bool no_calls = body["tool_choice"].str() == "none";
     if (no_calls && tools.is_array() && tools.size()) {
-      const auto o = tokenizer.encode(model.gemma ? "<|tool_call>" : model.inkling ? "<|content_invoke_tool_json|>"
+      const auto o = tokenizer.encode(model.inkling ? "<|content_invoke_tool_json|>"
                                       : model.ds41 ? deepseek::kDsml : model.glimmer ? "<atem:function_calls>"
                                       : model.chonk ? nemochonk::kCalls
                                       : "<tool_call>", true);
@@ -178,21 +160,15 @@ namespace chatinput {
     }
     // earlier turns keep their reasoning: only where the model's template offers it (Qwen3.6)
     co.preserve_thinking = model.can_preserve && kw["preserve_thinking"].as_bool(model.default_preserve);
-    // Gemma 4: an assistant message with tool calls goes in without its reasoning. The template keeps that reasoning
-    // while the turn's tool rounds go on and drops it once the user writes again, so the next turn's prompt differed
-    // right before the tool results: a 20K-token result processed again for a one-line question (E4B: 38 s). Without
-    // it every turn renders the same; a tool round only goes back over the reasoning just generated (rewind)
     if (model.nemotron && kw["truncate_history_thinking"].is_bool())  // (its template's own name for it)
       co.preserve_thinking = !kw["truncate_history_thinking"].as_bool();
-    const Json gmsgs = model.gemma ? gemma_history(messages) : Json();
-    const Json& rmsgs = model.gemma ? gmsgs : messages;  // (the messages the template renders)
     const bool raw_prompt = body["__raw_prompt"].is_string();  // (api_compat: the prompt text as it is)
     p.render_tools = p.constrain_tools && !raw_prompt;
     if (raw_prompt) co.enable_thinking = false;
     const Json no_tools;
     const Json& rendered_tools = p.render_tools ? tools : no_tools;
     size_t inst = 0;  // (NemoChonk: where its first user turn starts)
-    auto render_msgs = [&](const Json& msgs, const Json& gemma_msgs) -> std::string {
+    auto render_msgs = [&](const Json& msgs) -> std::string {
       if (model.chonk) {
         nemochonk::Options no;
         no.effort = co.reasoning_effort;
@@ -214,7 +190,6 @@ namespace chatinput {
         if (kw["cutoff_date"].is_string()) go.cutoff_date = kw["cutoff_date"].as_string();
         return glimmer::render(msgs, rendered_tools, body["response_format"], go);
       }
-      if (model.gemma) return model.gemma->render(gemma_msgs, rendered_tools, true, co.enable_thinking);
       if (model.nemotron)
         return nemotron::render(msgs, rendered_tools,
                                 {.thinking = co.enable_thinking, .keep_reasoning = co.preserve_thinking,
@@ -229,15 +204,15 @@ namespace chatinput {
       p.text = body["__raw_prompt"].str();
       return p;
     }
-    p.text = render_msgs(messages, rmsgs);
+    p.text = render_msgs(messages);
     if (model.chonk) {  // (the system messages, the tools and the settings: what the client's conversations share)
       const std::string r0 = messages[0]["role"].str();
       if (r0 == "system" || r0 == "developer" || rendered_tools.size()) p.sys_chars = inst;
       return p;
     }
     // the system messages' end (Prompt::sys_chars): the leading system messages rendered alone part from the whole
-    // prompt at the next turn's opening special token (ChatML's <|im_start|> before "user" / "assistant", Gemma's
-    // <|turn>, Inkling's message tokens); the end is where that token starts
+    // prompt at the next turn's opening special token (ChatML's <|im_start|> before "user" / "assistant",
+    // Inkling's message tokens); the end is where that token starts
     size_t ns = 0;
     auto is_system = [&](size_t i) {
       const std::string r = messages[i]["role"].str();
@@ -249,7 +224,7 @@ namespace chatinput {
       for (size_t i = 0; i < ns; ++i) head.push(messages[i]);
       std::string alone;
       try {
-        alone = render_msgs(head, model.gemma ? gemma_history(head) : head);
+        alone = render_msgs(head);
       } catch (const std::exception&) {
         alone.clear();  // (a template that wants a user message: the end is found in the tokens, as before)
       }

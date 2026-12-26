@@ -4,9 +4,6 @@
 // arguments say is still the model's choice: only the tokens that would break the call's form are left out, so a call
 // that was already well formed is sampled exactly as without the constraint.
 //
-// Gemma 4: after <|tool_call>: call:NAME{key:value,...}<tool_call|>; keys are bare words, strings are delimited by
-// <|"|>, other values are numbers, true / false / null, [...] and {...}. Schema subset as jcon (type, properties,
-// required, additionalProperties, items, minItems / maxItems, enum, const, anyOf / oneOf, $ref, {} = any value).
 // Qwen 3.x: after <tool_call>: <function=NAME> then <parameter=KEY> VALUE </parameter> blocks, </function>
 // </tool_call>; a string value is the raw text, other types are JSON (checked with jcon against the schema).
 #pragma once
@@ -35,7 +32,7 @@ class ToolCon {
   virtual ~ToolCon() = default;
   virtual const char* open() const = 0;
   virtual const char* close() const = 0;
-  // a control token's text allowed inside a call (the call syntax uses some, e.g. Gemma's <|"|>)
+  // a control token's text allowed inside a call (a call syntax may use some)
   virtual bool special_ok(const std::string& piece) const { return piece == close(); }
   // FAIL, PARTIAL (it can still become a valid call) or DONE (the call is complete, the close marker included)
   virtual Res check(const std::string& s) const = 0;
@@ -71,186 +68,6 @@ class ToolCon {
     return params;
   }
   std::vector<std::pair<std::string, Json>> tools_;
-};
-
-class GemmaCall : public ToolCon {
- public:
-  static constexpr const char* kOpen = "<|tool_call>";
-  static constexpr const char* kClose = "<tool_call|>";
-  static constexpr const char* kQ = "<|\"|>";
-
-  explicit GemmaCall(const Json& tools) : ToolCon(tools) {}
-  const char* open() const override { return kOpen; }
-  const char* close() const override { return kClose; }
-  bool special_ok(const std::string& piece) const override { return piece == kQ || piece == kClose; }
-
-  // How `s` (the text after <|tool_call>) relates to a valid call: FAIL, PARTIAL (it can still become one) or
-  // DONE (the call is complete, <tool_call|> included).
-  Res check(const std::string& s) const override {
-    size_t i = 0;
-    Res r = literal(s, i, "call:");
-    if (r != DONE) return r;
-    const size_t n0 = i;
-    while (i < s.size() && s[i] != '{') ++i;
-    const std::string name = s.substr(n0, i - n0);
-    bool prefix = false;
-    const Json* params = find(name, &prefix);
-    if (i >= s.size()) return prefix ? PARTIAL : FAIL;
-    if (!params) return FAIL;
-    root_ = params;
-    alts_.start();
-    r = value(*params, s, i, 0, true);
-    if (r != DONE) return r;
-    r = literal(s, i, kClose);  // then the call ends
-    return r == DONE && i != s.size() ? FAIL : r;
-  }
-
- private:
-  mutable const Json* root_ = nullptr;
-  mutable jcon::AltMemo alts_;
-
-  const Json& resolve(const Json& sc) const {
-    const std::string ref = sc["$ref"].str();
-    return ref.empty() || !root_ ? sc : jcon::ref_target(*root_, ref);
-  }
-
-  Res value(const Json& sc0, const std::string& s, size_t& i, int depth, bool top = false) const {
-    if (depth > 32) return FAIL;
-    const Json& sc = resolve(sc0);
-    for (const char* k : {"anyOf", "oneOf"}) {
-      if (!sc[k].is_array()) continue;
-      const jcon::AltMemo::Key key{&sc, i, depth};
-      Res best = FAIL;
-      if (alts_.get(key, best, i)) return best;
-      size_t bi = i;
-      for (const Json& br : sc[k].items()) {
-        size_t j = i;
-        const Res r = value(br, s, j, depth + 1);
-        if (r == DONE) { best = DONE; bi = j; break; }
-        if (r == PARTIAL && best == FAIL) { best = PARTIAL; bi = j; }
-      }
-      i = bi;
-      alts_.put(key, best, i);
-      return best;
-    }
-    if (i >= s.size()) return PARTIAL;
-    if (top) return s[i] == '{' ? object(sc, s, i, depth) : FAIL;  // (the arguments: always an object)
-    // enum / const: one of the allowed values, written as the call syntax writes it
-    if (sc["enum"].is_array() || sc.has("const")) {
-      std::vector<std::string> opts;
-      if (sc.has("const")) opts.push_back(text_of(sc["const"]));
-      for (const Json& e : sc["enum"].items()) opts.push_back(text_of(e));
-      return jcon::one_of(opts, s, i);
-    }
-    const char c = s[i];
-    if (c == '<') return has_type(sc, "string") ? string(s, i) : FAIL;
-    if (c == '{') return has_type(sc, "object") ? object(sc, s, i, depth) : FAIL;
-    if (c == '[') return has_type(sc, "array") ? array(sc, s, i, depth) : FAIL;
-    if (c == '-' || (c >= '0' && c <= '9')) return has_type(sc, "number") ? number(s, i, integer_only(sc)) : FAIL;
-    if (c == 't') return has_type(sc, "boolean") ? literal(s, i, "true") : FAIL;
-    if (c == 'f') return has_type(sc, "boolean") ? literal(s, i, "false") : FAIL;
-    if (c == 'n') return has_type(sc, "null") ? literal(s, i, "null") : FAIL;
-    return FAIL;
-  }
-  static std::string text_of(const Json& v) {
-    if (v.is_string()) return std::string(kQ) + v.str() + kQ;
-    return v.dump();
-  }
-  // <|"|>text<|"|>: any text up to the closing delimiter
-  Res string(const std::string& s, size_t& i) const {
-    const Res r = literal(s, i, kQ);
-    if (r != DONE) return r;
-    const size_t e = s.find(kQ, i);
-    if (e == std::string::npos) { i = s.size(); return PARTIAL; }
-    i = e + strlen(kQ);
-    return DONE;
-  }
-  static Res number(const std::string& s, size_t& i, bool integer) {
-    if (s[i] == '-') ++i;
-    if (i >= s.size()) return PARTIAL;
-    if (s[i] == '0') ++i;
-    else if (s[i] >= '1' && s[i] <= '9') { while (i < s.size() && isdigit((unsigned char)s[i])) ++i; }
-    else return FAIL;
-    if (i >= s.size()) return PARTIAL;
-    if (s[i] == '.') {
-      if (integer) return FAIL;
-      ++i;
-      if (i >= s.size()) return PARTIAL;
-      if (!isdigit((unsigned char)s[i])) return FAIL;
-      while (i < s.size() && isdigit((unsigned char)s[i])) ++i;
-      if (i >= s.size()) return PARTIAL;
-    }
-    return DONE;  // (a number ends where ',', '}' or ']' follows: checked by the container)
-  }
-  Res object(const Json& sc, const std::string& s, size_t& i, int depth) const {
-    ++i;  // '{'
-    const Json& props = sc["properties"];
-    const Json& addl = sc["additionalProperties"];
-    const bool any_key = addl.is_object() || addl.as_bool(false) || (!props.is_object() && !addl.is_bool());
-    std::vector<std::string> seen;
-    auto required_seen = [&]() {
-      for (const Json& r : sc["required"].items())
-        if (std::find(seen.begin(), seen.end(), r.str()) == seen.end()) return false;
-      return true;
-    };
-    for (bool first = true;; first = false) {
-      if (i >= s.size()) return PARTIAL;
-      if (s[i] == '}') {
-        if (!required_seen()) return FAIL;
-        ++i;
-        return DONE;
-      }
-      if (!first) {
-        if (s[i] != ',') return FAIL;
-        if (!jcon::more_keys(props, any_key, seen)) return FAIL;  // (a comma only where another key can follow)
-        if (++i >= s.size()) return PARTIAL;
-      }
-      // the key: a bare word, one of the listed properties not used yet (a prefix of one while being written)
-      const size_t k0 = i;
-      while (i < s.size() && (isalnum((unsigned char)s[i]) || s[i] == '_' || s[i] == '-' || s[i] == '.' || s[i] == '$')) ++i;
-      const std::string key = s.substr(k0, i - k0);
-      auto allowed = [&](bool prefix) {
-        if (key.empty()) return prefix;
-        if (std::find(seen.begin(), seen.end(), key) != seen.end() && !prefix) return false;
-        if (any_key) return true;
-        for (const auto& [name, v] : props.entries()) {
-          (void)v;
-          if (std::find(seen.begin(), seen.end(), name) != seen.end()) continue;
-          if (prefix ? name.compare(0, key.size(), key) == 0 : name == key) return true;
-        }
-        return false;
-      };
-      if (i >= s.size()) return allowed(true) ? PARTIAL : FAIL;
-      if (s[i] != ':' || !allowed(false)) return FAIL;
-      seen.push_back(key);
-      if (++i >= s.size()) return PARTIAL;
-      static const Json any = Json::object();
-      const Json& vs = props[key].is_null() ? (addl.is_object() ? addl : any) : props[key];
-      const Res vr = value(vs, s, i, depth + 1);
-      if (vr != DONE) return vr;
-    }
-  }
-  Res array(const Json& sc, const std::string& s, size_t& i, int depth) const {
-    ++i;  // '['
-    static const Json any = Json::object();
-    const Json& items = sc["items"].is_object() ? sc["items"] : any;
-    const int64_t mn = sc["minItems"].as_int(0), mx = sc["maxItems"].as_int(1 << 30);
-    for (int64_t n = 0;; ++n) {
-      if (i >= s.size()) return PARTIAL;
-      if (s[i] == ']') {
-        if (n < mn) return FAIL;
-        ++i;
-        return DONE;
-      }
-      if (n > 0) {
-        if (s[i] != ',') return FAIL;
-        if (++i >= s.size()) return PARTIAL;
-      }
-      if (n >= mx) return FAIL;
-      const Res r = value(items, s, i, depth + 1);
-      if (r != DONE) return r;
-    }
-  }
 };
 
 // Qwen 3.x (chat.h render / parse_tool_calls): <tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n

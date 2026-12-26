@@ -42,7 +42,6 @@ static const char* kTools = R"JSON([
 
 struct Case {
   const char* name;
-  bool gemma;
   std::string call;  // the text after the open marker
 };
 
@@ -52,7 +51,7 @@ static std::vector<Case> cases() {
   for (int i = 0; i < 40; ++i)
     script += "    if size_" + std::to_string(i) + " < limit: print(f\"{name}: {size_" + std::to_string(i) + "} </param <tag> \\u00e9 \xC3\xA9 \xE2\x82\xAC\")  # line " +
               std::to_string(i) + "\n";
-  c.push_back({"qwen write_file (text)", false,
+  c.push_back({"qwen write_file (text)",
                "\n<function=write_file>\n<parameter=path>\n/tmp/job.py\n</parameter>\n<parameter=content>\nimport os\n" + script +
                    "\n</parameter>\n</function>\n</tool_call>"});
   std::string tasks = "[";
@@ -65,36 +64,25 @@ static std::vector<Case> cases() {
              std::to_string(i) + ".5, \"tags\": [\"infra\", \"t" + std::to_string(i) + "\"]}";
   }
   tasks += "]";
-  c.push_back({"qwen create_tasks (array of objects)", false,
+  c.push_back({"qwen create_tasks (array of objects)",
                "\n<function=create_tasks>\n<parameter=tasks>\n" + tasks + "\n</parameter>\n<parameter=notify>\nfalse\n</parameter>\n"
                "<parameter=project>\nHomelab migration\n</parameter>\n</function>\n</tool_call>"});
-  c.push_back({"qwen terminal (integer, boolean)", false,
+  c.push_back({"qwen terminal (integer, boolean)",
                "\n<function=terminal>\n<parameter=command>\nls -la /mnt/user && echo \"<done>\"\n</parameter>\n<parameter=timeout>\n120\n</parameter>\n"
                "<parameter=background>\nfalse\n</parameter>\n<parameter=workdir>\n/tmp\n</parameter>\n</function>\n</tool_call>"});
-  c.push_back({"qwen search (enum, object, anyOf)", false,
+  c.push_back({"qwen search (enum, object, anyOf)",
                "\n<function=search>\n<parameter=query>\nkernel p2pdma\n</parameter>\n<parameter=scope>\nthis chat\n</parameter>\n<parameter=limit>\n12\n</parameter>\n"
                "<parameter=filters>\n{\"a\": [1, 2, {\"b\": null}], \"c\": \"x\", \"d\": -0.5e3}\n</parameter>\n<parameter=mode>\nnull\n</parameter>\n</function>\n</tool_call>"});
-  c.push_back({"qwen patch (objects with escapes)", false,
+  c.push_back({"qwen patch (objects with escapes)",
                "\n<function=patch>\n<parameter=path>\nsrc/a.cpp\n</parameter>\n<parameter=edits>\n[{\"old\": \"int a = 1;\\n\", \"new\": \"int a = 2; // \\\"two\\\" \\u00e9\\n\", \"count\": 1}, "
                "{\"old\": \"</parameter>\", \"new\": \"x\"}]\n</parameter>\n<parameter=dry_run>\ntrue\n</parameter>\n</function>\n</tool_call>"});
-  c.push_back({"qwen no-parameter tool", false, "\n<function=terminal_status>\n</function>\n</tool_call>"});
-  c.push_back({"qwen broken: unknown parameter", false,
+  c.push_back({"qwen no-parameter tool", "\n<function=terminal_status>\n</function>\n</tool_call>"});
+  c.push_back({"qwen broken: unknown parameter",
                "\n<function=terminal>\n<parameter=command>\nls\n</parameter>\n<parameter=bogus>\n1\n</parameter>\n</function>\n</tool_call>"});
-  c.push_back({"qwen broken: bad integer", false,
+  c.push_back({"qwen broken: bad integer",
                "\n<function=terminal>\n<parameter=command>\nls\n</parameter>\n<parameter=timeout>\n12x\n</parameter>\n</function>\n</tool_call>"});
-  c.push_back({"qwen second call (prefix restarts)", false,
+  c.push_back({"qwen second call (prefix restarts)",
                "\n<function=terminal>\n<parameter=command>\nuptime\n</parameter>\n<parameter=timeout>\n5\n</parameter>\n</function>\n</tool_call>"});
-  const std::string q = "<|\"|>";
-  c.push_back({"gemma terminal", true, "call:terminal{command:" + q + "ls -la /mnt/user" + q + ",timeout:120,background:false}<tool_call|>"});
-  std::string gt = "[";
-  for (int i = 1; i <= 8; ++i) {
-    if (i > 1) gt += ",";
-    gt += "{id:" + std::to_string(i) + ",title:" + q + "Move service " + std::to_string(i) + q + ",status:" + q + st[i % 4] + q + ",priority:" + q + pr[i % 4] + q +
-          ",done:" + (i % 2 ? "false" : "true") + ",estimate_hours:" + std::to_string(i) + ".5,tags:[" + q + "infra" + q + "]}";
-  }
-  gt += "]";
-  c.push_back({"gemma create_tasks", true, "call:create_tasks{tasks:" + gt + ",notify:true,project:" + q + "Homelab" + q + "}<tool_call|>"});
-  c.push_back({"gemma broken key", true, "call:terminal{command:" + q + "ls" + q + ",bogus:1}<tool_call|>"});
   return c;
 }
 
@@ -107,22 +95,17 @@ int main(int argc, char** argv) {
   GgufFile gf(argv[1]);
   Tokenizer tok(gf);
   const int V = (int)tok.tokens.size();
-  std::vector<std::string> piece((size_t)V + 2);
-  std::vector<uint8_t> special((size_t)V + 2, 0);
+  std::vector<std::string> piece((size_t)V);
+  std::vector<uint8_t> special((size_t)V, 0);
   for (int t = 0; t < V; ++t) {
     piece[(size_t)t] = tok.piece(t);
     special[(size_t)t] = tok.is_special(t);
   }
-  // (Gemma's control tokens, which a Qwen vocabulary lacks: its string delimiter and its close marker)
-  piece[(size_t)V] = "<|\"|>";
-  piece[(size_t)V + 1] = "<tool_call|>";
-  special[(size_t)V] = special[(size_t)V + 1] = 1;
-  const int N = V + 2;
-  printf("vocabulary: %d tokens (+2 Gemma control tokens), %d threads for the reference\n", V, omp_get_max_threads());
+  const int N = V;
+  printf("vocabulary: %d tokens, %d threads for the reference\n", V, omp_get_max_threads());
 
   const Json tools = Json::parse(kTools);
   tcon::QwenCall qwen(tools);
-  tcon::GemmaCall gemma(tools);
   std::vector<int> order_b((size_t)N);
   std::iota(order_b.begin(), order_b.end(), 0);
   std::mt19937 rng(12345);
@@ -137,7 +120,6 @@ int main(int argc, char** argv) {
       "properties":{"item":{"$ref":"#/$defs/Item"},"kind":{"$ref":"#/$defs/Kind"},
         "n":{"type":"integer","enum":[1,10,12]}}}}}])JSON");
     tcon::QwenCall c(rt);
-    tcon::GemmaCall g(rt);
     const std::string pre = "\n<function=add>\n<parameter=", end = "\n</parameter>\n</function>\n</tool_call>";
     const std::pair<std::string, bool> t[] = {
         {"item>\n{\"qty\": 2, \"sub\": \"b\"}", true}, {"item>\n{\"qty\": \"two\"}", false},
@@ -146,8 +128,6 @@ int main(int argc, char** argv) {
     for (const auto& [v, ok] : t)
       if ((c.check(pre + v + end) == tcon::DONE) != ok)
         ++mismatches, printf("MISMATCH qwen $ref / enum: %s\n", v.c_str());
-    if (g.check("call:add{n:12}<tool_call|>") != tcon::DONE || g.check("call:add{n:11}<tool_call|>") != tcon::FAIL)
-      ++mismatches, printf("MISMATCH gemma enum numbers\n");
   }
   for (const Case& cs : cases()) {
     const std::vector<int> ids = tok.encode(cs.call, true);
@@ -166,14 +146,12 @@ int main(int argc, char** argv) {
       for (int k = 0; k < max_steps; ++k) steps.push_back((size_t)((double)k * (double)(prefixes.size() - 1) / (max_steps - 1)));
       steps.erase(std::unique(steps.begin(), steps.end()), steps.end());
     }
-    // the reference: every candidate the call copied and parsed (a checker per thread: GemmaCall keeps a root)
+    // the reference: every candidate the call copied and parsed (a checker per thread)
     std::vector<std::vector<uint8_t>> ref(steps.size());
     const double t_ref0 = now_ms();
 #pragma omp parallel
     {
-      tcon_ref::QwenCall rq(tools);
-      tcon_ref::GemmaCall rg(tools);
-      const tcon_ref::ToolCon& rc = cs.gemma ? (const tcon_ref::ToolCon&)rg : (const tcon_ref::ToolCon&)rq;
+      const tcon_ref::QwenCall rc(tools);
 #pragma omp for schedule(dynamic, 1)
       for (long long k = 0; k < (long long)steps.size(); ++k) {
         const std::string& call = prefixes[steps[(size_t)k]];
@@ -187,7 +165,7 @@ int main(int argc, char** argv) {
     }
     const double ref_wall = now_ms() - t_ref0;
     // the memo, one step after the other on one checker, as the server runs them
-    tcon::ToolCon& tc = cs.gemma ? (tcon::ToolCon&)gemma : (tcon::ToolCon&)qwen;
+    tcon::ToolCon& tc = qwen;
     long long bad = 0, allowed = 0;
     double new_ms = 0;
     for (size_t k = 0; k < steps.size(); ++k) {
@@ -219,9 +197,7 @@ int main(int argc, char** argv) {
     double old_ms = 0;
     int old_n = 0;
     {
-      tcon_ref::QwenCall rq(tools);
-      tcon_ref::GemmaCall rg(tools);
-      const tcon_ref::ToolCon& rc = cs.gemma ? (const tcon_ref::ToolCon&)rg : (const tcon_ref::ToolCon&)rq;
+      const tcon_ref::QwenCall rc(tools);
       for (size_t k = steps.size() / 8; k < steps.size() && old_n < 6; k += std::max<size_t>(1, steps.size() / 6), ++old_n) {
         const std::string& call = prefixes[steps[k]];
         const double t0 = now_ms();

@@ -1,7 +1,6 @@
 # Checks bin\chat_render.exe against committed golden renderings of the chat templates, byte for byte:
 #   render.cases  the native Qwen rendering (src/chat.h), each case with q38 off and on   (14 renderings)
 #   render_q4.cases  Qwen4's (src/chat.h render_qwen4)                                    (5 renderings)
-#   jinja.cases   minja (src/chat_jinja.h) on the Gemma 4 templates in tests\data         (9 cases x 3 templates)
 # A case is one line: its name, a tab, the request as chat_render reads it ({messages, tools?, enable_thinking?,
 # reasoning_effort?}); the golden of each rendering is tests\chat_golden\<suite>\<template>.<case>.txt.
 #
@@ -82,11 +81,6 @@ foreach ($c in (Read-Cases (Join-Path $gold "render_q4.cases"))) {
   $j = $c[1].Trim()
   $j = "{`"q4`": true, " + $j.Substring(1)
   $runs += , @("render", "q4", $c[0], $j, @())
-}
-foreach ($t in "gemma4_template", "gemma4_e4b_template", "gemma4_google_template") {
-  $tp = Join-Path $Data "$t.jinja"
-  if (-not (Test-Path $tp)) { "SKIP jinja / ${t}: $tp missing"; continue }
-  foreach ($c in (Read-Cases (Join-Path $gold "jinja.cases"))) { $runs += , @("jinja", $t, $c[0], $c[1].Trim(), @("--jinja", $tp)) }
 }
 
 $ok = $true; $n = 0
