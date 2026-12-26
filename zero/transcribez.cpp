@@ -183,6 +183,11 @@ int main(int argc, char** argv) {
       for (int c = 0; c < m.hp.n_mels; ++c)
         for (int t = 0; t < kWindowFrames; ++t) win[(size_t)c * kWindowFrames + t] = mel[(size_t)c * nf + std::min(t, nf - 1)];
       be->encode(win.data());
+      if (zrt::launch_stats) {  // (counted on the second pass: the first builds the kernels and checks them)
+        const uint64_t ln0 = zrt::launch_n;
+        be->encode(win.data());
+        zrt::print_launches("whisper-encoder", (double)(zrt::launch_n - ln0), "a 30 s window");
+      }
       if (!dump_enc.empty() && gpu) {
         const std::vector<float> e = gpu->encoder_output();
         std::ofstream(dump_enc, std::ios::binary).write((const char*)e.data(), e.size() * 4);
@@ -202,6 +207,12 @@ int main(int argc, char** argv) {
           int t = (int)(std::max_element(lg.begin(), lg.end()) - lg.begin());
           if (t == m.sp.eot) break;
           be->append(0, &t, 1, 1, lg.data());
+        }
+        if (zrt::launch_stats) {  // (tokens of its own, after the dump: a silent clip's text may end at once)
+          const int t = m.sp.transcribe, n = 8;
+          const uint64_t ln0 = zrt::launch_n;
+          for (int i = 0; i < n; ++i) be->append(0, &t, 1, 1, lg.data());
+          zrt::print_launches("whisper-token", (double)(zrt::launch_n - ln0) / n, "a decoded token");
         }
       }
       return 0;

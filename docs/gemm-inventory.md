@@ -762,7 +762,8 @@ How it was measured (2026-11-30, fix/phase0-tables b3d4f80, driver 32.0.101.9175
 - **The floors and today's counts** are kept per model in `tests/launch_budget.txt`, with the fusion ways that close
   each gap, a row per model and card (the GPU's OpenCL name). `tests/test_launch_budget.ps1` runs each model's two
   short runs through gpu_guard and fails when a count is above its row (Phase 1's "nothing gets worse"); a count below
-  its row is a gain, and the row is lowered in the same commit.
+  its row is a gain, and the row is lowered in the same commit. Since 2026-12-26 the file also names a run
+  for each feature (`@run`: encoders, drafters, splits, several chats, expert misses, the modes) and its count a card.
 
 ### Each kernel's GB/s against the card's peak (the user, 2026-11-30; the Inkling speed plan's step 0)
 

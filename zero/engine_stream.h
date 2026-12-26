@@ -1289,6 +1289,8 @@
     m.engine = zrt::D().device_bytes;
     return m;
   }
+  // (experts a prompt had to read so far, not in the cache: 0 without streaming)
+  uint64_t prompt_expert_reads() const { return xc_ ? xc_->p_reads : 0; }
   // expert cache statistics (empty without streaming)
   std::string expert_stats() const {  // (+ host times, see stream_layer)
     if (!xc_) return "";
