@@ -11,6 +11,9 @@
   kernels, which the start of the server said ("slower expert kernels"). They now take the same path as the other types
   with one scale per 32 values. NemoChonk UD-Q4_K_XL on a B60 and four B50s (`--split layer`): a 12K prompt from 449 to
   762 tokens/s. `ARC_MOE_GEMM_Q8=0` turns it off. The precise mode is as before.
+- **`ARC_MOE_DPASW=1` now works in the older expert kernels of the A-series cards** (`ARC_MOE_X8=1`,
+  `ARC_MOE_RG_XMX=1`). Before, the start check always found it wrong and kept DP4a. It is about 20 % faster than those
+  kernels without it on an A770, but slower than the default, so the default does not change.
 - **Laptops with XMX get the graphics cards' faster kernels by default:** the Arc 140T / 130T those of Alchemist, the
   Arc 140V / 130V and the B390 / B370 those of the B-series, for prompts, generation and drafting of Qwen4 and the
   other MoE models, Inkling 2 and dense models. These defaults follow the architecture and were **not measured on these

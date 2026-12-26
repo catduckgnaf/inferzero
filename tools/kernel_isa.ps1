@@ -76,7 +76,27 @@ foreach ($n in $notes) { "  ocloc: " + $n.Trim() }
 # (scratch: the older families' "scratch block" messages, and Xe2's (bmg, lnl, ptl): an LSC load / store through the
 #  scratch surface, "load.ugm.d32x32t.a32.ss[a0.2][A-0x10000]", which never says "scratch". Before 2026-12-04 only the
 #  first was counted, so every Xe2 spill read 0: attn_fx with the Windows driver's compiler, 130 loads and 28 stores)
+# (the split DPAS, dpasw, needs its fused EU pair: with require_disable_eufusion in the kernel's .ze_info each sub-group
+#  gets its own four activation rows twice, wrong results; tools/kernel_isa.sh says when the compiler sets it)
+$dpasw = Count-Of '\bdpasw'
+$noPair = $false
+$info = Get-ChildItem -LiteralPath $dis -Force | Where-Object { $_.Name -like "*ze_info*" } | Select-Object -First 1
+if ($info) {
+  $in = $false
+  foreach ($l in [IO.File]::ReadAllLines($info.FullName, (New-Object Text.UTF8Encoding $false))) {
+    if ($l -match '- name:\s+(\S+)') { $in = $matches[1] -eq $Kernel }
+    if ($in -and $l -match 'require_disable_eufusion:\s*true') { $noPair = $true }
+  }
+}
+if ($dpasw) {
+  $pair = if (-not $info) { "not read" } elseif ($noPair) { "off" } else { "on" }
+  "  dpasw {0} | EU fusion {1}" -f $dpasw, $pair
+}
 "  asm: $asm"
+if ($dpasw -and $noPair) {
+  "  ERROR: a split DPAS with EU fusion off (require_disable_eufusion): wrong results"
+  exit 1
+}
 if ($Loops) {
   # each loop (a branch back to an earlier label) with its body's counts, the biggest first: what one iteration costs
   $all = [IO.File]::ReadAllLines($asm, (New-Object Text.UTF8Encoding $false))
