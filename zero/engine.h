@@ -1357,8 +1357,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     if (pp_flow_out_) {
       pp_flow_out_->room((size_t)t0 + T);
       pp_flow_out_->spans(t0, T, [&](size_t at, size_t o, size_t n) {
-        CL_CHECK(clEnqueueReadBuffer(cl_.queue, src, CL_TRUE, o * W * 4, n * W * 4, pp_out_->data() + at * W, 0, nullptr,
-                                     nullptr));
+        CL_CHECK(clEnqueueReadBuffer(cl_.queue, src, CL_TRUE, o * W * 4, n * W * 4, pp_out_->data() + at * W, 0,
+                                     nullptr, nullptr));
       });
       pp_flow_out_->put((size_t)t0 + T);
       return;
