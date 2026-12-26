@@ -141,6 +141,20 @@ The iGPU reads RAM directly at its full speed, so there is nothing to copy: the 
 RAM (the driver's limit), its old blocks allocated as host memory the GPU reads. The attention kernels read two ranges
 (the GPU share and host memory) without staging. The RAM's speed (the laptop: ~100 GB/s) and size bound it.
 
+## One form for every GPU: where an old block lives
+
+A layer's KV is a list of ranges, each with its link, and the attention kernels take two of them, whatever the model:
+
+| link | where the old blocks are | how they reach the attention | GPUs |
+|---|---|---|---|
+| `direct` | host RAM | read in place, no copy | iGPUs |
+| `host` | pinned host RAM | the copy engine stages them into a GPU ring; QSA's picked blocks may be read in place | every discrete card |
+| `peer` | another GPU's spare VRAM | copied or read over PCIe from that card | two or more cards whose driver allows it (`zeDeviceCanAccessPeer`; not Alchemist under Windows) |
+
+The link is chosen at load by a short timed copy and a scattered read on this machine, the fastest working one kept and
+printed; a switch overrides it. A transport that fails falls back to the next one with a log line. `peer` only where it
+measures faster than `host`.
+
 ## The plan, `--ctx auto` and the RAM
 
 - `--plan-for` and `--ctx auto` count the host part and the staging buffers, and print them: "KV: N GiB on the GPU,

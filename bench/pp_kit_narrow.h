@@ -1,4 +1,4 @@
-// bench/pp_kit.cpp's narrow part (queue_catduckgnaf.md item 1b): the expert tile on 16-lane XMX with weights stored in
+// bench/pp_kit.cpp's narrow part (PR #297): the expert tile on 16-lane XMX with weights stored in
 // 4 or 2 bits in the DPAS's own order (6: the IQ2 codebooks' values exactly, in two DPAS), and with one scale a column
 // and a token, against the engine's tile (gemm.cl, forms a + b) on the same values. The tiles are pp_kit_moe.h's: 64
 // experts of a Qwen4 prompt chunk.
