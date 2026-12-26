@@ -81,6 +81,46 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-26, the split DPAS works in the 8-lane expert kernels, still opt-in** (`ARC_MOE_DPASW=1` with
+  `ARC_MOE_X8=1` or `ARC_MOE_RG_XMX=1`). The tile loop of `gemm_x8.cl` and of `moe_rg` was bounded by the work-group's
+  own id, so the compiler turned the fused pair off (`require_disable_eufusion`) and each sub-group got its own four
+  activation rows twice; the start check then kept DP4a, so no answer was wrong. The bound now goes through
+  `work_group_broadcast`, in the split build only. The box's A770, Linux, Qwen3.6 35B-A3B UD-IQ4_XS, a 4,096-token
+  prompt chunk, GPU ms, plain / split / split / plain, with `ARC_XMX_FORCE=1`: `gemm_x8` 2,253 / 1,858 / 1,854 / 2,247
+  (-17 %), `moe_rg` 2,254 / 1,807 / 1,794 / 2,217 (-19 %). The default there, DP4a after the speed check, needs
+  1,568 / 1,563, so it stays the default, on the 140T / 130T too, where these kernels are also only a switch. The
+  logits are equal, plain and split, for both kernels at chunks of 4,096, 2,048 and 512, code and prose, with the split
+  form named in the log. `tests/test_dpasw_pairs.sh`: 17 forms on dg2-g10 and on arl-h, all paired, 0 spills. The
+  memory is the same.
+- **2026-12-26, iGPUs without XMX generate faster with Q4_K files: 64 values a lane in the one-token GEMV**
+  (`ARC_GEMV_PAIR64`, now the default on Xe-LPG too, at any number of rows a sub-group; Alchemist and the 140T from
+  4 rows). It covers Q4_K and Q5_K matrices of 1,024 values a row and more, nothing else. Not bit for bit: the same
+  integer sums, their scales applied in another grouping. A Core Ultra 5 245K's iGPU, Linux, `runz --bench-pp`'s
+  generation of 64 tokens, off on on off:
+
+  | tok/s | Off | On |
+  |---|---|---|
+  | Qwen3.5 9B UD-Q4_K_XL | 9.87, 9.73 | 12.11, 12.16 (+24 %) |
+  | Qwen3.5 4B UD-Q4_K_XL | 17.87, 17.87; 16.78, 17.79 | 20.22, 19.42; 19.02, 19.23 (+11 %) |
+  | Qwen4 UD-IQ2_XXS, fast | 18.99, 18.06 | 18.98, 19.43 |
+  | Qwen3.8 27B GSQ-RCO IQ3_S, 8 runs each, median (range) | 3.63 (1.63-3.79) | 3.92 (1.47-3.99) |
+
+  Other programs read up to 680 GB from the disk during the 27B's runs, which explains its slowest ones: a wide
+  spread, no loss seen. A Core Ultra 7 165U had measured +11-16 % (#296). The 125H's kind takes it from these runs, not
+  measured there.
+
+  | KL against f32, token by token, mean | Off | On |
+  |---|---|---|
+  | 9B code / prose, 480 positions | 0.00102 / 0.00085 | 0.00100 / 0.00078 |
+  | 9B code / prose, 2,048 | 0.00094 / 0.00109 | 0.00102 / 0.00106 |
+  | 4B code / prose, 480 | 0.00090 / 0.00094 | 0.00088 / 0.00087 |
+  | 4B code / prose, 2,048 | 0.00083 / 0.00099 | 0.00080 / 0.00096 |
+  | Qwen4 UD-IQ2_XXS fast, code / prose, 2,048 | 0.01066 / 0.00867 | 0.01030 / 0.00830 |
+
+  Qwen4's same top token without near-ties, off and on: 96.4 and 96.9 % (code), 97.8 and 97.4 % (prose). Only its fast
+  mode takes the form: balanced runs these matrices in the fused two-pass GEMV, which leaves it out, so its results are
+  the same off and on (0.00497 code, 0.00408 prose).
+
 - **2026-12-26, MXFP4 experts on the prompt's faster path in one-pass models** (`moe_q8_type`,
   `zero/gemm/expert_types.h`). They joined the types that decode + GEMM and moe_rg take with one scale per 32 values;
   before, their gate / up ran per tile in every prompt chunk, and from 1,280 rows a chunk the down too. Not bit for bit:
@@ -228,6 +268,37 @@ That property is what every speed change is held to:
   a user gets: 36 choices that miss by 0.0005 at most make the precise mode's whole 0.00438. Give the two together,
   with the line of distances.
 
+- **2026-12-26, after an update the kernels a model used before are compiled ahead on several threads**
+  (`ARC_KERNEL_THREADS`, up to 8 by default; 1: one after another, as before; polar4079, #123). Linux, a Core Ultra 5
+  245K, the kernel cache emptied before each run, the driver's own compiler cache off; the whole time of a
+  `runz --bench-pp` run (Qwen4: without the benchmark's wait for the PLE table, 55-151 s of disk reads), two runs each:
+
+  | Threads | Qwen3.5 4B, A770: whole run | of it compiled ahead (141 kernels) | Qwen4 UD-IQ4_XS, B580: whole run | of it compiled ahead (191 kernels) |
+  |---|---|---|---|---|
+  | 1 (before) | 48.6, 48.6 s | | 228, 220 s | |
+  | 2 | 27.1, 26.2 s | 23.5, 22.7 s | 131, 124 s | 109, 106 s |
+  | 4 | 15.5, 15.6 s | 12.0, 12.2 s | 78, 81 s | 60, 60 s |
+  | 8 | 10.4, 10.4 s | 6.9, 6.8 s | 57, 56 s | 36, 37 s |
+
+  With the cache full: 3.1-4.1 s (4B), 22 s (Qwen4). Other programs ran on the PC meanwhile. Every run left the same
+  binaries, byte for byte (143 and 192 files). Not faster: a model's very first start, which has no list yet.
+  Windows is not measured. Each further thread takes a kernel only with 3 GiB of RAM free and 0.5 GiB more for every
+  thread before it, all eight from 6.5 GiB. A start that ends while it compiles ahead leaves a marker, and the next one
+  compiles its kernels one after another, as before.
+
+  Killed in the middle, checked on the same PC (Qwen3.5 4B on the A770, 143 kernels, `--bench-pp 2048`, one run each):
+
+  | Start | Whole run | Kernels on disk after it | Memory of the process, at most |
+  |---|---|---|---|
+  | the first one, no list yet, 8 threads | 54.5 s, one after another | 143 | 314 MiB |
+  | the binaries deleted, 8 threads, killed | 2.4 s | 41, and the marker | 327 MiB |
+  | the next one, 8 threads | 37.6 s, one after another, and it says why | 143, the marker gone | 314 MiB |
+  | the one after it | 3.1 s | 143 | 223 MiB |
+  | the binaries deleted, 8 threads | 10.6 s, 141 kernels ahead in 7.2 s | 143 | 607 MiB |
+  | the binaries deleted, 1 thread | 52.0 s, one after another | 143 | 314 MiB |
+
+  The memory is the program's own (anonymous pages). The last prompt pass ran at 7,580-7,592 tok/s in all five
+  that ended.
 - **2026-12-26, prompt checkpoints inside a just-in-time prompt call** (DeltaNet models whose weights are decoded as
   the layers run; reported by the Optimizer's 27B runs). Between two of the engine's segments of 8,192-16,384 tokens the
   server had no point to go back to, so a changed last message in a shorter chat read all of it again. Now each

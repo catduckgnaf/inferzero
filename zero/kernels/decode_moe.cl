@@ -945,7 +945,15 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
                      __global const int* restrict rowmap, int use_map, __global const float* restrict rowscale,
                      int use_scale, int kv XARGS_RG SITU_ARG) {
   const int gy = get_group_id(1), ngy = get_num_groups(1);
+#ifdef RG8_SPLIT
+  // (the tiles this work-group takes, through work_group_broadcast: a branch or a loop around the split DPAS on the
+  //  group's own id makes the compiler turn the fused pair off, require_disable_eufusion, and a sub-group then gets its
+  //  own four rows twice; tools/kernel_isa.sh prints it)
+  const int rounds = work_group_broadcast((max(tstart[ne] - tstart[0] - gy, 0) + ngy - 1) / ngy, 0, 0);
+  if (rounds <= 0) return;
+#else
   if (tstart[0] + gy >= tstart[ne]) return;  // (no tile for this work-group: before the staging)
+#endif
 #ifdef GRID_OFF
   __local uint lgrid[GRID_N];
   for (int i = get_local_id(0); i < GRID_N; i += get_local_size(0)) lgrid[i] = tabs[GRID_OFF + i];
@@ -966,7 +974,12 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
 #endif
   const int lane = get_sub_group_local_id(), gc = get_group_id(0), nsb = K / 256, t_end = tstart[ne];
   const int hg = ((int)get_local_id(0) / RG_SGN) & 1;  // (which half of the 16-row group)
+#ifdef RG8_SPLIT
+  for (int rd = 0; rd < rounds; ++rd) {
+    const int t = tstart[0] + gy + rd * ngy;
+#else
   for (int t = tstart[0] + gy; t < t_end; t += ngy) {
+#endif
     const int e = tiles[1 + 3 * t], r0 = tiles[2 + 3 * t], nr = tiles[3 + 3 * t];
     int rl[2], tokl[2];  // (slots lane and lane + 8)
 #pragma unroll
