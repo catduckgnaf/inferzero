@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **The launch budget covers a model's features too** (for contributors): a picture, 30 s of audio, Whisper's encoder
+  and decoder, a draft and a check of 2, 4 and 8 rows with each drafter, a card's token in both splits, 2 and 4 chats in
+  one step, a prompt chunk that reads experts, and the fast and precise modes. `tests/launch_budget.txt` names each
+  one's run and `tests/test_launch_budget.ps1` / `.sh` compare its count (`-Feature` / `--feature` for one alone).
+  `ARC_LAUNCH_STATS=1` prints these counts in runz, vision_testz, asr_testz and transcribez.
 - **A change in a chat of a few thousand tokens no longer reads it all again on a card the model barely fits.** Where a
   Qwen model's weights are decoded just in time (the 27B on a 12 GB card), the points the server can go back to were
   8,192 to 16,384 tokens apart, so a shorter prompt had none: another last question in a 5,100-token chat read 5,072
