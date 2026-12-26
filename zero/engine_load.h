@@ -1221,10 +1221,11 @@
                   own ? ", in place of the model's own block" : "");
   }
 
-  // whether the file has an MTP (nextn) block that this engine runs. Not Nemotron-H's and NemoChonk's: their layers are
-  // not the gated attention and FFN that the MTP code loads, so such a file loads without its block
+  // whether the file has an MTP (nextn) block that this engine runs. Not Nemotron-H's: its layers are not the gated
+  // attention and FFN that the MTP code loads, so such a file loads without its block. NemoChonk's, from its mtp-*.gguf,
+  // is loaded by load_streams_mtp
   bool has_nextn() const {
-    return !hp.one_mixer && !hp.hc_lin && f_.find("blk." + std::to_string(hp.n_layer) + ".nextn.eh_proj.weight");
+    return !hp.one_mixer && f_.find("blk." + std::to_string(hp.n_layer) + ".nextn.eh_proj.weight");
   }
 
   void load_weights() {
