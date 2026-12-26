@@ -868,7 +868,7 @@
     return x_;
   }
   // --stage values: whole experts from the file (the first, middle and last expert of up to three layers of each type
-  // and matrix), decoded by the GPU's decode_w8 and compared value for value with the CPU's dequant_row of the same bytes.
+  // and matrix), decoded by the GPU's decode_w8 and compared value for value with the CPU's dequant_row.
   // Any MoE model with one tensor a matrix; the types decode_w8 gives exactly (not the requantized ones)
   std::vector<GcRow> gemm_check_values(const GcOptions& o) {
     std::vector<GcRow> rows;
