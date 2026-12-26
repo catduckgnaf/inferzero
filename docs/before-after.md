@@ -256,6 +256,20 @@ That property is what every speed change is held to:
   Windows is not measured. Each further thread takes a kernel only with 3 GiB of RAM free and 0.5 GiB more for every
   thread before it, all eight from 6.5 GiB. A start that ends while it compiles ahead leaves a marker, and the next one
   compiles its kernels one after another, as before.
+
+  Killed in the middle, checked on the same PC (Qwen3.5 4B on the A770, 143 kernels, `--bench-pp 2048`, one run each):
+
+  | Start | Whole run | Kernels on disk after it | Memory of the process, at most |
+  |---|---|---|---|
+  | the first one, no list yet, 8 threads | 54.5 s, one after another | 143 | 314 MiB |
+  | the binaries deleted, 8 threads, killed | 2.4 s | 41, and the marker | 327 MiB |
+  | the next one, 8 threads | 37.6 s, one after another, and it says why | 143, the marker gone | 314 MiB |
+  | the one after it | 3.1 s | 143 | 223 MiB |
+  | the binaries deleted, 8 threads | 10.6 s, 141 kernels ahead in 7.2 s | 143 | 607 MiB |
+  | the binaries deleted, 1 thread | 52.0 s, one after another | 143 | 314 MiB |
+
+  The memory is the program's own (anonymous pages). The last prompt pass ran at 7,580-7,592 tok/s in all five
+  that ended.
 - **2026-12-26, prompt checkpoints inside a just-in-time prompt call** (DeltaNet models whose weights are decoded as
   the layers run; reported by the Optimizer's 27B runs). Between two of the engine's segments of 8,192-16,384 tokens the
   server had no point to go back to, so a changed last message in a shorter chat read all of it again. Now each
