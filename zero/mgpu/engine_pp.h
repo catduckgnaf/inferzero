@@ -457,60 +457,33 @@ class PpEngine {
         break;
       }
     }
-    pipe_enabled_ = !o.dry && pp_pipe_on() && !sim() && stages() == 2 && linear && chunk_ok && !stage_why;
+    pipe_enabled_ = !o.dry && pp_pipe_on() && !sim() && stages() > 1 && linear && chunk_ok && !stage_why;
     if (pipe_enabled_) {
-      const int g0 = gpu_of(0, 2);
+      std::string bad;
       try {
-        pipe_thread_ = std::thread([this, g0] {
-          zrt::cur = zrt::devs[g0];
-          for (;;) {
-            PipeJob job;
-            {
-              std::unique_lock<std::mutex> lk(pipe_mu_);
-              pipe_cv_.wait(lk, [&] { return pipe_has_work_ || pipe_stop_; });
-              if (pipe_stop_ && !pipe_has_work_) return;
-              job = pipe_job_;
-              pipe_has_work_ = false;
-            }
-            std::exception_ptr err;
-            try {
-              if (job.chunk == 1 && pp_pipe_fault_once("0"))
-                throw std::runtime_error("forced stage 0 fault (ARC_PP_PIPE_FAULT_TEST=0)");
-              Engine& e0 = *stages_[0];
-              e0.pp_chunked_ = true;
-              e0.pp_no_head_ = false;
-              e0.pp_out_ = &pipe_rows_[job.slot];
-              e0.prompt_more = job.more;
-              e0.forward(job.tokens, job.T);
-              if (job.take_ckpt) e0.ckpt_take_local();
-            } catch (...) {
-              err = std::current_exception();
-            }
-            {
-              std::lock_guard<std::mutex> lk(pipe_mu_);
-              pipe_err_ = err;
-              pipe_done_ = true;
-            }
-            pipe_cv_done_.notify_one();
-          }
-        });
-        LOG_INF("inferzero: ARC_PP_PIPE=1: 2-GPU layer-split prompt chunk pipeline on\n");
+        pipe_cuts_.resize(stages() - 1);
+        for (int r = 0; r + 1 < stages(); ++r) pipe_threads_.emplace_back([this, r] { pipe_worker(r); });
       } catch (const std::exception& ex_) {
-        pipe_enabled_ = false;
-        LOG_INF("inferzero: ARC_PP_PIPE=1 left out (worker thread failed: %s)\n", ex_.what());
+        bad = ex_.what();
       } catch (...) {
+        bad = "unknown error";
+      }
+      if (bad.empty()) {
+        LOG_INF("inferzero: ARC_PP_PIPE=1: %d-GPU layer-split prompt chunk pipeline on\n", stages());
+      } else {
         pipe_enabled_ = false;
-        LOG_INF("inferzero: ARC_PP_PIPE=1 left out (worker thread failed)\n");
+        pipe_join();
+        LOG_INF("inferzero: ARC_PP_PIPE=1 left out (worker thread failed: %s)\n", bad.c_str());
       }
     } else if (!o.dry && pp_pipe_on()) {
-      if (!sim() && stages() == 2 && linear && chunk_ok && stage_why) {
+      if (!sim() && stages() > 1 && linear && chunk_ok && stage_why) {
         LOG_INF("inferzero: ARC_PP_PIPE=1 left out (stage %d / GPU %d: %s)\n", stage_why_r,
                 gpu_of(stage_why_r, stages()), stage_why);
       } else {
-        const char* why = sim()             ? "simulated GPUs"
-                          : stages() != 2   ? "stages != 2"
-                          : !linear         ? "non-linear schedule"
-                                            : "chunk size mismatch";
+        const char* why = sim()          ? "simulated GPUs"
+                          : stages() < 2 ? "one stage"
+                          : !linear      ? "non-linear schedule"
+                                         : "chunk size mismatch";
         LOG_INF("inferzero: ARC_PP_PIPE=1 left out (%s)\n", why);
       }
     }
@@ -527,15 +500,8 @@ class PpEngine {
       }
     }
   }
-  ~PpEngine() {  // (join worker before freeing stages; each stage freed on its own GPU)
-    if (pipe_thread_.joinable()) {
-      {
-        std::lock_guard<std::mutex> lk(pipe_mu_);
-        pipe_stop_ = true;
-      }
-      pipe_cv_.notify_one();
-      pipe_thread_.join();
-    }
+  ~PpEngine() {  // (the workers joined before the stages are freed; each stage freed on its own GPU)
+    pipe_join();
     zrt::Dev* const saved = zrt::cur;
     for (int r = stages() - 1; r >= 0; --r) {
       zrt::cur = zrt::devs[gpu_of(r, stages())];
@@ -546,8 +512,8 @@ class PpEngine {
   int stages() const { return (int)stages_.size(); }
   Engine& stage(int r) { return *stages_[r]; }
   Engine& last() { return *stages_.back(); }
-  // ARC_PP_PIPE=1 (opt-in, bit for bit; 0 / unset: off): overlap stage 0 chunk c+1 with stage 1 chunk c on 2-GPU
-  // layer splits
+  // ARC_PP_PIPE=1 (opt-in, bit for bit; 0 / unset: off): a prompt's chunks go through the stages at once, stage r on
+  // chunk c + 1 while stage r + 1 runs chunk c
   static int pp_pipe_env() {
     static const char* s = getenv("ARC_PP_PIPE");
     if (!s || !*s) return -1;
@@ -665,25 +631,99 @@ class PpEngine {
   friend void pp_mirror_start(Engine& last, const std::function<void(Engine&)>& f, bool rows);
   friend void pp_mirror_finish(Engine& last, bool threw);
   friend const std::vector<float>* pp_forward_served(Engine& last, const int* tokens, int n);
-  struct PipeJob {
+  // One prompt call's chunks. Each stage takes them in order at its own pace: chunk c when the stage before has written
+  // its rows and one of the two buffers after it is free. A worker a stage; the last stage runs on the caller's thread
+  struct PipeRun {
     const int* tokens = nullptr;
-    int slot = 0, chunk = 0, T = 0, more = 0;
-    bool take_ckpt = false;
+    int n = 0, step = 0, more = 0, nch = 0;
+    std::vector<int> ckpt;  // (the positions whose checkpoints are taken, ascending)
   };
-  void pipe_start(const PipeJob& job) {
+  struct PipeCut {  // (between stage r and r + 1: chunk c's rows in rows[c & 1])
+    std::vector<float> rows[2];
+    int filled = 0, freed = 0;  // (chunks written, chunks read)
+  };
+  // waits until stage r may run chunk c; false: it runs no more (all done, cancelled or a stage failed)
+  bool pipe_claim(int r, int c) {
+    std::unique_lock<std::mutex> lk(pipe_mu_);
+    pipe_cv_.wait(lk, [&] {
+      return pipe_failed_ || c >= pipe_limit_ ||
+             ((r == 0 || pipe_cuts_[r - 1].filled > c) && (r + 1 == stages() || c < pipe_cuts_[r].freed + 2));
+    });
+    if (pipe_failed_ || c >= pipe_limit_) return false;
+    if (r == 0) pipe_begun_ = c + 1;
+    return true;
+  }
+  const std::vector<float>& pipe_chunk(int r, int c) {
+    const PipeRun& p = pipe_run_;
+    Engine& e = *stages_[r];
+    const bool end = r + 1 == stages();
+    if (r == 0 && c == 1 && pp_pipe_fault_once("0"))
+      throw std::runtime_error("forced stage 0 fault (ARC_PP_PIPE_FAULT_TEST=0)");
+    if (r > 0 && !end && c == 1 && pp_pipe_fault_once("mid"))
+      throw std::runtime_error("forced middle stage fault (ARC_PP_PIPE_FAULT_TEST=mid)");
+    if (end && c == 0 && pp_pipe_fault_once("1"))
+      throw std::runtime_error("forced last stage fault (ARC_PP_PIPE_FAULT_TEST=1)");
+    const int c0 = c * p.step, T = std::min(p.step, p.n - c0);
+    e.pp_chunked_ = true;
+    e.pp_no_head_ = end && c + 1 < p.nch;
+    e.pp_in_ = r ? pipe_cuts_[r - 1].rows[c & 1].data() : nullptr;
+    e.pp_out_ = end ? nullptr : &pipe_cuts_[r].rows[c & 1];
+    e.prompt_more = (p.n - c0 - T) + p.more;
+    const std::vector<float>& l = e.forward(p.tokens + c0, T);
+    if (std::binary_search(p.ckpt.begin(), p.ckpt.end(), e.pos)) {
+      if (end && pp_pipe_fault_once("ckpt")) throw std::bad_alloc();
+      e.ckpt_take_local();
+    }
+    return l;
+  }
+  void pipe_ran(int r, int c) {
     {
       std::lock_guard<std::mutex> lk(pipe_mu_);
-      pipe_job_ = job;
-      pipe_has_work_ = true;
-      pipe_done_ = false;
-      pipe_err_ = nullptr;
+      if (r > 0) pipe_cuts_[r - 1].freed = c + 1;
+      if (r + 1 < stages()) pipe_cuts_[r].filled = c + 1;
     }
-    pipe_cv_.notify_one();
+    pipe_cv_.notify_all();
   }
-  std::exception_ptr pipe_wait() {
+  void pipe_worker(int r) {
+    zrt::cur = zrt::devs[gpu_of(r, stages())];
+    for (uint64_t seen = 0;;) {
+      {
+        std::unique_lock<std::mutex> lk(pipe_mu_);
+        pipe_cv_.wait(lk, [&] { return pipe_stop_ || pipe_gen_ != seen; });
+        if (pipe_stop_) return;
+        seen = pipe_gen_;
+      }
+      std::exception_ptr err;
+      try {
+        for (int c = 0; pipe_claim(r, c); ++c) pipe_chunk(r, c), pipe_ran(r, c);
+      } catch (...) {
+        err = std::current_exception();
+      }
+      {
+        std::lock_guard<std::mutex> lk(pipe_mu_);
+        if (err) {
+          pipe_failed_ = true;
+          if (!pipe_err_) pipe_err_ = err, pipe_err_r_ = r;
+        }
+        --pipe_busy_;
+      }
+      pipe_cv_.notify_all();
+    }
+  }
+  // every worker is through with the call (failed: they start no further chunk)
+  void pipe_wait(bool failed) {
     std::unique_lock<std::mutex> lk(pipe_mu_);
-    pipe_cv_done_.wait(lk, [&] { return pipe_done_; });
-    return std::exchange(pipe_err_, nullptr);
+    if (failed) pipe_failed_ = true, pipe_cv_.notify_all();
+    pipe_cv_.wait(lk, [&] { return pipe_busy_ == 0; });
+  }
+  void pipe_join() {
+    {
+      std::lock_guard<std::mutex> lk(pipe_mu_);
+      pipe_stop_ = true;
+    }
+    pipe_cv_.notify_all();
+    for (std::thread& t : pipe_threads_) t.join();
+    pipe_threads_.clear();
   }
   const std::vector<float>* forward_pipelined(const int* tokens, int n, bool served) {
     if (served && broken_) throw std::runtime_error("a GPU's stage failed earlier: restart (or load the model again)");
@@ -695,19 +735,24 @@ class PpEngine {
       if (stages_[r]->pos + n > stages_[r]->ctx) throw std::runtime_error("context overflow");
     }
     const int step = stages_[0]->max_chunk;
-    const size_t cap_floats = (size_t)step * stages_[0]->pp_w_out();
+    size_t floats = 0;
     bool alloc_ok = true;
     try {
       if (pp_pipe_fault_once("oom")) throw std::bad_alloc();
-      for (int b = 0; b < 2; ++b)
-        if (pipe_rows_[b].capacity() < cap_floats) pipe_rows_[b].reserve(cap_floats);
+      for (int r = 0; r + 1 < S; ++r) {
+        const size_t cap = (size_t)step * stages_[r]->pp_w_out();
+        floats += 2 * cap;
+        for (std::vector<float>& b : pipe_cuts_[r].rows)
+          if (b.capacity() < cap) b.reserve(cap);
+      }
     } catch (const std::bad_alloc&) {
       alloc_ok = false;
     }
     if (!alloc_ok) {
-      for (int b = 0; b < 2; ++b) std::vector<float>().swap(pipe_rows_[b]);
-      LOG_WRN("inferzero: ARC_PP_PIPE=1: could not allocate %.1f MiB pipeline buffers, running serially\n",
-              (2.0 * (double)cap_floats * sizeof(float)) / 1048576.0);
+      for (PipeCut& k : pipe_cuts_)
+        for (std::vector<float>& b : k.rows) std::vector<float>().swap(b);
+      LOG_WRN("inferzero: ARC_PP_PIPE=1: could not allocate the pipeline's buffers (%.1f MiB so far), running "
+              "serially\n", (double)floats * sizeof(float) / 1048576.0);
       return nullptr;
     }
     PpEngine* const front = last.pp_front_;
@@ -744,9 +789,8 @@ class PpEngine {
       e.rope_shift = last.rope_shift;
       e.profile = last.profile;
     }
-    auto want_ckpt = [&](int p) { return std::binary_search(ck_want.begin(), ck_want.end(), p); };
     const int nch = (n + step - 1) / step;
-    const auto fail_out = [&](bool s0_ran) {
+    const auto fail_out = [&](bool ran) {
       if (!served) {
         try {
           reset();
@@ -756,7 +800,7 @@ class PpEngine {
           LOG_WRN("inferzero: resetting the layer split after a failed pass failed\n");
         }
       } else {
-        bool out_of_step = s0_ran;
+        bool out_of_step = ran;
         for (int r = 0; r < S; ++r) out_of_step = out_of_step || stages_[r]->pos != pos0;
         if (out_of_step) {
           broken_ = true;
@@ -764,53 +808,47 @@ class PpEngine {
         }
       }
     };
+    {
+      std::lock_guard<std::mutex> lk(pipe_mu_);
+      pipe_run_ = {tokens, n, step, outer_more, nch, std::move(ck_want)};
+      for (PipeCut& k : pipe_cuts_) k.filled = k.freed = 0;
+      pipe_limit_ = nch, pipe_begun_ = 0, pipe_busy_ = S - 1;
+      pipe_failed_ = false, pipe_err_ = nullptr, pipe_err_r_ = -1;
+      ++pipe_gen_;
+    }
+    pipe_cv_.notify_all();
+    zrt::cur = zrt::devs[gpu_of(S - 1, S)];
     const std::vector<float>* last_logits = nullptr;
-    bool inflight = false;
-    const int T0 = std::min(step, n);
-    pipe_start({tokens, 0, 0, T0, (n - T0) + outer_more, want_ckpt(pos0 + T0)});
-    inflight = true;
     const auto& last_cancel = restore.cancels[S - 1];
-    for (int c = 0; c < nch; ++c) {
-      std::exception_ptr err0 = pipe_wait();
-      inflight = false;
-      if (err0) {
-        fail_out(c > 0);
-        std::rethrow_exception(err0);
-      }
-      const int cc = c * step, Tc = std::min(step, n - cc);
-      const bool has_next = c + 1 < nch;
-      const bool stop_after_c = has_next && last_cancel && last_cancel();
-      if (has_next && !stop_after_c) {
-        const int c1 = (c + 1) * step, T1 = std::min(step, n - c1);
-        pipe_start({tokens + c1, (c + 1) & 1, c + 1, T1, (n - c1 - T1) + outer_more, want_ckpt(pos0 + c1 + T1)});
-        inflight = true;
-      }
-      zrt::cur = zrt::devs[gpu_of(S - 1, S)];
-      try {
-        if (c == 0 && pp_pipe_fault_once("1"))
-          throw std::runtime_error("forced stage 1 fault (ARC_PP_PIPE_FAULT_TEST=1)");
-        last.pp_chunked_ = true;
-        last.pp_no_head_ = has_next;
-        last.pp_in_ = pipe_rows_[c & 1].data();
-        last.prompt_more = (n - cc - Tc) + outer_more;
-        last_logits = &last.forward(tokens + cc, Tc);
-        if (want_ckpt(last.pos) && !stop_after_c) {
-          if (pp_pipe_fault_once("ckpt")) throw std::bad_alloc();
-          last.ckpt_take_local();
+    bool cancelled = false;
+    try {
+      for (int c = 0;; ++c) {
+        // (a cancel: the chunks the first stage has begun go through every stage, so all stop at the same place)
+        if (c > 0 && c < nch && !cancelled && last_cancel && last_cancel()) {
+          std::lock_guard<std::mutex> lk(pipe_mu_);
+          pipe_limit_ = std::min(pipe_limit_, pipe_begun_);
+          cancelled = pipe_limit_ < nch;
         }
-        if (last.progress) last.progress(cc + Tc, n);
-      } catch (...) {
-        if (inflight) {
-          (void)pipe_wait();
-          inflight = false;
-        }
-        fail_out(true);
-        throw;
+        if (cancelled) pipe_cv_.notify_all();
+        if (!pipe_claim(S - 1, c)) break;
+        last_logits = &pipe_chunk(S - 1, c);
+        pipe_ran(S - 1, c);
+        if (last.progress) last.progress(std::min(n, (c + 1) * step), n);
       }
-      if (stop_after_c) {
-        for (int r = 0; r < S; ++r) stages_[r]->ckpt_drop_after_local(pos0);
-        throw Engine::Cancelled();
-      }
+    } catch (...) {
+      pipe_wait(true);
+      fail_out(true);
+      throw;
+    }
+    pipe_wait(false);
+    if (pipe_err_) {
+      const std::exception_ptr err = std::exchange(pipe_err_, nullptr);
+      fail_out(pipe_err_r_ > 0 || pipe_begun_ > 1);
+      std::rethrow_exception(err);
+    }
+    if (cancelled) {
+      for (int r = 0; r < S; ++r) stages_[r]->ckpt_drop_after_local(pos0);
+      throw Engine::Cancelled();
     }
     return last_logits;
   }
@@ -818,13 +856,16 @@ class PpEngine {
   std::vector<std::unique_ptr<Engine>> stages_;
   std::vector<Seg> sched_;  // (a call's segments in order: one a stage, but Inkling 2's)
   std::vector<std::vector<float>> rows_;  // (segment k's output rows, segment k + 1's input)
-  std::vector<float> pipe_rows_[2];
-  std::thread pipe_thread_;
+  std::vector<PipeCut> pipe_cuts_;  // (stages() - 1 of them; all below but the rows under pipe_mu_)
+  std::vector<std::thread> pipe_threads_;
   std::mutex pipe_mu_;
-  std::condition_variable pipe_cv_, pipe_cv_done_;
-  PipeJob pipe_job_;
+  std::condition_variable pipe_cv_;
+  PipeRun pipe_run_;  // (written while no worker runs)
   std::exception_ptr pipe_err_;
-  bool pipe_has_work_ = false, pipe_done_ = false, pipe_stop_ = false, pipe_enabled_ = false;
+  int pipe_err_r_ = -1;
+  uint64_t pipe_gen_ = 0;                            // (a new call)
+  int pipe_limit_ = 0, pipe_begun_ = 0, pipe_busy_ = 0;  // (chunks to run, begun by stage 0; workers still in the call)
+  bool pipe_failed_ = false, pipe_stop_ = false, pipe_enabled_ = false;
   // segment k's stage, its visits and rows set for the call
   Engine& seg_on(int k) {
     const Seg& g = sched_[k];
@@ -956,7 +997,8 @@ inline const std::vector<float>* pp_forward_served(Engine& last, const int* toke
 }
 inline size_t pp_pipe_seg_for(const Engine& last) {
   if (!last.pp_front_ || !last.pp_front_->pipe_ok()) return 0;
-  if (last.opt.slots > 1 && last.opt.prompt_layers != 1) return 0;
   const size_t mc = (size_t)std::max(1, last.max_chunk);
+  // (several slots: a request that arrives waits for the call's end, so not the whole prompt)
+  if (last.opt.slots > 1) return 8 * mc;
   return std::max<size_t>(4 * mc, ((size_t)std::max(0, last.ctx) + mc - 1) / mc * mc);
 }
