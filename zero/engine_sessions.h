@@ -3,14 +3,14 @@
 
   // ---------------------------------------------------------------- saved conversations (the server's session cache)
   // Everything a conversation leaves in the engine after `pos` positions: the K/V blocks and scales of every layer
-  // that owns a KV cache (full-attention layers: positions [0, pos); sliding-window layers only from n_swa positions
-  // before `keep_from`, the earliest position the conversation should be resumable at), the MTP block's cache and
+  // that owns a KV cache (full-attention layers: positions [0, pos); a ring's only from its window before `keep_from`,
+  // the earliest position the conversation should be resumable at), the MTP block's cache and
   // hidden state, the DeltaNet states and all snapshots. Device data is copied in batches of up to 256 MB.
   // load_state() returns false (the engine left reset) for a stream from another model or an incompatible layout.
-  // swa_rings: the first position a conversation saved with keep_from can be resumed at (see rewind()).
+  // With rings: the first position a conversation saved with keep_from can be resumed at (see rewind()).
   int saved_floor(int keep_from) const {
     if (att_rings()) return std::max(att_floor(), att_save_lo(keep_from) + att_ring_win());  // (engine_rings.h)
-    return hp.swa_rings ? std::max(rewind_floor(), swa_save_lo(keep_from) + hp.n_swa) : 0;
+    return 0;
   }
   // save_state() writes through `out` (a file, or memory for a write in the background); saved_size() is its length.
   using Sink = std::function<bool(const void*, size_t)>;
@@ -98,7 +98,7 @@
       // same heads and scale layout; the blocks must fit this cache (a sliding-window ring: its capacity)
       if (q[0] != kl[i].nkv || q[1] != kl[i].hd || q[2] != kl[i].sb || q[3] < 0 || q[4] < q[3] ||
           q[4] - q[3] > kl[i].cap / 16 ||
-          (!kl[i].L->swa && !kl[i].L->att.ring && (q[3] != 0 || q[4] > kl[i].cap / 16)))
+          (!kl[i].L->att.ring && (q[3] != 0 || q[4] > kl[i].cap / 16)))
         return false;
       br.push_back({q[3], q[4]});
     }
@@ -142,7 +142,7 @@
     }
     for (int i = 0; i < ns; ++i)
       if (sp[i] >= 0) snaps_[i].pos = sp[i];
-    for (Snap& s : snaps_) {  // (none holds a copy of Gemma's rings; the shared attention's was saved with it)
+    for (Snap& s : snaps_) {  // (the shared attention's rings: their copy was saved with it)
       s.ring_ok = s.ring_want = s.att_want = false;
       s.att_ok = att_rings() && s.pos >= 0;
     }
@@ -152,13 +152,12 @@
     if (has_ple()) ple_sync();  // (the PLE ids before pos, from the state just loaded: as restore() does)
     written_hi_ = swh;
     swa_lo_ = slo;
-    att_hi_ = swh;  // (the shared attention's rings: as Gemma's, engine_rings.h)
+    att_hi_ = swh;  // (the shared attention's rings, engine_rings.h)
     att_lo_ = slo;
     pend_toks_.clear();
     last_drafts_.clear();
     mtp_tier_.reset();
-    attn_in_ready_ = ffn_in_ready_ = false;
-    rt_pos_[0] = rt_pos_[1] = -1;
+    rt_pos_ = -1;
     return true;
   }
 
@@ -198,21 +197,8 @@
     GpuWeight wg;       // (the attention's output gate as a matrix of its own, Hparams::attn_gate_sep)
     // (the attention's and the FFN's output norms before the residual add, Hparams::post_norms: block_out)
     cl_mem attn_out_norm = nullptr, ffn_out_norm = nullptr;
-    // Gemma 4
-    bool swa = false, has_v = true;
-    int nkv = 0, hd = 0, cap = 0;  // kv heads, head size, KV-cache capacity (positions; ring for sliding window)
-    float out_scale = 1.0f;
-    cl_mem rope_ff = nullptr;
-    int kv_src = -1;            // shared KV: the layer whose cache this layer reads (no K/V of its own)
-    bool i8 = true;             // Gemma 4: keeps the int8 K / V copy (only the layers the drafter reads)
     cl_mem router_bf16 = nullptr;  // Flash Next precise: the router rows in BF16 (read by gemv_bf16 with f32 inputs)
     bool router_w32 = false;       // (Qwen4: router_bf16 holds the file's F32 rows; gemv_bf16 -DW_F32)
-    // Gemma 4 with experts: the dense FFN's output norm, the experts' input norm and output norm, the router's input
-    // norm weights (its scale / sqrt(E)), the scale of each expert
-    cl_mem post_ffw1 = nullptr, ffn_norm2 = nullptr, post_ffw2 = nullptr, rnorm = nullptr, escale = nullptr,
-           router_f32 = nullptr;
-    GpuWeight ple_gate, ple_proj;
-    cl_mem ple_post = nullptr;  // per-layer-embedding block
     // Flash Next hyper-connection mixers before the attention / DeltaNet block (0) and the FFN (1): stream norm,
     // low-rank down projection stacked with the inject rows (hc_lr + hc_n, padded), up projection (K padded to 512)
     cl_mem hc_norm[2] = {};
@@ -248,9 +234,9 @@
     std::vector<cl_mem> S, conv;
     cl_mem qtail = nullptr;  // (standalone QSA tails on a stage without recurrent layers)
     cl_mem h = nullptr;  // MTP: main hidden state of the last position
-    std::vector<std::vector<uint8_t>> ring;  // Gemma: the sliding-window rings' n_swa positions before pos (ring_segs)
+    std::vector<std::vector<uint8_t>> ring;  // Inkling 2: its rings' window before pos (ink_ring_segs)
     bool ring_ok = false;    // (that copy taken)
-    bool ring_want = false;  // (to be taken before the rings overwrite it: ring_guard)
+    bool ring_want = false;  // (to be taken before the rings overwrite it: ink_ring_guard)
     std::vector<std::vector<uint8_t>> att;  // the shared attention's rings: the window before pos (engine_rings.h)
     bool att_ok = false, att_want = false;  // (that copy taken; to be taken before the rings overwrite it)
     std::vector<std::vector<uint8_t>> ds;  // DeepSeek-V4.1: the window rings and pending rows (ds_save)
@@ -339,7 +325,6 @@
     //  p0 still need, and the Engram history moved on: back to the start)
     // (Inkling 2 too: its graph runs from layer 0 each chunk, so its conv states and rings moved on)
     if (hp.ds41 || hp.inkling) reset();
-    else if (hp.swa_rings && !rewind(p0)) reset();  // the rings no longer hold the n_swa positions before p0
     else pos = p0;
     throw Cancelled();
   }
@@ -397,9 +382,7 @@
   std::vector<KvGeom> kv_layers() {
     std::vector<KvGeom> v;
     for (auto& L : layers_) {
-      if (hp.swa_rings) {
-        if (L.kv_src < 0) v.push_back({&L, L.nkv, L.hd, L.cap, L.hd / 64});
-      } else if (hp.attends(L.il) && (L.kq || L.kc)) {  // (an idle shard's attention layers hold no cache, #202)
+      if (hp.attends(L.il) && (L.kq || L.kc)) {  // (an idle shard's attention layers hold no cache, #202)
         // (a ring's rows: att_cap)
         v.push_back({&L, hp.n_head_kv, hp.head_dim, att_cap(L.att, ctx), kv8_sb(hp.head_dim)});
       }
@@ -407,14 +390,7 @@
     if (mtp_block_) v.push_back({&mtp_, std::max(hp.n_head_kv, mtp_g_nkv_), hp.head_dim, ctx, kv8_sb(hp.head_dim)});
     return v;
   }
-  int kv_hi() const { return hp.swa_rings ? std::max(pos, written_hi_) : pos; }  // positions the caches hold
-  // first position the sliding-window layers keep when saving: n_swa before keep_from (block-aligned), no older than
-  // what the ring still holds
-  int swa_save_lo(int keep_from) const {
-    const int need = std::max(0, std::min(keep_from, pos) - hp.n_swa) / 16 * 16;
-    const int ring = (std::max(0, kv_hi() - swa_cap_) + 15) / 16 * 16;
-    return std::max({need, ring, (swa_lo_ + 15) / 16 * 16});
-  }
+  int kv_hi() const { return pos; }  // positions the caches hold
   struct Seg {
     cl_mem b;
     size_t off, n;
@@ -436,7 +412,7 @@
       const int nbc = k.cap / 16, b0 = br[i].first, n = br[i].second - br[i].first, s0 = b0 % nbc;
       const int first = std::min(n, nbc - s0);
       for (int g = 0; g < k.nkv; ++g)
-        for (int t = 0; t < (k.L->i8 ? 4 : 0); ++t) {  // (Gemma layers without the int8 copy: the float rows only)
+        for (int t = 0; t < (frows_ ? 0 : 4); ++t) {  // (a float attention's layers have no int8 copy, the rows below)
           cl_mem b = t == 0 ? k.L->kq : t == 1 ? k.L->vq : t == 2 ? k.L->ksc : k.L->vsc;
           // (ARC_KV_V4R: a V block is 8 bytes a dim, half of K's)
           const size_t unit = t < 2 ? (size_t)(t == 1 && kv_v4r() ? 8 : 16) * k.hd : (size_t)k.sb * 16 * 4;
@@ -478,32 +454,20 @@
     if (has_mtp) v.push_back({hlast_, 0, mtp_hw() * 4});
     return v;
   }
-  // Gemma: the device ranges of the sliding-window layers' ring slots for positions [pos - n_swa, pos) (16-key
-  // blocks), in state_segs' order; the global layers keep every position and need none
-  std::vector<Seg> ring_segs(int p) {
-    const auto kl = kv_layers();
-    const int lo = std::max({0, p - hp.n_swa, swa_lo_}) / 16;
-    std::vector<std::pair<int, int>> br;
-    for (const KvGeom& k : kl) br.push_back(k.L->swa ? std::pair{lo, std::max(lo, (p + 15) / 16)} : std::pair{0, 0});
-    auto v = state_segs(kl, br, {});
-    std::erase_if(v, [&](const Seg& s) { return s.b == hlast_; });  // (the MTP hidden state: Snap::h)
-    return v;
-  }
-  // (a saved state loads only into the same layout: ring caches (swa_rings), the 4-bit V copy, the two-pass mode's float K / V rows)
-  int state_flags() const { return (hp.swa_rings ? 1 : 0) | (frows_ ? 4 | 8 : 0) | (q2_ && !q2mm_ ? 16 : 0) | (g4_att8_ ? 32 : 0) | (hp.gemma && kf16_ ? 64 : 0) | (kv_v4r() ? 128 : 0); }  // (2: the removed
-  //  --v4; 8: int8 copies of the drafter's layers only; 16: Gemma's matmuls in one pass, E2B / E4B; 128: ARC_KV_V4R's
-  //  rotated 4-bit V, which a state saved without it, or loaded without it, must not be mixed with)
+  // (a saved state loads only into the same layout: 4 | 8: the float attention's K / V rows; 16: the two-pass experts;
+  //  128: ARC_KV_V4R's rotated 4-bit V, which a state saved without it, or loaded without it, must not be mixed with)
+  int state_flags() const { return (frows_ ? 4 | 8 : 0) | (q2_ && !q2mm_ ? 16 : 0) | (kv_v4r() ? 128 : 0); }
   // header and device ranges of save_state()
   void save_layout(int keep_from, std::vector<int32_t>& hdr, std::vector<Seg>& segs, bool host_snapshot = true) {
     const auto kl = kv_layers();
-    // positions [0, pos) (beyond pos a Gemma cache may still hold a longer, rewound conversation: not needed)
-    // (slo: the sliding layers' first position kept, Gemma's or the shared attention's rings', engine_rings.h)
-    const int hi = pos, slo = hp.swa_rings ? swa_save_lo(keep_from) : att_rings() ? att_save_lo(keep_from) : 0;
+    // positions [0, pos) (beyond pos a ring may still hold a longer, rewound conversation: not needed)
+    // (slo: the first position the shared attention's rings keep, engine_rings.h)
+    const int hi = pos, slo = att_rings() ? att_save_lo(keep_from) : 0;
     hdr = {kStateMagic, state_version(), hp.n_layer, hp.n_embd, hp.n_vocab, state_flags(), has_mtp ? 1 : 0, pos, pos,
            slo, (int)kl.size()};
     std::vector<std::pair<int, int>> br;  // blocks [b0, b1) saved per KV layer
     for (const KvGeom& k : kl) {
-      const int b0 = k.L->swa || k.L->att.ring ? slo / 16 : 0, b1 = std::max(b0, (hi + 15) / 16);
+      const int b0 = k.L->att.ring ? slo / 16 : 0, b1 = std::max(b0, (hi + 15) / 16);
       br.push_back({b0, b1});
       hdr.insert(hdr.end(), {k.nkv, k.hd, k.sb, b0, b1});
     }
@@ -619,23 +583,16 @@
     return e == 1 || e == 8 || e == 16 ? e : 0;
   }
   std::vector<Layer> layers_;
-  cl_kernel k_add_norm_ = nullptr, k_ple_gate_ = nullptr, k_ple_comb_ = nullptr, k_add_nq_ = nullptr;
   cl_kernel k_rope_tab_ = nullptr;
   cl_kernel k_post_norm_ = nullptr;  // (ops.cl post_norm_add: Hparams::post_norms' output norms, block_out)
   // the Qwen hybrids' RoPE table (ARC_ROPE_TAB) and the rows it holds: rotary positions from qrt_pos_, qrt_T_ of them
   cl_kernel k_attn_prep_t_ = nullptr, k_rope_tab_q_ = nullptr;
   cl_mem qrope_tab_ = nullptr;
   int qrt_pos_ = -1, qrt_T_ = 0;
-  // Gemma 4 RoPE tables (sliding, global) and the rows they hold (pos, T)
-  cl_mem rope_tab_[2] = {nullptr, nullptr};
-  int rt_pos_[2] = {-1, -1}, rt_T_[2] = {0, 0};
-  // single-token passes: the next layer's attention input was already normed and quantized (add_norm_quant)
-  bool attn_in_ready_ = false, ffn_in_ready_ = false;
-  const GgufTensor* ple_tok_embd_ = nullptr;
-  GpuWeight ple_model_proj_;
-  cl_mem ple_proj_norm_ = nullptr, ple_ = nullptr, ple_tok_ = nullptr, ple_g_ = nullptr;
+  // the float attention's RoPE table and the rows it holds (pos, T)
+  cl_mem rope_tab_ = nullptr;
+  int rt_pos_ = -1, rt_T_ = 0;
   std::vector<float> ple_host_;
-  int nc_lo_ = -1, nc_hi_ = -1;  // positions processed non-causally in the current forward (an image span)
   cl_mem rpos_ = nullptr;          // per-row (t, h, w) rotary positions of an image chunk (Qwen M-RoPE)
   int use_rpos_ = 0;
   // set_media: image rows inside a token prompt (base[i] -> rows[i], rpos 3 per row)
@@ -661,22 +618,18 @@
                                   media_rpos_->data() + (size_t)(tokens - media_base_) * 3, 0, nullptr, nullptr));
     use_rpos_ = 1;
   }
-  // Gemma 4: the layer whose KV cache layer il uses (its own, or llama.cpp's KV reuse rule)
-  int g4_kv_layer(int il) const { return il >= hp.n_layer_kv ? hp.n_layer_kv - (hp.swa[il] ? 2 : 1) : il; }
-  int swa_cap_ = 0, written_hi_ = 0;  // Gemma: sliding-window ring capacity, highest position written + 1
+  int written_hi_ = 0;  // highest position written + 1
   int kv8_ring_from_ = 0;  // (first position whose K/V is in the KV8 f16 ring; a loaded/restored state starts at pos)
-  // ---- a dense model that nearly fills the GPU share (iGPU, weights over 85 % of it: Gemma 4 31B, 17.7 GB in a 19.2 GiB
-  // share, left ~4K tokens of context): part of its weights in host memory (the same DRAM; ~91 % of device memory's
-  // read speed, measured 64.4 vs 70.8 GB/s; not counted in the share), prompt chunks of 1024, and the sliding-window
-  // rings' margin for moving back one chunk instead of 4096 rows (the rings were 1.2 MB per token per 1K rows: 11 GB
-  // at the full 9,216). Models that fit with room (Qwen3.8 27B: 68 % of this laptop's share): unchanged (tight_ false,
+  // ---- a dense model that nearly fills the GPU share (iGPU, weights over 85 % of it: 17.7 GB in a 19.2 GiB share
+  // left ~4K tokens of context): part of its weights in host memory (the same DRAM; ~91 % of device memory's
+  // read speed, measured 64.4 vs 70.8 GB/s; not counted in the share), prompt chunks of 1024.
+  // Models that fit with room (Qwen3.8 27B: 68 % of this laptop's share): unchanged (tight_ false,
   // host_left_ 0)
   bool tight_ = false;
   size_t host_left_ = 0, host_bytes_ = 0;  // (weights still to put in host memory; put there)
   HostWant host_plan_;  // (plan_tight's split, with the free RAM it does not depend on)
   std::vector<void*> host_ptrs_;           // (freed by release_all)
-  int swa_margin() const { return tight_ ? std::min(max_chunk, 4096) : 4096; }
-  // (plan_tight copies the load's rules for the KV it will allocate (engine_load_gemma.h's int8 rows, the rings): after
+  // (plan_tight copies the load's rules for the KV it will allocate (the rings): after
   //  the load, a tight model's estimate against what ctx_bytes counts, one slot, the KV alone, so the copies cannot
   //  drift apart unseen; a W line past 2 %. The Researcher's review of aa6f021)
   double kv_est_tight_ = -1;
@@ -686,10 +639,8 @@
     if (kv_est_tight_ < 0 || !tight_ || small_plan_ || zrt::integrated() || opt.dry || hp.ds41 || hp.moe) return;  // (small_plan_: its rings for another chunk)
     if (opt.pp_begin > 0 || (opt.pp_end >= 0 && opt.pp_end < hp.n_layer)) return;  // (a stage: layers_ are the stage's)
     double real = (double)ctx_bytes(ctx) - (double)ctx_buf_bytes((ctx + 15) / 16 * 16);
-    if (!hp.swa_rings) {
-      real -= (double)mtp_kv_bytes(ctx);  // (ctx_bytes counts the MTP layer's KV; the estimate has it apart, mtp_part)
-      real -= (double)hp.n_qsa * qsa_blocks((ctx + 15) / 16 * 16) * hp.qsa_dim * 4;  // (QSA's pooled keys: not KV)
-    }
+    real -= (double)mtp_kv_bytes(ctx);  // (ctx_bytes counts the MTP layer's KV; the estimate has it apart, mtp_part)
+    real -= (double)hp.n_qsa * qsa_blocks((ctx + 15) / 16 * 16) * hp.qsa_dim * 4;  // (QSA's pooled keys: not KV)
     if (real <= 0) return;
     const double d = (kv_est_tight_ - real) / real;
     if (std::fabs(d) > 0.02)
@@ -749,55 +700,35 @@
     const bool disc = !zrt::integrated();
     // (the room also holds what the server reserves for the encoders and speech to text (opt.stream_reserve), and a
     //  context or slot count past the 32K one slot the 2.5 GiB is sized for: the KV caches estimated from hp here,
-    //  the layers not loaded yet (f32 K and f16 V at most, a sliding layer's ring at its window + 2,048). Audit
+    //  the layers not loaded yet (6 bytes a value at most, a sliding layer's ring at its window + 2,048). Audit
     //  2026-11-16: without them speech to text or an image encoder left a B580 no context, and --ctx 65536 ran out
     //  of the card's memory instead of keeping more weights in RAM)
     // (exact: the KV bytes the engine allocates for a model without sliding rings (Qwen: int8 K and V and their
     //  scales, kv_pos_bytes), for the automatic room below; the old rule keeps its 6 bytes a value, so whether a model
     //  is tight does not move. d-dorok's B580, the 27B at 4K: 0.39 GiB by 6 bytes a value, 0.13 allocated, issue #37)
     // (the audit of 2026-11-23: the stage's own layers only, [lb, le), as the weights above: each stage of a layer
-    //  split counted the whole model's KV; and exact for sliding rings too, as ctx_bytes allocates them (the shared
-    //  ring_pos_bytes / swa_ring_cap, engine_slots.h): the float rows of the two-pass attention (Gemma 4's q2: f32 or
-    //  f16 K, f16 V), the int8 rows only where the load makes them (engine_load_gemma.h: one pass, the drafter's two
-    //  source layers with --mtp, E2B / E4B's global layers), the ring at the window + the chunk + the margin; the
-    //  layers that reuse another's KV (kv_src, from n_layer_kv on) none. 6 bytes a value counted Gemma 4 31B ~2.8x;
-    //  the first form of this fix (2 hd + 8, a ring of window + 2,048) 4-5 % and a chunk's length short, the
-    //  Researcher's review of 71d3fa0. The old rule (exact false) keeps 6 bytes a value and window + 2,048)
-    const bool q2_est = hp.gemma || fn_precise();  // (q2_init's q2_, which runs after this)
-    const bool frows_est = (q2_est && hp.gemma) || hp.qwen3;
-    const bool att8_est = q2_est && hp.gemma && hp.n_ple > 0 && !(getenv("ARC_G4_ATT8") && atoi(getenv("ARC_G4_ATT8")) == 0);
+    //  split counted the whole model's KV; and exact for rings too, as ctx_bytes allocates them. The old rule (exact
+    //  false) keeps 6 bytes a value and window + 2,048)
     // (the tight chunk; 1024 below where 4096 would cost weights in RAM, which kv_est then reads)
-    int ch_est = opt.chunk > 0 ? (std::max(opt.chunk, opt.min_chunk) + 127) / 128 * 128 : tight_chunk_;
+    int ch_est = opt.chunk > 0 ? (opt.chunk + 127) / 128 * 128 : tight_chunk_;
     auto kv_est = [&](double c, bool exact = false) {
       double n = 0;
-      const int ci = (int)std::min(c, 1e9);
       for (int il = lb; il < le; ++il) {
         if (!hp.attends(il)) continue;
-        if (exact && hp.swa_rings && hp.n_layer_kv > 0 && il >= hp.n_layer_kv) continue;  // (kv_src: no cache of its own)
-        const bool sw = hp.swa_rings && il < (int)hp.swa.size() && hp.swa[il];
         const int nkv = il < (int)hp.kv_heads.size() && hp.kv_heads[il] > 0 ? hp.kv_heads[il] : hp.n_head_kv;
-        const int hd = hp.swa_rings ? (sw ? hp.hd_swa : hp.hd_full) : hp.head_dim;
+        const int hd = hp.head_dim;
         // (the shared attention plan's rings, Muse Glimmer's sliding layers: the window and a chunk's rows, as att_cap
         //  allocates them (the tight chunk here). They were counted at the whole context: a B60's Glimmer at --ctx
         //  auto's 1,048,576 tokens put 7.92 GiB of its weights in RAM (as much as the RAM allowed) where none were
-        //  needed, 2026-12-20. The old rule's form as Gemma 4's: the window and 2,048)
-        const gemm::AttnLayer al = hp.swa_rings ? gemm::AttnLayer{} : attn_layer(il);
+        //  needed, 2026-12-20. The old rule: the window and 2,048)
+        const gemm::AttnLayer al = attn_layer(il);
         if (!exact) {
-          n += (sw ? std::min(c, (double)hp.n_swa + 2048) : al.ring ? std::min(c, (double)al.window + 2048) : c) * nkv *
-               (hd * 6.0);
+          n += (al.ring ? std::min(c, (double)al.window + 2048) : c) * nkv * (hd * 6.0);
           continue;
         }
-        if (!hp.swa_rings) {
-          const double rows = std::ceil(c / 16) * 16;
-          n += (al.ring ? std::min(rows, (double)((al.window + ch_est + 15) / 16 * 16)) : rows) * nkv *
-               (double)kv_pos_bytes();
-          continue;
-        }
-        const bool i8 = !q2_est || (opt.mtp && (il == g4_kv_layer(hp.n_layer - 2) || il == g4_kv_layer(hp.n_layer - 1))) ||
-                        (att8_est && !sw);
-        const int c16 = (ci + 15) / 16 * 16;
-        const double cap = sw ? swa_ring_cap(c16, ch_est, std::min(ch_est, 4096)) : c16;
-        n += cap * nkv * (double)ring_pos_bytes(i8, frows_est, hd);
+        const double rows = std::ceil(c / 16) * 16;
+        n += (al.ring ? std::min(rows, (double)((al.window + ch_est + 15) / 16 * 16)) : rows) * nkv *
+             (double)kv_pos_bytes();
       }
       return n;
     };
@@ -827,7 +758,7 @@
       if (!disc) return keep_old;
       // (the chunk the tight model gets: tight_chunk_, or the one asked)
       const double ch = ch_in > 0 ? ch_in
-                      : opt.chunk > 0 ? (double)((std::max(opt.chunk, opt.min_chunk) + 127) / 128 * 128)
+                      : opt.chunk > 0 ? (double)((opt.chunk + 127) / 128 * 128)
                                       : (double)tight_chunk_;
       // (the just-in-time staging: one W8 copy per matrix role, each the size of that role's largest matrix)
       std::map<std::string, double> role_max;
@@ -956,7 +887,6 @@
         //  512-token chunk kept)
         const double steps[3][2] = {{512.0, 8192.0}, {512.0, 4096.0}, {256.0, 4096.0}};
         for (const auto& st : steps) {
-          if (opt.min_chunk > (int)st[0]) continue;
           const double room_s = room_for(st[0], st[1], true);
           const bool fits = total <= budget - room_s;
           if (getenv("ARC_FIT_PARTS") && !opt.dry)
@@ -980,7 +910,7 @@
       }
     } else if (opt.host_weights_gb < 0 && tight_) {
       // (what leaves 45 % of the share for the rest, but no more than the RAM free now beyond the share, less 4 GiB:
-      //  host memory is RAM all the same. Gemma 4 31B, 24.8 GB free: 5.3 GiB in host memory and a share filled with
+      //  host memory is RAM all the same. A dense 31B, 24.8 GB free: 5.3 GiB in host memory and a share filled with
       //  context left 2.1 GB free, and generation fell from 3.1 to 1.2 tok/s (paging))
       host_plan_ = host_want(total - 0.55 * budget, 1.0, budget + 4.0 * GiB, (double)plat::ram_available());
       want = host_plan_.want;
@@ -1069,23 +999,6 @@
       }
   }
   const GpuWeight* stage_owner_[kRoles] = {};
-  // Gemma 4 assistant drafter (speculative decoding): small layers of its own whose attention reads the main model's
-  // KV cache (its last sliding-window and last global layer); input [embedding(tok) * sqrt(E) | main hidden state]
-  struct DraftLayer {
-    bool swa = false;
-    int hd = 0;
-    float out_scale = 1.0f;
-    GpuWeight wq, wo, gate, up, down;
-    cl_mem attn_norm = nullptr, q_norm = nullptr, post_attn = nullptr, ffn_norm = nullptr, post_ffw = nullptr,
-           rope_ff = nullptr;
-  };
-  std::unique_ptr<GgufFile> df_;
-  std::vector<DraftLayer> dl_;
-  GpuWeight d_pre_, d_post_, d_lm_;
-  cl_mem d_norm_ = nullptr, d_x_ = nullptr, d_cat_ = nullptr, d_h_ = nullptr;
-  int d_E_ = 0, d_F_ = 0, d_nh_ = 0, d_swa_ = 0;  // drafter width, FFN size, q heads, sliding window
-  float d_base_ = 1e6f, d_base_swa_ = 1e4f;
-  bool gemma_mtp_ = false;
   bool mtp_block_ = false;  // the model's own MTP (nextn) block is loaded (Qwen)
   // Qwen3.8 Flash Next's MTP head from a file of its own (mtp-*.gguf, llama.cpp's form; QUEUE F34): its blk.N.*
   // tensors are adopted into f_ (data in this file's mapping); its experts pinned in the expert cache; its head mixer
@@ -1104,7 +1017,6 @@
   }
   // MoE: router logits, routing, slots (token, expert pairs grouped by expert), expert activations and outputs
   std::string moe_src_;
-  cl_mem gmlp_ = nullptr, gmoe_ = nullptr;  // (Gemma 4 experts, see gemma_experts)
   cl_mem rl_ = nullptr, mids_ = nullptr, mwts_ = nullptr, sgate_ = nullptr, mcount_ = nullptr, moffs_ = nullptr,
          mcursor_ = nullptr, mtiles_ = nullptr, stok_ = nullptr, swt_ = nullptr, minv_ = nullptr, mh_ = nullptr,
          mhq_ = nullptr, mhsc_ = nullptr, my_ = nullptr, msh_ = nullptr, mtstart_ = nullptr;

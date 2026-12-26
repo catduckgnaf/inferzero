@@ -1,94 +1,6 @@
-// Speculative decoding: the Gemma 4 assistant drafter, the DFlash2 block drafter, the MTP block, verification.
+// Speculative decoding: the DFlash2 block drafter, the MTP block, verification.
 // A part of class Engine (zero/engine.h), included inside the class body at the place it was cut from: not a
 // header of its own. Split out of engine.h unchanged on 2026-10-23 (QUEUE F26.3).
-
-  // ---------------------------------------------------------------- Gemma 4 assistant drafter
-  // One drafter step for token `tok` at position P (the same position for every chained draft, as in llama.cpp and
-  // transformers) with main-model hidden state `hsrc` (after the output norm): logits -> logits_, the next hidden
-  // state -> d_h_. The attention of each drafter layer reads the main model's cache up to position P - 1.
-  void gemma_draft_step(int tok, cl_mem hsrc, int P) {
-    const int Em = hp.n_embd, E = d_E_, saved_T = cur_T_;
-    cur_T_ = 1;
-    const size_t rb = tok_embd_->nbytes / hp.n_vocab;
-    dequant_row(tok_embd_->type, tok_embd_->data + (size_t)tok * rb, Em, x_host_.data());
-    const float sc = std::sqrt((float)Em);
-    for (int i = 0; i < Em; ++i) x_host_[i] *= sc;
-    CL_CHECK(clEnqueueWriteBuffer(cl_.queue, d_cat_, CL_TRUE, 0, (size_t)Em * 4, x_host_.data(), 0, nullptr, nullptr));
-    CL_CHECK(clEnqueueCopyBuffer(cl_.queue, hsrc, d_cat_, 0, (size_t)Em * 4, (size_t)Em * 4, 0, nullptr, nullptr));
-    quant_rows(d_cat_, 2 * Em, 16, 1, 1);
-    linear("draft", d_pre_, 16, d_x_, E, 0, 0, true);
-    for (auto& D : dl_) gemma_draft_layer(D, P);
-    rmsnorm_quant(d_x_, 0, d_norm_, E, 16, 1, 1);
-    linear("draft", d_lm_, 16, logits_, hp.n_vocab, 0, 0, true);
-    linear("draft", d_post_, 16, d_h_, Em, 0, 0, true);
-    cur_T_ = saved_T;
-  }
-  void gemma_draft_layer(DraftLayer& D, int P) {
-    const int E = d_E_, F = d_F_, nh = d_nh_, hd = D.hd;
-    Layer& TL = layers_[(D.swa ? hp.n_layer - 2 : hp.n_layer - 1) - pp_lo()];
-    const int nkv = TL.nkv, hpg = nh / nkv;
-    rmsnorm_quant(d_x_, 0, D.attn_norm, E, 16, 1, 1);
-    linear("draft", D.wq, 16, big_, nh * hd, 0, 0, true);
-    {
-      cl_kernel k = kernel("ops", "-DHD=" + std::to_string(hd) + sb_opt(hd), "attn_prep_g");
-      float eps = hp.eps, base = D.swa ? d_base_swa_ : d_base_, qscale = 1.0f;
-      int ld = nh * hd, nn = nh, nk = nkv, hv = 0, uff = D.rope_ff ? 1 : 0, TT = 1, p0 = P, cap = TL.cap;
-      cl_mem no_table = nullptr;  // the angles are computed in the kernel
-      set_args(k, 0, big_, ld, nn, nk, hv, D.q_norm, D.q_norm, TT, p0, eps, base, D.rope_ff ? D.rope_ff : D.q_norm, uff,
-               qscale, qi_, qsc_, TL.kq, TL.ksc, TL.vq, TL.vsc, cap, no_table);
-      int f16 = 0;
-      set_args(k, 22, f16, qsc_, qsc_, qsc_);
-      size_t gws[2] = {(size_t)nh * 16, 1}, lws[2] = {16, 1};  // q heads only: the cache is the main model's
-      run("draft", k, 2, gws, lws);
-    }
-    // keys P - n_swa + 1 .. P - 1 (sliding) or 0 .. P - 1 (global): query row at P - 1 with a window one shorter
-    attn_decode_rows("draft", TL, TL.cap, nkv, hpg, hd, P - 1, 1, D.swa ? d_swa_ - 1 : 0, nh);
-    quant_rows(o_, nh * hd, 16, 1, 1);
-    linear("draft", D.wo, 16, big_, E, 0, 0, true);
-    draft_add_norm(D.post_attn, 1.0f);
-    rmsnorm_quant(d_x_, 0, D.ffn_norm, E, 16, 1, 1);
-    linear("draft", D.gate, 16, big_, 2 * F, 0, 0, true);
-    linear("draft", D.up, 16, big_, 2 * F, F, 0, true);
-    {
-      int gelu = 1, FF = F, MM = 16, TT = 1, a32 = 1, fused = 0;
-      set_args(k_swiglu_, 0, big_, FF, MM, TT, aq_, asc_, absum_, a32, fused, gelu);
-      size_t gws[2] = {256, 16}, lws[2] = {256, 1};
-      run("draft", k_swiglu_, 2, gws, lws);
-    }
-    linear("draft", D.down, 16, big_, E, 0, 0, true);
-    draft_add_norm(D.post_ffw, D.out_scale);
-  }
-  // d_x_ = (d_x_ + rmsnorm(big_) * w) * s (one row)
-  void draft_add_norm(cl_mem w, float s) {
-    if (!k_add_norm_) k_add_norm_ = kernel("ops", "", "add_rmsnorm");
-    int E = d_E_;
-    float eps = hp.eps, sc = s;
-    set_args(k_add_norm_, 0, d_x_, big_, w, E, eps, sc);
-    size_t gws[2] = {256, 1}, lws[2] = {256, 1};
-    run("draft", k_add_norm_, 2, gws, lws);
-  }
-  std::vector<int> gemma_draft(int tok, int max_drafts) {
-    struct Q2Off { bool& f; bool was; ~Q2Off() { f = was; } } q2_keep{q2_off_, q2_off_};  // (the drafter: one pass)
-    q2_off_ = true;
-    std::vector<int> drafts;
-    cl_mem h = hlast_;
-    int t = tok;
-    for (;;) {
-      gemma_draft_step(t, h, pos);
-      CL_CHECK(clEnqueueReadBuffer(cl_.queue, logits_, CL_TRUE, 0, (size_t)hp.n_vocab * 4, mtp_logits_host_.data(), 0,
-                                   nullptr, nullptr));
-      const int d = (int)logit_scan::first_max(mtp_logits_host_.data(), mtp_logits_host_.size());
-      drafts.push_back(d);
-      if ((int)drafts.size() >= max_drafts) break;
-      const double z = logit_scan::exp_sum(mtp_logits_host_.data(), mtp_logits_host_.size(), mtp_logits_host_[d]);
-      if (1.0 / z < opt.mtp_min_p) break;  // not confident: verify fewer drafts
-      t = d;
-      h = d_h_;
-    }
-    collect_profile();
-    return drafts;
-  }
-
 
   // ---------------------------------------------------------------- DFlash2 block drafter (z-lab/dflash model.py)
   // Context: the target's hidden states after the layers dfl_tl_ (concatenated, fc, hidden_norm) give every
@@ -911,8 +823,8 @@
       dfl_linear(D.gate, dfl_gu_, 2 * F, 0, B);
       dfl_linear(D.up, dfl_gu_, 2 * F, F, B);
       {
-        int FF = F, MM = 16, TT = B, a32 = 1, fused = 0, gelu = 0;
-        set_args(k_swiglu_, 0, dfl_gu_, FF, MM, TT, aq_, asc_, absum_, a32, fused, gelu);
+        int FF = F, MM = 16, TT = B, a32 = 1, fused = 0;
+        set_args(k_swiglu_, 0, dfl_gu_, FF, MM, TT, aq_, asc_, absum_, a32, fused);
         run_rows_quant("dfl", F, B, 16);
       }
       dfl_linear(D.down, dfl_t_, E, 0, B);
@@ -1149,11 +1061,11 @@
     CL_CHECK(clEnqueueWriteBuffer(cl_.queue, mtp_e_, CL_TRUE, 0, (size_t)n * E * 4, x_host_.data(), 0, nullptr, nullptr));
     {
       float eps = hp.eps;
-      int EE = E, F2 = 2 * E, MM = Mp, TT = n, a32 = 1, fused = 1, gelu = 0;
+      int EE = E, F2 = 2 * E, MM = Mp, TT = n, a32 = 1, fused = 1;
       set_args(k_mtp_concat_, 0, mtp_e_, hsrc, enorm_, hnorm_, EE, eps, big_);
       size_t gws[2] = {256, (size_t)n}, lws[2] = {256, 1};
       run("mtp_concat", k_mtp_concat_, 2, gws, lws);
-      set_args(k_swiglu_, 0, big_, F2, MM, TT, aq_, asc_, absum_, a32, fused, gelu);  // quantization only
+      set_args(k_swiglu_, 0, big_, F2, MM, TT, aq_, asc_, absum_, a32, fused);  // quantization only
       size_t g2[2] = {256, (size_t)Mp};
       run("mtp_concat", k_swiglu_, 2, g2, lws);
     }
@@ -1205,11 +1117,11 @@
     {
       cl_kernel kc = kernel("ops", "", "mtp_concat_hc");
       float eps = hp.eps;
-      int EE = E, hc = HC, F2 = 2 * E, MM = MpR, TT = R, a32 = 1, fused = 1, gelu = 0;
+      int EE = E, hc = HC, F2 = 2 * E, MM = MpR, TT = R, a32 = 1, fused = 1;
       set_args(kc, 0, mtp_e_, hsrc, enorm_, hnorm_, EE, hc, eps, big_);
       size_t gws[2] = {256, (size_t)R}, lws[2] = {256, 1};
       run("mtp_concat", kc, 2, gws, lws);
-      set_args(k_swiglu_, 0, big_, F2, MM, TT, aq_, asc_, absum_, a32, fused, gelu);  // quantization only
+      set_args(k_swiglu_, 0, big_, F2, MM, TT, aq_, asc_, absum_, a32, fused);  // quantization only
       size_t g2[2] = {256, (size_t)MpR};
       run("mtp_concat", k_swiglu_, 2, g2, lws);
     }
@@ -1282,7 +1194,7 @@
   // the text is plain's; a token outside the N is just never drafted (fewer drafts accepted, never a different text).
   // The confidence test for a further draft (opt.mtp_min_p) then reads the probability within the N. Qwen's MTP block
   // and Flash Next's, DFlash2's head too since 2026-12-22 (dflash_head; Muse Glimmer's list vocab-202048.txt); not
-  // Gemma's drafter, not a split model's shards
+  // a split model's shards
   GpuWeight draft_head_;        // (empty when off)
   std::vector<int> draft_ids_;  // (row i of draft_head_ is token draft_ids_[i], ascending)
   std::vector<uint8_t> draft_trig_;
@@ -1329,7 +1241,7 @@
   void load_draft_head(uint32_t type, const uint8_t* data, size_t nbytes, int full_vocab = 0) {
     if (tp_on()) return;  // (a split drafts from each shard's slice of the main head, mtp_draft_split)
     const int V = full_vocab > 0 ? full_vocab : lm_head_.N;
-    if (!opt.mtp || hp.gemma || V <= 0 || draft_head_on()) return;
+    if (!opt.mtp || V <= 0 || draft_head_on()) return;
     const int want = mtp_vocab_env();
     if (want <= 0) {  // (the full head drafts)
       if (!opt.dry && mtp_vocab_tier_env() > 0)
@@ -1373,8 +1285,7 @@
     draft_ids_ = ids;
     if (const int raw = mtp_vocab_tier_env(); raw > 0 && !opt.dry) {
       int n_trig = 0;
-      const bool spm = f_.get_str("tokenizer.ggml.model") == "gemma4";
-      draft_trig_ = build_mtp_vocab_triggers(V, in, f_.get_strs("tokenizer.ggml.tokens"), spm, &n_trig);
+      draft_trig_ = build_mtp_vocab_triggers(V, in, f_.get_strs("tokenizer.ggml.tokens"), &n_trig);
       LOG_INF("inferzero: ARC_MTP_VOCAB_TIER=%d: full-head fallback on non-ASCII (%d trigger tokens, "
               "hold %d rounds)\n", raw, n_trig, mtp_vocab_tier_hold(raw));
     }
@@ -1384,23 +1295,18 @@
   bool draft_head_on() const { return draft_head_.N > 0; }
 
   // ---------------------------------------------------------------- MTP speculative decoding (has_mtp)
-  // Drafts per verification pass: Qwen's DeltaNet keeps state copies after tokens 0 and 1 (two drafts); Gemma has
-  // no recurrent state, a rejected draft only moves the position back.
-  // (Qwen: one DeltaNet state copy per draft, allocated for --mtp-drafts; Gemma's drafter keeps no state)
+  // Drafts per verification pass: Qwen's DeltaNet keeps one state copy per draft, allocated for --mtp-drafts;
+  // on a model without recurrent state a rejected draft only moves the position back.
   static constexpr int kMaxDrafts = 7;  // (Qwen3.8's MTP block is trained for 7)
   // default MTP drafts per step (later ones chained while the block is confident, opt.mtp_min_p). With the
   // token-outer verification GEMVs (16 Oct night), code answers: 27B 3 -> 7 drafts 12.6 -> 14.7 tok/s, 35B 3 -> 5
-  // 34.2 -> 38.6; Indonesian prose equal (27B 7.0, 35B 23.4 / 23.1). 9B 2, 4B 3 (not re-measured); Gemma's drafter 2.
+  // 34.2 -> 38.6; Indonesian prose equal (27B 7.0, 35B 23.4 / 23.1). 9B 2, 4B 3 (not re-measured).
   // (Qwen3.8 Flash Next's MTP head, QUEUE F34, laptop, 128 code tokens: plain 6.65, 1 / 2 / 3 / 5 drafts 7.02 / 7.57 /
   //  7.84 / 7.06 tok/s; a verification pass reads every row's experts, from the SSD here: 3)
   int mtp_block_drafts() const {
-    return hp.gemma ? (hp.moe ? 3 : 2) : hp.hc ? 3 : hp.moe ? 5 : hp.n_embd >= 5120 ? 7 : hp.n_embd <= 2560 ? 3 : 2;
+    return hp.hc ? 3 : hp.moe ? 5 : hp.n_embd >= 5120 ? 7 : hp.n_embd <= 2560 ? 3 : 2;
   }
-  // (Gemma 4's drafter: 3, also on a layer split's earlier stages, which verify what the last one drafted: opt.mtp is
-  //  set there only when the last stage has the drafter, PpEngine::stage_options. Copy drafting alone: --mtp-drafts)
-  int max_drafts() const {
-    return gemma_mtp_ || (hp.gemma && opt.mtp && !pp_last()) ? 3 : std::clamp(opt.mtp_drafts, 2, kMaxDrafts);
-  }
+  int max_drafts() const { return std::clamp(opt.mtp_drafts, 2, kMaxDrafts); }
   // The MTP block's KV rows of the pending accepted drafts and of `tok`, as its own drafts would write them, when
   // another drafter (DFlash2, copy drafting) drafts this step: the block attends to every position once it drafts again
   // (without the rows: stale memory)
@@ -1492,11 +1398,6 @@
       if (pos + 1 + max_drafts > ctx) max_drafts = std::max(1, ctx - pos - 1);
       return dflash_draft(tok, max_drafts);
     }
-    if (gemma_mtp_) {
-      max_drafts = std::clamp(max_drafts, 1, std::clamp(opt.mtp_drafts, 1, this->max_drafts()));
-      if (pos + 1 + max_drafts > ctx) max_drafts = std::max(1, ctx - pos - 1);
-      return gemma_draft(tok, max_drafts);
-    }
     if (tp_on() && tp_) {  // (a split: the MTP layer is on GPU 0 or MTP is off; copy drafting above is the same on every shard)
       if (!mtp_split_on_) return {};
       return mtp_draft_split(tok, max_drafts);
@@ -1570,14 +1471,14 @@
     vrows_ = false;
     if (hp.hc && hp.ple_layer >= 0) hc_spec_save(tok);  // (before embed: it advances the token ids)
     else if (hp.qsa_own) qsa_spec_save();               // (the QSA 27B: its tails, engine_qwen.h)
-    ring_guard(T);  // (Gemma: a snapshot's rings' window, see Engine::forward)
+    att_guard(T);  // (a snapshot's rings' window, see Engine::forward)
     if (pp_first()) embed(toks.data(), T, 16);
     else {  // (a layer split's later stage: the stage before's rows, as forward)
-      pp_enter(toks.data(), 0, T, 16);
+      pp_enter(0, T, 16);
       if (has_ple()) ple_embed_tokens(toks.data(), T);
     }
     if (dfl_) dfl_window(pos, T);
-    spec_ = !hp.gemma;  // (a layer split's stage without the drafter too)
+    spec_ = true;  // (a layer split's stage without the drafter too)
     for (auto& L : layers_) run_layer(L, T, 16);
     fail_point();
     spec_ = false;
@@ -1607,8 +1508,7 @@
     vrows_ = false;
     const int nd = (int)last_drafts_.size();
     accepted = std::clamp(accepted, 0, nd);
-    if (!gemma_mtp_)
-      for (auto& L : layers_) {
+    for (auto& L : layers_) {
         if (!hp.recurrent(L.il)) continue;
         if (hp.mamba2) {
           if (accepted < nd) mamba_replay(L, accepted + 1);
@@ -1648,10 +1548,6 @@
       return;
     }
     CL_CHECK(clEnqueueCopyBuffer(cl_.queue, hver_, hlast_, accepted * E4, 0, E4, 0, nullptr, nullptr));
-    if (gemma_mtp_) {  // the drafter keeps no state of its own
-      last_drafts_.clear();
-      return;
-    }
     if (dfl_) {  // DFlash: the context of the token and the accepted drafts (rows 0 .. accepted of the pass)
       dfl_commit(0, 0, accepted + 1, pos - accepted - 1, dfl_src);
       if (dfl_used_) dfl_ema_ = 0.75 * dfl_ema_ + 0.25 * accepted;

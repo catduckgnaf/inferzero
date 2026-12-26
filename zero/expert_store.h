@@ -274,8 +274,8 @@ struct ExpertStore {
   static constexpr uint32_t kVersion = 1;
   static constexpr uint64_t kAlign = 4096;
 
-  // matrix i (0 gate, 1 up, 2 down) of a layer's experts: its tensor and the rows of one expert it takes (Gemma 4
-  // keeps gate and up in one tensor, ffn_gate_up_exps: per expert the gate rows, then the up rows; some
+  // matrix i (0 gate, 1 up, 2 down) of a layer's experts: its tensor and the rows of one expert it takes (some
+  // files keep gate and up in one tensor, ffn_gate_up_exps: per expert the gate rows, then the up rows; some
   // models' experts have no gate: a gate of zero rows, typed as the up matrix, so a record is its up and down rows)
   struct Src {
     const GgufTensor* t;
@@ -309,7 +309,7 @@ struct ExpertStore {
   }
 
   // Where the engine keeps a GGUF's expert file `file` (2026-11-09; before, every one went loose into zero\, and a
-  // deleted GGUF's stayed there unnoticed: a Gemma 4 26B's 12.3 GB):
+  // deleted GGUF's stayed there unnoticed: a 26B's 12.3 GB):
   //   a GGUF inside the data folder (%USERPROFILE%\.inferzero\models, zero\models): next to it, so deleting the
   //     model's file or folder is where its expert file is too;
   //   a GGUF elsewhere (the Hugging Face cache, another drive, which the engine does not write into):
@@ -444,7 +444,7 @@ struct ExpertStore {
         const Src m = src(f, prefixes[l], i);
         const GgufTensor& t = *m.t;
         L.type[i] = rec_type(t.type);  // (the record's type: the source's, or Q8_0 for a float one, float_to_q8)
-        // (a 32-value block type whose rows are not whole superblocks, Flash Next's K = 640 and Gemma 4 26B's 704
+        // (a 32-value block type whose rows are not whole superblocks, Flash Next's K = 640
         // down rows, is padded with zero blocks to padded_k: quants.h pad_small_block_rows)
         const uint64_t rows = rec_rows(m.rows, i, down_rows), nsb = (uint64_t)padded_k((int)t.dims[0]) / 256;
         L.part[i] = rows * nsb * (uint64_t)raw_padded_sb_bytes(L.type[i]);
@@ -1184,7 +1184,7 @@ struct ExpertStore {
       uint8_t* buf = bb.p;
       if (!buf) throw std::runtime_error("out of memory writing the expert file");
       // ---- (2026-11-19) a batch's source rows read in order before the threads convert them. A batch's G experts
-      //      are one contiguous range of rows in each expert tensor (gate, up, down; Gemma 4's gate_up holds both
+      //      are one contiguous range of rows in each expert tensor (gate, up, down; a gate_up tensor holds both
       //      halves of each expert), so the source is read as up to three large ranges a batch: big sequential
       //      reads, where the threads reading the mapping themselves made ~3 x G small scattered ones (an external
       //      USB disk ran at ~17 MB/s, and hung under them). The next batch's ranges are prefetched while this one

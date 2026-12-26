@@ -60,8 +60,7 @@
       if (!ink_ && !glim_ && offered.is_array() && offered.size() && (tc.str() == "required" || !fname.empty() ||
                                               !tc["function"]["name"].str(tc["name"].str()).empty())) {
         force_tool_on = true;
-        force_tool = gemma_ ? "<|tool_call>call:" + (fname.empty() ? std::string() : fname + "{")
-                     : ds41_ ? std::string(deepseek::kNlCalls) + "\n" + deepseek::kInvoke +
+        force_tool = ds41_ ? std::string(deepseek::kNlCalls) + "\n" + deepseek::kInvoke +
                                    (fname.empty() ? std::string() : fname + "\">\n")
                      : chonk_ ? nemochonk::kCalls + (fname.empty() ? std::string() : fname + nemochonk::kArgs)
                             : "<tool_call>\n<function=" + (fname.empty() ? std::string() : fname + ">\n");
@@ -84,14 +83,13 @@
         jc = std::make_unique<jcon::Checker>(sch.is_object() ? sch : Json::object(), false);
       }
     }
-    // tool calls (Gemma 4 and Qwen formats): while a call is open, only tokens that keep it well formed and fitting
-    // its tool's schema (tools/tool_constraint.h; ARC_TOOL_CONSTRAINT=0 turns it off)
+    // tool calls (the Qwen and NemoChonk formats): while a call is open, only tokens that keep it well formed and
+    // fitting its tool's schema (tools/tool_constraint.h; ARC_TOOL_CONSTRAINT=0 turns it off)
     std::unique_ptr<tcon::ToolCon> tcc;
     {
       const char* e = getenv("ARC_TOOL_CONSTRAINT");
       if (input.constrain_tools && offered.is_array() && offered.size() && !no_calls && !(e && std::string(e) == "0")) {
-        if (gemma_) tcc = std::make_unique<tcon::GemmaCall>(offered);
-        else if (chonk_) tcc = std::make_unique<tcon::NemoCall>(offered);
+        if (chonk_) tcc = std::make_unique<tcon::NemoCall>(offered);
         // Inkling 2, DeepSeek and Muse Glimmer have no tool constraint yet.
         else if (!ink_ && !ds41_ && !glim_) tcc = std::make_unique<tcon::QwenCall>(offered);
         if (tcc && tcc->empty()) tcc.reset();
@@ -217,7 +215,7 @@
 
     // ---- prompt processing (with prefix reuse)
     const auto t_prompt = clk::now();
-    // end of the system prompt (the start of the second turn; Gemma's first turn follows <bos>): every conversation
+    // end of the system prompt (the start of the second turn): every conversation
     // of a client (Pi: its system prompt and tool list, ~4K tokens) shares it
     const size_t sys_cut = system_end(P, input.sys_tokens);
     // ("cache_prompt": false, llama.cpp's request option, e.g. for benchmarks: the whole prompt evaluated; no cached
@@ -242,7 +240,7 @@
       cached_.clear();
     }
     cur_saved_ = false;
-    // start of the last turn header "<|im_start|>assistant\n" (Gemma: "<|turn>model\n"). The next request of the
+    // start of the last turn header "<|im_start|>assistant\n". The next request of the
     // conversation diverges after it (the reply as the template renders it) or, after an aborted or failed reply that
     // the client drops (Pi does), right inside it: a snapshot here serves both.
     // (Inkling 2: no generation prompt, the model writes its own <|message_model|>: the turn starts at the prompt's end,
@@ -259,7 +257,7 @@
       for (size_t i = P.size(); i-- > 0;)
         if (P[i] == close) { turn_cut = i + 1; break; }
     }
-    if (!jinja_ && !ink_ && !ds41_ && !chonk_ && im_start_ >= 0)
+    if (!ink_ && !ds41_ && !chonk_ && im_start_ >= 0)
       for (size_t i = gen_cut; i-- > 0;) {
         if (P[i] != im_start_ || i + 1 >= P.size() || tok_.piece(P[i + 1]) != "user") continue;
         std::string head;
@@ -410,7 +408,7 @@
           lost_.add(P, segment_to);
           LOG_DBG("prompt checkpoints after the cancel:%s\n", ckpts_at().c_str());
         }
-        if (eng_.pos < (int)done) cached_.clear();  // (Gemma: reset)
+        if (eng_.pos < (int)done) cached_.clear();
         else cached_.insert(cached_.end(), P.begin() + done, P.begin() + eng_.pos);
         done = eng_.pos;
         gone = true;
@@ -436,7 +434,7 @@
     static const bool passes = getenv("ARC_MEDIA_PASSES") != nullptr;
     const bool inline_media = !passes && !spans.empty() && eng_.media_inline_ok() && qvision_ &&
                               std::all_of(spans.begin(), spans.end(), [&](const ImgSpan& s2) {
-                                return s2.causal && (s2.gw > 0 || ink_ || glim_) &&
+                                return (s2.gw > 0 || ink_ || glim_) &&
                                        (int)(s2.embd->size() / s2.n) == eng_.hp.n_embd;
                               });
     if (inline_media) {
@@ -476,7 +474,7 @@
         if (client_gone()) return false;
         const int width = (int)(sp->embd->size() / sp->n);
         for (int o = 0; o < sp->n;) {
-          const int k = sp->causal ? std::min(eng_.max_chunk, sp->n - o) : sp->n;
+          const int k = std::min(eng_.max_chunk, sp->n - o);
           std::vector<int> rp;
           if (sp->gw > 0) {  // (t, h, w) = start + shift + (0, row, column) over the merged-token grid
             const int t = (int)sp->start + shift_at(sp->start);
@@ -488,7 +486,7 @@
               rp[3 * i + 2] = t + r % sp->gw;
             }
           }
-          logits = eng_.forward_embd(sp->embd->data() + (size_t)o * width, k, !sp->causal, sp->start + o + k >= P.size(),
+          logits = eng_.forward_embd(sp->embd->data() + (size_t)o * width, k, sp->start + o + k >= P.size(),
                                      rp.empty() ? nullptr : rp.data());
           o += k;
         }
@@ -502,8 +500,8 @@
     bool ok = true;  // the prompt was processed up to where the stage aimed
     if (sys_cut > done && sys_cut < gen_cut) {
       ok = feed(sys_cut);
-      // (Gemma 4's rings resume anywhere in their cache, rewind(); the shared attention's, Muse Glimmer, also from a
-      //  host snapshot carrying their window, once the rings have moved past the system prompt's)
+      // (the shared attention's rings, Muse Glimmer: the host snapshot carries their window, for once they have moved
+      //  past the system prompt's)
       if (ok && (!rings_ || eng_.att_rings())) eng_.snapshot_host();
       if (ok) save_prefix(P, sys_cut, folder);
     }
@@ -519,7 +517,7 @@
     // path only). Layer-major just in time: between the engine's own segments of up to 16,384 tokens (jit_step), as a
     // shorter piece would decode every matrix again. Until 2026-12-25 it took none, and no stage but the first did: an
     // agent's tool results after one user message had none either (#239)
-    // (ring models: the shared attention's, Muse Glimmer, whose checkpoints carry the window; Gemma 4's none)
+    // (ring models, Muse Glimmer: the checkpoints carry the window)
     if (ok && !client_gone() && (!rings_ || eng_.att_rings()) && spans.empty() &&
         eng_.ckpt_cap() > 0) {
       const size_t mc = (size_t)std::max(1, eng_.max_chunk);
@@ -569,12 +567,7 @@
     // ---- generation
     Sampler sampler(sp);
     std::unique_ptr<chat::OutputParserBase> parser_p;
-    if (gemma_) {  // (the prompt may end with an opened thought block: Gemma 4 after a tool response, thinking on)
-      static const std::string opened = "<|channel>thought\n";
-      const bool in_thought = prompt.size() >= opened.size() && prompt.compare(prompt.size() - opened.size(), opened.size(), opened) == 0;
-      parser_p = std::make_unique<gemma4::OutputParser>(in_thought, tools);
-    }
-    else if (ink_) parser_p = std::make_unique<inkling::OutputParser>();  // (Inkling 2: src/chat_inkling.h)
+    if (ink_) parser_p = std::make_unique<inkling::OutputParser>();  // (Inkling 2: src/chat_inkling.h)
     // (Muse Glimmer, src/chat_glimmer.h: with thinking off the prompt opened the answer, a message to=user)
     else if (glim_) parser_p = std::make_unique<glimmer::OutputParser>(co.enable_thinking ? "" : "user", tools);
     else if (chonk_) parser_p = std::make_unique<nemochonk::OutputParser>();
@@ -689,7 +682,7 @@
     }
     // (Qwen4, DeepSeek-V4.1: "</think>" alone, as their formats write a closed reasoning: no newlines around it)
     // (Muse Glimmer: the reasoning message ended, one to the user opened)
-    const std::vector<int> close_think = tok_.encode(gemma_ ? "<channel|>" : ink_ ? "<|end_message|><|message_model|><|content_text|>"
+    const std::vector<int> close_think = tok_.encode(ink_ ? "<|end_message|><|message_model|><|content_text|>"
                                                      : glim_ ? "<|eom|><|start|>assistant to=user<|message|>"
                                                      : chonk_ ? nemochonk::kThinkEnd
                                                      : q4_ || ds41_ || nemo_ ? "</think>" : "\n</think>\n\n", true);
@@ -727,7 +720,7 @@
     clk::time_point dg_t0;
     size_t dg_g0 = 0;
     int n_plain_auto = 0;
-    // (per drafter for the log: [0] the MTP block / Gemma drafter, [1] DFlash2; steps, drafts, accepted)
+    // (per drafter for the log: [0] the MTP block, [1] DFlash2; steps, drafts, accepted)
     int dr_steps[2] = {0, 0}, dr_drafts[2] = {0, 0}, dr_acc[2] = {0, 0}, dr_cur = 0;
     size_t call_from = std::string::npos;  // where the open tool call's text starts (after <|tool_call>)
     int n_tool_tok = 0, n_tool_fixed = 0;   // tokens drawn inside tool calls; of them, a refused first choice
@@ -806,7 +799,7 @@
           t = forced.front();
           forced.erase(forced.begin());
           took_forced = true;
-        } else if (tcc && call_from != std::string::npos && (gemma_ || answering)) {  // (Qwen calls only after reasoning)
+        } else if (tcc && call_from != std::string::npos && answering) {  // (Qwen calls only after reasoning)
           // inside a tool call: a token that keeps the call valid. As the JSON output (#145, 2026-12-10, llama.cpp's
           // order): the whole chain's draw, then one test of the drawn token; the allowed tokens' draw only when it
           // is refused (tools/sampler.h sample_first). The first token tested is the drawn one, so the counter is the
@@ -950,7 +943,7 @@
       }
       // (a Qwen model that ends its answer inside the reasoning, with no call there that counts (chat::calls_at_end):
       //  the reasoning is closed once, as at the end of the thinking budget, and the model goes on to its answer)
-      if (in_think && !gemma_ && !ink_ && !ds41_ && !glim_ && forced.empty() &&
+      if (in_think && !ink_ && !ds41_ && !glim_ && forced.empty() &&
           std::find(stop_ids_.begin(), stop_ids_.end(), t) != stop_ids_.end() &&
           text.find(think_close_) == std::string::npos && !(chonk_ && text.empty()) &&
           (force_tool_on || chat::calls_at_end(text, tools, true) == std::string::npos)) {
@@ -1027,7 +1020,7 @@
         // (Qwen: a <tool_call> its reasoning writes is no call: taken as one, the answer after </think> failed the
         //  constraint at every token, each a scan of the whole vocabulary, and the real call went unchecked)
         const bool thinking = chonk_ ? !nemochonk::past_reasoning(text)
-                                     : !gemma_ && co.enable_thinking && text.find(think_close_) == std::string::npos;
+                                     : co.enable_thinking && text.find(think_close_) == std::string::npos;
         if (call_from == std::string::npos && !thinking) {
           const size_t o = text.find(tcc->open(), from);
           if (o != std::string::npos) call_from = o + strlen(tcc->open());
@@ -1148,7 +1141,7 @@
     // ARC_LOG_TOOLCALLS=file: every answer that writes a tool call, raw text and parsed calls (to see what a model
     // wrote when a call fails), one JSON line each
     if (const char* lf = getenv("ARC_LOG_TOOLCALLS")) {
-      const char* opener = gemma_ ? "<|tool_call>" : ink_ ? "<|content_invoke_tool" : ds41_ ? deepseek::kCalls
+      const char* opener = ink_ ? "<|content_invoke_tool" : ds41_ ? deepseek::kCalls
                            : chonk_ ? nemochonk::kCalls : "<tool_call>";
       if (text.find(opener) != std::string::npos) {
         Json j = Json::object(), pc = Json::array();

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Gemma 4's code is taken out, to be written anew.** This version does not run Gemma 4: runz, the server and the model
+  list say so for such a file, in one line, and a chat request that names a Gemma 4 model gets a 400 instead of another
+  model's answer. With it go its drafter, its image and audio encoders, its chat format, its entries in the launchers
+  and in `setup`, Gemma 4 E4B as a transcript model, and the switches `ARC_G4_*`. The releases before this one keep
+  running it. Every other model computes what it did.
 - **Stopping the server keeps the open chat.** With a session cache on (the launchers' default), Ctrl+C, `docker stop`,
   a closed console window and the Linux launcher ended the server without saving the chat it held, so the next start
   read it all again; and with `--no-webui` `zero-server stop` and `restart` could not save it either, without a word.

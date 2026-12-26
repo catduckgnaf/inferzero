@@ -1,6 +1,6 @@
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 // Non-GEMM kernels of the forward passes (norms, activation quantization, Gated DeltaNet, RoPE, attention,
-// Gemma 4 and MTP helpers). Activation quantization layout matches kernels/gemm.cl.
+// MTP helpers). Activation quantization layout matches kernels/gemm.cl.
 // The first part of them (KernelParts in zero/clrt.h): the common definitions, the norms and activation
 // quantization, Whisper's helpers and Gated DeltaNet; the parts after it are ops_attn.cl, ops_attn_g.cl, ops_vit.cl,
 // ops_flashnext.cl and ops_dflash.cl, each built with the ones before it.
@@ -10,9 +10,9 @@
 #ifndef SB
 #define SB 1
 #endif
-// Gemma 4's float attention: the K rows in f32 (-DK_F16: in f16, Qwen3 dense: its float attention reads half the K
-// bytes. Qwen3-ASR, 72-token prompt against f32: KL < 0.00001 either way (max 0.00004); attention -10 %, one token
-// at 2048 of context 26.8 -> 27.9 tok/s; Gemma 4 too since 2026-11-11, ARC_G4_KF16=0: f32)
+// The float attention (ops_attn_g.cl): the K rows in f32 (-DK_F16: in f16, half the K bytes to read. Qwen3-ASR,
+// 72-token prompt against f32: KL < 0.00001 either way (max 0.00004); attention -10 %, one token at 2048 of context
+// 26.8 -> 27.9 tok/s)
 #ifdef K_F16
 #define KC_T half
 #define KLD16(p) vload_half16(0, p)
@@ -34,7 +34,6 @@
 // shared expert's swiglu_quant in the routed experts' gate / up launch: the same functions, so the same bytes;
 // zero/engine_setup.h swq_src)
 inline float silu(float x) { return x / (1.0f + exp(-x)); }
-inline float gelu_tanh(float x) { return 0.5f * x * (1.0f + tanh(0.7978845608f * (x + 0.044715f * x * x * x))); }
 
 // Quantizes superblock s of row m to int8. Lane l holds v[i] = element s*256 + 16*l + i.
 // Scale per 256 elements (asc [K/256][M]) or, with act32, per 32 elements (asc [K/32][M]).
@@ -113,9 +112,9 @@ inline float relu2(float x) {
 #endif
   return r * r;
 }
-// superblock s of row m of y = silu(gate) * up (or gelu_tanh(gate) * up; with `fused` gr holds y already), quantized:
+// superblock s of row m of y = silu(gate) * up (with `fused` gr holds y already), quantized:
 // swiglu_quant's body, and moe_gateup_q's -DGU_SWQ row (decode_moe.cl). gr: the row, [gate | up] (2F) or y (F)
-inline void swiglu_sb(__global const float* gr, int F, int s, int m, int M, bool valid, int fused, int gelu,
+inline void swiglu_sb(__global const float* gr, int F, int s, int m, int M, bool valid, int fused,
                       __global char* aq, __global float* asc, __global ushort* absum, int act32) {
   const int lane = get_sub_group_local_id();
   const int base = s * 256 + 16 * lane;
@@ -141,18 +140,13 @@ inline void swiglu_sb(__global const float* gr, int F, int s, int m, int M, bool
       const float16 u = vload16(0, gr + F + base);
       const float uv[16] = {u.s0, u.s1, u.s2, u.s3, u.s4, u.s5, u.s6, u.s7,
                             u.s8, u.s9, u.sa, u.sb, u.sc, u.sd, u.se, u.sf};
-      if (gelu) {
-#pragma unroll
-        for (int i = 0; i < 16; ++i) v[i] = gelu_tanh(gv[i]) * uv[i];
-      } else {
 #ifdef SWI_CLAMP  // (DeepSeek-V4.1's shared expert: silu(min(g, L)) * clamp(u, -L, L))
 #pragma unroll
-        for (int i = 0; i < 16; ++i) v[i] = silu(fmin(gv[i], SWI_CLAMP)) * clamp(uv[i], -SWI_CLAMP, SWI_CLAMP);
+      for (int i = 0; i < 16; ++i) v[i] = silu(fmin(gv[i], SWI_CLAMP)) * clamp(uv[i], -SWI_CLAMP, SWI_CLAMP);
 #else
 #pragma unroll
-        for (int i = 0; i < 16; ++i) v[i] = silu(gv[i]) * uv[i];
+      for (int i = 0; i < 16; ++i) v[i] = silu(gv[i]) * uv[i];
 #endif
-      }
     }
   }
   quant_store16(v, s, m, M, F, aq, asc, absum, act32);
@@ -513,10 +507,10 @@ __kernel void rmsnorm_h8r(__global const float* x, int row_off, __global const f
 #endif  // H8NORM
 
 
-// y = silu(gate) * up (or gelu_tanh(gate) * up) from gu[m] = [gate(F) | up(F)], quantized (K = F).
+// y = silu(gate) * up from gu[m] = [gate(F) | up(F)], quantized (K = F).
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void swiglu_quant(__global const float* gu, int F, int M, int M_valid, __global char* aq,
-                           __global float* asc, __global ushort* absum, int act32, int fused, int gelu) {
+                           __global float* asc, __global ushort* absum, int act32, int fused) {
   const int m = get_group_id(1);
   const bool valid = m < M_valid;
   // gu rows: [gate | up] (2F), or with `fused` the GEMM already wrote silu(gate) * up (F)
@@ -525,7 +519,7 @@ __kernel void swiglu_quant(__global const float* gu, int F, int M, int M_valid, 
   // launches (16 * F/256, M) with local (16, 1), one sub-group per superblock
   const int nsg = get_num_groups(0) * get_num_sub_groups();
   for (int s = get_group_id(0) * get_num_sub_groups() + get_sub_group_id(); s < F / 256; s += nsg)
-    swiglu_sb(gr, F, s, m, M, valid, fused, gelu, aq, asc, absum, act32);
+    swiglu_sb(gr, F, s, m, M, valid, fused, aq, asc, absum, act32);
 }
 
 // ---- Whisper (zero/whisper_engine.h): its LayerNorms and the GELU of its FFN together with the next GEMM's

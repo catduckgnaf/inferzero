@@ -562,8 +562,8 @@
       linear("dsp_gate", L.gate, 16, dsp_gu_, 2 * F, 0, 0, true);
       linear("dsp_up", L.up, 16, dsp_gu_, 2 * F, F, 0, true);
       {
-        int FF = F, MM = 16, TT = B, a32 = 1, fused = 0, gelu = 0;
-        set_args(k_swiglu_, 0, dsp_gu_, FF, MM, TT, aq_, asc_, absum_, a32, fused, gelu);
+        int FF = F, MM = 16, TT = B, a32 = 1, fused = 0;
+        set_args(k_swiglu_, 0, dsp_gu_, FF, MM, TT, aq_, asc_, absum_, a32, fused);
         run_rows_quant("dsp_swiglu", F, B, 16);
       }
       linear("dsp_down", L.down, 16, dsp_t_, E, 0, 0, true);

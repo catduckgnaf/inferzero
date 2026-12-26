@@ -70,7 +70,7 @@ inline void v4r_wht(float* v) {
 
 // RoPE angles for attn_prep -DROPE_TAB (the engine's ARC_ROPE_TAB): a pass's rows pos0 .. pos0 + M - 1, once for all
 // its layers. rt[m] = the n_half cosines, then the n_half sines of theta = pos * theta_scale^i, the expressions
-// attn_prep computes without the table, so its results are bit for bit the same. Not Gemma's rope_table
+// attn_prep computes without the table, so its results are bit for bit the same. Not the float attention's rope_table
 // (ops_attn_g.cl): that one computes base^(-2i/hd), as attn_prep_g does, which rounds differently, and stores each
 // cosine next to its sine. grid (n_half, M)
 __kernel void rope_table_q(__global float* rt, int n_half, int pos0, float theta_scale) {
@@ -842,8 +842,8 @@ __kernel void attn_gate_h8r(__global const float* att, __global const float* qkv
 // (P's packing, its quantization, the online softmax's step and exp2: the shared tile functions, kernels/gemm/tile.h.cl,
 //  the ops part in front of this one)
 // Scales: q [row][head][SB], K and V [cache block][SB][16 keys], SB scale blocks per row (-DSB): 1 = one per row
-// (Qwen), KC = one per 64-dim block (Gemma 4, whose V rows have a few large dims that a per-row scale would let
-// swamp the rest). The GEMM-like loops always go over the KC 64-dim chunks of a row.
+// (Qwen), KC = one per 64-dim block (the precise KV8 cache: a row with a few large dims, which a per-row scale would
+// let swamp the rest). The GEMM-like loops always go over the KC 64-dim chunks of a row.
 // Scores of a 16-key tile for HS q heads (lane = key): int8 DP4a sums scaled by q and K scales -> sacc.
 // KW_EXPR reads K word w of chunk c for this lane's key; sob = scale index of (tile, block 0, this lane).
 #if SB == 1 && HS >= 4

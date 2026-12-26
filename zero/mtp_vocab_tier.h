@@ -18,8 +18,8 @@ struct MtpVocabTierState {
 inline int mtp_vocab_tier_hold(int env_val) { return env_val == 1 ? 32 : env_val > 1 ? env_val : 0; }
 
 // Returns true if the token string contains any codepoint outside ASCII (allowing GPT-2 byte-level BPE printable
-// control/space slots U+0100..U+0121, or SentencePiece U+2581 when spm is true) or malformed UTF-8.
-inline bool mtp_vocab_token_non_ascii(const std::string& s, bool spm) {
+// control/space slots U+0100..U+0121) or malformed UTF-8.
+inline bool mtp_vocab_token_non_ascii(const std::string& s) {
   for (size_t p = 0; p < s.size();) {
     const uint8_t b0 = (uint8_t)s[p];
     uint32_t cp = 0;
@@ -46,7 +46,7 @@ inline bool mtp_vocab_token_non_ascii(const std::string& s, bool spm) {
     } else {
       return true;
     }
-    const bool ascii = spm ? (cp < 128 || cp == 0x2581) : (cp < 128 || (cp >= 256 && cp <= 289));
+    const bool ascii = cp < 128 || (cp >= 256 && cp <= 289);
     if (!ascii) return true;
   }
   return false;
@@ -54,13 +54,13 @@ inline bool mtp_vocab_token_non_ascii(const std::string& s, bool spm) {
 
 // Marks out-of-subset tokens whose UTF-8 text is non-ASCII (or missing/malformed) as fallback triggers.
 inline std::vector<uint8_t> build_mtp_vocab_triggers(int V, const std::vector<char>& in_subset,
-                                                     const std::vector<std::string>* tokens, bool spm,
+                                                     const std::vector<std::string>* tokens,
                                                      int* out_count = nullptr) {
   std::vector<uint8_t> trig((size_t)std::max(0, V), 0);
   int count = 0;
   for (int id = 0; id < V; ++id) {
     if (id < (int)in_subset.size() && in_subset[id]) continue;
-    if (!tokens || id >= (int)tokens->size() || mtp_vocab_token_non_ascii((*tokens)[id], spm)) {
+    if (!tokens || id >= (int)tokens->size() || mtp_vocab_token_non_ascii((*tokens)[id])) {
       trig[id] = 1;
       ++count;
     }

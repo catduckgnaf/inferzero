@@ -8,7 +8,7 @@
 //      ATT_DSPLIT=HG,NSUB (attn_dsplit with HG heads per sub-group, NSUB dim groups), ATT_OLD (the attn_split /
 //      attn_decode path: ATT_SPLIT / ATT_DECODE force one, ATT_HS heads per sub-group), ATT_SMAX / ATT_TARGET /
 //      ATT_SLEN (split length choice)
-// e.g. Gemma 4 12B global layers: (defaults); its sliding layers: ATT_HD=256 ATT_NKV=8 ATT_WIN=1024
+// e.g. global layers of 512-wide heads: (defaults); its sliding layers: ATT_HD=256 ATT_NKV=8 ATT_WIN=1024
 #include "../src/clrt.h"
 #include <algorithm>
 #include <cmath>

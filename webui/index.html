@@ -557,11 +557,15 @@ details[open].think > div { animation: fade-up .2s var(--ease-out); }
           <option value="id,en">Indonesian + English mixed</option>
         </select>
         <select id="trmodel" aria-label="Speech model" hidden
-          title="Qwen3-ASR: the most complete on noisy, mixed Indonesian and English; one text per part of up to 4 minutes, no timestamps; always greedy; a glossary helps it most. Gemma 4 E4B (greedy): the most readable on clear speech, but it can add sentences over noise or silence; the server switches its chat model to E4B. Whisper large-v3: segments with every word's time; Accurate (beam 5) or Fast (greedy). A live recording's text as it is spoken is Whisper's; the model chosen here does the pass after Stop">
-          <option value="qwen3-asr">Model: Qwen3-ASR</option><option value="e4b">Model: Gemma 4 E4B</option>
+          title="Qwen3-ASR: the most complete on noisy, mixed Indonesian and English; one text per part of up to 4
+minutes, no timestamps; always greedy; a glossary helps it most.
+Whisper large-v3: segments with every word's time; Accurate (beam 5) or Fast (greedy).
+A live recording's text as it is spoken is Whisper's; the model chosen here does the pass after Stop">
+          <option value="qwen3-asr">Model: Qwen3-ASR</option>
           <option value="whisper">Model: Whisper</option>
         </select>
-        <select id="trbeam" aria-label="Accuracy" title="Whisper only: Accurate: beam search (5 candidates, ~25 % slower); Fast: greedy (Qwen3-ASR and Gemma 4 E4B are always greedy)">
+        <select id="trbeam" aria-label="Accuracy"
+          title="Whisper only: Accurate: beam search (5 candidates, ~25 % slower); Fast: greedy (Qwen3-ASR always is)">
           <option value="5">Accurate (beam 5)</option><option value="1">Fast (greedy)</option>
         </select>
         <select id="trkeep" aria-label="Recordings kept as" title="How a live recording is kept once transcribed: WAV is lossless (best for transcribing it again with another model), ~5.5 MB a minute a track; MP3 per minute: 96 kbps ~0.7 MB, 128 ~0.96, 192 ~1.4, 320 ~2.4 (one track, a microphone: at most 128, Windows' MP3 encoder takes no higher for mono; two tracks, a meeting: all of them); M4A (AAC) sounds better than MP3 at the same bitrate, 96-192 kbps, mono and stereo alike">
@@ -607,8 +611,10 @@ details[open].think > div { animation: fade-up .2s var(--ease-out); }
         </div>
         <div class="sec">
           <h3>Voice (Talk)</h3>
-          <div class="opt"><div class="lab">Speech<small id="speechhelp">What writes voice messages and Talk as text for the model (E4B only while chatting with E4B; otherwise Qwen3-ASR, or Whisper)</small></div>
-            <select id="speech" aria-label="Speech"><option value="qwen3-asr">Qwen3-ASR writes it</option><option value="whisper">Whisper writes it</option><option value="e4b">Gemma 4 E4B writes it</option></select></div>
+          <div class="opt"><div class="lab">Speech<small id="speechhelp">What writes voice messages and Talk as text
+            for the model: Qwen3-ASR, or Whisper</small></div>
+            <select id="speech" aria-label="Speech"><option value="qwen3-asr">Qwen3-ASR writes it</option><option
+              value="whisper">Whisper writes it</option></select></div>
           <div class="opt"><div class="lab">Voice<small>Reads the answers aloud in Talk mode (Windows: Settings &gt; Time &amp; language &gt; Speech adds voices; Edge has natural online voices)</small></div></div>
           <div class="opt"><select id="tts" aria-label="Voice" style="max-width:100%;flex:1"></select></div>
           <div class="opt"><div class="lab">Speaking rate<small>1 = normal</small></div><input type="number" id="ttsrate" step="0.1" min="0.5" max="2" value="1.1" aria-label="Speaking rate"></div>
@@ -701,7 +707,11 @@ details[open].think > div { animation: fade-up .2s var(--ease-out); }
       <div class="attachments" id="atts"></div>
       <div id="vstat" hidden></div>
       <div class="composer">
-        <button class="iconbtn" id="attach" title="Attach images (Qwen3.5 / 3.8, Gemma 4), audio (Gemma 4 E4B / 12B) or text files" aria-label="Attach"><svg viewBox="0 0 24 24"><path d="M16.5 6v11.5a4 4 0 0 1-8 0V5a2.5 2.5 0 0 1 5 0v10.5a1 1 0 0 1-2 0V6H10v9.5a2.5 2.5 0 0 0 5 0V5a4 4 0 0 0-8 0v12.5a5.5 5.5 0 0 0 11 0V6h-1.5z"/></svg></button>
+        <button class="iconbtn" id="attach"
+          title="Attach images (a model that reads images), audio (a model that hears it) or text files"
+          aria-label="Attach"><svg viewBox="0 0 24 24"><path d="M16.5 6v11.5a4 4 0 0 1-8 0V5a2.5 2.5
+          0 0 1 5 0v10.5a1 1 0 0 1-2 0V6H10v9.5a2.5 2.5 0 0 0 5 0V5a4 4 0 0 0-8 0v12.5a5.5 5.5 0 0 0 11
+          0V6h-1.5z"/></svg></button>
         <button class="iconbtn" id="projfiles" hidden title="OCR files from this chat's project folder (read where they are, not uploaded)" aria-label="Project files"><svg viewBox="0 0 24 24"><path d="M10 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-8l-2-2zm2 5v3h3v2h-3v3h-2v-3H7v-2h3V9h2z"/></svg></button>
         <input type="file" id="file" accept="image/*,audio/*,text/*,.md,.json,.csv,.tsv,.docx,.pdf,.xlsx,.xlsm,.pptx,.py,.js,.ts,.html,.css,.c,.cpp,.h,.cs,.java,.go,.rs,.ps1,.sh,.yaml,.yml,.toml,.xml,.sql,.txt" multiple hidden>
         <div class="pill"><textarea id="input" rows="1" placeholder="Type a message (@ attaches a saved file)" aria-label="Message"></textarea></div>
@@ -802,9 +812,8 @@ function loadPrefs() {
   $("temp").disabled = $("temp").hidden = !$("tempon").checked;
   if (prefs.sys) $("sys").value = prefs.sys;
   $("theme").value = prefs.theme || "";
-  // (before 2026-11-04: "whisper" (the server's speech to text) or "model" (the model heard the clip, also 12B, whose
-  //  transcripts were poor): "model" becomes E4B, which writes it while the chat is with E4B)
-  $("speech").value = prefs.speech === "model" ? "e4b" : ["qwen3-asr", "whisper", "e4b"].includes(prefs.speech) ? prefs.speech : "qwen3-asr";
+  // (an earlier "model" or "e4b", a chat model writing it, is the default's now)
+  $("speech").value = ["qwen3-asr", "whisper"].includes(prefs.speech) ? prefs.speech : "qwen3-asr";
   applyTheme();
 }
 function savePrefs() {
@@ -1184,11 +1193,8 @@ async function refreshModel() {
     //  loaded: the next answer loads it, and the caps are read again after it, as after a switch)
     const loaded = models.find((m) => m.loaded), cur = loaded || models[0];
     if (cur) {
-      // (the server's model changed under the page: another model started outside it, the pick is dropped too; or
-      //  Gemma 4 E4B loaded by the speech service for a transcript, not the user's choice: the page keeps its model)
-      const speech = loadedId && cur.id !== loadedId && caps.chatAsr && cur.id === caps.chatAsr;
-      if (speech) pickedId = pickedId || modelId;
-      else if (loadedId && cur.id !== loadedId && pickedId === loadedId) pickedId = "";
+      // (the server's model changed under the page: another model started outside it, the pick is dropped too)
+      if (loadedId && cur.id !== loadedId && pickedId === loadedId) pickedId = "";
       loadedId = loaded ? cur.id : "";
       if (pickedId && !modelOf(pickedId)) pickedId = "";
       // (none loaded: the page's own model stays, not the catalog's first)
@@ -1217,13 +1223,12 @@ async function refreshModel() {
     hasVision = !!p.vision;  // (web_fetch: an image it opens is shown to the model)
     if (p.n_ctx) ctxLen = p.n_ctx;
     // (speech_to_text: Whisper on this server, {"model": id}: voice for every model; without it, audio goes to a
-    //  model that hears it itself, Gemma 4 E4B / 12B)
+    //  model that hears it itself)
     const stt = p.speech_to_text || p.whisper;  // (the server reports it as "whisper": {model, device, max_minutes})
     caps = { thinking: p.thinking !== false, efforts: Array.isArray(p.reasoning_effort) ? p.reasoning_effort : [], sampling: p.sampling || null,
       thinkAlways: !!p.thinking_always, effortDefault: p.reasoning_effort_default || "",
       stt: stt ? (typeof stt === "object" && stt.model ? String(stt.model) : "whisper") : "", slots: p.stats?.slots || 1,
       asr: stt && typeof stt === "object" && stt.asr ? String(stt.asr) : "",  // (Qwen3-ASR next to Whisper, --asr)
-      chatAsr: stt && typeof stt === "object" && stt.chat_asr ? String(stt.chat_asr) : "",  // (Gemma 4 E4B)
       // (false: Qwen3-ASR alone, --asr without --whisper: no Whisper to choose, no live text while recording)
       whisper: !!stt && !(typeof stt === "object" && stt.whisper === false),
       ocr: !!p.ocr };  // (an OCR model: the server asks it with its own task prompts, tools/server_ocr.h)
@@ -1232,7 +1237,6 @@ async function refreshModel() {
       const s = (await (await fetch("/v1/server/memory")).json()).speech || {};
       caps.asrCan = !!s.asr_can_load;
       caps.whisperCan = !!s.whisper_can_load;
-      if (!caps.chatAsr && s.chat_asr) caps.chatAsr = String(s.chat_asr);  // (E4B with speech to text unloaded)
     } catch (e) {}
     $("input").placeholder = caps.ocr ? "OCR: add an image and send (its text), or name the task: dokumen, tabel, rumus, json + the fields"
       : "Type a message (@ attaches a saved file)";
@@ -1662,7 +1666,7 @@ function updateButtons() {
   $("projfiles").hidden = rec.on || !caps.ocr || !projectOf(convId);  // (an OCR model in a project's chat: ocrProjectPick)
   document.querySelector(".pill").hidden = rec.on;
   $("talk").classList.toggle("on", voice.on);
-  const how = sttOn() ? "written by " + sttEngine().name + ", for every model" : "Gemma 4 E4B / 12B, which hear audio";
+  const how = sttOn() ? "written by " + sttEngine().name + ", for every model" : "a model that hears audio";
   $("talk").title = voice.on ? "Talking: click to stop" : "Talk with the AI: the microphone stays on, you speak, it answers aloud; speak to interrupt it (" + how + ")";
   $("rec").title = "Voice message: record, then send (" + how + ")";
 }
@@ -4287,17 +4291,15 @@ $("fdelunused").addEventListener("click", async () => {
 const fileRefs = (h) => [...JSON.stringify(h).matchAll(/\/files\/([0-9a-f]{16})|"file_id":"(?:file-)?([0-9a-f]{16})"/g)].map((x) => x[1] || x[2]);
 // ---- voice messages: the microphone records until Send (or the bin discards it). With Whisper on the server
 // (caps.stt) the recording is written as text and sent as a text message, so every model can be talked to; without
-// it the recording goes to a model that hears audio itself (Gemma 4 E4B / 12B) as before.
-const NEED_STT = "Voice needs Whisper on the server (coming: docs/whisper-native.md) or a model that hears audio (Gemma 4 E4B / 12B)";
+// it the recording goes to a model that hears audio itself.
+const NEED_STT = "Voice needs Whisper on the server (coming: docs/whisper-native.md) or a model that hears audio";
 const canHear = () => !!caps.stt || hasAudio;
 // Speech to text on the server writes the speech whenever it has one (every model gets text): a model hearing the clip
-// itself was less exact (Gemma 4 12B, 2026-11-04); only without speech to text does the clip go to a model that hears
+// itself was less exact (2026-11-04); only without speech to text does the clip go to a model that hears
 function sttOn(model) { return !!caps.stt; }
-// What writes it (the Speech setting): Gemma 4 E4B only while the chat's model is E4B (another chat model would be
-// switched out for each utterance), Whisper when the server has it, else Qwen3-ASR (the server's default)
-function sttEngine(model) {
-  const v = $("speech").value, chat = model || modelId;
-  if (v === "e4b" && caps.chatAsr && chat === caps.chatAsr) return { model: caps.chatAsr, name: "Gemma 4 E4B" };
+// What writes it (the Speech setting): Whisper when the server has it, else Qwen3-ASR (the server's default)
+function sttEngine() {
+  const v = $("speech").value;
   if (v === "whisper" && caps.whisper) return { model: caps.stt, name: "Whisper" };
   return caps.asr ? { model: caps.asr, name: "Qwen3-ASR" } : { model: caps.stt, name: "Whisper" };
 }
@@ -4438,8 +4440,8 @@ $("rec").addEventListener("click", () => rec.start());
 $("reccancel").addEventListener("click", () => rec.stop(false));
 
 // ---- voice conversation (Talk): the microphone stays open; speech is detected by its loudness against the room's
-// noise floor, an utterance ends after VOICE_END_MS of quiet and goes to the model as audio (Gemma 4 E4B / 12B hear
-// it themselves, no separate speech recognition); the answer is spoken sentence by sentence while it streams, with
+// noise floor, an utterance ends after VOICE_END_MS of quiet and goes to the model as text (or as audio, to a
+// model that hears it itself); the answer is spoken sentence by sentence while it streams, with
 // the browser's speech synthesis. Speaking while the AI talks or thinks interrupts it. All local: the audio goes only
 // to this server.
 const VOICE_SYSTEM = "This is a spoken conversation: the user talks to you through a microphone and hears your answer " +
@@ -4926,7 +4928,7 @@ function trCaps() {
   $("mtbtn").title = caps.stt ? "Meetings: recorded with your microphone and the meeting's sound, transcribed as Me / Others, summarized" +
       (caps.whisper ? "" : " (Qwen3-ASR alone: the text comes after Stop, none while recording)")
     : "Meetings need speech to text on the server (start it with --asr auto or --whisper auto)";
-  // (the transcript models this server has: Qwen3-ASR, Gemma 4 E4B, Whisper under its own name; the first the default)
+  // (the transcript models this server has: Qwen3-ASR, Whisper under its own name; the first the default)
   const sel = $("trmodel");
   // (unloaded but loadable ones too, marked: Transcribe again loads the one it needs, the chat model unloaded for it
   //  when the GPU memory is short)
@@ -4934,13 +4936,12 @@ function trCaps() {
   const qopt = sel.querySelector('[value="qwen3-asr"]');
   qopt.hidden = !asrOn;
   qopt.textContent = "Model: Qwen3-ASR" + (caps.asr ? "" : " (unloaded)");
-  sel.querySelector('[value="e4b"]').hidden = !caps.chatAsr;
   const wopt = sel.querySelector('[value="whisper"]');
   wopt.hidden = wopt.disabled = !whOn;  // (Qwen3-ASR alone: no Whisper to pick)
   // (caps.stt is the loaded model's name, Qwen3-ASR's when it is loaded alone: not this option's)
   const whLoaded = !!caps.stt && caps.whisper;
   wopt.textContent = "Model: " + (whLoaded && !/large-v3$/.test(caps.stt) ? caps.stt : whLoaded ? "Whisper large-v3" : "Whisper") + (whLoaded ? "" : " (unloaded)");
-  sel.hidden = !asrOn && !caps.chatAsr;
+  sel.hidden = !asrOn;
   if (sel.selectedOptions[0]?.hidden || !sel.value) sel.value = asrOn ? "qwen3-asr" : "whisper";
   // (until the user picks one here: a loaded model rather than an unloaded default, so Record just works)
   if (!tr.modelPicked && !trModelLoaded(sel.value)) {
@@ -4952,18 +4953,18 @@ function trCaps() {
   const sp = $("speech");
   sp.querySelector('[value="qwen3-asr"]').hidden = !caps.asr;
   sp.querySelector('[value="whisper"]').hidden = !caps.whisper;
-  sp.querySelector('[value="e4b"]').hidden = !caps.chatAsr;
   sp.disabled = !caps.stt;
   if (sp.selectedOptions[0]?.hidden) sp.value = caps.asr ? "qwen3-asr" : "whisper";
 }
-// (beam 5 / greedy is Whisper's choice: Qwen3-ASR and Gemma 4 E4B always decode greedily)
+// (beam 5 / greedy is Whisper's choice: Qwen3-ASR always decodes greedily)
 function trBeamShown() { $("trbeam").hidden = !$("trmodel").hidden && $("trmodel").value !== "whisper"; }
-function trModelLoaded(m) { return m === "e4b" || (m === "whisper" ? !!caps.stt && caps.whisper : !!caps.asr); }
+function trModelLoaded(m) { return m === "whisper" ? !!caps.stt && caps.whisper : !!caps.asr; }
 $("trmodel").addEventListener("change", () => { tr.modelPicked = true; trBeamShown(); });
 (function trLoadPrefs() {
   const p = prefs.tr || {};
   if (p.lang) $("trlang").value = p.lang;
-  if (p.model) $("trmodel").value = p.model;  // (an earlier "" was Whisper's: the default model now, set by trCaps)
+  // (an earlier "" was Whisper's: the default model now, set by trCaps)
+  if (p.model && p.model !== "e4b") $("trmodel").value = p.model;
   if (p.beam) $("trbeam").value = p.beam;
   // (the bitrate, or "wav"; an earlier "mp3" was 192 kbps)
   $("trkeep").value = p.keep === "mp3" ? "192" : [...$("trkeep").options].some((o) => o.value === p.keep) ? p.keep : "wav";
@@ -5297,7 +5298,7 @@ function trHeader(m) {
   $("trredo").hidden = rec || !(caps.stt || caps.asrCan || caps.whisperCan) || !["done", "failed", "cancelled"].includes(m.status) || !m.size;
 }
 // the speech model a pass again needs, loaded first; GPU memory short: the chat model unloaded for it (it loads again,
-// with the context left, at the next chat). Gemma 4 E4B is a chat model: Whisper and Qwen3-ASR make room for it.
+// with the context left, at the next chat).
 // The user's words: "kalau retranscribe, misal vram ga muat, model chat diunload dulu" (2026-11-05)
 async function trSpeechRoom(model) {
   const post = async (path, which) => {
@@ -5308,25 +5309,18 @@ async function trSpeechRoom(model) {
   };
   const mem = await (await fetch("/v1/server/memory")).json();
   const s = mem.speech || {};
-  if (model === "e4b") {
-    if (!s.whisper && !s.asr) return;
-    if (!confirm("Gemma 4 E4B writes it as the chat model: Whisper and Qwen3-ASR are unloaded to give it room " +
-        "(Settings, GPU memory loads them again). Go on?")) throw new Error("not started");
-    for (const w of ["whisper", "asr"]) if (s[w]) { trNote("unloading " + (w === "asr" ? "Qwen3-ASR" : "Whisper") + "…", 60000); await post("/v1/server/unload", w); }
-  } else {
-    const which = model === "whisper" ? "whisper" : model === "qwen3-asr" ? "asr" : s.asr || s.asr_can_load ? "asr" : "whisper";
-    if (s[which]) return;
-    const name = which === "asr" ? "Qwen3-ASR" : "Whisper";
-    trNote("loading " + name + "…", 120000);
-    try { await post("/v1/server/load", which); }
-    catch (e) {
-      if (!/GPU memory/i.test(e.message) || !mem.chat) throw e;
-      // (not under an answer being written in this page: it would stop it half-way)
-      if (jobs.size) throw new Error("not enough GPU memory for " + name + ", and the chat model is answering: try again when it is done");
-      trNote("not enough GPU memory: unloading the chat model " + mem.chat.model + " for " + name + "…", 120000);
-      await post("/v1/server/unload", "model");
-      await post("/v1/server/load", which);
-    }
+  const which = model === "whisper" ? "whisper" : model === "qwen3-asr" ? "asr" : s.asr || s.asr_can_load ? "asr" : "whisper";
+  if (s[which]) return;
+  const name = which === "asr" ? "Qwen3-ASR" : "Whisper";
+  trNote("loading " + name + "…", 120000);
+  try { await post("/v1/server/load", which); }
+  catch (e) {
+    if (!/GPU memory/i.test(e.message) || !mem.chat) throw e;
+    // (not under an answer being written in this page: it would stop it half-way)
+    if (jobs.size) throw new Error("not enough GPU memory for " + name + ", and the chat model is answering: try again when it is done");
+    trNote("not enough GPU memory: unloading the chat model " + mem.chat.model + " for " + name + "…", 120000);
+    await post("/v1/server/unload", "model");
+    await post("/v1/server/load", which);
   }
   await refreshModel();
 }

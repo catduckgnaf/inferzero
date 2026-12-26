@@ -27,7 +27,7 @@ class VisionGlimmer : public ImageGridEncoder {
 
   VisionGlimmer(const std::string& path, Engine& eng)
       : ImageGridEncoder(path, eng, {"the vision encoder (Muse Glimmer)", "vit_gemm", "vit_attn", "vit_ln",
-                                     "vit_bias_act", "vit_add", 2, false, true}) {
+                                     "vit_bias_act", "vit_add", 2, true}) {
     if (!usable(f_)) throw std::runtime_error("mmproj: this Muse Glimmer vision projector's shape is not supported");
     max_tokens = 1024;  // (llama.cpp's default for this projector; the server's --image-max overrides it)
     n_embd = (int)f_.get_int("clip.vision.embedding_length", 0);

@@ -2,7 +2,7 @@
 #
 #   setup                        check the requirements, build, choose models to download, connect Pi
 #   setup -Models 27b,4b         download these without asking (27b 35b 35b-gsq qwen4 inkling glimmer nemotron
-#                                flash 9b 4b g12 g31 e4b whisper asr, all, none)
+#                                flash 9b 4b whisper asr, all, none)
 #   setup -Tests                 also build the test tools and run the regression tests (needs the 4B model)
 #   setup -NoPi                  leave Pi alone
 #   setup -Yes                   do not ask (the downloads of the models given with -Models)
@@ -29,7 +29,7 @@ setup: everything inferzero needs on this laptop, in one command. Safe to run ag
 USAGE
   setup                          check, build, ask which models to download, connect Pi
   setup -Models 27b,4b           download these without asking: 27b 35b 35b-gsq qwen4 inkling glimmer nemotron
-                                 flash 9b 4b g12 g31 e4b, whisper asr (speech to text), or all / none
+                                 flash 9b 4b, whisper asr (speech to text), or all / none
   setup -Tests                   also build the test tools and run the regression tests (needs the 4B model)
   setup -NoPi                    leave Pi alone
   setup -Yes                     do not ask: downloads go ahead (with -Models: those models;
@@ -47,8 +47,8 @@ STEPS
                    is stopped first if serverz.exe has to be rebuilt.
   3 GPU check      bin\clinfo.exe: OpenCL device, DP4a (cl_khr_integer_dot_product), Intel sub-groups, GPU memory
   4 models         into the Hugging Face cache (HF_HUB_CACHE / HF_HOME respected) by scripts\hf-get.ps1: curl.exe,
-                   resumed after a cut, each file's SHA256 checked; no Python. Gemma with its drafter and image
-                   projector (Gemma asks you to accept its terms on huggingface.co: then set HF_TOKEN). 35b-gsq is
+                   resumed after a cut, each file's SHA256 checked; no Python (a repository
+                   that asks you to accept its terms on huggingface.co: then set HF_TOKEN). 35b-gsq is
                    converted by bin\convert_gsq.exe (the 4B for its tokenizer). The free disk space is checked. Then: every model the server
                    finds, with its context for the current GPU memory.
   5 Pi             scripts\install-pi.ps1: the zero-pi and zero-server commands, Pi's model list. Without Pi:
@@ -65,9 +65,6 @@ MODELS
   nemotron Nemotron Cascade 3 30B-A3B (mradermacher i1-IQ4_XS, new; text only)  18.0 GB (~35 GB of disk with experts)
   9b   Qwen3.5 9B (Unsloth UD-Q4_K_XL, MTP)                6.1 GB
   4b   Qwen3.5 4B (Unsloth UD-Q4_K_XL, MTP)                3.0 GB
-  g12  Gemma 4 12B (Google QAT Q4_0) + image projector + drafter  7.4 GB
-  g31  Gemma 4 31B (Google QAT Q4_0) + image projector + drafter  19.1 GB (32 GB RAM; slow)
-  e4b  Gemma 4 E4B (Google QAT Q4_0) + projector (images, audio) + drafter  6.2 GB
   whisper  Whisper large-v3 (faster-whisper): transcripts with words' times, live text   3.1 GB
   asr  Qwen3-ASR 1.7B Q8_0 + its projector: the default speech model                  2.4 GB
        (both for zero-server start -Whisper auto: the web UI's Transcripts / Meetings tabs, voice messages)
@@ -113,7 +110,8 @@ Ok "$($os.Caption) $($os.Version)"
 $cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1).Name.Trim()
 Ok "CPU: $cpu"
 $ramGb = [Math]::Round($os.TotalVisibleMemorySize / 1MB, 1)
-if ($ramGb -lt 15) { Note "RAM $ramGb GB: enough for the 4B / E4B models only (32 GB for the 12B-35B models)" } else { Ok "RAM: $ramGb GB" }
+if ($ramGb -lt 15) { Note "RAM $ramGb GB: enough for the 4B / 9B models only (32 GB for the 27B-35B ones)" }
+else { Ok "RAM: $ramGb GB" }
 $gpus = @(Get-CimInstance Win32_VideoController | Where-Object { $_.Name -match "Intel" })
 if (-not $gpus) { Bad "No Intel GPU found. inferzero needs an Intel Core Ultra with Arc integrated graphics." }
 foreach ($g in $gpus) { Ok "GPU: $($g.Name), driver $($g.DriverVersion)" }
@@ -239,7 +237,7 @@ if ($Models) {
     foreach ($k in $Models) {
       Test-Removed $k
       if (-not ($catalog | Where-Object { $_.key -eq $k })) {
-        Bad "unknown model '$k'" ("use 27b 35b 35b-gsq qwen4 inkling glimmer nemotron flash 9b 4b g12 g31 e4b " +
+        Bad "unknown model '$k'" ("use 27b 35b 35b-gsq qwen4 inkling glimmer nemotron flash 9b 4b " +
           "whisper asr, all or none")
       }
     }
@@ -251,7 +249,7 @@ if ($Models) {
   foreach ($k in $want) {
     Test-Removed $k
     if (-not ($catalog | Where-Object { $_.key -eq $k })) {
-      Bad "unknown model '$k'" "use 27b 35b 35b-gsq qwen4 inkling glimmer nemotron flash 9b 4b g12 g31 e4b whisper asr"
+      Bad "unknown model '$k'" "use 27b 35b 35b-gsq qwen4 inkling glimmer nemotron flash 9b 4b whisper asr"
     }
   }
 }
@@ -356,8 +354,7 @@ else {
     Write-Host "  building the test tools..."
     Build $tools
     & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root "scripts\zero-server.ps1") stop | Out-Null  # (GPU memory)
-    $g = (Get-ChildItem $hub -Recurse -Filter "gemma-4-12b-it-qat-q4_0.gguf" -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
-    $targs = @{ Model4B = $m4 }; if ($g) { $targs.ModelGemma = $g }
+    $targs = @{ Model4B = $m4 }
     Push-Location $root
     try { & (Join-Path $root "tests\run_tests.ps1") @targs } finally { Pop-Location }
   }
