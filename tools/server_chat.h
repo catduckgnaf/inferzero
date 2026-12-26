@@ -366,9 +366,15 @@
           // progress is reported per layer (--slots: calls of up to 8192 tokens, other slots' steps in between).
           // Not w8_jit_chunked (ARC_W8_RESIDENT=0): its dense copies decode just in time too, but its prompt runs
           // in the chunks below, as with resident weights
-          const size_t piece = slots_.size() > 1 ? std::max<size_t>(eng_.max_chunk, 8192) : upto - done;
+          size_t piece = slots_.size() > 1 ? std::max<size_t>(eng_.max_chunk, 8192) : upto - done;
           while (done < upto) {
             prompt_turn();
+            // (ARC_PP_PIPE: a layer split's stages overlap inside a call, so longer calls while no other slot waits)
+            if (slots_.size() > 1 && eng_.pp_front_ && Engine::pp_pipe_piece() > 0) {
+              bool other = false;
+              for (int k = 0; k < (int)slots_.size(); ++k) other |= k != my_slot && slots_[k].busy;
+              piece = std::max<size_t>(eng_.max_chunk, other ? 8192 : 32768);
+            }
             const size_t base = done, to = std::min(upto, done + piece);
             eng_.progress = [&](int d, int) { report_in(base + d); };
             logits = eng_.forward(P.data() + done, (int)(to - done));

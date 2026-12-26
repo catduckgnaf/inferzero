@@ -21,8 +21,11 @@
 // (6 / 18) keep one hand-off a cut; the automatic shares move a cut inside the core to the nearer end, and a cut left
 // inside it (given shares, or 4 GPUs) says the hand-offs it costs.
 #pragma once
+#include <algorithm>
+#include <exception>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 #include "pp_cut.h"
 
@@ -483,6 +486,19 @@ class PpEngine {
     //  are reset, so the next call does not mix positions)
     try {
       const int K = (int)sched_.size();
+      if (can_pipe(n)) {
+        const std::vector<float>* l = nullptr;
+        pipe_start([tokens, n](Engine& e) { e.forward(tokens, n); }, n);
+        try {
+          zrt::cur = zrt::devs[gpu_of(S - 1, S)];
+          l = &stages_.back()->forward(tokens, n);
+        } catch (...) {
+          pipe_finish(true);
+          throw;
+        }
+        pipe_finish(false);
+        return *l;
+      }
       for (int k = 0; k < K; ++k) {
         zrt::cur = zrt::devs[gpu_of(sched_[k].r, S)];
         Engine& e = seg_on(k);
@@ -541,8 +557,74 @@ class PpEngine {
   // loaded again (/health says so, as a broken tensor split)
   bool broken() const { return broken_; }
   bool mtp_drafting() const { return mtp_on_; }
+  // ARC_PP_PIPE (opt-in): a prompt call's stages at once (L3). Stage r works on piece c + 1 while stage r + 1 works on
+  // piece c, where the plain order has one GPU busy at a time. The same kernels on the same pieces in the same order
+  // per stage: the logits of the plain order with that piece as its chunk. A call of one piece has nothing to overlap;
+  // Inkling 2 (several segments a stage) and DFlash2 (rows of its own between the stages) keep the plain order, and so
+  // does a call that does not fit the context (the first stage says so with every stage in step)
+  bool can_pipe(int n) const {
+    const Engine& e = *stages_.back();
+    return Engine::pp_pipe_piece() > 0 && !sim() && stages() > 1 && sched_.size() == stages_.size() &&
+           !e.hp.inkling && e.opt.dflash.empty() && n > Engine::pp_pipe_piece() && e.pos + n <= e.ctx;
+  }
 
  private:
+  // stages 0 .. S-2 each on a thread; the caller runs the last stage's own call, then pipe_finish
+  void pipe_start(std::function<void(Engine&)> f, int n) {
+    const int S = stages();
+    while ((int)flows_.size() + 1 < S) flows_.push_back(std::make_unique<Engine::PpFlow>());
+    pipe_errs_.assign(S - 1, nullptr);
+    // (every stage's rows sized and its fields set before any thread runs: the later ones hold pointers to them)
+    for (int k = 0; k + 1 < S; ++k) {
+      rows_[k].assign((size_t)n * stages_[k]->hp.hce(), 0.0f);
+      flows_[k]->reset();
+    }
+    for (int k = 0; k < S; ++k) {
+      Engine& s = seg_on(k);
+      s.pp_flow_in_ = k ? flows_[k - 1].get() : nullptr;
+      s.pp_flow_out_ = k + 1 < S ? flows_[k].get() : nullptr;
+    }
+    pipe_live_ = true;
+    try {
+      for (int k = 0; k + 1 < S; ++k)
+        pipe_threads_.emplace_back([this, f, k, S] {
+          zrt::cur = zrt::devs[gpu_of(k, S)];
+          try {
+            f(*stages_[k]);
+          } catch (...) {
+            pipe_errs_[k] = std::current_exception();
+            flows_[k]->fail();
+          }
+        });
+    } catch (...) {  // (no thread: the stages after it would wait for ever)
+      for (auto& fl : flows_) fl->fail();
+      pipe_finish(true);
+      throw;
+    }
+  }
+  // the stages' threads ended; throws the first stage's error unless the caller's own is on its way
+  void pipe_finish(bool threw) {
+    for (std::thread& t : pipe_threads_) t.join();
+    pipe_threads_.clear();
+    pipe_live_ = false;
+    for (auto& s : stages_) s->pp_flow_in_ = s->pp_flow_out_ = nullptr;
+    for (int k = 0; k < (int)pipe_errs_.size(); ++k) {
+      if (!pipe_errs_[k]) continue;
+      broken_ = true;
+      try {
+        std::rethrow_exception(pipe_errs_[k]);
+      } catch (const std::exception& e) {
+        zlog::eprintf("multi-GPU: GPU %d (layers from %d): %s\n", gpu_of(k, stages()), stages_[k]->opt.pp_begin,
+                      e.what());
+        if (!threw) throw;
+      }
+      return;
+    }
+  }
+  std::vector<std::unique_ptr<Engine::PpFlow>> flows_;
+  std::vector<std::thread> pipe_threads_;
+  std::vector<std::exception_ptr> pipe_errs_;
+  bool pipe_live_ = false;
   friend void pp_mirror_start(Engine& last, const std::function<void(Engine&)>& f, bool rows);
   friend void pp_mirror_finish(Engine& last, bool threw);
   int n_ = 1;  // (the split's stage count as given: fit_warnings reads it)
@@ -586,6 +668,19 @@ inline void pp_mirror_start(Engine& last, const std::function<void(Engine&)>& f,
     bool done = false;
     ~CancelBack() { if (!done) e.cancel = std::move(p.cancel_saved_), p.cancel_saved_ = nullptr; }
   } cancel_back{p, last};
+  const int call_n = std::exchange(last.pp_call_n_, 0);  // (a forward()'s tokens)
+  if (rows && call_n > 0 && p.can_pipe(call_n)) {
+    for (int k = 0; k + 1 < S; ++k) {
+      Engine& s = *p.stages_[k];
+      s.rope_shift = last.rope_shift;
+      s.prompt_more = last.prompt_more;
+      s.profile = last.profile;
+      s.cancel = nullptr;
+    }
+    p.pipe_start(f, call_n);
+    cancel_back.done = true;
+    return;
+  }
   for (int k = 0; k + 1 < K; ++k) {
     const int r = rows ? p.sched_[k].r : k;
     zrt::cur = zrt::devs[PpEngine::gpu_of(r, S)];
@@ -620,6 +715,10 @@ inline void pp_mirror_finish(Engine& last, bool threw) {
   PpEngine& p = *last.pp_front_;
   last.cancel = std::move(p.cancel_saved_);
   p.cancel_saved_ = nullptr;
+  if (p.pipe_live_) {
+    if (threw) p.broken_ = true;
+    p.pipe_finish(threw);
+  }
   if (threw) {
     p.broken_ = true;  // (the earlier stages ran the whole call)
     zlog::eprintf("multi-GPU: the last stage (GPU 0) failed after the others ran the call: restart the server\n");
