@@ -81,6 +81,27 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-26, the iGPUs with XMX take the cards' forms by default** (the Arc 140T / 130T Alchemist's, the Arc 140V /
+  130V and the B390 / B370 the B-series'; `zero/gemm/kind_defaults.h`, the list in
+  [xe2-tuning.md](xe2-tuning.md#the-igpus-with-xmx-take-the-cards-forms-2026-12-26)). Set by architecture, **no speed
+  measured on these laptops**. What an owner had timed slower with today's very kernel stays off (`fz=1` of `ARC_ATTN_PLAN`
+  on the 140T, `ARC_GDN_AHEAD` on the B390).
+  - Memory, `serverz --plan-for 16`, automatic context, main 3b6fa38e -> this change. "Weights" are the model and its
+    buffers, "experts" their cache, GiB:
+
+    | | 140T | 140V | B390 |
+    |---|---|---|---|
+    | Qwen4 IQ2_XXS, weights / experts | 3.91 / 2.50 -> 2.73 / 3.39 | 3.86 / 2.54 -> 2.68 / 3.44 | as the 140V |
+    | the same, context | 36,864 -> 61,440 | 36,864 -> 61,440 | 36,864 -> 61,440 |
+    | Qwen4 IQ4_XS, weights / experts | 2.90 / 2.28 -> 2.97 / 2.21 | 2.90 / 2.28 -> 3.03 / 2.15 | as the 140V |
+    | Qwen3.5 9B with `--mtp`, context | 94,208 -> 81,920 | 81,920, no change | 94,208 -> 81,920 |
+
+    Qwen4 IQ4_XS keeps its context of 32,768. Without `--mtp`, Qwen3.5 9B and Qwen3.6 35B plan as before.
+  - KL, these defaults run on our cards of the same lanes in place of the laptops (Qwen4 IQ2_XXS, 2,048 tokens, code /
+    prose; same top token without near-ties): the 140V's on a B580, precise 0.00498 / 0.00384 (98.4 / 98.4 %), balanced
+    0.00625 / 0.00473 (98.3 / 98.3 %), fast 0.01417 / 0.01113 (96.2 / 96.4 %). The 140T's on an A770, precise 0.00933 /
+    0.00698 (97.7 / 97.7 %, **under the mode's 98 %**), balanced 0.00981 on code (97.5 %); the A770's own defaults,
+    precise, 0.00503 / 0.00407 (98.2 / 98.6 %).
 - **2026-12-26, Qwen4's one-scale experts, two-plane H8 products and one-pass down projection on every Alchemist card**
   (`precise_one`, `hc_w8_one`, `zero/gemm/kind_defaults.h`; Antiquete, #321). Both defaults asked for the A770's 4,096
   threads, although every Alchemist card runs the same 8-lane DPAS kernels. Now they follow the kind and DPAS. The
