@@ -125,6 +125,19 @@ int main() {
           for (size_t done = c; done < upto; done = jit_to(done, upto, step))
             CHECK(done == c || std::find(cuts.begin(), cuts.end(), done) != cuts.end());
       }
+  // the places inside a just-in-time call: a 5,055-token rest of the 27B, chunk 1,024, had none; whole chunks from the
+  // call's start, never where the engine's segment ends, none near the call's end
+  CHECK((jit_inside(48, 5103, 1024, 16384) == std::vector<int>{4144}));
+  CHECK((jit_inside(0, 8192, 2048, 4096) == std::vector<int>{2048, 6144}));
+  CHECK((jit_inside(0, 12288, 4096, 8192) == std::vector<int>{4096}));
+  // (the last one, and from 8,192 tokens on the one nearest the middle)
+  CHECK((jit_inside(0, 8192, 1024, 16384) == std::vector<int>{4096, 6144}));
+  CHECK((jit_inside(0, 8191, 1024, 16384) == std::vector<int>{6144}));
+  CHECK((jit_inside(100, 16484, 1024, 16384) == std::vector<int>{8292, 14436}));
+  CHECK((jit_inside(0, 16384, 1024, 8192) == std::vector<int>{6144, 14336}));
+  CHECK((jit_inside(0, 6200, 1536, 16384) == std::vector<int>{3072}));
+  CHECK(jit_inside(10, 2050, 1024, 16384).empty() && jit_inside(0, 2048 + 64, 2048, 16384).empty());
+  CHECK((jit_inside(0, 2048 + 65, 2048, 16384) == std::vector<int>{2048}));
   // the lost prompts: by their tokens, forgotten once finished
   {
     Lost l;

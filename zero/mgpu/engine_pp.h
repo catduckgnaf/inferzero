@@ -633,6 +633,17 @@ inline void pp_mirror_start(Engine& last, const std::function<void(Engine&)>& f,
   }  // (the last segment: the last stage's, its rows from the one before)
   cancel_back.done = true;
 }
+inline bool Engine::ckpt_everywhere(int i) const {
+  if (i < 0 || i >= (int)ckpts_.size()) return false;
+  const auto same = [&](const Engine& e) { return i < (int)e.ckpts_.size() && e.ckpts_[i].pos == ckpts_[i].pos; };
+  bool ok = true;
+  if (tp_front_)
+    for (int r = 1; r < tp_front_->gpus(); ++r) ok = ok && same(tp_front_->shard(r));
+  if (pp_front_)
+    for (int r = 0; r < pp_front_->stages(); ++r) ok = ok && same(pp_front_->stage(r));
+  if (!ok) LOG_WRN("prompt checkpoint at token %d: not on every GPU, not used\n", ckpts_[i].pos);
+  return ok;
+}
 inline void pp_mirror_finish(Engine& last, bool threw) {
   PpEngine& p = *last.pp_front_;
   last.cancel = std::move(p.cancel_saved_);

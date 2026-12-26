@@ -373,6 +373,8 @@
             pc.to = slots_.size() > 1 ? std::min(upto, done + jit_slot_piece())
                                       : prompt_plan::jit_to(done, upto, grid.step);
             const size_t to = pc.to;
+            if (grid.step > 0 && eng_.ckpt_inside_ok((int)(to - done)))
+              pc.inside = prompt_plan::jit_inside(done, to, (size_t)eng_.max_chunk, (size_t)eng_.prompt_seg_len());
             const bool ckpt = plan_ckpts(pc);
             eng_.progress = [&](int d, int) { report_in(base + d); };
             eng_.prompt_more = (int)(P.size() - to);
@@ -517,7 +519,8 @@
     // max_chunk; the first stage of a resumed prompt counts from the system prompt's end): the prompt is processed in
     // the same pieces as without them; feed_tokens takes them, those inside a segment too. Not with media (the token
     // path only). Layer-major just in time: between the engine's own segments of up to 16,384 tokens (jit_step), as a
-    // shorter piece would decode every matrix again. Until 2026-12-25 it took none, and no stage but the first did: an
+    // shorter piece would decode every matrix again, and inside them, as the layers run, for a DeltaNet model
+    // (jit_inside). Until 2026-12-25 it took none, and no stage but the first did: an
     // agent's tool results after one user message had none either (#239)
     // (ring models: the shared attention's, Muse Glimmer, whose checkpoints carry the window; Gemma 4's none)
     if (ok && !client_gone() && (!rings_ || eng_.att_rings()) && spans.empty() &&

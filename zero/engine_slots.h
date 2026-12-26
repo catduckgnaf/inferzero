@@ -542,7 +542,11 @@
     while (!ckpts_.empty() && ckpts_.back().pos > p) ckpts_.pop_back();
     ckpt_count_ram();
   }
+  // every GPU of a split model holds checkpoint i, at this one's position (zero/mgpu/engine_pp.h)
+  bool ckpt_everywhere(int i) const;
   bool ckpt_restore(int i) {
+    // (refused, not restored in part: the others' states would stay where the last request left them)
+    if ((tp_front_ || pp_front_) && tp_depth_ == 0 && !ckpt_everywhere(i)) return false;
     TP_MIRROR(ckpt_restore(i), TpMirror::kNone, 0);
     if (i < 0 || i >= (int)ckpts_.size()) return false;
     std::swap(hsnap_, ckpts_[i]);

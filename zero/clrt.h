@@ -186,7 +186,7 @@ struct Dev {
   std::mutex stage_mu;
   ze_command_list_handle_t cl_copy = nullptr;  // (see copy_list)
   const char* cl_copy_kind = "";
-  ze_event_handle_t copy_ev[4] = {};  // (see copy_event)
+  ze_event_handle_t copy_ev[6] = {};  // (see copy_event)
   // (integrated() / xehpc() / hw_threads(), read once: they were a zeDeviceGetProperties each call, ~660 a token per
   //  shard on the GEMV path, and a split model's shard threads called them together: 4 B60s' 27B step 18.4 -> 48.8 ms,
   //  issue #4, 2026-11-21)
@@ -1281,17 +1281,18 @@ inline ze_command_list_handle_t new_copy_list(const char** kind, int* ord_out, i
 // Events the copy list signals after a batch of copies: 0 and 1 (used alternately) the main list waits on before
 // kernels read the copied memory (the wait, device scope, has the compute side invalidate its caches, which a host
 // synchronization alone does not promise); 2 and 3 the copy thread waits on before it reuses a part of its staging.
+// 4 and 5: the prompt checkpoints' two staging halves, signalled by the main list (CkptGather, engine_prompt.h).
 inline ze_event_handle_t copy_event(int i) {
   if (!D().copy_ev[0]) {
-    ze_event_pool_desc_t pd{ZE_STYPE_EVENT_POOL_DESC, nullptr, 0x1 /* host visible */, 4};
+    ze_event_pool_desc_t pd{ZE_STYPE_EVENT_POOL_DESC, nullptr, 0x1 /* host visible */, 6};
     ze_event_pool_handle_t pool = nullptr;
     ZE_CHECK(zeEventPoolCreate(C(), &pd, 1, &D().dev, &pool));
-    for (uint32_t k = 0; k < 4; ++k) {
+    for (uint32_t k = 0; k < 6; ++k) {
       ze_event_desc_t ed{ZE_STYPE_EVENT_DESC, nullptr, k, 0x4 /* signal: host scope */, 0x2 /* wait: device scope */};
       ZE_CHECK(zeEventCreate(pool, &ed, &D().copy_ev[k]));
     }
   }
-  return D().copy_ev[i & 3];
+  return D().copy_ev[i];
 }
 // The plan calculator's GPU (serverz --plan-for, tools/server_plan.h): a GPU kind (its PCI device ID, integrated or
 // not, its sub-groups and extensions) and its memory, which the memory plans read in place of this GPU's: integrated(),

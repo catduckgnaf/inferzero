@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <vector>
 
 namespace prompt_plan {
@@ -70,6 +71,24 @@ inline size_t jit_step(size_t seg) { return (std::max<size_t>(seg, 2048) + seg -
 constexpr size_t kJitRest = 64;
 inline size_t jit_to(size_t done, size_t upto, size_t step) {
   return step == 0 || upto - done <= step + kJitRest ? upto : done + step;
+}
+
+// The places inside such a call [done, to), whole chunks from its start, 2,048 tokens or more apart: the engine takes a
+// checkpoint there as the layers run (Engine::ckpt_inside), so the call is not cut and nothing is decoded again. Not
+// where one of the engine's segments (seg) ends inside the call: none is taken there. Nor within kJitRest of its end,
+// from where a resumed prompt would run in passes of 8 rows.
+// Of those only the last, where a changed last message resumes, and from 8,192 tokens on the one nearest the middle:
+// each is a copy over PCIe while the GPU waits (the 27B on a B580: 150 MiB, 12 ms, 0.4 % of an 8,192-token call)
+inline std::vector<int> jit_inside(size_t done, size_t to, size_t chunk, size_t seg) {
+  std::vector<int> at;
+  const size_t step = (std::max<size_t>(chunk, 2048) + chunk - 1) / chunk * chunk;
+  for (size_t p = step; done + p + kJitRest < to; p += step)
+    if (p % seg != 0) at.push_back((int)(done + p));
+  if (at.size() < 2) return at;
+  if (to - done < 8192) return {at.back()};
+  const auto off = [&](int p) { return std::abs((long long)p * 2 - (long long)(done + to)); };
+  const int mid = *std::min_element(at.begin(), at.end() - 1, [&](int a, int b) { return off(a) < off(b); });
+  return {mid, at.back()};
 }
 
 // The checkpoints left when `add` (ascending, past the others) join `have` one after the other, each `one` bytes, under

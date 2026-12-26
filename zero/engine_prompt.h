@@ -54,6 +54,12 @@
     TP_MIRROR(ckpt_inside(at), TpMirror::kNone, 0);
     ck_want_ = at;
   }
+  // whether a call of n tokens goes layer by layer in segments (forward_layer_major)
+  bool by_segments(int n) const {
+    return lm_prompts() && !x_views_.empty() && n > max_chunk && !hp.n_ple && !hp.inkling && (!hp.ds41 || ds_lm_on());
+  }
+  // and whether the places ckpt_inside() names in it are taken: DeltaNet models (CkptGather)
+  bool ckpt_inside_ok(int n) const { return hp.ssm_d_state > 0 && !qsa_tail_buf_ && by_segments(n); }
   // a checkpoint's bytes on this GPU, known before one is taken (snapshot_host's parts)
   size_t ckpt_one_bytes() const {
     if (hp.inkling) {  // (ink_snapshot_host: the conv arena, the drafter's feature row, a full window of every ring)
@@ -126,22 +132,25 @@
 
   // ---- checkpoints from inside a segment. Layer by layer no position has every layer's state at once, but each
   // recurrent layer's state after chunk c is the one chunk by chunk leaves there. So a checkpoint is gathered as the
-  // layers run: after layer L's chunk c its state goes to host memory (copies in the list's order, no wait of their
-  // own), read once the layer is done. Three parts are not where the layer leaves them:
+  // layers run: after layer L's chunk c its state goes to host memory (copies in the list's order). The staging has
+  // two halves used in turn: layer L's is read once layer L + 1 is launched, while the GPU runs that one. Three parts
+  // are not where the layer leaves them:
   //  - QSA's tails lie in another layer's record (qsa_host): copied when their own layer ran, put in at the end;
   //  - the PLE layer's last two token ids are written for the whole segment at its start: taken from the prompt;
   //  - the MTP block runs after all layers: its row and its QSA tail are read between its chunks.
   std::vector<int> ck_want_;
-  uint8_t* ck_stage_ = nullptr;  // (host USM for one layer's copies, kept; freed with host_ptrs_)
-  size_t ck_stage_n_ = 0;
+  uint8_t* ck_stage_ = nullptr;  // (host USM for two layers' copies, kept; freed with host_ptrs_)
+  size_t ck_stage_n_ = 0;        // (bytes of one half)
+  bool ck_busy_[2] = {};         // (a half's copies are on the GPU's list, not waited for yet)
   struct CkptGather {
     Engine& e;
     std::vector<HostSnap> recs;
     std::vector<int> chunk;  // (the chunk each record ends)
     std::vector<std::vector<std::vector<uint8_t>>> tails;  // (record, QSA layer: its tail)
+    int half = 0;  // (the half this layer's copies go to)
     size_t used = 0;
     struct Part { uint8_t* from; std::vector<uint8_t>* to; };
-    std::vector<Part> parts;
+    std::vector<Part> parts[2];
     CkptGather(Engine& en, int pos0, int n) : e(en) {
       if (e.hp.ssm_d_state <= 0 || e.qsa_tail_buf_) return;
       for (int p : e.ck_want_)
@@ -153,8 +162,12 @@
       if (recs.empty()) return;
       tails.resize(recs.size(), std::vector<std::vector<uint8_t>>(e.qsa_n_));
       const size_t need = recs.size() * (e.state_bytes() + e.conv_bytes() + 4096);
+      if (e.ck_busy_[0] || e.ck_busy_[1]) {  // (a call left in the middle, cancelled: its copies are waited for)
+        clFinish(e.cl_.queue);
+        e.ck_busy_[0] = e.ck_busy_[1] = false;
+      }
       if (need > e.ck_stage_n_) {
-        e.ck_stage_ = (uint8_t*)zrt::host_alloc(need);
+        e.ck_stage_ = (uint8_t*)zrt::host_alloc(2 * need);
         e.host_ptrs_.push_back(e.ck_stage_);
         e.ck_stage_n_ = need;
       }
@@ -169,10 +182,10 @@
       return -1;
     }
     void copy(cl_mem b, size_t n, std::vector<uint8_t>& to) {
-      uint8_t* h = e.ck_stage_ + used;
+      uint8_t* h = e.ck_stage_ + half * e.ck_stage_n_ + used;
       ZE_CHECK(zeCommandListAppendMemoryCopy(zrt::imm(), h, b->ptr, n, nullptr, 0, nullptr));
       used += n;
-      parts.push_back({h, &to});
+      parts[half].push_back({h, &to});
       to.resize(n);
     }
     void after_layer(Layer& L, int c) {
@@ -186,12 +199,25 @@
         }
       if (L.qtail) copy(L.qtail, L.qtail->size, tails[r][L.qsa_i]);
     }
+    // the layer is launched: the one before it is read, while the GPU runs this one
     void layer_done() {
-      if (parts.empty()) return;
-      clFinish(e.cl_.queue);
-      for (const Part& p : parts) memcpy(p.to->data(), p.from, p.to->size());
-      parts.clear();
+      if (recs.empty()) return;
+      if (!parts[half].empty()) {
+        ze_event_handle_t ev = zrt::copy_event(4 + half);
+        ZE_CHECK(zeEventHostReset(ev));
+        ZE_CHECK(zeCommandListAppendBarrier(zrt::imm(), ev, 0, nullptr));  // (after every copy before it)
+        e.ck_busy_[half] = true;
+      }
+      half ^= 1;
       used = 0;
+      read_half(half);
+    }
+    void read_half(int h) {
+      if (parts[h].empty()) return;
+      zrt::event_wait(zrt::copy_event(4 + h));
+      e.ck_busy_[h] = false;
+      for (const Part& p : parts[h]) memcpy(p.to->data(), p.from, p.to->size());
+      parts[h].clear();
     }
     void after_mtp(int c) {
       const int r = recs.empty() ? -1 : rec_of(c);
@@ -202,6 +228,7 @@
     // every layer and the MTP row are in: the checkpoints are the slot's
     void finish(const int* tokens, int pos0) {
       if (recs.empty()) return;
+      read_half(half ^ 1);  // (the last layer's)
       const int qh = e.qsa_host();
       size_t host = 0;  // (layer qh's conv state among the record's: state, conv state per recurrent layer)
       for (int i = 0; i < qh; ++i) host += e.hp.recurrent(e.layers_[i].il) ? 2 : 0;

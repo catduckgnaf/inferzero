@@ -119,9 +119,9 @@ A new message processes only itself:
   off), so a request that changes late in a long prompt resumes near the change. Inkling 2 too since 2026-12-16 (its
   short convolutions' states and sliding windows, ~164 MiB a checkpoint on Inkling 2 Mini), Muse Glimmer since
   2026-12-20 (its sliding rings' window, ~42 MB a checkpoint). A model whose weights are decoded just in time keeps
-  one every 16,384 tokens, 8,192 where memory is tight (since 2026-12-25; none before). Qwen4 35B on the
-  laptop, a 10K-token system prompt and a growing user message: the sixth request answered after 9.0 s instead of
-  31.8 s.
+  one every 16,384 tokens, 8,192 where memory is tight (since 2026-12-25; none before), and with DeltaNet layers one
+  near the end of each call too, and in its middle from 8,192 tokens on (since 2026-12-26). Qwen4 35B on the laptop,
+  a 10K-token system prompt and a growing user message: the sixth request answered after 9.0 s instead of 31.8 s.
 - **Qwen4's system and developer messages** count as one system prompt for the cache (2026-12-09): a long system
   message is no longer processed again on every request. A system prompt that quotes a chat template's markers (a
   document about chat formats) resumes at its real end too (2026-12-20): a later question on a 32,592-token document

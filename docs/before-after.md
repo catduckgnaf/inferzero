@@ -96,6 +96,57 @@ That property is what every speed change is held to:
   With the cache full: 3.1-4.1 s (4B), 22 s (Qwen4). Other programs ran on the PC meanwhile. Every run left the same
   binaries, byte for byte (143 and 192 files). Not faster: a model's very first start, which has no list yet.
   Windows is not measured.
+- **2026-12-26, prompt checkpoints inside a just-in-time prompt call** (DeltaNet models whose weights are decoded as
+  the layers run; reported by the Optimizer's 27B runs). Between two of the engine's segments of 8,192-16,384 tokens the
+  server had no point to go back to, so a changed last message in a shorter chat read all of it again. Now each
+  recurrent layer's state is copied to RAM while the segment runs, at the last multiple of 2,048 tokens (of a chunk
+  where chunks are larger) before its end, and from 8,192 tokens on at the one nearest its middle too. A layer's copies
+  are read while the GPU runs the next layer. Each is, byte for byte, the checkpoint a prompt cut there would have left
+  (27B, 27B + MTP, 9B, 4B), and every answer after one equals the answer to the same prompt read from the start.
+
+  | A chat, then the same one with another last question: the second request (24 tokens), Linux | Before | After |
+  |---|---|---|
+  | 27B GSQ IQ3_S, B580, 2 slots, 4,904 tokens | 6.01, 5.85 s (11 tokens kept) | 3.96 s (4,107 kept) |
+  | 9B UD-Q4_K_XL, A770, `--budget 2`, 12,283 tokens | 2.90, 2.90 s | 1.47 s (8,203 kept) |
+  | the same over 2 simulated GPUs, by layers / by tensors | 2.98 / 7.62 s | 1.50 / 3.24 s |
+
+  | What taking them costs: one prompt call of 6,000 tokens (`runz --ckpt-check`, off / on / on / off twice) | Off | On |
+  |---|---|---|
+  | 27B, B580 | 2,805-2,809 ms | 2,815-2,820 ms (+0.4 %) |
+  | 27B + MTP, B580 | 2,915-2,920 ms | 2,929-2,938 ms (+0.5 %) |
+  | 9B, A770 | 1,158-1,163 ms | 1,170-1,175 ms (+1.0 %) |
+  | 4B, A770 | 771-774 ms | 783-784 ms (+1.4 %) |
+  | 27B + MTP, B580, a call of 2,600 tokens | 1,378-1,381 ms | 1,392-1,395 ms (+1.0 %) |
+  | the same, 3,500 tokens | 1,722-1,726 ms | 1,738-1,740 ms (+0.9 %) |
+  | the same, 9,000 tokens (two checkpoints) | 4,215-4,222 ms | 4,244-4,251 ms (+0.7 %) |
+
+  A first form took one every 2,048 tokens and waited for each layer's copies: +4.7 % on the 27B with five of them (half
+  of it the CPU's copy, half the transfer over PCIe); read a layer later, still +2.3 %.
+  RAM: 150 MiB a checkpoint on the 27B, 50 on the 9B, inside the limit there was (`ARC_PROMPT_CKPT_GB`, 1 GiB); no GPU
+  memory.
+- **2026-12-26, no change: release 2026.12.25.01 on our test machine**, the numbers of the website's tables. Linux, a Core
+  Ultra 5 245K with 45 GB of RAM, one card, defaults; a prompt of 4,096 tokens of code (`--text-file`), then 128
+  generated; two processes a model, tok/s. The prompts are the second and third of each process, generation that of the
+  second process (of both where equal: the first one after an update builds kernels). One reading left out: 436 tok/s,
+  the second prompt of Glimmer's first process on the A770.
+
+  | Model, file | B580: prompt | generation | A770: prompt | generation |
+  |---|---|---|---|---|
+  | Qwen4 35B-A3B UD-IQ4_XS, balanced | 2,881-2,900 | 57.6-58.4 | 1,322-1,334 | 42.9 |
+  | ... fast | 3,908-4,016 | 72.7 | 1,814-1,816 | 53.8 |
+  | Qwen4 35B-A3B UD-IQ2_XXS, balanced | 3,022-3,023 | 70.1-70.6 | 2,034-2,035 | 52.9-53.1 |
+  | Qwen3.6 35B-A3B UD-IQ4_XS | 4,328-4,355 | 78.1-78.2 | 2,597-2,603 | 64.5-64.6 |
+  | Qwen3.8 27B GSQ-RCO IQ3_S (B580: 0.68 GiB of it in RAM) | 2,142-2,145 | 18.8 | 1,909-1,923 | 24.3 |
+  | Inkling 2 Mini UD-IQ4_XS | 1,361-1,362 | 40.3-40.4 | 1,282-1,289 | 37.2 |
+  | Nemotron Cascade 3 30B-A3B i1-IQ4_XS | 1,362 | 51.3 | 807-808 | 33.8 |
+  | Muse Glimmer 1.5 30B GSQ-RCO IQ3_S | 1,311-1,313 | 27.2-27.4 | 1,084-1,094 | 23.9 |
+  | Gemma 4 26B-A4B UD-IQ3_S | 942 | 50.1 | 746-749 | 43.4 |
+  | Gemma 4 12B QAT Q4_0 | 831-832 | 39.0 | 596 | 32.4 |
+  | Gemma 4 E4B Q4_0 | 4,251-4,256 | 73.1-73.2 | 2,972-2,981 | 51.8-52.2 |
+  | Qwen3.5 9B UD-Q4_K_XL | 7,024-7,037 | 58.0 | 5,423-5,442 | 55.5-55.6 |
+  | Qwen3.5 4B UD-Q4_K_XL | 10,925-10,968 | 101.5 | 8,140-8,204 | 89.4-89.6 |
+
+  The B580's UD-IQ2_XXS leaves out one prompt read while its expert cache was still filling (1,844).
 
 - **2026-12-26, Q4_K / Q5_K one-token GEMVs of 64 values a lane, by default on Alchemist from 4 rows a sub-group**
   (`ARC_GEMV_PAIR64`, lact-lab's PR #315; the kernel is iluebbe's, #296). Below 4 rows a sub-group it lost (Gemma 4

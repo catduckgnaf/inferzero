@@ -2659,13 +2659,16 @@ static int run_main(int argc, char** argv) {
              at.empty() ? "a prompt longer than a chunk is needed" : "no recurrent layers or rings");
       return 0;
     }
-    auto take_inside = [&](bool on) {
+    // (the times: with the places the server takes, prompt_plan::jit_inside)
+    const std::vector<int> few = prompt_plan::jit_inside(0, (size_t)n, (size_t)mc, (size_t)eng.prompt_seg_len());
+    auto take_inside = [&](const std::vector<int>& places) {
       eng.reset();
-      if (on) eng.ckpt_inside(at);
+      if (!places.empty()) eng.ckpt_inside(places);
       const auto t0 = std::chrono::steady_clock::now();
       const std::vector<float> l = eng.forward(toks.data(), n);
-      zlog::eprintf("ckpt check: one call, checkpoints %s: %.1f ms\n", on ? "on" : "off",
-                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+      zlog::eprintf("ckpt check: one call, checkpoints %s: %.1f ms (%zu places)\n", places.empty() ? "off" : "on",
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
+                    places.size());
       return l;
     };
     eng.reset();
@@ -2702,11 +2705,10 @@ static int run_main(int argc, char** argv) {
       return bad || cnt == 0 ? 1 : 0;
     }
     const auto a = eng.ckpt_move_out();
-    take_inside(false);  // (the times: off, on, on, off)
-    const std::vector<float> ls = take_inside(true);
-    take_inside(true);
+    for (int k = 0; k < 2; ++k)  // (the times: off, on, on, off, twice)
+      for (bool on : {false, true, true, false}) take_inside(on ? few : std::vector<int>());
+    const std::vector<float> ls = take_inside(at);
     auto b = eng.ckpt_move_out();
-    take_inside(false);
     int bad = !size_ok, inside = 0;
     if (ls != lc) ++bad, printf("ckpt check: the two orders' logits differ\n");
     for (const auto& c : a) {
@@ -2720,7 +2722,7 @@ static int run_main(int argc, char** argv) {
       if (!d.empty()) ++bad, printf("ckpt check: at %d: %s differs\n", c.pos, d.c_str());
     }
     // (the KV rows before each are the whole prompt's, as in the server; the first, a middle and the last one)
-    take_inside(true);
+    take_inside(at);
     for (int i : std::set<int>{0, eng.ckpt_count() / 2, eng.ckpt_count() - 1}) {
       if (i < 0 || i >= eng.ckpt_count()) continue;
       const int p = eng.ckpt_pos(i);
