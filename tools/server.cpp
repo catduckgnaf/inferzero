@@ -1083,6 +1083,7 @@ class Server {
         return;
       }
       if (missing <= 0) break;  // nobody else will reach a step: alone
+      if (late && wait_ms > 0) break;  // (nor in time, e.g. a client that reads no more: it does not hold this one up)
       gen_wait_.push_back(&me);
       const auto ready = [&] { return me.done || me.alone || gen_active_ - (int)gen_wait_.size() <= 0; };
       if (wait_ms > 0) late = !gen_cv_.wait_for(lk, std::chrono::milliseconds(wait_ms), ready);
