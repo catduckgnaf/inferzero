@@ -34,6 +34,7 @@ inline constexpr std::string_view kArcSwitches[] = {
     "ARC_AUDIO_REPLY",
     "ARC_AUDIO_WAV",
     "ARC_BATCH",
+    "ARC_BATCH_WAIT_MS",
     "ARC_BENCH_RUNS",
     "ARC_CHECK_ROUTES",
     "ARC_CONV_GRF",

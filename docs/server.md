@@ -284,7 +284,7 @@
 - Conversation slots (`--slots N`, inferzero): the server holds N conversations, each with its own KV cache and
   states; requests in different slots take turns step by step (by GPU time), so two clients answer at the same
   time. When several are generating, their next tokens and drafts run in one engine pass (Qwen dense and MoE, Gemma
-  4, and Flash Next without a drafter; logits bit-identical to each slot alone; `ARC_NO_BATCH=1`: turns only). Each
+  4, and Flash Next without a drafter; logits bit-identical to each slot alone; `ARC_NO_BATCH=1`: turns only; a step waits up to `ARC_BATCH_WAIT_MS`, 20 by default, for the other conversations' steps). Each
   slot gets the context that fits N of them (streamed MoE models: 128K in all, at least 32K per slot). A step that
   fails ends its requests and starts their conversations over. A batched pass verifies at most 8 rows, so every
   slot's answer equals what it gets alone: two MTP slots (1 + 3 rows each) share a pass, DFlash2 slots take turns
