@@ -459,6 +459,14 @@ class PpEngine {
         zlog::eprintf("\n");
       }
     }
+    if (!o.dry && Engine::pp_pipe_piece() > 0) {
+      const char* why = pipe_off();
+      if (why) zlog::eprintf("inferzero: ARC_PP_PIPE ignored: %s\n", why);
+      else
+        zlog::eprintf("inferzero: ARC_PP_PIPE: a prompt call of more than %d tokens runs on all %d GPUs at once, in "
+                      "pieces of %d\n",
+                      Engine::pp_pipe_piece(), n, Engine::pp_pipe_piece());
+    }
   }
   ~PpEngine() {  // (each stage freed on its own GPU)
     zrt::Dev* const saved = zrt::cur;
@@ -564,8 +572,16 @@ class PpEngine {
   // does a call that does not fit the context (the first stage says so with every stage in step)
   bool can_pipe(int n) const {
     const Engine& e = *stages_.back();
-    return Engine::pp_pipe_piece() > 0 && !sim() && stages() > 1 && sched_.size() == stages_.size() &&
-           !e.hp.inkling && e.opt.dflash.empty() && n > Engine::pp_pipe_piece() && e.pos + n <= e.ctx;
+    return Engine::pp_pipe_piece() > 0 && !pipe_off() && n > Engine::pp_pipe_piece() && e.pos + n <= e.ctx;
+  }
+  // why no call of this split is pipelined (nullptr: they are)
+  const char* pipe_off() const {
+    const Engine& e = *stages_.back();
+    if (sim()) return "ARC_TP_SIM=1";
+    if (stages() < 2) return "one GPU";
+    if (e.hp.inkling || sched_.size() != stages_.size()) return "this model visits a GPU's layers more than once";
+    if (!e.opt.dflash.empty()) return "DFlash2 drafting";
+    return nullptr;
   }
 
  private:
@@ -576,8 +592,9 @@ class PpEngine {
     pipe_errs_.assign(S - 1, nullptr);
     // (every stage's rows sized and its fields set before any thread runs: the later ones hold pointers to them)
     for (int k = 0; k + 1 < S; ++k) {
-      rows_[k].assign((size_t)n * stages_[k]->hp.hce(), 0.0f);
-      flows_[k]->reset();
+      const size_t cap = std::min<size_t>(n, (size_t)2 * Engine::pp_pipe_piece());
+      rows_[k].assign(cap * stages_[k]->hp.hce(), 0.0f);
+      flows_[k]->reset(cap);
     }
     for (int k = 0; k < S; ++k) {
       Engine& s = seg_on(k);
@@ -594,6 +611,7 @@ class PpEngine {
           } catch (...) {
             pipe_errs_[k] = std::current_exception();
             flows_[k]->fail();
+            if (k) flows_[k - 1]->leave();  // (the stage before must not wait for this one)
           }
         });
     } catch (...) {  // (no thread: the stages after it would wait for ever)
@@ -604,6 +622,7 @@ class PpEngine {
   }
   // the stages' threads ended; throws the first stage's error unless the caller's own is on its way
   void pipe_finish(bool threw) {
+    if (stages() > 1) flows_[stages() - 2]->leave();  // (the last stage is through, or failed with rows left)
     for (std::thread& t : pipe_threads_) t.join();
     pipe_threads_.clear();
     pipe_live_ = false;

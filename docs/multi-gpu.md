@@ -41,6 +41,7 @@ Environment variables, read once per process (the one-GPU switches: [xe2-tuning.
 | `ARC_TP_RG_GU=0` | on | a split MoE model's expert gate / up on `moe_rg`; `0`: per tile |
 | `ARC_TP_TIMEOUT=s` | 120 (5 to 3,600) | the failsafe's limit for a sum, counted again from each expert read from the SSD ("When a GPU hangs") |
 | `ARC_XRAM_GB=N` / `0` | up to 32 GiB per GPU, 128 GiB in all | experts kept in RAM ("Experts in RAM") |
+| `ARC_PP_PIPE=512` | off | a layer split: a prompt call's stages at once, in pieces of that many tokens (1: 2,048), bit for bit as `--chunk` of that size; not with DFlash2 or Inkling 2 |
 | `ARC_PP_XRAM=1` | off | a layer split: one context a GPU, Windows counts its expert RAM once, not per GPU (#219) |
 | `ARC_SYSMAN_VRAM=0` | on (Linux discrete GPUs) | disables the cross-process free-VRAM cap (`zesMemoryGetState`) on single-GPU and tensor-split memory plans so plans use the driver's reported card memory instead of the tightest card's free VRAM |
 | `ARC_TP_PARALLEL_LOAD=1`, `ARC_TP_LINKS_SIM=1` | off | the shards loaded together; the links timed under `ARC_TP_SIM` (tests) |
