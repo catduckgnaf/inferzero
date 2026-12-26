@@ -469,7 +469,11 @@ class PpEngine {
         bad = "unknown error";
       }
       if (bad.empty()) {
-        LOG_INF("inferzero: ARC_PP_PIPE=1: %d-GPU layer-split prompt chunk pipeline on\n", stages());
+        LOG_INF("inferzero: ARC_PP_PIPE=%d: %d-GPU layer-split prompt chunk pipeline on, pieces of %d tokens\n",
+                pp_pipe_env(), stages(), pipe_step());
+        if (pp_pipe_env() > 1 && pipe_step() != pp_pipe_env())
+          LOG_WRN("inferzero: ARC_PP_PIPE=%d is not a part of the %d-token chunk: pieces of %d tokens\n", pp_pipe_env(),
+                  stages_[0]->max_chunk, pipe_step());
       } else {
         pipe_enabled_ = false;
         pipe_join();
@@ -512,21 +516,28 @@ class PpEngine {
   int stages() const { return (int)stages_.size(); }
   Engine& stage(int r) { return *stages_[r]; }
   Engine& last() { return *stages_.back(); }
-  // ARC_PP_PIPE=1 (opt-in, bit for bit; 0 / unset: off): a prompt's chunks go through the stages at once, stage r on
-  // chunk c + 1 while stage r + 1 runs chunk c
+  // ARC_PP_PIPE (opt-in; 0 / unset: off): a prompt's chunks go through the stages at once, stage r on chunk c + 1 while
+  // stage r + 1 runs chunk c. 1: whole chunks, bit for bit the serial path. N >= 128, a multiple of 128 that divides the
+  // chunk: pieces of N tokens, bit for bit the serial path of --chunk N
   static int pp_pipe_env() {
     static const char* s = getenv("ARC_PP_PIPE");
     if (!s || !*s) return -1;
     char* end = nullptr;
     const long v = strtol(s, &end, 10);
-    if (end == s || *end || (v != 0 && v != 1)) {
+    if (end == s || *end || v < 0 || v > 65536 || (v > 1 && v % 128 != 0)) {
       static std::atomic<bool> bad{false};
-      if (!bad.exchange(true)) LOG_WRN("inferzero: ARC_PP_PIPE=%s not supported (0 or 1): off\n", s);
+      if (!bad.exchange(true)) LOG_WRN("inferzero: ARC_PP_PIPE=%s not supported (0, 1 or a multiple of 128): off\n", s);
       return -1;
     }
     return (int)v;
   }
-  static bool pp_pipe_on() { return pp_pipe_env() == 1; }
+  static bool pp_pipe_on() { return pp_pipe_env() > 0; }
+  // a pipelined call's piece: the chunk, or ARC_PP_PIPE's part of it (one that does not divide it: the chunk, so the
+  // checkpoints at chunk ends stay at the end of a piece)
+  int pipe_step() const {
+    const int v = pp_pipe_env(), mc = stages_[0]->max_chunk;
+    return v > 1 && v < mc && mc % v == 0 ? v : mc;
+  }
   static bool pp_pipe_fault_once(const char* mode) {
     static const char* s = getenv("ARC_PP_PIPE_FAULT_TEST");
     if (!s || std::strcmp(s, mode) != 0) return false;
@@ -553,7 +564,7 @@ class PpEngine {
   // the tokens through every stage; the last stage's logits (as Engine::forward). runz's path; the server's goes
   // through the mirror (or forward_pipelined when ARC_PP_PIPE=1)
   const std::vector<float>& forward(const int* tokens, int n) {
-    if (pipe_ok() && n > stages_[0]->max_chunk && stages_.back()->pp_pipe_input_ok(tokens, n)) {
+    if (pipe_ok() && n > pipe_step() && stages_.back()->pp_pipe_input_ok(tokens, n)) {
       if (const std::vector<float>* out = forward_pipelined(tokens, n, false)) return *out;
     }
     // (the last stage's mirror, when serve() gave it one: this loop runs every stage itself, so the last stage's
@@ -734,7 +745,7 @@ class PpEngine {
       if (stages_[r]->pos != pos0) throw std::runtime_error("layer-split stages out of step");
       if (stages_[r]->pos + n > stages_[r]->ctx) throw std::runtime_error("context overflow");
     }
-    const int step = stages_[0]->max_chunk;
+    const int step = pipe_step();
     size_t floats = 0;
     bool alloc_ok = true;
     try {
@@ -990,7 +1001,8 @@ inline void pp_mirror_finish(Engine& last, bool threw) {
   }
 }
 inline bool pp_pipe_wanted(const Engine& last, const int* tokens, int n) {
-  return last.pp_front_ && last.pp_front_->pipe_ok() && n > last.max_chunk && last.pp_pipe_input_ok(tokens, n);
+  return last.pp_front_ && last.pp_front_->pipe_ok() && n > last.pp_front_->pipe_step() &&
+         last.pp_pipe_input_ok(tokens, n);
 }
 inline const std::vector<float>* pp_forward_served(Engine& last, const int* tokens, int n) {
   return last.pp_front_->forward_pipelined(tokens, n, true);

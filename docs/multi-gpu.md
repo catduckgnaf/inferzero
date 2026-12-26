@@ -42,7 +42,7 @@ Environment variables, read once per process (the one-GPU switches: [xe2-tuning.
 | `ARC_TP_TIMEOUT=s` | 120 (5 to 3,600) | the failsafe's limit for a sum, counted again from each expert read from the SSD ("When a GPU hangs") |
 | `ARC_XRAM_GB=N` / `0` | up to 32 GiB per GPU, 128 GiB in all | experts kept in RAM ("Experts in RAM") |
 | `ARC_PP_XRAM=1` | off | a layer split: one context a GPU, Windows counts its expert RAM once, not per GPU (#219) |
-| `ARC_PP_PIPE=1` | off (#319) | `--split layer` prompt chunk pipeline over all the split's GPUs (bit for bit) |
+| `ARC_PP_PIPE=1` | off (#319) | `--split layer` prompt chunk pipeline over all the split's GPUs (bit for bit); `=512`: in pieces of 512 tokens (bit for bit `--chunk 512`) |
 | `ARC_SYSMAN_VRAM=0` | on (Linux discrete GPUs) | disables the cross-process free-VRAM cap (`zesMemoryGetState`) on single-GPU and tensor-split memory plans so plans use the driver's reported card memory instead of the tightest card's free VRAM |
 | `ARC_TP_PARALLEL_LOAD=1`, `ARC_TP_LINKS_SIM=1` | off | the shards loaded together; the links timed under `ARC_TP_SIM` (tests) |
 | `ARC_TP_HANG`, `ARC_TP_OOM`, `ARC_TP_F16_LIMIT`, `ARC_FAKE_OOM` | off | failsafe tests ("When a GPU hangs") |
@@ -170,6 +170,9 @@ between two GPUs per chunk or token.
     one buffer holds the whole prompt's. An allocation that fails is logged, and the prompt runs serially.
   - **Serial as before:** an expert cache that does not hold every expert, a dense model's weights decoded just in time,
     DFlash2 drafters, `ARC_TP_SIM=1`. The start's log says which.
+  - **Smaller pieces, `ARC_PP_PIPE=512`** (a multiple of 128 that divides the chunk): more stages are at work at once in
+    a prompt of a few chunks, and the buffers are smaller. The logits are those of `--chunk 512`, not of the default
+    chunk: the experts' kernels depend on the rows of a call and do not round alike, so an answer can change.
   - **Several `--slots`:** a call takes up to 8 chunks while no other conversation runs, and a request that arrives waits
     for its end; beside another conversation calls stay short.
   - **A cancel** stops the first stage's next chunk; the chunks begun go through every stage, so all stop at one place.
