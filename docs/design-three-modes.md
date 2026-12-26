@@ -109,6 +109,20 @@ Qwen4 UD-IQ4_XS at 2,048 positions; the speeds are 4K code prompts of 2026-12-24
 | fast | 0.0215, 94.8 % | 0.0278, 95.2 % | A770 | - | 0 |
 | fast, q and K rotated | 0.0228, 93.6 % | - | A770 | - | none: less exact, no faster there |
 
+The Arc 140T / 130T and the 80 Q4_K up projections of Qwen4 UD-IQ2_XXS's mixers (2026-12-26), which load there as Q8_0
+since f32 rows lost that GPU (#127). Precise mode with the 140T's defaults, run on an A770. "Forced": against the f32
+reference made to take that run's own expert choices, which leaves the values' error alone:
+
+| The 80 matrices | Code, 2,048 | Code, 480 | Expert choices that differ, 480 | Forced, 480 |
+|---|---|---|---|---|
+| the file's exact steps (Q4S rows; what other cards load) | 0.00503, 98.2 % | 0.00438, 98.9 % | 36 of 19,200 | 0.00000, 100 % |
+| Q8_0, the scale from a block's largest value (the 140T's form) | 0.00933, 97.7 % | 0.01356, 96.2 % | 1,150 | 0.00015, 100 % |
+| Q8_0, the scale fitted to the block's steps | 0.00933, 97.2 % | 0.01301, 94.4 % | 766 | 0.00008, 100 % |
+
+The fitted scales were dropped: the matrices' rounding error falls from 0.67 to 0.30 % (rms) and the plain KL stays. What
+the rounding costs comes through the experts it changes, most of them close calls (the router's gap 0.003 at the median,
+0.15 at most). They count under the 98 % rule like any other difference: the reader gets another text.
+
 Flash Next GSQ-RCO IQ3_S, the real model on an A770 (lact-lab, #308, 2026.12.25.01): prose only, the 256 positions
 3,328-3,583 against the f32 reference, KL and the same top token without near-ties, over the prompt and token by token.
 The prompt speeds are 3,584 tokens on two A770s split by layers, tok/s, one pass a form (its second and third reading):

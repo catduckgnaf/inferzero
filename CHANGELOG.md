@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **Long prompts are faster on MoE files with MXFP4 experts in the fast mode.** Their experts took the slower per-tile
+  kernels, which the start of the server said ("slower expert kernels"). They now take the same path as the other types
+  with one scale per 32 values. NemoChonk UD-Q4_K_XL on a B60 and four B50s (`--split layer`): a 12K prompt from 449 to
+  762 tokens/s. `ARC_MOE_GEMM_Q8=0` turns it off. The precise mode is as before.
+- **Laptops with XMX get the graphics cards' faster kernels by default:** the Arc 140T / 130T those of Alchemist, the
+  Arc 140V / 130V and the B390 / B370 those of the B-series, for prompts, generation and drafting of Qwen4 and the
+  other MoE models, Inkling 2 and dense models. These defaults follow the architecture and were **not measured on these
+  laptops**. XMX is used there without the start's speed check against DP4a. The Arc 140T / 130T take the split DPAS
+  in the wide prompt tile; this tile has not run on one yet (`ARC_GEMM_XW_DPASW=0` turns it off). With drafting, the
+  140T / 130T and the B390 / B370 draft from the 65,536 most common tokens: +12.6 % in fast mode and +6.7 % in the
+  default one on a 140T, not measured on a B390. That takes about 110 MB with the 35B models and 210 MB with Qwen3.5
+  9B, whose automatic context on 16 GB with drafting goes from 94,208 to 81,920 tokens (`ARC_MTP_VOCAB=0` turns it
+  off). Without drafting, Qwen4 UD-IQ2_XXS takes 1.2 GiB less there and its automatic context goes from 36,864 to
+  61,440. Each switch, and the value that turns it off:
+  [docs/xe2-tuning.md](docs/xe2-tuning.md#the-igpus-with-xmx-take-the-cards-forms-2026-12-26). In every mode Qwen4's
+  text can differ from the last release's: its experts and larger products take the forms whose KL was measured on the
+  cards.
 - **Qwen4's faster prompts on every Alchemist card, not on the A770 alone.** In the default and precise modes the A750,
   A580, A380 and the smaller cards now take the experts with one scale and the wide H8 products, and in fast mode the
   mixers' down projection in one pass, as the A770 does since 2026-12-24 and 25. On Antiquete's A750 a 30,121-token
@@ -16,6 +33,11 @@
   prompt chunk to keep its cache up to date, although only its keys and values were needed. Now it stops there: Qwen4
   35B UD-IQ2_XXS in balanced mode generates 3 % faster on an A770 and 2 % on a B580, and reads a 4K prompt 4 and 5 %
   faster, the same text. That is about half of what a loaded drafter costs. Drafting itself is as fast as before.
+- **Long prompts on two cards with `--split layer`, opt-in: `ARC_PP_PIPE=1` lets both cards work at once** (lact-lab,
+  #319, #320). The first card reads the next chunk while the second finishes the last one. The same logits bit for bit;
+  on lact-lab's two A770s Qwen4 in balanced mode reads a 16K prompt at 2,156 tokens/s instead of 1,435, and on a B580
+  with an A770 it is 2,064 instead of 1,535. It needs exactly two cards and a model whose experts all fit in their
+  memory; elsewhere the prompt is read as before, and the start says why.
 - **A change in a chat of a few thousand tokens no longer reads it all again on a card the model barely fits.** Where a
   Qwen model's weights are decoded just in time (the 27B on a 12 GB card), the points the server can go back to were
   8,192 to 16,384 tokens apart, so a shorter prompt had none: another last question in a 5,100-token chat read 5,072

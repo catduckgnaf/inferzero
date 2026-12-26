@@ -48,6 +48,64 @@ int main() {
     fails += !ok;
   };
   const auto d = [](K k, int threads) { return gemm::defaults_for(k, true, threads, false); };
+  // (2026-12-26: the iGPUs with XMX take the forms of the card with the same lanes by architecture, listed here by hand
+  //  and not through kinds_xmx8 / kinds_xmx16, the code under test)
+  const auto like_a770 = [](K k) { return k == K::XeHPG || k == K::XeLPGPlus; };
+  const auto like_b = [](K k) { return k == K::Xe2HPG || k == K::Xe2LPG || k == K::Xe3LPG; };
+  // (true: a field holds on exactly the kinds of the rule, at 1,024 threads, a count every kind here may have)
+  const auto only = [&](auto field, auto rule) {
+    bool same = true;
+    for (int k = 0; k < (int)K::Count; ++k) same = same && (bool)field(d((K)k, 1024)) == (bool)rule((K)k);
+    return same;
+  };
+  using D = gemm::GpuDefaults;
+#ifdef _WIN32
+  const auto sgnpop = [](K) { return false; };  // (gv_sgnpop is a default under Linux only: Windows not measured)
+#else
+  const auto sgnpop = like_a770;
+#endif
+  def("the A770's forms on the 140T too, no other kind (2026-12-26)",
+      only([](const D& g) { return g.hc_upmix_x8; }, like_a770) &&
+          only([](const D& g) { return g.hc_q6s; }, like_a770) &&
+          only([](const D& g) { return g.gemv_mt_q2f; }, like_a770) &&
+          only([](const D& g) { return g.gemv_pair64 == 4; }, like_a770) &&
+          only([](const D& g) { return g.gv_sgnpop; }, sgnpop) &&
+          only([](const D& g) { return g.p140_q8; }, like_a770) &&
+          only([](const D& g) { return g.ink_o_conv; }, like_a770) &&
+          only([](const D& g) { return g.ink_dec_kb == 3; }, like_a770) &&
+          only([](const D& g) { return g.hc_dec == 2; }, like_a770) &&
+          only([](const D& g) { return g.hc_upmix_tm == 8; }, like_a770));
+  def("the B-series' forms on Lunar and Panther Lake too, no other kind (2026-12-26)",
+      only([](const D& g) { return g.hc_upmix_2d; }, like_b) && only([](const D& g) { return g.f32_xmx; }, like_b) &&
+          only([](const D& g) { return g.hc_dec == 3; }, like_b) &&
+          only([](const D& g) { return g.moe_t1_ahead_q4k; }, like_b) &&
+          only([](const D& g) { return g.moe_one_fast; }, like_b) &&
+          only([](const D& g) { return g.moe_lean; }, like_b) &&
+          only([](const D& g) { return g.moe_gemm_q8 == 1; }, like_b));
+  const auto both = [&](K k) { return like_a770(k) || like_b(k); };
+  def("the forms both cards have on the three iGPU kinds with XMX too (2026-12-26)",
+      only([](const D& g) { return g.rope_tab; }, both) && only([](const D& g) { return g.mt_stack; }, both) &&
+          only([](const D& g) { return g.w8_fast == 3; }, both) && only([](const D& g) { return g.h8_dense; }, both) &&
+          only([](const D& g) { return g.h8_dense_ink; }, both) &&
+          only([](const D& g) { return g.moe_q2_down == 2; }, both) &&
+          only([](const D& g) { return g.moe_rl_gu_rows == 2; }, both) &&
+          only([](const D& g) { return g.dfl_min_p == 0.5; }, both));
+  {  // (what fills a card's threads or is about its own memory: the cards' alone)
+    bool off = true;
+    for (K k : {K::XeLPGPlus, K::Xe2LPG, K::Xe3LPG})
+      for (int th : {0, 448, 1024}) {
+        const D g = d(k, th), n = gemm::defaults_for(k, false, th, true);
+        off = off && !g.gemv_v_rows && !g.hc_down_wave && !g.gemv_pf && !g.ze_unordered;
+        off = off && !n.hc_upmix_x8 && !n.hc_upmix_2d && !n.moe_one_fast && !n.precise_one &&
+              !n.hc_w8_one && !n.h8_dense && !n.hc_down2;
+      }
+    def("the cards' thread rules off on the iGPUs, the XMX forms off without DPAS (2026-12-26)",
+        off && !d(K::XeLPGPlus, 1024).vit_attn_xmx);
+    def("forms an owner's older timing had slower are on by architecture too (2026-12-26)",
+        d(K::XeLPGPlus, 1024).hc_down2 && d(K::Xe2LPG, 0).hc_cnorm);
+    def("off where an owner timed today's kernel slower: fz 1 on the 140T, gdn_ahead on the B390",
+        gemm::kind_entry(K::XeLPGPlus).attn.fa_fz == 16 && !d(K::Xe3LPG, 0).gdn_ahead && !d(K::Xe2LPG, 0).gdn_ahead);
+  }
   def("B60 (1,280 threads): R 4 for every type", d(K::Xe2HPG, 1280).moe_hc_rl_gu_any);
   def("B70 (2,048 threads): not", !d(K::Xe2HPG, 2048).moe_hc_rl_gu_any && d(K::Xe2HPG, 2048).moe_hc_rl_gu_1p == 4);
   def("B-series, threads not known: not", !d(K::Xe2HPG, 0).moe_hc_rl_gu_any);
@@ -68,64 +126,67 @@ int main() {
           d(K::Xe2HPG, 1280).moe_hc_rl_gu_1p == 4 && d(K::Xe2HPG, 2048).moe_hc_rl_gu_1p == 4);
   def("Xe2HPG unknown thread count keeps precise expert forms",
       d(K::Xe2HPG, 0).moe_hc_gr_gu_2p == 4 && d(K::Xe2HPG, 0).moe_hc_rl_dn == 4);
-  def("the prompt's moe_rg on XMX and folded on the B-series and Xe3-LPG only",
+  def("the prompt's moe_rg on XMX and folded on the B-series, Lunar and Panther Lake only",
       d(K::Xe2HPG, 1280).moe_rg_xmx && d(K::Xe2HPG, 1280).moe_rg_fold && d(K::Xe3LPG, 0).moe_rg_xmx &&
           d(K::Xe3LPG, 0).moe_rg_fold && d(K::Xe3LPG, 0).moe_rg_kq && d(K::Xe3LPG, 0).hc_upmix &&
-          !d(K::Xe2LPG, 0).moe_rg_xmx && !d(K::Xe2LPG, 0).moe_rg_fold && !d(K::XeLPG, 896).moe_rg_xmx &&
+          d(K::Xe2LPG, 0).moe_rg_xmx && d(K::Xe2LPG, 0).moe_rg_fold && !d(K::XeLPG, 896).moe_rg_xmx &&
           !d(K::XeLPG, 896).moe_rg_fold && !d(K::XeHPG, 4096).moe_rg_xmx);
   def("the DeltaNet's products made ahead on the B-series only, in pieces of 2,048",
-      d(K::Xe2HPG, 1280).gdn_ahead == 2048 && d(K::Xe2HPG, 2048).gdn_ahead == 2048 && !d(K::Xe3LPG, 0).gdn_ahead &&
-          !d(K::Xe2LPG, 0).gdn_ahead && !d(K::XeHPG, 4096).gdn_ahead && !d(K::XeLPG, 896).gdn_ahead &&
+      d(K::Xe2HPG, 1280).gdn_ahead == 2048 && d(K::Xe2HPG, 2048).gdn_ahead == 2048 &&
+          !d(K::Xe3LPG, 0).gdn_ahead && !d(K::Xe2LPG, 0).gdn_ahead && !d(K::XeHPG, 4096).gdn_ahead &&
+          !d(K::XeLPG, 896).gdn_ahead &&
           !d(K::XeLPGPlus, 1024).gdn_ahead && !d(K::XeLP, 0).gdn_ahead && !d(K::XeHPC, 0).gdn_ahead);
   bool f32x_rest = false;
-  for (int k = 0; k < (int)K::Count; ++k) f32x_rest = f32x_rest || ((K)k != K::Xe2HPG && d((K)k, 0).f32_xmx);
-  def("a prompt chunk's f32 products on XMX on the B-series only (2026-12-24)",
+  for (int k = 0; k < (int)K::Count; ++k) f32x_rest = f32x_rest || (!like_b((K)k) && d((K)k, 0).f32_xmx);
+  def("a prompt chunk's f32 products on XMX on the B-series (2026-12-24), Lunar and Panther Lake (2026-12-26)",
       d(K::Xe2HPG, 1024).f32_xmx && d(K::Xe2HPG, 2048).f32_xmx && !f32x_rest);
   bool one_rest = gemm::defaults_for(K::Xe2HPG, false, 1024, true).moe_one_fast ||
                   gemm::defaults_for(K::Xe2HPG, false, 1280, true).moe_one_fast;
-  for (int k = 0; k < (int)K::Count; ++k) one_rest = one_rest || ((K)k != K::Xe2HPG && d((K)k, 1280).moe_one_fast);
+  for (int k = 0; k < (int)K::Count; ++k) one_rest = one_rest || (!like_b((K)k) && d((K)k, 1280).moe_one_fast);
   for (int th : {0, 1152, 2048}) one_rest = one_rest || d(K::Xe2HPG, th).moe_one_fast;
-  def("Qwen4's fast mode: the experts with one scale a column and a token on a B50, B580 and B60 only",
-      d(K::Xe2HPG, 1024).moe_one_fast && d(K::Xe2HPG, 1280).moe_one_fast && !one_rest);
+  def("Qwen4's fast mode: the experts with one scale a column and a token on a B50, B580, B60, Lunar and Panther Lake",
+      d(K::Xe2LPG, 0).moe_one_fast && d(K::Xe3LPG, 0).moe_one_fast && d(K::Xe2HPG, 1024).moe_one_fast &&
+          d(K::Xe2HPG, 1280).moe_one_fast && !one_rest);
   bool prec_rest = gemm::defaults_for(K::Xe2HPG, false, 1024, true).precise_one ||
                    gemm::defaults_for(K::Xe2HPG, false, 1280, true).precise_one;
   for (int k = 0; k < (int)K::Count; ++k)
-    if ((K)k != K::Xe2HPG && (K)k != K::XeHPG)
-      prec_rest = prec_rest || d((K)k, 1280).precise_one || d((K)k, 4096).precise_one;
+    prec_rest = prec_rest || (!both((K)k) && (d((K)k, 1280).precise_one || d((K)k, 4096).precise_one));
   for (int th : {0, 1152, 2048}) prec_rest = prec_rest || d(K::Xe2HPG, th).precise_one;
   bool prec_alch = true;
   for (int th : {0, 1024, 1280, 3584, 4096}) prec_alch = prec_alch && d(K::XeHPG, th).precise_one;
-  def("Qwen4's precise mode with one-scale experts and two weight planes: B50, B580, B60 "
-      "and every Alchemist card with DPAS",
-      d(K::Xe2HPG, 1024).precise_one && d(K::Xe2HPG, 1280).precise_one && prec_alch && !prec_rest &&
+  def("Qwen4's precise mode with one-scale experts and two weight planes: B50, B580, B60, "
+      "every Alchemist card with DPAS, the XMX iGPUs",
+      d(K::XeLPGPlus, 1024).precise_one && d(K::Xe2LPG, 0).precise_one && d(K::Xe3LPG, 0).precise_one &&
+          d(K::Xe2HPG, 1024).precise_one && d(K::Xe2HPG, 1280).precise_one && prec_alch && !prec_rest &&
           !gemm::defaults_for(K::XeHPG, false, 4096, false).precise_one &&
           !gemm::defaults_for(K::XeHPG, false, 1024, false).precise_one);
   bool one_dn = false;
   for (int k = 0; k < (int)K::Count; ++k)
-    if ((K)k != K::XeHPG) one_dn = one_dn || d((K)k, 4096).hc_w8_one || d((K)k, 1280).hc_w8_one;
+    if (!like_a770((K)k)) one_dn = one_dn || d((K)k, 4096).hc_w8_one || d((K)k, 1280).hc_w8_one;
   bool one_alch = true;
   for (int th : {0, 1024, 1280, 3584, 4096}) one_alch = one_alch && d(K::XeHPG, th).hc_w8_one;
-  def("Qwen4's fast mode: the mixers' down projection in one pass on every Alchemist card with DPAS (2026-12-25)",
-      one_alch && !one_dn && !gemm::defaults_for(K::XeHPG, false, 4096, true).hc_w8_one &&
+  def("Qwen4's fast mode: the mixers' down projection in one pass on every Alchemist card with DPAS (2026-12-25) "
+      "and the 140T (2026-12-26)",
+      d(K::XeLPGPlus, 1024).hc_w8_one && one_alch && !one_dn &&
+          !gemm::defaults_for(K::XeHPG, false, 4096, true).hc_w8_one &&
           !gemm::defaults_for(K::XeHPG, false, 1024, false).hc_w8_one);
   bool others = false;
   for (int k = 0; k < (int)K::Count; ++k)
-    if ((K)k != K::Xe2HPG)
-      others = others || d((K)k, 0).vit_attn_xmx ||
-               (d((K)k, 0).vit_xmx && (K)k != K::XeLPGPlus && (K)k != K::XeHPG);
-  def("the encoders' XMX forms: both on the B-series; the products also on the 140T and Alchemist (2026-12-22)",
+    if (!like_b((K)k))
+      others = others || d((K)k, 0).vit_attn_xmx || (d((K)k, 0).vit_xmx && !like_a770((K)k));
+  def("the encoders' XMX forms: both on 16 lanes; the products also on the 140T and Alchemist (2026-12-22)",
       d(K::Xe2HPG, 1024).vit_xmx && d(K::Xe2HPG, 2048).vit_xmx && d(K::Xe2HPG, 1280).vit_attn_xmx &&
           d(K::XeLPGPlus, 1024).vit_xmx && d(K::XeHPG, 4096).vit_xmx && !others);
   {  // (2026-12-18, release .05: the lean expert tile, H8_DENSE and MOE_GEMM_Q8's 1, the B-series with DPAS only;
-     //  the lean tile also on Xe3-LPG since 2026-12-20; H8_DENSE also on Alchemist with DPAS since 2026-12-23)
+     //  the lean tile also on Xe3-LPG since 2026-12-20; H8_DENSE also on Alchemist with DPAS since 2026-12-23; the
+     //  iGPUs with XMX as the card of their lanes since 2026-12-26)
     bool rest = false;
     for (int k = 0; k < (int)K::Count; ++k)
-      if ((K)k != K::Xe2HPG)
-        rest = rest || ((K)k != K::Xe3LPG && d((K)k, 0).moe_lean) ||
-               ((K)k != K::XeHPG && d((K)k, 0).h8_dense) || d((K)k, 0).moe_gemm_q8 != 0;
+      if (!like_b((K)k))
+        rest = rest || d((K)k, 0).moe_lean || (!like_a770((K)k) && d((K)k, 0).h8_dense) || d((K)k, 0).moe_gemm_q8 != 0;
     const gemm::GpuDefaults nod = gemm::defaults_for(K::Xe2HPG, false, 2048, false);
     const gemm::GpuDefaults nod_alch = gemm::defaults_for(K::XeHPG, false, 4096, false);
-    def("the lean expert tile and MOE_GEMM_Q8=1 on the B-series; H8_DENSE on the B-series and Alchemist with DPAS",
+    def("the lean expert tile and MOE_GEMM_Q8=1 on 16-lane XMX; H8_DENSE on every kind with XMX, with DPAS",
         d(K::Xe2HPG, 1024).moe_lean && d(K::Xe2HPG, 2048).h8_dense && d(K::XeHPG, 4096).h8_dense &&
             d(K::Xe2HPG, 1280).moe_gemm_q8 == 1 && !rest &&
             !nod.moe_lean && !nod.h8_dense && !nod_alch.h8_dense && nod.moe_gemm_q8 == 0);
@@ -135,11 +196,11 @@ int main() {
     bool q8 = false, ink = false, xd = false;
     for (int k = 0; k < (int)K::Count; ++k) {
       q8 = q8 || d((K)k, 0).moe_lean_q8;
-      if ((K)k != K::Xe2HPG && (K)k != K::XeHPG && (K)k != K::XeLPGPlus) ink = ink || d((K)k, 0).h8_dense_ink;
+      if (!both((K)k)) ink = ink || d((K)k, 0).h8_dense_ink;
       if ((K)k != K::XeHPG) xd = xd || d((K)k, 0).xdeep_off_ink;
     }
     const gemm::GpuDefaults nod = gemm::defaults_for(K::XeHPG, false, 4096, false);
-    def("the lean Q8_0 form off by default; Inkling's H8_DENSE on the B-series, Alchemist and the 140T; its deep "
+    def("the lean Q8_0 form off by default; Inkling's H8_DENSE on every kind with XMX; its deep "
         "prefetch off on Alchemist",
         !q8 && !ink && !xd && d(K::Xe2HPG, 2048).h8_dense_ink && d(K::XeHPG, 4096).h8_dense_ink &&
             d(K::XeLPGPlus, 1024).h8_dense_ink && !gemm::defaults_for(K::XeLPGPlus, false, 1024, false).h8_dense_ink &&
@@ -156,10 +217,10 @@ int main() {
             m(2, 0, true, true, true) == 0 && m(0, 1, false, false, true) == 1 && m(2, 1, false, false, false) == 2 &&
             m(-1, 1, false, false, false) == 0);
   }
-  def("the encoders' XMX attention, heads of 64: 256 registers on a B50 only",
+  def("the encoders' XMX attention, heads of 64: 256 registers on a B50, Lunar and Panther Lake only",
       !d(K::Xe2HPG, 1024).vit_attn_grf128 && d(K::Xe2HPG, 1152).vit_attn_grf128 &&
           d(K::Xe2HPG, 1280).vit_attn_grf128 && d(K::Xe2HPG, 2048).vit_attn_grf128 &&
-          d(K::Xe2HPG, 0).vit_attn_grf128 && d(K::Xe3LPG, 0).vit_attn_grf128);
+          d(K::Xe2HPG, 0).vit_attn_grf128 && !d(K::Xe3LPG, 0).vit_attn_grf128 && !d(K::Xe2LPG, 0).vit_attn_grf128);
   def("2 rows on Alchemist only", d(K::XeHPG, 4096).gemv_v_rows == 2 && d(K::Xe2HPG, 1280).gemv_v_rows == 0 &&
                                       d(K::XeLPG, 896).gemv_v_rows == 0);
   const auto sp = gemm::moe_tiles_spill_ok;
@@ -170,9 +231,9 @@ int main() {
           !sp(K::Xe3LPG, 100, true, true) && !sp(K::XeHPC, 8, true, true) && !sp(K::XeHPG, 100, true, true));
   def("the one-token GEMV at 256 on the 140T only",
       d(K::XeLPGPlus, 1024).gemv_grf256 && !d(K::XeLPG, 896).gemv_grf256 && !d(K::XeHPG, 4096).gemv_grf256);
-  def("the rotary table on Alchemist and the B-series, not on the iGPUs",
+  def("the rotary table on every kind with XMX, not on Xe-LPG",
       d(K::XeHPG, 4096).rope_tab && d(K::Xe2HPG, 1280).rope_tab && d(K::Xe2HPG, 2048).rope_tab &&
-          !d(K::XeLPG, 896).rope_tab && !d(K::XeLPGPlus, 1024).rope_tab && !d(K::Xe3LPG, 0).rope_tab);
+          !d(K::XeLPG, 896).rope_tab && d(K::XeLPGPlus, 1024).rope_tab && d(K::Xe3LPG, 0).rope_tab);
   def("hc_down1 without its last work-group on the B-series above 1,280 threads only",
       d(K::Xe2HPG, 2048).hc_down_wave && !d(K::Xe2HPG, 1280).hc_down_wave && !d(K::Xe2HPG, 1024).hc_down_wave &&
           !d(K::Xe2HPG, 0).hc_down_wave && !d(K::XeHPG, 4096).hc_down_wave && !d(K::XeLPG, 896).hc_down_wave);
@@ -180,19 +241,20 @@ int main() {
       d(K::XeHPG, 4096).ink_gemv_pf == 1 && d(K::XeHPG, 4096).ink_dec_kb == 3 &&
           d(K::Xe2HPG, 2048).ink_gemv_pf == d(K::Xe2HPG, 2048).gemv_pf && d(K::Xe2HPG, 2048).ink_dec_kb == 4 &&
           d(K::XeLPG, 896).ink_gemv_pf == d(K::XeLPG, 896).gemv_pf && d(K::XeLPG, 896).ink_dec_kb == 4);
-  def("Inkling's small prompt steps with a sub-group a row on Xe-LPG, the B-series and Alchemist",
-      d(K::XeLPG, 896).ink_sg == 3 && d(K::XeLPGPlus, 1024).ink_sg == 0 && d(K::XeLP, 0).ink_sg == 0 &&
+  def("Inkling's small prompt steps with a sub-group a row on Xe-LPG and every kind with XMX",
+      d(K::XeLPG, 896).ink_sg == 3 && d(K::XeLPGPlus, 1024).ink_sg == 3 && d(K::Xe2LPG, 0).ink_sg == 3 &&
+          d(K::XeLP, 0).ink_sg == 0 &&
           d(K::XeHPG, 4096).ink_sg == 3 && d(K::Xe2HPG, 1280).ink_sg == 3 && d(K::Xe2HPG, 2048).ink_sg == 3 &&
-          d(K::Xe3LPG, 0).ink_sg == 0);
-  def("the two-pass experts' gate / up through decode + GEMM on Xe-LPG, the 140T, the 140V, Alchemist, the B-series",
+          d(K::Xe3LPG, 0).ink_sg == 3);
+  def("the two-pass experts' gate / up through decode + GEMM on Xe-LPG and every kind with XMX",
       d(K::XeLPG, 896).moe_q2_gemm && d(K::XeLPGPlus, 1024).moe_q2_gemm && d(K::XeHPG, 4096).moe_q2_gemm &&
-          d(K::Xe2HPG, 1280).moe_q2_gemm && d(K::Xe2LPG, 0).moe_q2_gemm && !d(K::Xe3LPG, 0).moe_q2_gemm &&
+          d(K::Xe2HPG, 1280).moe_q2_gemm && d(K::Xe2LPG, 0).moe_q2_gemm && d(K::Xe3LPG, 0).moe_q2_gemm &&
           !d(K::XeLP, 0).moe_q2_gemm);
-  def("the two-pass experts' down without mins through decode + GEMM on the B-series and Alchemist only",
+  def("the two-pass experts' down without mins through decode + GEMM on every kind with XMX only",
       d(K::Xe2HPG, 1280).moe_q2_down == 2 && d(K::Xe2HPG, 2048).moe_q2_down == 2 &&
           d(K::XeHPG, 4096).moe_q2_down == 2 && d(K::XeLPG, 896).moe_q2_down == 0 &&
-          d(K::XeLPGPlus, 1024).moe_q2_down == 0 && d(K::Xe2LPG, 0).moe_q2_down == 0 &&
-          d(K::Xe3LPG, 0).moe_q2_down == 0 && d(K::XeLP, 0).moe_q2_down == 0);
+          d(K::XeLPGPlus, 1024).moe_q2_down == 2 && d(K::Xe2LPG, 0).moe_q2_down == 2 &&
+          d(K::Xe3LPG, 0).moe_q2_down == 2 && d(K::XeLP, 0).moe_q2_down == 0);
   def("the GEMV's window ahead on Alchemist's dense models, not its MoE models or the iGPUs",
       d(K::XeHPG, 4096).gemv_pf == 1 && gemm::defaults_for(K::XeHPG, true, 4096, true).gemv_pf == 0 &&
           d(K::Xe2HPG, 2048).gemv_pf == 1 && gemm::defaults_for(K::Xe2HPG, true, 2048, true).gemv_pf == 2 &&
@@ -210,9 +272,10 @@ int main() {
       d(K::XeHPG, 4096).gdn_spec_fuse && d(K::XeLPGPlus, 1024).gdn_spec_fuse && !d(K::XeLPG, 896).gdn_spec_fuse &&
           !d(K::Xe2HPG, 2048).gdn_spec_fuse && !d(K::Xe2LPG, 0).gdn_spec_fuse && !d(K::Xe3LPG, 0).gdn_spec_fuse &&
           !d(K::XeLP, 0).gdn_spec_fuse);
-  def("hc_up1 quantizes its rows on Xe-LPG and the B-series (2026-12-19), Alchemist (2026-12-22)",
-      d(K::XeLPG, 896).hc_up1_quant && d(K::Xe2HPG, 2048).hc_up1_quant && !d(K::XeLPGPlus, 1024).hc_up1_quant &&
-          d(K::XeHPG, 4096).hc_up1_quant && !d(K::Xe3LPG, 0).hc_up1_quant && !d(K::XeLP, 0).hc_up1_quant);
+  def("hc_up1 quantizes its rows on Xe-LPG, the B-series (2026-12-19), Alchemist (2026-12-22), the XMX iGPUs",
+      d(K::XeLPG, 896).hc_up1_quant && d(K::Xe2HPG, 2048).hc_up1_quant && d(K::XeLPGPlus, 1024).hc_up1_quant &&
+          d(K::XeHPG, 4096).hc_up1_quant && d(K::Xe3LPG, 0).hc_up1_quant && d(K::Xe2LPG, 0).hc_up1_quant &&
+          !d(K::XeLP, 0).hc_up1_quant);
   {
     bool rest = false;
     for (int k = 0; k < (int)K::Count; ++k)
@@ -220,22 +283,23 @@ int main() {
     def("unordered kernel lists by default on Alchemist alone (2026-12-22)",
         d(K::XeHPG, 4096).ze_unordered && gemm::ze_unordered_default(K::XeHPG) && !rest);
   }
-  def("one token's experts ahead: every type on Xe-LPG, Q4_K alone on the B-series (2026-12-19)",
+  def("one token's experts ahead: every type on Xe-LPG, Q4_K alone on the B-series, Lunar and Panther Lake",
       d(K::XeLPG, 896).moe_t1_ahead && !d(K::XeLPG, 896).moe_t1_ahead_q4k && !d(K::Xe2HPG, 2048).moe_t1_ahead &&
           d(K::Xe2HPG, 2048).moe_t1_ahead_q4k && !d(K::XeHPG, 4096).moe_t1_ahead_q4k &&
-          !d(K::XeLPGPlus, 1024).moe_t1_ahead_q4k && !d(K::Xe3LPG, 0).moe_t1_ahead_q4k);
-  def("the expert tile ahead on per-16 gate / up and the 2D down on the B-series alone (2026-12-19)",
+          !d(K::XeLPGPlus, 1024).moe_t1_ahead_q4k && d(K::Xe3LPG, 0).moe_t1_ahead_q4k);
+  def("the expert tile ahead on per-16 gate / up and the 2D down on the B-series (2026-12-19) and Lunar Lake",
+      d(K::Xe2LPG, 0).moe_tile_ahead_gu16 && d(K::Xe2LPG, 0).moe_lean_dn2d && !d(K::Xe2LPG, 0).moe_tile_ahead &&
       d(K::Xe2HPG, 2048).moe_tile_ahead_gu16 && d(K::Xe2HPG, 2048).moe_lean_dn2d &&
           !d(K::Xe2HPG, 2048).moe_tile_ahead &&
           !d(K::XeHPG, 4096).moe_tile_ahead_gu16 && !d(K::XeHPG, 4096).moe_lean_dn2d &&
-          !d(K::XeLPG, 896).moe_tile_ahead_gu16 && !d(K::XeLPG, 896).moe_lean_dn2d && !d(K::Xe3LPG, 0).moe_lean_dn2d);
+          !d(K::XeLPG, 896).moe_tile_ahead_gu16 && !d(K::XeLPG, 896).moe_lean_dn2d && d(K::Xe3LPG, 0).moe_lean_dn2d);
   {  // (2026-12-20: Xe3-LPG's lean expert tile, form a + b with the rows ahead, at 128 registers in every pass)
     const gemm::GpuDefaults nod = gemm::defaults_for(K::Xe3LPG, false, 0, false);
     def("the lean expert tile ahead at 128 registers on Xe3-LPG, the B-series' rule kept (2026-12-20)",
-        d(K::Xe3LPG, 0).moe_lean && d(K::Xe3LPG, 0).moe_tile_ahead && !d(K::Xe3LPG, 0).moe_lean_dn2d && !nod.moe_lean &&
+        d(K::Xe3LPG, 0).moe_lean && d(K::Xe3LPG, 0).moe_tile_ahead && d(K::Xe3LPG, 0).moe_lean_dn2d && !nod.moe_lean &&
             gemm::moe_lean_grf128(K::Xe3LPG, true, false) && gemm::moe_lean_grf128(K::Xe3LPG, false, false) &&
             !gemm::moe_lean_grf128(K::Xe2HPG, true, false) && gemm::moe_lean_grf128(K::Xe2HPG, false, false) &&
-            !d(K::XeHPG, 4096).moe_tile_ahead && !d(K::XeLPG, 896).moe_tile_ahead && !d(K::Xe2LPG, 0).moe_lean);
+            !d(K::XeHPG, 4096).moe_tile_ahead && !d(K::XeLPG, 896).moe_tile_ahead);
   }
   {  // (ARC_BATCH's default: zrt::batch_default_kind's rule)
     using M = gemm::Kmd;
@@ -256,36 +320,37 @@ int main() {
             gemm::batch_default(K::Xe2LPG, true, false, M::Xe) == 0 &&
             gemm::batch_default(K::Xe3LPG, true, false, M::Xe) == 0);
   }
-  def("hc_cnorm_vec on Xe-LPG, Alchemist and the B-series only (2026-12-23)",
+  def("hc_cnorm_vec on Xe-LPG and every kind with XMX only (2026-12-23, 2026-12-26)",
       d(K::XeLPG, 896).hc_cnorm_vec && d(K::XeHPG, 4096).hc_cnorm_vec && d(K::Xe2HPG, 2048).hc_cnorm_vec &&
-          !d(K::XeLPGPlus, 1024).hc_cnorm_vec && !d(K::Xe2LPG, 0).hc_cnorm_vec &&
-          !d(K::Xe3LPG, 0).hc_cnorm_vec && !d(K::XeLP, 0).hc_cnorm_vec && !d(K::XeHPC, 0).hc_cnorm_vec);
+          d(K::XeLPGPlus, 1024).hc_cnorm_vec && d(K::Xe2LPG, 0).hc_cnorm_vec &&
+          d(K::Xe3LPG, 0).hc_cnorm_vec && !d(K::XeLP, 0).hc_cnorm_vec && !d(K::XeHPC, 0).hc_cnorm_vec);
   {
     bool other_tm = false;
     for (int k = 0; k < (int)K::Count; ++k)
-      if ((K)k != K::XeHPG) other_tm = other_tm || d((K)k, 0).hc_upmix_tm != 0;
-    def("hc_upmix_tm is 8 on Alchemist and 0 on every other kind (2026-12-23)",
+      if (!like_a770((K)k)) other_tm = other_tm || d((K)k, 0).hc_upmix_tm != 0;
+    def("hc_upmix_tm is 8 on Alchemist and the 140T, 0 on every other kind (2026-12-23, 2026-12-26)",
         d(K::XeHPG, 4096).hc_upmix_tm == 8 && !other_tm);
   }
   {
     bool other_d2 = false;
     for (int k = 0; k < (int)K::Count; ++k)
-      if ((K)k != K::XeHPG) other_d2 = other_d2 || d((K)k, 0).hc_down2;
-    def("hc_down2 on Alchemist with DPAS only (2026-12-23)",
-        d(K::XeHPG, 4096).hc_down2 && !gemm::defaults_for(K::XeHPG, false, 4096, false).hc_down2 && !other_d2);
+      if ((K)k != K::XeHPG && (K)k != K::XeLPGPlus) other_d2 = other_d2 || d((K)k, 0).hc_down2;
+    def("hc_down2 on Alchemist and the 140T with DPAS only (2026-12-23, 2026-12-26)",
+        d(K::XeHPG, 4096).hc_down2 && d(K::XeLPGPlus, 1024).hc_down2 &&
+            !gemm::defaults_for(K::XeHPG, false, 4096, false).hc_down2 && !other_d2);
   }
   {
     bool other_ux8 = false;
     for (int k = 0; k < (int)K::Count; ++k)
-      if ((K)k != K::XeHPG) other_ux8 = other_ux8 || d((K)k, 0).hc_upmix_x8;
-    def("hc_upmix_x8 on Alchemist with DPAS only (2026-12-23)",
+      if (!like_a770((K)k)) other_ux8 = other_ux8 || d((K)k, 0).hc_upmix_x8;
+    def("hc_upmix_x8 on Alchemist (2026-12-23) and the 140T (2026-12-26) with DPAS only",
         d(K::XeHPG, 4096).hc_upmix_x8 && !gemm::defaults_for(K::XeHPG, false, 4096, false).hc_upmix_x8 && !other_ux8);
   }
   {
     bool other_p64 = false;
     for (int k = 0; k < (int)K::Count; ++k)
-      if ((K)k != K::XeHPG) other_p64 = other_p64 || d((K)k, 4096).gemv_pair64 != 0;
-    def("gemv_pair64 at 4+ rows a sub-group on Alchemist only (2026-12-25)",
+      if (!like_a770((K)k)) other_p64 = other_p64 || d((K)k, 4096).gemv_pair64 != 0;
+    def("gemv_pair64 at 4+ rows a sub-group on Alchemist (2026-12-25) and the 140T (2026-12-26) only",
         d(K::XeHPG, 4096).gemv_pair64 == 4 && gemm::defaults_for(K::XeHPG, false, 4096, false).gemv_pair64 == 4 &&
             !other_p64);
   }

@@ -799,11 +799,12 @@
   bool moe_lean_2d_ok_ = false;    // (ARC_MOE_LEAN=2: the down's form c (+ b), 2D block reads: its own check)
   // ARC_MOE_DPASW=1 (2026-11-24, opt-in): the split DPAS (dpasw, a fused EU pair) in the 8-lane expert kernels, gemm_x8's
   // tiles (-DX8_DPASW) and moe_rg's 8-lane form (-DRG_DPASW): a work-group's two sub-groups share the token operand, each
-  // reading half. Discrete 8-lane cards only (Alchemist; the big tile's ARC_GEMM_XW_DPASW gained 3.6 % on an A770, #45).
-  // Covered by the same checks as the plain forms (xmx_check's tiles, moe_rg's first use), bit for bit against DP4a
+  // reading half. 8 lanes with XMX only (Alchemist, the Arc 140T / 130T; the big tile's ARC_GEMM_XW_DPASW gained
+  // 3.6 % on an A770, #45). Covered by the same checks as the plain forms (xmx_check's tiles, moe_rg's first use),
+  // bit for bit against DP4a
   bool moe_dpasw_on() const {
     static const bool on = getenv("ARC_MOE_DPASW") && atoi(getenv("ARC_MOE_DPASW")) != 0;
-    return on && cl_.sg8 && cl_.xmx && !zrt::integrated();
+    return on && cl_.sg8 && cl_.xmx;
   }
   bool xmx_slow_ = false;  // (the check failed on speed, the results being right: no retry without 2D loads)
   // mode 0: the plain XMX kernels and the MoE tiles; mode 1: the H8 kernels this engine runs (its column groups) and the
@@ -908,13 +909,10 @@
   // DP4a, and the forms that follow from what passed (init(), and init_bare() for an engine without a language model)
   void init_xmx() {
     if (!opt.dry) gemm_self_check();  // (W3: the DP4a GEMM against the CPU, a bad driver; zero/engine_setup.h)
-    const bool xmx_force = getenv("ARC_XMX_FORCE") && atoi(getenv("ARC_XMX_FORCE")) != 0;
     const bool sg8_igpu = cl_.sg8 && zrt::integrated();
-    if (!opt.dry && cl_.xmx && sg8_igpu && !xmx_force && !p140_ && !getenv("ARC_XMX_TRY")) {
-      if (first_for_device("xmx_off8"))
-        zlog::eprintf("inferzero: XMX off on this 8-lane GPU (slower than DP4a on a 140T); ARC_XMX_FORCE=1 to try it\n");
-    }
-    if (!opt.dry && ((cl_.xmx && (!sg8_igpu || xmx_force || p140_)) || getenv("ARC_XMX_TRY"))) {  // (ARC_XMX_TRY=1: the check on any GPU, tests)
+    // (an Arc 140T / 130T outside its preset (MoE models) kept its XMX off here until 2026-12-26, by a timing of
+    //  2026-11: on by architecture since, as on Alchemist)
+    if (!opt.dry && (cl_.xmx || getenv("ARC_XMX_TRY"))) {  // (ARC_XMX_TRY=1: the check on any GPU, tests)
       // (the switches of zero/xe2/engine_xe2.h, before the check so it covers them: every GPU that offers XMX, discrete
       // or integrated; a GPU without it, as the 125H, never comes here)
       xe2_ = true;
@@ -988,9 +986,9 @@
       // (XMX slower than DP4a in the speed check of an iGPU: the GPU's own defaults, as on one without XMX)
       if (got.slow) xe2_ = false;
     }
-    // (ARC_MOE_XW8=1 on an 8-lane iGPU whose XMX stays off (a 140T without ARC_XMX_FORCE or its preset; p140_wanted
-    //  leaves MoE models out): moe_xw8's tiles checked alone (xmx_check mode 2) and used by themselves, the dense
-    //  GEMMs on DP4a as before. Once per kind of GPU in a process. The Researcher's review of 365ef767)
+    // (ARC_MOE_XW8=1 on an 8-lane iGPU whose XMX is off (its start check refused it): moe_xw8's tiles checked
+    //  alone (xmx_check mode 2) and used by themselves, the dense GEMMs on DP4a as before. Once per kind of GPU in
+    //  a process. The Researcher's review of 365ef767)
     // (ARC_MOE_XW8_TEST=2 / 3, a test on an 8-lane iGPU without XMX (the 125H): this path with the DPAS emulated, right
     //  / wrong, as ARC_XMX_TRY=2 / 3 are for the rest, which they would turn on)
     moe_xw8_solo_ = false;
@@ -1426,11 +1424,14 @@
       // pay there either. A GEMM of a model's size (512 tokens x 17408 x 5120, the 27B's gate: 89 MB of weights, past
       // the caches), as the engine launches it (2D loads too where on), after a warm-up, the best of 6 each in two
       // passes; XMX only if 3 % faster.
-      // ARC_XMX_FORCE=1: no check; ARC_XMX_SPEED=1: the check also under ARC_XMX_TRY (tests) and on discrete cards
+      // (since 2026-12-26 the iGPUs with XMX take it by architecture, without this check: it then ran on Alchemist's
+      //  models outside the preset alone; the user: older timings do not decide there)
+      // ARC_XMX_FORCE=1: no check; ARC_XMX_SPEED=1: the check on any GPU, under ARC_XMX_TRY (tests) too
       const bool spd_env = getenv("ARC_XMX_SPEED") && atoi(getenv("ARC_XMX_SPEED")) != 0;
       const bool force = getenv("ARC_XMX_FORCE") && atoi(getenv("ARC_XMX_FORCE")) != 0;
       // (also discrete cards with 8-lane DPAS, the Alchemist A-series: gemm_x8 lost 1.6x on a 140T and is unmeasured there)
-      if (mode == 0 && bad.empty() && !force && !p140_ && (spd_env || ((zrt::integrated() || cl_.sg8) && !getenv("ARC_XMX_TRY")))) {
+      if (mode == 0 && bad.empty() && !force && !p140_ &&
+          (spd_env || (cl_.sg8 && !zrt::integrated() && !getenv("ARC_XMX_TRY")))) {
         const int SM = 512, SN = 17408, SK = 5120, sng = SN / 16, snsb = SK / 256;
         std::vector<uint32_t> sw((size_t)sng * snsb * 4 * 16 * 16), sh((size_t)sng * snsb * 10 * 16);
         for (auto& v : sw) v = rnd();

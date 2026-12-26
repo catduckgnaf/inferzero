@@ -42,6 +42,7 @@ Environment variables, read once per process (the one-GPU switches: [xe2-tuning.
 | `ARC_TP_TIMEOUT=s` | 120 (5 to 3,600) | the failsafe's limit for a sum, counted again from each expert read from the SSD ("When a GPU hangs") |
 | `ARC_XRAM_GB=N` / `0` | up to 32 GiB per GPU, 128 GiB in all | experts kept in RAM ("Experts in RAM") |
 | `ARC_PP_XRAM=1` | off | a layer split: one context a GPU, Windows counts its expert RAM once, not per GPU (#219) |
+| `ARC_PP_PIPE=1` | off (#319) | 2-GPU `--split layer` prompt chunk pipeline (bit for bit; `--slots 2` stays serial) |
 | `ARC_SYSMAN_VRAM=0` | on (Linux discrete GPUs) | disables the cross-process free-VRAM cap (`zesMemoryGetState`) on single-GPU and tensor-split memory plans so plans use the driver's reported card memory instead of the tightest card's free VRAM |
 | `ARC_TP_PARALLEL_LOAD=1`, `ARC_TP_LINKS_SIM=1` | off | the shards loaded together; the links timed under `ARC_TP_SIM` (tests) |
 | `ARC_TP_HANG`, `ARC_TP_OOM`, `ARC_TP_F16_LIMIT`, `ARC_FAKE_OOM` | off | failsafe tests ("When a GPU hangs") |
@@ -160,13 +161,22 @@ between two GPUs per chunk or token.
   35B-A3B UD-IQ4_XS, precise and fast, cuts 20 / 20, 39 / 1 and 37 / 3; the contributor's runs added three stages,
   `serverz --slots 2` and saved states. Two A770s, one on a PCIe 3.0 x4 slot: generation 16.9 tok/s with the tensor
   split, 42.0 with the layer split (the contributor's numbers).
+- **Pipelined prompts (`ARC_PP_PIPE=1`, opt-in, 2026-12-26, #319, #320 by lact-lab):** with two cards whose stages hold
+  all their experts, the first stage runs chunk c + 1 into one of two host buffers while the second runs chunk c. The
+  logits are the serial path's bit for bit. A 16K prompt of Qwen4 +50 % on two A770s, +34 % on a B580 with an A770
+  (docs/before-after.md).
+  - **Memory:** the two buffers hold a chunk's rows each, 256 MiB together for Qwen4 at 4,096 rows; the serial path's
+    one buffer holds the whole prompt's. An allocation that fails is logged, and the prompt runs serially.
+  - **Serial as before:** `--slots 2`, an expert cache that does not hold every expert, weights decoded just in time,
+    DFlash2 drafters, three cards or more, `ARC_TP_SIM=1`. The start's log says which, but for `--slots 2`.
+  - **The server** takes its prompt checkpoints at the same points, so an edited message resumes from the same places.
 - **Not yet:**
   - saved prompts and sessions in the server (as with the tensor split);
   - DeepSeek;
   - a `--ctx` above the largest that fits, with host RAM as the second tier (the experts first, then dense weights);
     CPU experts per stage by its cache share or link (QUEUE, the layer split's memory plan);
   - the hand-off GPU to GPU (it goes through host memory now, ~20 KB a token for the 27B);
-  - prompts pipelined over the GPUs, and two requests in flight (QUEUE, L2-L5).
+  - prompts pipelined over three cards or more or with experts read from RAM, and two requests in flight (QUEUE, L2-L5).
 
 ## How it is split
 

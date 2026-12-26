@@ -18,8 +18,10 @@
 #pragma comment(lib, "dxgi.lib")
 #endif
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <filesystem>
@@ -1439,8 +1441,31 @@ inline bool grf_256_ok() {
     zlog::eprintf("inferzero: ARC_GRF: 256 ignored on this GPU (Xe-LP has no 256-register mode)\n");
   return false;
 }
+// ARC_HW_THREADS=N (a developer-only setting, 2026-12-26): report N hardware threads from hw_threads() on every
+// GPU, as on a card with N GPU threads (an A380's 1,024 on an A750, say). Only what the engine plans from the
+// reported count changes (GEMM defaults, GEMV thresholds, launch grids); the GPU's EUs, clocks, memory and work
+// are its own, so its times are not another card's. One line says the override; unset, or not 1 to 65,536:
+// the GPU's own.
+inline uint32_t hw_threads_override() {
+  static const uint32_t n = [] {
+    const char* e = getenv("ARC_HW_THREADS");
+    if (!e || !*e) return 0u;
+    errno = 0;
+    char* end = nullptr;
+    const long v = strtol(e, &end, 10);
+    if (errno || end == e || *end || v <= 0 || v > 65536) {
+      LOG_WRN("inferzero: ARC_HW_THREADS=%s ignored (1 to 65536): the GPU's own hardware threads\n", e);
+      return 0u;
+    }
+    LOG_INF("inferzero: ARC_HW_THREADS=%ld (developer-only setting): reported hardware threads only, not the GPU's "
+            "work or speed\n", v);
+    return (uint32_t)v;
+  }();
+  return n;
+}
 // this thread's GPU's hardware threads (EUs x threads per EU: a Pro B70 2,048, a B60 1,280); 0 if not known
 inline uint32_t hw_threads() {
+  if (const uint32_t override_n = hw_threads_override()) return override_n;
   Dev& d = D();
   if (d.hw_thr < 0) {
     ze_device_properties_t dp{};

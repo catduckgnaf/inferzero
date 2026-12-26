@@ -81,6 +81,56 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-26, MXFP4 experts on the prompt's faster path in one-pass models** (`moe_q8_type`,
+  `zero/gemm/expert_types.h`). They joined the types that decode + GEMM and moe_rg take with one scale per 32 values;
+  before, their gate / up ran per tile in every prompt chunk, and from 1,280 rows a chunk the down too. Not bit for bit:
+  the paths round differently. NemoChonk UD-Q4_K_XL, `--fast`, measured on `feat/nemochonk-features` at 399004bd:
+
+  | tok/s, Linux | Before | After |
+  |---|---|---|
+  | B60 + 4x B50, `--split layer`, 12K prompt, A B B A, two passes each | 448, 448, 448, 450 | 763, 761, 763, 760 |
+  | the same, one chat, code / story, drafting | 38-39 / 31-32 | 38-39 / 31-32 |
+  | one B60, most experts in RAM or on the SSD, 4K prompt, mean of 6 (range) | 362 (341-402) | 416 (384-444) |
+
+  | KL against f32, mean (max) | Before | After | Same top token |
+  |---|---|---|---|
+  | C++, 480 positions | 0.00208 (0.089) | 0.00197 (0.039) | 472 / 471 |
+  | C++, 2,048 | 0.00152 (0.089) | 0.00157 (0.061) | 2,022 / 2,026 |
+  | prose, 480 | 0.00297 (0.095) | 0.00309 (0.093) | 467 / 465 |
+  | prose, 2,048 | 0.00250 (0.095) | 0.00245 (0.093) | 1,997 / 1,996 |
+  | Markdown tables, 480 | 0.00246 (0.016) | 0.00409 (**0.418**) | 473 / 474 |
+  | Markdown tables, 2,048 | 0.00222 (0.036) | 0.00270 (**0.418**) | 2,001 / 1,994 |
+  | eight beginnings of 64 tokens | 0.00486 (0.093) | 0.00510 (0.061) | 496 / 495 of 512 |
+
+  The 0.418 is position 7 of the tables: 22 of 28 expert layers choose other experts there than before, and it leaves
+  the precise run at layers 13 to 15 (#283). `gemm_check --stage values` (new) finds no difference between decode_w8 and
+  the file in 56.6 million values. `ARC_MOE_GEMM_Q8=0` gives the old logits. Memory: about 0.2 GiB a card.
+
+- **2026-12-26, the iGPUs with XMX take the cards' forms by default** (the Arc 140T / 130T Alchemist's, the Arc 140V /
+  130V and the B390 / B370 the B-series'; `zero/gemm/kind_defaults.h`, the list in
+  [xe2-tuning.md](xe2-tuning.md#the-igpus-with-xmx-take-the-cards-forms-2026-12-26)). Set by architecture, **no speed
+  measured on these laptops**. What an owner had timed slower with today's very kernel stays off (`fz=1` of `ARC_ATTN_PLAN`
+  on the 140T, `ARC_GDN_AHEAD` on the B390).
+  - Memory, `serverz --plan-for 16`, automatic context, main 3b6fa38e -> this change. "Weights" are the model and its
+    buffers, "experts" their cache, GiB:
+
+    | | 140T | 140V | B390 |
+    |---|---|---|---|
+    | Qwen4 IQ2_XXS, weights / experts | 3.91 / 2.50 -> 2.73 / 3.39 | 3.86 / 2.54 -> 2.68 / 3.44 | as the 140V |
+    | the same, context | 36,864 -> 61,440 | 36,864 -> 61,440 | 36,864 -> 61,440 |
+    | Qwen4 IQ4_XS, weights / experts | 2.90 / 2.28 -> 2.97 / 2.21 | 2.90 / 2.28 -> 3.03 / 2.15 | as the 140V |
+    | Qwen3.5 9B with `--mtp`, context | 94,208 -> 81,920 | 81,920, no change | 94,208 -> 81,920 |
+
+    Qwen4 IQ4_XS keeps its context of 32,768. Without `--mtp`, Qwen3.5 9B and Qwen3.6 35B plan as before.
+  - KL, these defaults run on our cards of the same lanes in place of the laptops (Qwen4 IQ2_XXS, 2,048 tokens, code /
+    prose; same top token without near-ties): the 140V's and the B390's on a B580, the same numbers for both: precise
+    0.00498 / 0.00384 (98.4 / 98.4 %), balanced 0.00625 / 0.00473 (98.3 / 98.3 %), fast 0.01417 / 0.01113 (96.2 / 96.4
+    %). The 140T's on an A770, precise 0.00933 / 0.00698 (97.7 / 97.7 %, **under the mode's 98 %**), balanced 0.00981
+    / 0.00724 (97.5 / 97.3 %), fast 0.01244 / 0.01046 (96.5 / 97.1 %); the A770's own defaults, precise, 0.00503 /
+    0.00407 (98.2 / 98.6 %).
+  - The 140T's 97.7 % does not come from these defaults but from the 80 Q4_K mixer matrices that load as Q8_0 there,
+    on main too (#127). With their exact steps the same defaults give the A770's 0.00503 / 98.2 % on code; what the
+    rounding changes is the choice of experts (docs/design-three-modes.md, the ledger).
 - **2026-12-26, Qwen4's one-scale experts, two-plane H8 products and one-pass down projection on every Alchemist card**
   (`precise_one`, `hc_w8_one`, `zero/gemm/kind_defaults.h`; Antiquete, #321). Both defaults asked for the A770's 4,096
   threads, although every Alchemist card runs the same 8-lane DPAS kernels. Now they follow the kind and DPAS. The
@@ -94,10 +144,13 @@ That property is what every speed change is held to:
   | Generation after the long prompt | 31.80 | 29.93 (-5.9 %) |
   | Expert cache | 1.60 GiB | 1.47 GiB |
 
-  Not in turns: all runs of one build, then the other's. The same card held to an A380's 1,024 threads and 5.5 GiB:
-  prompt 762.9 -> 1,030.4 (+35.1 %), generation 25.84 -> 23.51 (-9.0 %) and 24.90 -> 23.31 (-6.4 %), cache 0.60 -> 0.47
-  GiB. That is not an A380, which has a quarter of the A750's cores: a real one, an A580 and the fast mode's part are
-  not measured.
+  Not in turns: all runs of one build, then the other's. The generation loss is the smaller cache's: 5 % (long) and 9 %
+  (short) more expert misses, and with the cache back at 1.62 GiB (0.15 GiB more memory given) 41.70 and 30.81 tok/s.
+  Fast mode there, the down projection in one pass alone (`ARC_HC_W8_ONE` 0 / 1 / 1 / 0, the same prompt and cache):
+  1,644.1 / 1,677.8 / 1,683.5 / 1,577.6 tok/s, +4.3 %; 32 generated tokens 33.28 / 36.54 / 36.19 / 36.80. The same card
+  held to an A380's 1,024 threads and 5.5 GiB: prompt 762.9 -> 1,030.4 (+35.1 %), generation 25.84 -> 23.51 (-9.0 %)
+  and 24.90 -> 23.31 (-6.4 %), cache 0.60 -> 0.47 GiB. That is not an A380, which has a quarter of the A750's cores: a
+  real one and an A580 are not measured.
 
 - **2026-12-26, the MTP block's upkeep ends at its keys and values** (`kv_only_`, `zero/engine_drafters.h`). With a
   drafter loaded, every token and prompt chunk of the main model also runs through the MTP block, so that its cache is
@@ -128,6 +181,35 @@ That property is what every speed change is held to:
 
   What a loaded drafter still costs, about 2.5 % of generation and 3-4 % of a 4K prompt, is its layer's keys and values.
   Launches a token on the B580, fast: 794 without a drafter, 829 -> 812 with one.
+- **2026-12-26, a layer split's prompt chunks pipelined over two cards, opt-in** (`ARC_PP_PIPE=1`, lact-lab, #319,
+  #320; `zero/mgpu/engine_pp.h`). The first stage runs chunk c + 1 while the second runs chunk c, through two host
+  buffers of a chunk's rows (Qwen4: 256 MiB together at 4,096 rows, where the serial path holds the whole prompt's rows,
+  512 MiB at 16K). No kernel changed, bit for bit; off by default, with no thread and no buffer then. Serial as before
+  with `--slots 2`, an expert cache that does not hold every expert, a DFlash2 drafter, three cards or more, or when the
+  buffers cannot be allocated.
+  lact-lab's two A770 16 GB, Windows 11, driver `32.0.101.9261`, A B B A (`--gpus 2 --split layer --n 64`):
+
+  | Case | TTFT `=0` -> `=1` (ms) | Prompt tok/s `=0` -> `=1` | Gen tok/s `=0` -> `=1` |
+  |---|---:|---:|---:|
+  | Qwen4 balanced 8K plain | 5,970.9 -> 4,697.7 (-21.3 %) | 1,372.0 -> 1,743.9 | 37.06 -> 37.19 |
+  | Qwen4 balanced 16K plain | 11,420 -> 7,598 (-33.5 %) | 1,435 -> 2,156 | 37.61 -> 37.66 |
+  | Qwen4 balanced 32K plain | 23,291 -> 13,712 (-41.1 %) | 1,407 -> 2,390 | 37.08 -> 37.19 |
+  | Qwen4 balanced 8K MTP | 5,669.3 -> 4,422.9 (-22.0 %) | 1,445.0 -> 1,852.2 | 55.30 -> 55.79 |
+  | Qwen4 balanced 16K MTP | 11,465.1 -> 7,511.2 (-34.5 %) | 1,429.0 -> 2,181.3 | 50.49 -> 50.51 |
+  | Qwen4 balanced 32K MTP | 24,144.4 -> 14,340.5 (-40.6 %) | 1,357.2 -> 2,285.0 | 46.79 -> 46.73 |
+  | Qwen4 balanced 16K `ARC_BATCH=0` | 12,355 -> 8,150 (-34.0 %) | 1,326 -> 2,010 | 11.44 -> 11.41 |
+  | Qwen4 fast 8K plain | 3,692.0 -> 2,942.1 (-20.3 %) | 2,218.9 -> 2,784.5 | 50.67 -> 50.84 |
+  | Qwen4 fast 16K plain | 6,729.2 -> 4,635.6 (-31.1 %) | 2,434.8 -> 3,534.4 | 50.45 -> 50.74 |
+  | Qwen4 fast 32K plain | 13,459.9 -> 8,146.8 (-39.5 %) | 2,434.5 -> 4,022.2 | 49.97 -> 49.85 |
+  | Tiel-Coder 35B 16K MTP | 5,190.9 -> 3,349.0 (-35.5 %) | 3,156.3 -> 4,892.3 | 90.17 -> 89.77 |
+
+  Their server (`--ctx 40960 --mtp`), a source file of 22,989 tokens: balanced 16.71 -> 10.24 s to the first token, fast
+  9.66 -> 5.94 s, the same text and drafts accepted.
+  Our B580 + A770, Linux, Qwen4 UD-IQ2_XXS balanced, 16,384 tokens and 384 generated, off / on / on / off / off / on on
+  a quiet box: 1,536 / 2,064 / 2,065 / 1,534 / 1,534 / 2,063 tok/s (+34 %), generation 58.4 / 58.1 / 58.6 / 59.2 / 58.7 /
+  59.2 (level). With `--mtp` the prompt goes from 1,468 to 2,042, the same drafts accepted. The logits are equal in
+  every run, and in the one whose buffers are made to fail (serial then, 1,526). Qwen3.5 9B stays serial there
+  (just-in-time weights) and says so.
 
 - **2026-12-26, how much of a MoE model's KL is its router's near-ties (measured, no change to the engine)**
   (`tools/ref_forward` `REF_ROUTES_IN`: the f32 reference takes the experts the engine chose, from
