@@ -81,6 +81,54 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-26, Qwen4's one-scale experts, two-plane H8 products and one-pass down projection on every Alchemist card**
+  (`precise_one`, `hc_w8_one`, `zero/gemm/kind_defaults.h`; Antiquete, #321). Both defaults asked for the A770's 4,096
+  threads, although every Alchemist card runs the same 8-lane DPAS kernels. Now they follow the kind and DPAS. The
+  arithmetic is the A770's, so its KL rows hold (2026-12-24 and 25 below); no KL run on an A750 itself. Memory: the
+  second plane takes 0.13 GiB from the expert cache.
+
+  | A750, Linux, driver 26.44, Qwen4 IQ3 precise, chunk 2,048, 3 runs each, tok/s | Before | After |
+  |---|---|---|
+  | 30,121-token prompt | 757.5 | 1,014.9 (+34.0 %) |
+  | Generation after a 64-token request | 41.85 | 40.50 (-3.2 %) |
+  | Generation after the long prompt | 31.80 | 29.93 (-5.9 %) |
+  | Expert cache | 1.60 GiB | 1.47 GiB |
+
+  Not in turns: all runs of one build, then the other's. The same card held to an A380's 1,024 threads and 5.5 GiB:
+  prompt 762.9 -> 1,030.4 (+35.1 %), generation 25.84 -> 23.51 (-9.0 %) and 24.90 -> 23.31 (-6.4 %), cache 0.60 -> 0.47
+  GiB. That is not an A380, which has a quarter of the A750's cores: a real one, an A580 and the fast mode's part are
+  not measured.
+
+- **2026-12-26, the MTP block's upkeep ends at its keys and values** (`kv_only_`, `zero/engine_drafters.h`). With a
+  drafter loaded, every token and prompt chunk of the main model also runs through the MTP block, so that its cache is
+  ready when drafting starts. Nobody reads that pass's output, but its attention and experts were computed; now the
+  layer ends once its K / V (and the sparse attention's pooled keys) are written. A drafting step runs whole, as before.
+  Bit for bit: the drafts, the accepted ones and all logits of 256 tokens, code and story, are the same on both cards,
+  and on the 27B with MTP on the A770. Memory: none.
+
+  | Qwen4 UD-IQ2_XXS, Linux, tok/s, two runs each in turns | No drafter | Loaded, before | Loaded, after |
+  |---|---|---|---|
+  | A770, balanced, generation | 55.14, 54.73 | 52.03, 51.62 | 53.72, 53.57 |
+  | A770, balanced, 4K prompt | 2,023, 2,032 | 1,897, 1,892 | 1,971, 1,973 |
+  | B580, balanced, generation | 76.07, 75.27 | 71.97, 71.79 | 73.58, 73.64 |
+  | B580, balanced, 4K prompt | 3,043, 3,044 | 2,785, 2,766 | 2,923, 2,911 |
+
+  In fast mode the first run of each was still reading experts, so one run each is left: A770 73.00 / 68.16 / 70.26,
+  B580 94.27 / 86.22 / 91.23. While drafting (fast), the A770 (every expert on the card): code 101.50, 101.65 ->
+  102.85, 102.48, 23.7-24.0 -> 23.7 ms a check; story 71.81 -> 71.85, 20.9 ms a check both. The B580 on a quiet box,
+  story, one fixed cache list restored before every run, old and new in turns:
+
+  | B580, story, drafting, tok/s | Before | After |
+  |---|---|---|
+  | Qwen4 UD-IQ2_XXS (70 % of the experts on the card) | 91.16, 91.30, 91.39, 91.33, 89.53, 91.45 | 91.16, 91.33, 91.68, 89.97, 91.59, 91.63 |
+  | Qwen3.5 9B UD-Q4_K_XL (all on the card) | 89.84, 89.86, 89.81, 89.76 | 89.81, 89.81, 89.88, 89.82 |
+
+  Earlier Qwen4 story runs beside other jobs gave 86.3-92.3 -> 71.0-86.7: the time to read the missed experts moved
+  between 885 and 1,721 ms a run there, against 1,098-1,176 here.
+
+  What a loaded drafter still costs, about 2.5 % of generation and 3-4 % of a 4K prompt, is its layer's keys and values.
+  Launches a token on the B580, fast: 794 without a drafter, 829 -> 812 with one.
+
 - **2026-12-26, how much of a MoE model's KL is its router's near-ties (measured, no change to the engine)**
   (`tools/ref_forward` `REF_ROUTES_IN`: the f32 reference takes the experts the engine chose, from
   `ARC_DUMP_ROUTES`; it prints how many choices differ from its own and how far each lies below its cut;
@@ -97,6 +145,7 @@ That property is what every speed change is held to:
   A larger error elsewhere stays visible with the same experts. That KL does not replace the plain one, which is what
   a user gets: 36 choices that miss by 0.0005 at most make the precise mode's whole 0.00438. Give the two together,
   with the line of distances.
+
 - **2026-12-26, prompt checkpoints inside a just-in-time prompt call** (DeltaNet models whose weights are decoded as
   the layers run; reported by the Optimizer's 27B runs). Between two of the engine's segments of 8,192-16,384 tokens the
   server had no point to go back to, so a changed last message in a shorter chat read all of it again. Now each
@@ -727,7 +776,8 @@ That property is what every speed change is held to:
 - **2026-12-24, Qwen4's prompt experts with one scale a column and a token, and the precise modes' dense products with
   the weights in two planes** (`ARC_MOE_ONE`, `ARC_MOE_ONE_RES`, `moe_one.cl`; `ARC_H8_DENSE=1` with `ARC_H8_W2=2`, from
   catduckgnaf's PR #300, its three products in one launch). On by default at 1,280 threads of Xe2 (the B580, the B60) in
-  every mode, and at 4,096 threads of Alchemist (the A770) in the default and precise modes; opt-in elsewhere. Qwen4
+  every mode, and at 4,096 threads of Alchemist (the A770; every Alchemist card since 2026-12-26) in the default and
+  precise modes; opt-in elsewhere. Qwen4
   UD-IQ4_XS, code prompt of 4,096 tokens, 4,096-token chunks, Linux, 26.44, warm passes.
   - B580, default mode, every expert in the RAM, A B B A: 1,650-1,652 -> 2,862-2,864 tok/s (+73 %); the first pass after
     the load 1,006-1,073 -> 1,067-1,076. tg128 after it 52.5-54.1 -> 57.6-59.5 tok/s, on another text: not a gain.
