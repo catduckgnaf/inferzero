@@ -98,13 +98,14 @@ That property is what every speed change is held to:
 
     Qwen4 IQ4_XS keeps its context of 32,768. Without `--mtp`, Qwen3.5 9B and Qwen3.6 35B plan as before.
   - KL, these defaults run on our cards of the same lanes in place of the laptops (Qwen4 IQ2_XXS, 2,048 tokens, code /
-    prose; same top token without near-ties): the 140V's and the B390's on a B580, the same
-    numbers for both: precise 0.00498 / 0.00384 (98.4 / 98.4 %), balanced 0.00625 / 0.00473 (98.3 / 98.3 %), fast 0.01417 / 0.01113 (96.2 / 96.4 %). The 140T's on an A770, precise 0.00933 /
-    0.00698 (97.7 / 97.7 %, **under the mode's 98 %**), balanced 0.00981 / 0.00724 (97.5 / 97.3 %), fast 0.01244 /
-    0.01046 (96.5 / 97.1 %); the A770's own defaults, precise, 0.00503 / 0.00407 (98.2 / 98.6 %).
+    prose; same top token without near-ties): the 140V's and the B390's on a B580, the same numbers for both: precise
+    0.00498 / 0.00384 (98.4 / 98.4 %), balanced 0.00625 / 0.00473 (98.3 / 98.3 %), fast 0.01417 / 0.01113 (96.2 / 96.4
+    %). The 140T's on an A770, precise 0.00933 / 0.00698 (97.7 / 97.7 %, **under the mode's 98 %**), balanced 0.00981
+    / 0.00724 (97.5 / 97.3 %), fast 0.01244 / 0.01046 (96.5 / 97.1 %); the A770's own defaults, precise, 0.00503 /
+    0.00407 (98.2 / 98.6 %).
   - The 140T's 97.7 % does not come from these defaults but from the 80 Q4_K mixer matrices that load as Q8_0 there,
-    on main too (#127). With their exact steps the same defaults give the A770's 0.00503 / 98.2 % on code; what the rounding changes
-    is the choice of experts (docs/design-three-modes.md, the ledger).
+    on main too (#127). With their exact steps the same defaults give the A770's 0.00503 / 98.2 % on code; what the
+    rounding changes is the choice of experts (docs/design-three-modes.md, the ledger).
 - **2026-12-26, Qwen4's one-scale experts, two-plane H8 products and one-pass down projection on every Alchemist card**
   (`precise_one`, `hc_w8_one`, `zero/gemm/kind_defaults.h`; Antiquete, #321). Both defaults asked for the A770's 4,096
   threads, although every Alchemist card runs the same 8-lane DPAS kernels. Now they follow the kind and DPAS. The
