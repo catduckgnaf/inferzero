@@ -205,11 +205,10 @@ That property is what every speed change is held to:
 
   Their server (`--ctx 40960 --mtp`), a source file of 22,989 tokens: balanced 16.71 -> 10.24 s to the first token, fast
   9.66 -> 5.94 s, the same text and drafts accepted.
-  Our B580 + A770, Linux, Qwen4 UD-IQ2_XXS balanced, 16,384 tokens, off / on / on / off: 1,495.6 / 2,020.8 / 2,002.1 /
-  1,527.2 tok/s (+33 %; a first run from a cold disk left out). The 64 tokens after it: 49.1 / 48.4 / 46.3 / 51.6 tok/s,
-  6 % less in the two runs with it on, although the median step is the same (15.8-16.0 ms): a few slow steps, not
-  explained yet. With `--mtp` the prompt goes from 1,467.9 to 2,041.5, the same drafts accepted. The logits are equal in
-  every pair, and in the run whose buffers are made to fail (serial then, 1,526.3). Qwen3.5 9B stays serial there
+  Our B580 + A770, Linux, Qwen4 UD-IQ2_XXS balanced, 16,384 tokens and 384 generated, off / on / on / off / off / on on
+  a quiet box: 1,536 / 2,064 / 2,065 / 1,534 / 1,534 / 2,063 tok/s (+34 %), generation 58.4 / 58.1 / 58.6 / 59.2 / 58.7 /
+  59.2 (level). With `--mtp` the prompt goes from 1,468 to 2,042, the same drafts accepted. The logits are equal in
+  every run, and in the one whose buffers are made to fail (serial then, 1,526). Qwen3.5 9B stays serial there
   (just-in-time weights) and says so.
 
 - **2026-12-26, how much of a MoE model's KL is its router's near-ties (measured, no change to the engine)**

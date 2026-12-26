@@ -36,7 +36,7 @@
 - **Long prompts on two cards with `--split layer`, opt-in: `ARC_PP_PIPE=1` lets both cards work at once** (lact-lab,
   #319, #320). The first card reads the next chunk while the second finishes the last one. The same logits bit for bit;
   on lact-lab's two A770s Qwen4 in balanced mode reads a 16K prompt at 2,156 tokens/s instead of 1,435, and on a B580
-  with an A770 it is 2,011 instead of 1,511. It needs exactly two cards and a model whose experts all fit in their
+  with an A770 it is 2,064 instead of 1,535. It needs exactly two cards and a model whose experts all fit in their
   memory; elsewhere the prompt is read as before, and the start says why.
 - **A change in a chat of a few thousand tokens no longer reads it all again on a card the model barely fits.** Where a
   Qwen model's weights are decoded just in time (the 27B on a 12 GB card), the points the server can go back to were

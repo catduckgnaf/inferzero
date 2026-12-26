@@ -163,7 +163,7 @@ between two GPUs per chunk or token.
   split, 42.0 with the layer split (the contributor's numbers).
 - **Pipelined prompts (`ARC_PP_PIPE=1`, opt-in, 2026-12-26, #319, #320 by lact-lab):** with two cards whose stages hold
   all their experts, the first stage runs chunk c + 1 into one of two host buffers while the second runs chunk c. The
-  logits are the serial path's bit for bit. A 16K prompt of Qwen4 +50 % on two A770s, +33 % on a B580 with an A770
+  logits are the serial path's bit for bit. A 16K prompt of Qwen4 +50 % on two A770s, +34 % on a B580 with an A770
   (docs/before-after.md).
   - **Memory:** the two buffers hold a chunk's rows each, 256 MiB together for Qwen4 at 4,096 rows; the serial path's
     one buffer holds the whole prompt's. An allocation that fails is logged, and the prompt runs serially.
