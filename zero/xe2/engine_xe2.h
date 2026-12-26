@@ -73,7 +73,7 @@
   const char* ink_kind() const { return ink_alch() ? "Alchemist" : ink_bseries() ? "B-series" : "an integrated GPU"; }
   // ---- H8 + 4 column groups by default on discrete cards with 16-lane XMX, for the Qwen dense models (issue #4,
   // 2026-11-08, a Pro B60, 27B, package d980970: 512 tokens 615 -> 677 tok/s, 4K 766 -> 1,024, 16K 706 -> 937; KL
-  // against the default path 0.00154, max 0.064). Not for MoE models (the 35B: H8 -1 %), Gemma or Flash Next (never
+  // against the default path 0.00154, max 0.064). Not for MoE models (the 35B: H8 -1 %) or Flash Next (never
   // measured with H8 on a B60), nor two-pass models. Off again if XMX does not pass its check. ARC_H8=0: off
   bool h8_auto_ = false;
   // (iGPUs with 16-lane XMX too since 2026-11-17, Panther Lake's Arc B390 (gee456, issue #1, release .07): the 27B's 4K
@@ -125,7 +125,7 @@
   // Xe-LPG only (zrt::xe_lpg: Meteor Lake, Arrow Lake-S), not Xe-LP (Iris Xe, UHD: #76, #77), unmeasured there and its
   // compiler spills H8's rotation (ocloc 26.40 tgllp: h8r_act at HB=1024 350 scratch messages, none on mtl; the
   // Researcher's audit, 2026-11-26). ARC_H8=0: off; ARC_H8=1 still forces H8 anywhere
-  bool h8_model_ok() const { return gemm::h8_model_ok(accuracy_model()); }  // (no Gemma 4, no Qwen3 dense)
+  bool h8_model_ok() const { return gemm::h8_model_ok(accuracy_model()); }  // (no Qwen3 dense)
   bool h8_dp4a_ = false;
   bool h8_dp4a_wanted() const {
     if (getenv("ARC_H8")) return false;  // (=0 off; =1 H8 as before, which is the same path)
@@ -156,7 +156,7 @@
     //  than DP4a, issue #5), never H8 on gemm_xw8. Measured on A770s since (an A770's 27B 4K prompt ~1,870-1,965
     //  tok/s, #125, 2026-12-11). The speed check is skipped, as on the 140T.
     //  The start-time checks still turn it off if its kernels differ or do not build)
-    // (the models it was measured on: Qwen dense, as h8_auto_; not MoE, Gemma, Flash Next or Qwen3 dense, and not with
+    // (the models it was measured on: Qwen dense, as h8_auto_; not MoE, Flash Next or Qwen3 dense, and not with
     //  ARC_H8_SB=1, whose staged form it does not track. Self audit 2026-11-08)
     return (cl_.xmx || test) && cl_.sg8 && (!w8_resident || p140_res_) && !hp.moe && !hp.hc && h8_model_ok() &&
            h8_row();
@@ -446,7 +446,7 @@
     // (an iGPU only where XMX passed its start-time checks, speed included (xmx_): one whose check kept DP4a runs the
     //  GPU's own defaults; audit 2026-11-17)
     const bool on = ap.q8x < 0 ? ap.q8x_kind && (!zrt::integrated() || xmx_) : ap.q8x == 1;
-    return on && ((cl_.xmx && !cl_.sg8) || attn_xemu()) && !hp.gemma && !hp.swa_rings && attn_hs() <= 4 &&
+    return on && ((cl_.xmx && !cl_.sg8) || attn_xemu()) && attn_hs() <= 4 &&
            !attn_q8_defs_.empty();
   }
   std::string attnx_defs() const { return attn_q8_defs_ + " -DATTN_XMX" + (attn_xemu() ? " -DATTN_XMX_EMU" : ""); }
@@ -558,7 +558,7 @@
     //  GPU's own defaults; audit 2026-11-17)
     const bool on = ap.fx < 0 ? ap.fx_kind && (!zrt::integrated() || xmx_) : ap.fx == 1;
     const int hd = hp.qwen3 ? hp.head_dim : 256;
-    const bool model = !hp.gemma && !hp.swa_rings && hd % 32 == 0 && hd <= 256 && !attn_q8_defs_.empty();
+    const bool model = hd % 32 == 0 && hd <= 256 && !attn_q8_defs_.empty();
     if (cl_.sg8) return false;
     return on && cl_.xmx && model;
   }

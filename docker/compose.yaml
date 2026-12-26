@@ -27,7 +27,7 @@ services:
     ports:
       - "127.0.0.1:8090:8090"       # this machine only; "8090:8090" to let the network reach it
     environment:
-      MODEL: 4b                     # a catalog key (4b, 9b, 27b, 35b, qwen4, inkling, glimmer, flash, g12, g31, e4b)
+      MODEL: 4b                     # a catalog key (4b, 9b, 27b, 35b, qwen4, inkling, glimmer, flash)
                                     # or a .gguf path
       GPUS: "1"
       MODE: ""                      # Qwen4, Flash Next: fast, balanced or precise (empty: the model's default)

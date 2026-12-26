@@ -1,4 +1,4 @@
-// Mixture-of-experts FFN (qwen35moe, Flash Next, Gemma 4 26B): routing, per-tile kernels, moe_rg, decode + GEMM.
+// Mixture-of-experts FFN (qwen35moe, Flash Next): routing, per-tile kernels, moe_rg, decode + GEMM.
 // A part of class Engine (zero/engine.h), included inside the class body at the place it was cut from: not a
 // header of its own. Split out of engine.h unchanged on 2026-10-23 (QUEUE F26.3).
 
@@ -10,7 +10,6 @@
     zrt::note_T = T;
     const int E = hp.n_embd, F = hp.n_ff_exp, Fs = hp.n_ff_shexp, NR = hp.router_rows(), NU = hp.n_expert_used;
     const int Fp = hp.n_ff_exp_pad;  // (the experts' h rows and down input width: Flash Next 640 padded to 768)
-    const bool g4 = hp.gemma;  // (Gemma 4: no shared expert; the router's input norm of its own, scaled experts)
     // (Inkling 2, I1.7 step 4: ink_layer has quantized the MoE input into aq_ / asc_ and computed the f32 router into
     //  ink_rl_ (stride NE); no shared expert; the combine goes into ink_mo_. engine_inkling.h)
     const bool ink = hp.inkling;
@@ -30,7 +29,7 @@
     //  ARC_ZE_UNORDERED nothing changes. Opened before the f32 router, else after the router's input norm below, which
     //  writes aq_. Ended after gate / up)
     const bool rt_stack = T == 1 && L.rgu.raw;
-    const bool rt_grp = pre && T <= 8 && T == cur_T_ && !ink && !lat && !g4 && !hp.ds41 && Fs > 0 && one_gemv(T) &&
+    const bool rt_grp = pre && T <= 8 && T == cur_T_ && !ink && !lat && !hp.ds41 && Fs > 0 && one_gemv(T) &&
                         (rt_stack ? L.router_bf16 && group_w(L.rgu)
                                   : group_w(L.gate_sh) && group_w(L.up_sh) && (L.router_bf16 || group_w(L.router)));
     std::optional<zrt::LaunchGroup> lg_rt;
@@ -41,7 +40,7 @@
       MRouteEpi& m;
       ~MRouteArm() { m = {}; }
     } mr_arm{mroute_};
-    if (pre && T == 1 && moe_route_epi_on() && !g4 && !ink && !lat && !hp.ds41 && !gc_rl_ && Fs > 0) mroute_arm(L);
+    if (pre && T == 1 && moe_route_epi_on() && !ink && !lat && !hp.ds41 && !gc_rl_ && Fs > 0) mroute_arm(L);
     auto rt_open = [&] {
       if (rt_grp && !lg_rt) lg_rt.emplace(std::initializer_list<cl_mem>{hco_, aq_, asc_, absum_, tabs_});
     };
@@ -49,32 +48,6 @@
     //  below then. A BF16 router with a plain norm would open after that norm, at rt_open below, #230 review)
     if (L.router_bf16 && hp.hc) rt_open();
     if (ink || lat || !pre) {
-    } else if (g4) {  // (the router in f32: its input normed into gmoe_, free until the experts' sum)
-      {
-        float eps = hp.eps;
-        int r0 = 0, EE = E, MM = Mp, TT = T, wh = 1, a32 = 1;
-        set_args(k_rmsnorm_, 0, x_, r0, L.rnorm, EE, MM, TT, eps, aq_, asc_, absum_, gmoe_, wh, a32);
-        size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
-        run("rmsnorm_quant", k_rmsnorm_, 2, gws, lws);
-      }
-      linear_f32("gemm_router", [&] {
-        // (prompt chunks: 4 rows x 4 tokens per sub-group, gemv_bf16 -DW_F32; single tokens as before)
-        static const bool g4_rt = !getenv("ARC_G4_RTILE") || atoi(getenv("ARC_G4_RTILE")) != 0;
-        int K = E, N = NR, ld = NR;  // (all the padded rows: the logit past the experts stays 0, not stale)
-        if (g4_rt && T > 8) {
-          cl_kernel k = kernel("ops", "-DW_F32 -DRT=4 -DTT=4", "gemv_bf16");
-          int nt = T;
-          set_args(k, 0, gmoe_, K, L.router_f32, N, nt, rl_, ld);
-          size_t gws[2] = {(size_t)16 * ((NR + 3) / 4), (size_t)(T + 3) / 4}, lws[2] = {16, 1};
-          run("gemm_router", k, 2, gws, lws);
-        } else {
-          cl_kernel k = kernel("ops", "", "gemv_f32");
-          set_args(k, 0, gmoe_, K, L.router_f32, N, rl_, ld);
-          size_t gws[2] = {(size_t)16 * NR, (size_t)T}, lws[2] = {16, 1};
-          run("gemm_router", k, 2, gws, lws);
-        }
-      });
-      rmsnorm_quant(x_, 0, L.ffn_norm2, E, Mp, T, 1);
     } else if (L.router_bf16) {  // (Flash Next's precise mode: the router in f32 on the mixer's f32 block input, hco_)
       // (prompt chunks: 4 rows x 4 tokens per sub-group, 4K prompt 744 -> 229 ms; single tokens one row each, enough
       //  sub-groups to keep the reads going: 4 rows gave only 68 of them)
@@ -95,7 +68,7 @@
     // (the shared expert's gate / up: a kept chunk's in its set in ARC_MOE_SEG's third step)
     cl_mem rl = ink ? ink_rl_ : rl_, gu = !pre && moe_set_ ? moe_set_->big : big_;
     const int ldl = ink || lat ? hp.n_expert : NR;  // (the router rows' stride: f32 logits, no gate column)
-    if (g4 || ink || lat || !pre) {
+    if (ink || lat || !pre) {
       // (done above; Inkling: ink_layer; latent experts: their caller; ARC_MOE_SEG's third step: in its first)
     } else if (tp_sh_split_ && Fs == 0) {
       if (!L.router_bf16) linear("gemm_router", L.router, Mp, rl_, NR, 0, 0, true);
@@ -150,7 +123,7 @@
     const int tm = ex.tm, n = ex.n;
     const std::string defs = "-cl-intel-256-GRF-per-thread -DNE=" + std::to_string(hp.n_expert) +
                              " -DNU=" + std::to_string(NU) + " -DTM=" + std::to_string(tm) +
-                             (Fp != F ? " -DFV=" + std::to_string(F) : std::string()) + (g4 ? " -DESCALE" : "") +
+                             (Fp != F ? " -DFV=" + std::to_string(F) : std::string()) +
                              (hp.ds41 ? " -DROUTE_DS -DRSCALE=" + flt_def(ds_.wscale) : std::string()) +
                              (ink ? ink_route_defs() : std::string()) +
                              (lat ? lat_route_defs() : std::string());
@@ -162,7 +135,6 @@
     } else if (T == 1 && !q2g) {  // one token: its NU experts are the tiles
       cl_kernel k = kernel("moe", defs, "moe_route1");
       set_args(k, 0, rl, sgate_, mtiles_, stok_, swt_, minv_);
-      if (g4) set_args(k, 6, L.escale);
       if (hp.ds41) set_args(k, 6, dsl_[L.il].ebias);
       if (ink) set_args(k, 6, ink_esc_dn(L.il), ink_ebias(L.il));  // (-DESCALE then -DROUTE_SIG's bias)
       if (lat) set_args(k, 6, L.ebias);
@@ -172,7 +144,6 @@
     } else if (route_rows) {  // (a verification pass: routing, slots and tiles in one launch)
       cl_kernel k = kernel("moe", defs + " -DRT=" + std::to_string(T), "moe_route_rows");
       set_args(k, 0, ink ? ink_rl_ : rl_, ldl, mids_, mwts_, sgate_, mtiles_, stok_, swt_, minv_);
-      if (g4) set_args(k, 9, L.escale);
       if (hp.ds41) set_args(k, 9, dsl_[L.il].ebias);
       if (ink) set_args(k, 9, ink_esc_dn(L.il), ink_ebias(L.il));
       if (lat) set_args(k, 9, L.ebias);
@@ -182,7 +153,6 @@
       {
         cl_kernel k = kernel("moe", defs, "moe_route");
         set_args(k, 0, ink ? ink_rl_ : rl_, ldl, T, mids_, mwts_, sgate_, mcount_);
-        if (g4) set_args(k, 7, L.escale);
         if (hp.ds41) set_args(k, 7, dsl_[L.il].ebias);
         if (ink) set_args(k, 7, ink_esc_dn(L.il), ink_ebias(L.il));
         if (lat) set_args(k, 7, L.ebias);
@@ -531,7 +501,7 @@
       return;
     }
     // (ARC_MOE_GU_SWQ: the shared expert's swiglu_quant in the gate / up launch, expert.h swq_plan)
-    const SwqOut swq = pre && xgpu && !g4 && !ink && !lat ? swq_plan(exs, ex.gu, T, Mp, Fs, fused) : SwqOut{};
+    const SwqOut swq = pre && xgpu && !ink && !lat ? swq_plan(exs, ex.gu, T, Mp, Fs, fused) : SwqOut{};
     bool swq_ran = false;  // (the gate / up launch took it: its build can fail, then swiglu_quant below)
     // (the experts' gate / up and down through the shared layer, on the plan's routes: zero/gemm/strategies/expert.h)
     if (pre) experts("moe_gateup", ep, ex.gu, [&] {
@@ -549,10 +519,10 @@
     if (xgpu) quant_h();
     std::optional<zrt::LaunchGroup> lg_dn;  // (the two downs' group, below)
     // shared expert down: its quantized input replaces the FFN input in aq_ (the expert GEMM above has read it)
-    if (!g4 && !ink && !lat && Fs > 0) {  // (Inkling: no shared expert; empty shared-expert shards skip the whole path)
-      int a32 = 1, gelu = 0;
+    if (!ink && !lat && Fs > 0) {  // (Inkling: no shared expert; empty shared-expert shards skip the whole path)
+      int a32 = 1;
       if (!swq_ran) {
-        set_args(k_swiglu_, 0, gu, Fs, Mp, T, aq_, asc_, absum_, a32, fused, gelu);
+        set_args(k_swiglu_, 0, gu, Fs, Mp, T, aq_, asc_, absum_, a32, fused);
         size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
         if (wide_rows(T)) run_rows_wide("swiglu_quant", k_swiglu_, Fs, T);
         else run("swiglu_quant", k_swiglu_, 2, gws, lws);
@@ -599,15 +569,13 @@
     } else {
       // (Flash Next, DeepSeek-V4.1: the block output alone, combined into the streams after)
       // (the output read as zero by the kernel itself (z), not zeroed by a launch before it: a launch less a MoE layer,
-      //  bit for bit (2026-12-03; a zero_k each layer before, design-step-waits.md step 1). Gemma 4 waits for its
-      //  rebuild on the shared layer)
+      //  bit for bit (2026-12-03; a zero_k each layer before, design-step-waits.md step 1))
       const int z = hp.one_mixer ? 2 : ink || lat ? 3 : (hp.hc || hp.ds41) ? 1 : 0;
       int Ex = hp.exp_embd();
-      if (g4) fill(gmoe_, (size_t)T * E * 4);    // (Gemma 4: the experts' sum alone; msh_ stays zero)
       // (Inkling: the experts' sum alone into ink_mo_; it is also the shared expert's input, read as 0 (z bit 2) times
       //  the zero gate, so no stale buffer enters the sum)
       const cl_mem own = ink ? ink_mo_ : hp.one_mixer ? x_ : lat ? lat_ : nullptr;  // (the experts' sum alone)
-      const cl_mem dst = own ? own : g4 ? gmoe_ : hp.hc || hp.ds41 ? hco_ : x_, sh_b = own ? own : msh_;
+      const cl_mem dst = own ? own : hp.hc || hp.ds41 ? hco_ : x_, sh_b = own ? own : msh_;
       const uint64_t rw_rows = (uint64_t)NU + 1 + ((z & 1) ? 0 : 1) + ((z & 2) ? 0 : 1);
       launch_bytes((uint64_t)T * ((uint64_t)Ex * rw_rows + NU + 1) * 4);
       if (moe_combine_vec() && Ex % 4 == 0) {

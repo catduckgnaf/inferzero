@@ -1,6 +1,6 @@
 # Checks /v1/messages/count_tokens of a running server against the prompt it really processes: each request is counted,
 # then sent to /v1/messages for one token, and the two numbers must be the same. Run it once per chat format (Qwen3.5 /
-# 3.6, Qwen3.8, Qwen4, Gemma 4, Inkling 2): start the server on a model of that format first.
+# 3.6, Qwen3.8, Qwen4, Inkling 2): start the server on a model of that format first.
 #
 #   powershell -File tests\test_count_tokens.ps1 [-Url http://127.0.0.1:8080]
 # Prints "ALL THE SAME". Windows PowerShell 5.1 or 7.

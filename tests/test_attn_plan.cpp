@@ -92,7 +92,7 @@ static Got before(const Hw& h, bool xmx, bool xmx_ok, int hpg, const Sw& s) {
   // attn_hs, attn_tpw
   g.hs = hpg % 4 == 0 && hpg / 4 <= 32 && ((hpg / 4) & (hpg / 4 - 1)) == 0 ? 4 : hs_for(hpg);
   g.tpw = 32 / (hpg / g.hs);
-  // qwen_ps (hd 256, not Gemma)
+  // qwen_ps (hd 256)
   {
     int pns = 0, phg = 0, ptt = 0, tpw = 0, from = 0;
     if (s.qwen_ps) {
@@ -444,10 +444,10 @@ int main() {
                                                          std::to_string(q0) + " / " + std::to_string(qa) + " / " +
                                                          std::to_string(qb) + " / " + std::to_string(qc));
     // (attn_fa's sub-groups a work-group, 2026-12-11: the kind's default (1 on Xe-LPG and Alchemist since
-    //  2026-12-11, 16 on every other kind), fz=1 / 2 / 4 / 8 / 16 taken, any other value left out with a note. A prompt
+    //  2026-12-11, on the 140T since 2026-12-26, 16 on every other kind), fz=1 / 2 / 4 / 8 / 16 taken, any other value left out with a note. A prompt
     //  chunk's, fa_fz_pp: 16 on every kind, or the hand-set value)
     const int fz0 = gemm::plan_attention(in, env_of(Sw{})).fa_fz;
-    const bool fz1 = in.kind == gemm::Kind::XeLPG || in.kind == gemm::Kind::XeHPG;
+    const bool fz1 = in.kind == gemm::Kind::XeLPG || in.kind == gemm::Kind::XeHPG || in.kind == gemm::Kind::XeLPGPlus;
     bool fz_ok = fz0 == gemm::kind_entry(in.kind).attn.fa_fz && fz0 == (fz1 ? 1 : 16) &&
                  gemm::plan_attention(in, env_of(Sw{})).fa_fz_pp == 16;
     // (a prompt chunk by the keys at its end: past 4,096 Xe-LPG's as one token's, 16 on every other kind)
@@ -600,7 +600,7 @@ int main() {
   // The prep (2026-12-19, Muse Glimmer): heads other than 256 dims, NORM RoPE or layers without RoPE take attn_prep
   // sized to the heads, whose prompt route is attn_q8 (attn_ps and the XMX forms left out, a route set by hand to one
   // of them said and dropped); attn_q8's and the decode's values are those of 256-dim heads. Qwen3.5's heads keep the
-  // fixed form, and Gemma 4, Inkling 2 and Qwen3 dense (their own preps) are never planned for the sized one. (A gate
+  // fixed form, and Inkling 2 and Qwen3 dense (their own preps) are never planned for the sized one. (A gate
   // of its own, 2026-12-19: also the sized prep, at 256 dims too)
   for (const Hw& hw : hws) {
     for (int hpg : {1, 2, 4, 8, 16}) {
@@ -657,13 +657,12 @@ int main() {
                         std::string::npos,
                 std::string("the sized prep with ARC_ATTN_PLAN=") + r + ", " + at + " (notes: " + notes + ")");
         }
-        gemm::AttnIn gem = g128, ink = g128, q3 = g128, q4 = g128;
-        gem.gemma = true, ink.inkling = true, q3.qwen3 = true, q4.qwen4 = true;
-        check(gemm::plan_attention(gem, env_of(Sw{})).prep == gemm::AttnPrep::Fixed &&
-                  gemm::plan_attention(ink, env_of(Sw{})).prep == gemm::AttnPrep::Fixed &&
+        gemm::AttnIn ink = g128, q3 = g128, q4 = g128;
+        ink.inkling = true, q3.qwen3 = true, q4.qwen4 = true;
+        check(gemm::plan_attention(ink, env_of(Sw{})).prep == gemm::AttnPrep::Fixed &&
                   gemm::plan_attention(q3, env_of(Sw{})).prep == gemm::AttnPrep::Fixed &&
                   !gemm::plan_attention(q4, env_of(Sw{})).qfx,
-              "Gemma 4, Inkling 2 and Qwen3 dense not planned for the sized prep, " + at);
+              "Inkling 2 and Qwen3 dense not planned for the sized prep, " + at);
       }
     }
   }

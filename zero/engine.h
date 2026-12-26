@@ -1,7 +1,7 @@
 // inferzero: the engine on the Level Zero runtime (zero/clrt.h); it began as a copy of the OpenCL engine's src/engine.h (removed 2026-10-20).
 // inferzero engine: Qwen3.5 / Qwen3.6 / Qwen3.8 dense (hybrid Gated DeltaNet + gated attention, GGUF arch
-// "qwen35"), their mixture-of-experts variant ("qwen35moe", GSQ 2-bit experts from tools/convert_gsq.py) and
-// Gemma 4 on Intel Xe-LPG integrated GPUs via OpenCL.
+// "qwen35") and their mixture-of-experts variant ("qwen35moe", GSQ 2-bit experts from tools/convert_gsq.py) on Intel
+// Xe-LPG integrated GPUs via OpenCL; the other models are in parts of their own (AGENTS.md, the map).
 //
 // Weights: the raw GGUF blocks of every matrix live on the GPU (used by the single-token GEMV path). For prompt
 // processing each matrix is multiplied in the int8 "W8" form: decoded once at load when it fits the memory
@@ -90,13 +90,10 @@ struct GpuWeight {
 
 struct Hparams {
   std::string arch = "qwen35";
-  bool gemma = false;  // Gemma 4: sliding-window + global attention layers, GeGLU, sandwich norms
   bool qwen3 = false;  // Qwen3 dense (qwen3 / qwen3vl, Qwen3-ASR's text model): full attention in every layer, no
                        // output gate, 128-dim heads with RoPE over all dims, SwiGLU FFN
   bool ds41 = false;  // DeepSeek-V4.1-Flash (deepseek41): zero/engine_ds41.h
   bool inkling = false;  // Inkling 2 (inkling2 / inkling2_loop): zero/engine_inkling.h
-  bool swa_rings = false;  // sliding-window layers in ring caches (Gemma 4): no recurrent state, a cached
-                          // prefix is reused by rewind() while the rings still hold it, per-layer KV geometry (kv_layers)
   int n_layer = 0, n_embd = 0, n_ff = 0, n_head = 0, n_head_kv = 0, head_dim = 0, n_rot = 0, n_vocab = 0;
   int ssm_d_state = 0, ssm_nk = 0, ssm_nv = 0, ssm_d_inner = 0, conv_k = 0, full_attn_interval = 4;
   float eps = 1e-6f, rope_base = 1e7f;
@@ -112,13 +109,10 @@ struct Hparams {
   //  Layer::attn_out_norm / ffn_out_norm, before the residual add, post_norms (block_out); the logits times
   //  logit_scale before the softcap, folded into output_norm's weights (load_head))
   bool embd_norm = false, post_norms = false;
-  bool geglu = false;  // (the FFN's gate through gelu instead of silu: Gemma 4)
   float post_eps = 0.0f, logit_scale = 1.0f;
-  // Gemma 4 (head_dim above = the largest head size, for buffer sizing)
-  int n_swa = 0, hd_swa = 0, hd_full = 0;
-  int n_ple = 0, n_layer_kv = 0;  // per-layer embedding size (E2B/E4B), layers that own a KV cache
-  float rope_base_swa = 1e4f, softcap = 0.0f;
-  std::vector<int> swa, kv_heads;  // per layer
+  float softcap = 0.0f;  // (the final logits' soft cap, Muse Glimmer's: head_defs)
+  int n_swa = 0;         // (Inkling 2: its sliding layers' window, and which layers slide)
+  std::vector<int> swa, kv_heads;
   // mixture of experts (qwen35moe): routed experts (2-bit, zero/kernels/moe.cl) + a sigmoid-gated shared expert
   bool moe = false, moe_std = false;  // moe_std: standard GGUF expert tensors (not GSQ)
   int n_expert = 0, n_expert_used = 0, n_ff_exp = 0, n_ff_shexp = 0;
@@ -185,7 +179,7 @@ struct Hparams {
   }
   bool recurrent(int il) const {
     if (!rec_layers.empty()) return il < (int)rec_layers.size() && rec_layers[il] != 0;
-    return !gemma && (il + 1) % full_attn_interval != 0;
+    return (il + 1) % full_attn_interval != 0;
   }
   // (layer il keeps keys and values: not recurrent, nor a one-mixer model's FFN)
   bool attends(int il) const {
@@ -204,7 +198,6 @@ struct EngineOptions {
   bool expert_list_fixed = false;  // a MoE model's saved expert list (.lru) read, never written (runz measuring)
   int ctx = 8192;
   int chunk = 0;              // prompt tokens per forward step; 0 = auto
-  int min_chunk = 0;          // at least this many (Gemma 4 images: one non-causal block of up to the image limit)
   double w8_budget_gb = 9.0;  // keep decoded W8 weights resident if raw + W8 fit in this budget
   bool w8_budget_set = false;  // (--budget given: the Alchemist cards' preset then does not override it, plan_weights)
   bool act32_all = true;      // per-32 activation scales for every GEMM (false: only for the sensitive inputs)
@@ -217,7 +210,7 @@ struct EngineOptions {
   // drafts the tokens that followed them there instead of asking the drafter (mtp_draft's hist); verified as any drafts,
   // so the output stays the same. ARC_COPY_DRAFT=1 sets it too
   bool copy_draft = false;
-  std::string mtp_model;      // Gemma 4: assistant drafter GGUF (empty: an mtp-*.gguf next to the model, if any)
+  std::string mtp_model;      // an MTP head in a file of its own (empty: an mtp-*.gguf next to the model, if any)
   // (a mtp_model that is not this model's head or drafter: false (runz) an error, true (the server, which may switch to
   //  another model) a line saying so, and the head or drafter next to the model as without it. Audit 2026-11-17)
   bool mtp_model_soft = false;
@@ -269,7 +262,7 @@ struct EngineOptions {
   int pp_begin = 0, pp_end = -1;
   int pp_size = 1;  // (the split's stage count: under ARC_TP_SIM a stage's memory checks take GPU 0's divided by it)
   // weights in host memory (iGPU: the same DRAM, read at ~91 % of device memory's speed, not counted in the GPU share),
-  // GiB: < 0 automatic (a dense model whose weights fill more than 85 % of the share: Gemma 4 31B), 0 none
+  // GiB: < 0 automatic (a dense model whose weights fill more than 85 % of the share), 0 none
   double host_weights_gb = -1;
   // the tight plan (plan_tight: weights in host memory, smaller chunks) even where the weights are under its line: the
   // server's --ctx auto sets it when no context fits without it. The 27B on a 13-15 GiB iGPU share was under the 85 %
@@ -290,8 +283,6 @@ class Engine {
   friend class VisionQwen3VL;
   friend class VisionInkling2;
   friend class VisionGlimmer;
-  friend class VisionGemma4V;
-  friend class AudioGemma4A;
   friend class AudioQwen3A;
   friend class WhisperEngine;  // (an engine without a language model, Bare)
   friend struct TpMirror;
@@ -329,8 +320,8 @@ class Engine {
   // keep_rows: forward() takes a prompt in chunks of max_chunk only, never in the 8-token passes of just-in-time
   // weights, so logits_at() can read every row of the call (runz's checks of every position: --kl-ref with every
   // position's reference, --perplexity). x_rows_: the rows of x_ the last forward() left, the ones logits_at reads.
-  // (2026-11-10: Gemma 4 12B's --kl-ref read rows 0..19 of a 20-token prompt that had gone in passes of 8, 8 and 4:
-  //  KL 10.75 at every position, while its own next token was right)
+  // (2026-11-10: a --kl-ref read rows 0..19 of a 20-token prompt that had gone in passes of 8, 8 and 4: KL 10.75 at
+  //  every position, while the model's own next token was right)
   bool keep_rows = false;
   int x_rows_ = 0;
   // weight bytes the GEMVs read (token generation; bin/runz.exe reports GB/s against read_gbs())
@@ -967,7 +958,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     if (opt.tp_size > 1) tp_setup();  // (this shard's heads and columns: engine_tp_shard.h)
     // (MoE, Qwen3.6 35B: 1 and 2 drafts equally fast, 20.2 vs 20.3 tok/s; 1 keeps one DeltaNet state copy less)
     // (measured on inferzero, server answers at temperature 0, 2026-10-16: 35B 1 -> 3 drafts 23.9 -> 26.1 tok/s,
-    //  4B 2 -> 3 22.9 -> 24.8; 9B 2 and 3 alike (15.8 / 15.6); 27B 3 = 5 = 7; Gemma's drafter unchanged at 2)
+    //  4B 2 -> 3 22.9 -> 24.8; 9B 2 and 3 alike (15.8 / 15.6); 27B 3 = 5 = 7)
     if (!opt.dflash.empty()) opt.mtp = true;
     // (earlier layer-split stages keep mtp_block = false with no drafter so only pp_last() loads the MTP block)
     if (!opt.mtp_block && opt.dflash.empty() && pp_last()) {  // (no drafter to draft instead)
@@ -990,10 +981,6 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     // Qwen3.6 35B at ctx 262K, chunk 2048 / 4096 / 8192: expert cache 83 / 81 / 77 %, 32K prompt 485 / 533 / 604
     // tok/s, 128K prompt 284 / 306 / 324, generation at 128K 13.0 / 12.8 / 12.6 tok/s)
     // (Flash Next: 2048, its residual is 4 streams wide)
-    // (Gemma 4's two-pass mode: 2048 for streamed experts too. Its float K / V rings of the sliding layers hold the
-    //  window + a chunk + 4096 rows, 4.1 GB at 8192 on the 26B, which left the expert cache at 39 %. 26B, ctx 16K,
-    //  chunk 8192 / 4096 / 2048: expert cache 39 / 64 / 77 %, 4K prompt 216 / 184 / 217 tok/s, generation after a
-    //  14K prompt 9.9 / 12.3 / 13.0 tok/s)
     plan_tight();  // (a dense model that nearly fills the GPU share: weights in host memory, smaller chunks and rings)
     // (DeepSeek-V4.1: 1024, its queries are 64 x 512 floats a row)
     // (resident weights: 512 on iGPUs, where it was tuned; 4096 on discrete cards of 12 GB or more since 2026-11-18,
@@ -1008,7 +995,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     //  prompt 1,150 / 1,110 -> 1,257 / 1,216 tok/s (+9 %), its expert cache 23.35 -> 22.53 GiB (joshdev-de, issue #27);
     //  the laptop's 4K 156 -> 164, generation after 5.3 -> 5.8; KL against f32 on 3,584 tokens the same at both (default
     //  0.00894, precise 0.00583). The other streamed MoE models 8192 -> 4096 (the laptop's 35B at 32K: 604 -> 533 tok/s in
-    //  QUEUE 19.4's sweep, its cache 77 -> 81 %). Gemma 4 keeps 2048 (its 4096 measured slower above))
+    //  QUEUE 19.4's sweep, its cache 77 -> 81 %))
     // (discrete cards from 20 GiB since 2026-11-20, the user: "keep the faster one". An A770 16 GB (skipzx-lab, #57,
     //  Linux, 150 W): 4096 against 2048 the prompt only +3-6 % (16K 517 -> 535 tok/s) but generation after it 15.1 / 15.2
     //  -> 13.3 / 12.8 tok/s at 16K / 32K (-12-16 %), its expert cache 16 -> 14 %; a B60 24 GB: prompt +10 %, generation
@@ -1022,14 +1009,14 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     // (Qwen4 on an A770 or a B580: 4096 since 2026-12-24, src/prompt_plan.h hc_chunk)
     const int hc = prompt_plan::hc_chunk(hp.qwen4, o.tp_size > 1, zrt::integrated(), zrt::D().global_mem,
                                          zrt::pci_device_id());
-    // (the user, 2026-11-20: "Yes, 4096 for all", then "gemma4 2048 then": a MoE model with every expert on the GPU
-    //  (the 35B-A3B on a B60 / B70) 2048 -> 4096 too, Gemma 4 2048 either way)
+    // (the user, 2026-11-20: "Yes, 4096 for all": a MoE model with every expert on the GPU (the 35B-A3B on a B60 /
+    //  B70) 2048 -> 4096 too)
     max_chunk = o.chunk > 0 ? o.chunk : hp.ds41 ? 1024 : hp.inkling ? ink_chunk_default()
-              : stream_ ? (hp.gemma ? 2048 : hp.streams() ? hc : 4096)
-              : hp.moe ? (hp.gemma ? 2048 : 4096)
+              : stream_ ? (hp.streams() ? hc : 4096)
+              : hp.moe ? 4096
               : tight_ ? (small_plan_ ? small_chunk_ : tight_chunk_)
                        : (w8_resident && !res_long ? 512 : 4096);
-    max_chunk = (std::max(max_chunk, o.min_chunk) + 127) / 128 * 128;
+    max_chunk = (max_chunk + 127) / 128 * 128;
     q2_init();
     // (also in a dry run, --ctx auto's memory plan: H8's buffers and the float copy in aq_ are counted then; self audit
     //  2026-11-08, ~0.35 GB on the 27B)
@@ -1068,8 +1055,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     //  xmx_check as an iGPU is; no one has measured gemm_x8 on one. Self audit 2026-11-08: the gate had caught them too)
     init_xmx();  // (the GPU's matrix kernels checked, XMX and its forms chosen: zero/engine_setup.h)
     {  // (the scripts' progress bar: the bytes of the tensors uploaded here, not the experts streamed from the SSD)
-      // (kept on the host and read row by row: the token embedding when the model has its own output head, Gemma 4
-      //  E2B / E4B's per-layer embeddings; E4B's bar stalled at ~60 % and jumped with them counted)
+      // (kept on the host and read row by row: the token embedding when the model has its own output head, and the
+      //  per-layer embeddings of Qwen4 and Flash Next; counted, the bar stalled and jumped)
       const bool tied = !f_.find("output.weight");
       double total = 0;
       for (const GgufTensor& t : f_.tensors)
@@ -1093,10 +1080,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
                 "130T: f32 rows lost the GPU in hc_gemm_f32, #127)\n", ple_file_n_);
       tp_loaded();  // (a split model: the host copies of its cut tensors freed)
       if (host_bytes_ && !opt.dry) {
-        // (the rings' rows: Gemma 4's, or the shared attention's (Muse Glimmer); a model without rings names none)
-        const int rr = att_rings()    ? att_ring_rows()
-                       : hp.swa_rings ? std::min(ctx, (hp.n_swa + max_chunk + swa_margin() + 255) / 256 * 256)
-                                      : 0;
+        const int rr = att_ring_rows();  // (the shared attention's, Muse Glimmer; 0 without rings)
         const std::string rings = rr > 0 ? ", sliding-window rings of " + std::to_string(rr) + " rows" : "";
         zlog::eprintf("inferzero: %.2f GiB of the weights in host memory (outside the GPU share); prompt chunks of "
                       "%d%s; their one-token GEMVs %s\n", host_bytes_ / 1073741824.0, max_chunk, rings.c_str(),
@@ -1142,13 +1126,11 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
                           (double)gpu_bytes + (double)ctx_bytes(ctx) -
                           (double)snapshot_bytes() - (double)opt.stream_reserve;
       // (--slots N: 128K of context in all, each slot 128K / N; the floor of 3/4 only as far as it leaves every slot
-      //  32K: with a plain floor Gemma 4 26B-A4B kept 8,192 tokens per slot, its sliding-window rings ~1.4 GB each.
+      //  32K: with a plain floor a model with large rings kept 8,192 tokens per slot.
       //  One slot: as before)
       const int ns = std::max(opt.slots, 1), per = (131072 / ns + 4095) / 4096 * 4096;
       auto ctx_all = [&](int c) { return (double)ctx_bytes(c) + (double)(ns - 1) * (double)slot_bytes(c); };
-      // (Gemma 4 26B-A4B: a floor of 0.6, 128K instead of 49K: generation at 36K of depth 11.4 tok/s with 89 % of the
-      //  experts cached (49K), 10.5 with 70 % (131K), 8.8 with 39 % (262K); the user ran 131K by hand. 2026-10-23)
-      const double fl = hp.gemma ? 0.6 : 0.75;
+      const double fl = 0.75;
       const double room = std::max(left - ctx_all(per), std::min(fl * left, left - ctx_all(kSlotCtxFloor)));
       // (a shard of a split MoE caches its own experts only, tpe_: stream_bytes_ counts every expert)
       const double mine = tp_on() && hp.n_expert > 0 && tpe_.second > tpe_.first
@@ -1227,7 +1209,6 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     ckpts_.clear();  // (the prompt checkpoints: their KV cache rows are gone)
     ckpt_count_ram();
     dfl_cap_lo_ = dfl_cap_base_ = dfl_cap_end_ = 0;
-    nc_lo_ = nc_hi_ = -1;
     if (hlast_) fill(hlast_, mtp_hw() * 4);
     for (auto& L : layers_)
       if (hp.recurrent(L.il)) {
@@ -1293,7 +1274,6 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   size_t pp_w_out() const { return hp.inkling ? (size_t)ink_pp_width(pp_seg_hi_) : (size_t)hp.hce(); }
   void pp_load(int t0, int T, int Mp, cl_mem dst) {
     cur_T_ = T;
-    attn_in_ready_ = ffn_in_ready_ = false;
     if (hp.inkling) {  // (ink_forward reads the hand-off itself, these rows of it)
       ink_pp_t0_ = t0;
       return;
@@ -1304,23 +1284,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     CL_CHECK(clEnqueueWriteBuffer(cl_.queue, dst, CL_TRUE, 0, (size_t)Mp * W * 4, x_host_.data(), 0, nullptr, nullptr));
   }
   // A later stage's rows into x_, from row t0 of the call, and what its first layer finds ready on one GPU.
-  // E2B / E4B: every layer's per-layer inputs are made from the tokens' embeddings, so they are embedded here too,
-  // before the rows take their place. Gemma 4, up to 8 rows: a layer's last norm and the next one's input norm are one
-  // launch (post_norm_add), whose bits differ from the two apart; the stage before ran it with this stage's norm
-  // (pp_next_norm_) for its rows, and the same launch here with a zero term makes this layer's input: one GPU's bits
-  void pp_enter(const int* tokens, int t0, int T, int Mp) {
-    if (hp.n_ple) embed(tokens, T, Mp);
-    pp_load(t0, T, Mp, x_);
-    pp_first_norm(T, Mp);
-  }
-  void pp_first_norm(int T, int Mp) {
-    if (!hp.gemma || T > 8) return;
-    zero_k(big_, (size_t)T * hp.n_embd * 4);
-    const cl_mem w = layers_.front().attn_norm;
-    add_norm_quant(w, T, Mp, 1.0f, w, true, act32_for(false));
-    attn_in_ready_ = true;
-  }
-  cl_mem pp_next_norm_ = nullptr;  // (Gemma 4: the attention norm of the next stage's first layer)
+  void pp_enter(int t0, int T, int Mp) { pp_load(t0, T, Mp, x_); }
   void pp_save(int t0, int T, cl_mem src) {
     if (hp.inkling) return ink_pp_io(pp_seg_hi_, t0, T, false);  // (the hand-off after this segment)
     const size_t W = hp.hce();
@@ -1369,8 +1333,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     // just-in-time weights: a chunk decodes every matrix first (27B: ~2 s whatever its size), a pass of up to 8 rows
     // reads them directly (~0.35 s), so short prompts (a tool result's tail, a short message) go in passes of 8:
     // up to 40 tokens (27B, 10 tokens: 2.0 -> 0.65 s; 40: 2.1 -> 1.7 s; 49: 2.15 -> 2.5 s), up to 32 with two-pass
-    // matmuls, whose passes cost more (Gemma 4 12B, ~11 / 22 / 27 tokens 1.1 / 1.2 / 1.25 -> 0.6 / 0.85 / 1.1 s;
-    // ~40: 1.25 -> 1.4)
+    // matmuls, whose passes cost more (a 12B, ~11 / 22 / 27 tokens 1.1 / 1.2 / 1.25 -> 0.6 / 0.85 / 1.1 s; ~40: 1.25 ->
+    // 1.4)
     const int few = q2mm_ ? 32 : 40;
     const int step = !keep_rows && !w8_resident && !stream_ && n <= few && max_chunk >= 64 ? 8 : max_chunk;
     // (progress inside a chunk, from the layers the GPU has finished: zrt::mark_add. A 4,096-token chunk is ~22 s on a
@@ -1392,10 +1356,10 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       // pad to a multiple of 128 tokens so GEMM work-groups always get 8 token tiles (rows beyond T are zero)
       const int Mp = T >= 128 ? std::min((T + 127) / 128 * 128, max_chunk) : (T + 15) / 16 * 16;
       if (by_layer) keep_block();
-      ring_guard(T);  // (Gemma: a snapshot's rings' window copied before this chunk overwrites it)
+      att_guard(T);  // (a snapshot's rings' window copied before this chunk overwrites it: engine_rings.h)
       if (pp_emb()) embed(tokens + c0, T, Mp);
       else {
-        pp_enter(tokens + c0, c0, T, Mp);  // (a layer split's later stage: the stage before's rows)
+        pp_enter(c0, T, Mp);  // (a layer split's later stage: the stage before's rows)
         if (has_ple()) ple_embed_tokens(tokens + c0, T);
       }
       if (T >= 128) ple_read_ahead(tokens + c0 + T, std::min(step, n - c0 - T + more));
@@ -1441,7 +1405,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       throw std::runtime_error("forward_layer_major: " + std::to_string(n) + " tokens, the segment's buffer holds " +
                                std::to_string(x_views_.empty() ? 0 : lm_seg_));
     deferred_ = false;
-    ring_guard(n);  // (each layer writes the whole span: see forward)
+    att_guard(n);  // (each layer writes the whole span: see forward)
     const int pos0 = pos, nch = (n + max_chunk - 1) / max_chunk;
     // (the experts' deep prefetch, see stream_layer, and their order in the cache, xcache.h SegmentOrder)
     struct SegN {
@@ -1505,7 +1469,6 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       if (!ple_views_.empty()) ple_emb_ = ple_views_[c];
       cur_T_ = chunk_T(c);
       // (a last chunk of up to 8 rows leaves its next layer's input ready (post_norm_add), but chunk 0 runs next)
-      attn_in_ready_ = false;
       pos = pos0 + c * max_chunk;
       if (hp.ds41) ds_use_chunk(c);
       if (rp_seg) {
@@ -1585,8 +1548,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   // there is a placeholder; Flash Next: <|image_pad|> in its n-gram hash) and gives every row its rotary position
   // rpos[3 i .. 3 i + 2] (t, h, w; a text row's three are its cache position + rope_shift). Text and images then go
   // through the layers in one pass: a streamed MoE model reads its experts once, not once per piece of the prompt.
-  // Not with per-layer embeddings (Gemma E2B / E4B), an MTP block or a DFlash2 drafter (media_inline_ok).
-  bool media_inline_ok() const { return !hp.n_ple && !mtp_block_ && !dfl_ && !hp.ds41; }
+  // Not with an MTP block or a DFlash2 drafter (media_inline_ok).
+  bool media_inline_ok() const { return !mtp_block_ && !dfl_ && !hp.ds41; }
   void set_media(const int* base, size_t n, const std::vector<const float*>* rows, const std::vector<int>* rpos) {
     TP_MIRROR(set_media(base, n, rows, rpos), TpMirror::kNone, 0);
     media_base_ = base;
@@ -1605,14 +1568,12 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     for (int i = 0; i < hp.n_embd; ++i) r[i] *= s;
   }
 
-  // Feeds n rows of precomputed input embeddings (an image) at the current position as one chunk; with
-  // non_causal the rows attend to each other in both directions in the sliding-window layers. Returns the logits
-  // after the last row when `logits` is set.
+  // Feeds n rows of precomputed input embeddings (an image, a clip) at the current position as one chunk. Returns the
+  // logits after the last row when `logits` is set.
   // With rpos (3 ints per row: t, h, w) the rows get those rotary positions (Qwen M-RoPE image tokens).
-  const std::vector<float>& forward_embd(const float* embd, int n, bool non_causal, bool logits,
-                                         const int* rpos = nullptr) {
+  const std::vector<float>& forward_embd(const float* embd, int n, bool logits, const int* rpos = nullptr) {
     deferred_ = false;
-    TP_MIRROR_ROWS(forward_embd(embd, n, non_causal, logits, rpos), logits ? TpMirror::kLogits : TpMirror::kNone, 0);
+    TP_MIRROR_ROWS(forward_embd(embd, n, logits, rpos), logits ? TpMirror::kLogits : TpMirror::kNone, 0);
     if (n <= 0 || n > max_chunk) throw std::runtime_error("forward_embd: 1..max_chunk rows");
     if (hp.ds41) throw std::runtime_error("DeepSeek-V4.1: image / audio rows are not supported yet");
     if (!pp_end()) pp_out_->assign((size_t)n * pp_w_out(), 0.0f);  // (a layer split's earlier stage, as forward)
@@ -1628,10 +1589,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     const int Mp = n >= 128 ? std::min((n + 127) / 128 * 128, max_chunk) : (n + 15) / 16 * 16;
     cur_T_ = n;
     const bool own = pp_emb();  // (else a layer split's later stage: the stage before's rows)
-    // (as embed: on a layer split, a text chunk of up to 8 rows before the image left the next stage's input marked
-    //  ready here (post_norm_add), and the image's first layer read it)
-    attn_in_ready_ = ffn_in_ready_ = false;
-    if (!own && !hp.n_ple) {  // (the PLE layer's ids when it is here)
+    if (!own) {  // (the PLE layer's ids when it is here)
       pp_load(0, n, Mp, x_);
       if (has_ple()) ple_embed(std::vector<int>(n, hp.ple_img >= 0 ? hp.ple_img : (int)hp.ple_eos).data(), n);
     } else if (hp.hc) {
@@ -1653,27 +1611,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       CL_CHECK(clEnqueueWriteBuffer(cl_.queue, x_, CL_TRUE, 0, (size_t)Mp * hp.n_embd * 4, x_host_.data(), 0, nullptr,
                                     nullptr));
     }
-    if (hp.n_ple) {
-      // E2B / E4B: every embedding row takes the per-layer token embedding of token 0 (padding), combined as usual
-      // with the projection of the row itself (llama.cpp models/gemma4.cpp, TAG_GEMMA4_IMG_PADDING)
-      const size_t np = (size_t)hp.n_ple * hp.n_layer;
-      std::vector<float> pad(np);
-      dequant_row(ple_tok_embd_->type, ple_tok_embd_->data, (int)np, pad.data());
-      const float sc = std::sqrt((float)hp.n_ple);
-      for (size_t t = 0; t < (size_t)n; ++t)
-        for (size_t i = 0; i < np; ++i) ple_host_[t * np + i] = pad[i] * sc;
-      CL_CHECK(clEnqueueWriteBuffer(cl_.queue, ple_tok_, CL_TRUE, 0, (size_t)n * np * 4, ple_host_.data(), 0, nullptr,
-                                    nullptr));
-      ple_inputs(n, Mp);
-      if (!own) pp_load(0, n, Mp, x_);  // (its per-layer inputs made from the rows' embeddings first, as pp_enter)
-    }
-    if (!own) pp_first_norm(n, Mp);
-    if (non_causal) { nc_lo_ = pos; nc_hi_ = pos + n - 1; }
-    ring_guard(n);
-    {
-      struct Causal { int& lo; int& hi; ~Causal() { lo = hi = -1; } } causal{nc_lo_, nc_hi_};  // (also on a throw)
-      for (auto& L : layers_) run_layer(L, n, Mp);
-    }
+    att_guard(n);
+    for (auto& L : layers_) run_layer(L, n, Mp);
     pos += n;
     if (!pp_end()) pp_save(0, n, x_);
     if (logits && pp_end()) {
@@ -1692,8 +1631,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   // Optional cancellation of prompt processing (the server: its client went away), polled between chunks and, with
   // just-in-time weights (where a block of the prompt takes seconds to minutes), after every layer. forward() then
   // throws Cancelled with the engine at the start of the block it was in: complete blocks stay processed. The
-  // DeltaNet states come back from a host copy taken at the block start (27B: 157 MB, ~20 ms per block); Gemma moves
-  // back while its sliding-window rings allow it (blocks up to max_chunk + 4096 tokens), else it is reset. `pos`
+  // DeltaNet states come back from a host copy taken at the block start (27B: 157 MB, ~20 ms per block). `pos`
   // tells where it stands. Not for generation (the copy would cost every token).
   std::function<bool()> cancel;
   struct Cancelled {};
@@ -1811,8 +1749,6 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       xs_warm_ = true;
       forward(&tok, 1);
     };
-    // (Gemma 4's drafter too, through the same calls, its code unchanged: an E4B first request after an update
-    //  generated at 3.7 tok/s, its drafter and verification kernels compiling, the next ones at 26)
     // (every start, since 2026-12-12: a kernel's first use in a process loads it, also from the cache. A Pro B70's 256
     //  tokens with --mtp: 119.4-120.3 tok/s, 129.3 in the run that had just warmed up; #122)
     auto warm_drafts = [&] {
@@ -1836,7 +1772,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
         //  mtp-*.gguf, its own experts) compiled its 2-8 row kernels in the first real generation: a Pro B70, 11
         //  kernels, drafting 18 s of a 20 s, 96-token answer (4.8 tok/s, 52.8 once built); issue #27, 2026-11-19)
         if (pos + 2 < ctx) mtp_draft(tok, 1);
-      } else if (copy_on() && !hp.gemma) {
+      } else if (copy_on()) {
         // (copy drafting without a drafter (--copy-draft alone, #127): its verification passes of 2 .. max_drafts + 1
         //  rows, built here and not in the first answer: the laptop's 4B, a first code edit 4.5 tok/s, 19.1 once built)
         for (int k = 1; k <= max_drafts() && pos + k + 2 < ctx; ++k) {
@@ -1901,16 +1837,11 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     return true;
   }
 
-  // Moves back to position P to reuse a cached prefix (models without recurrent state: swa_rings): possible
-  // while the sliding-window rings still hold the n_swa positions before P. Qwen3.5 uses snapshot()/restore().
+  // Moves back to position P to reuse a cached prefix (a model with the shared attention's rings and no recurrent
+  // state): possible while the rings still hold the window before P (engine_rings.h). Others use snapshot()/restore().
   bool rewind(int P) {
     TP_MIRROR(rewind(P), TpMirror::kNone, 0);
-    if (att_rings()) return att_rewind(P);  // (the shared attention's rings, engine_rings.h)
-    if (!hp.swa_rings || P < 0 || P > pos) return false;
-    if (swa_window_gone(P)) return false;  // those slots were overwritten since
-    if (swa_lo_ > 0 && P - hp.n_swa < swa_lo_) return false;  // a loaded conversation keeps K/V from there
-    pos = P;
-    return true;
+    return att_rings() && att_rewind(P);
   }
 
   // Logits predicting the token after row `row` of the last processed chunk (for perplexity evaluation).
@@ -1958,49 +1889,19 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       CL_CHECK(clEnqueueCopyBuffer(cl_.queue, hlast_, s.h, 0, 0, mtp_hw() * 4, 0, nullptr, nullptr));
     }
     s.pos = pos;
-    // Gemma (ring caches): the sliding-window rings' last n_swa positions, in host memory. The global layers' caches
-    // keep every position, so with these the cache goes back here after the rings moved on: rewind() reaches only
-    // ~4K positions back, and a turn after a long answer or a long tool result (Gemma's template drops the earlier
-    // reasoning, so the next request diverges at the turn start) processed the whole conversation again, 42 s for 22K
-    // tokens on E4B (2026-10-31)
-    // The copy is taken only when the rings are about to overwrite those positions (ring_guard, before every pass):
-    // most turns never get that far, and a copy costs (12B: 472 MB and 233 ms; E4B 31 MB, 14 ms). Not for slot 1, the
-    // prompt's end (the next request diverges at the model's turn start, slot 0, or within the ~4K rewind reaches).
-    s.ring.clear();
-    s.ring_ok = false;
-    s.ring_want = hp.swa_rings && slot != 1 && pos > 0 && pos >= rewind_floor();
-    att_snapshot(s, slot);  // (the shared attention's rings: the same, engine_rings.h)
+    // (the shared attention's rings: their window before pos, copied to host memory when they are about to overwrite
+    //  it, att_guard before every pass. The other layers' caches keep every position, so with it the sequence goes
+    //  back here after the rings moved on; engine_rings.h)
+    att_snapshot(s, slot);
   }
-  // Gemma: before a pass writes positions [pos, pos + T) of the bound slot: a snapshot whose rings' window those
-  // writes would overwrite gets its copy now (still intact, else none)
-  void ring_guard(int T) {
-    att_guard(T);  // (the shared attention's rings first: engine_rings.h)
-    if (!hp.swa_rings) return;
-    for (Snap& s : snaps_) {
-      if (s.pos < 0 || !s.ring_want || s.ring_ok) continue;
-      if (pos + T - swa_cap_ <= swa_window_lo(s.pos)) continue;  // (not reached yet)
-      s.ring_want = false;
-      if (swa_window_gone(s.pos) || (swa_lo_ > 0 && s.pos - hp.n_swa < swa_lo_)) continue;  // (gone)
-      const auto segs = ring_segs(s.pos);
-      s.ring.resize(segs.size());
-      for (size_t i = 0; i < segs.size(); ++i) {
-        s.ring[i].resize(segs[i].n);
-        CL_CHECK(clEnqueueReadBuffer(cl_.queue, segs[i].b, CL_FALSE, segs[i].off, segs[i].n, s.ring[i].data(), 0, nullptr, nullptr));
-      }
-      clFinish(cl_.queue);
-      s.ring_ok = true;
-    }
-  }
-  int ring_cap() const { return swa_cap_; }  // (Gemma: the sliding-window rings' positions)
   int ds_window() const { return hp.ds41 ? ds_.W : 0; }  // (DeepSeek-V4.1: its window ring's rows)
   int snapshot_pos(int slot) const { return slot < (int)snaps_.size() ? snaps_[slot].pos : -1; }
-  // a snapshot restore() can use (Gemma: with its rings' copy; one of a loaded conversation has none)
+  // a snapshot restore() can use (the shared attention's rings: with their window's copy)
   bool snapshot_usable(int slot) const {
-    return snapshot_pos(slot) >= 0 && (!hp.swa_rings || snaps_[slot].ring_ok || snaps_[slot].ring_want) &&
-           (!att_rings() || snaps_[slot].att_ok ||
+    return snapshot_pos(slot) >= 0 && (!att_rings() || snaps_[slot].att_ok ||
             (snaps_[slot].att_want && att_holds(snaps_[slot].pos)));  // (engine_rings.h)
   }
-  size_t snapshot_host_bytes(int slot) const {  // (Gemma: the rings' copy in host memory)
+  size_t snapshot_host_bytes(int slot) const {  // (the rings' copy in host memory)
     size_t n = 0;
     if (slot < (int)snaps_.size()) {
       for (const auto& v : snaps_[slot].ring) n += v.size();
@@ -2027,24 +1928,6 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       return true;
     }
     if (att_rings() && !att_restore(s)) return false;  // (the shared attention's rings, engine_rings.h)
-    if (hp.swa_rings && !s.ring_ok) {  // (no copy taken yet: the rings still hold its window, or it cannot be used)
-      if (!s.ring_want || !rewind(s.pos)) return false;
-      last_drafts_.clear();
-    } else if (hp.swa_rings) {  // (the rings' copy back to their slots, the position there: see snapshot())
-      const auto segs = ring_segs(s.pos);
-      if (segs.size() != s.ring.size()) return false;
-      for (size_t i = 0; i < segs.size(); ++i)  // (every size first: nothing written when one does not match)
-        if (segs[i].n != s.ring[i].size()) return false;
-      for (size_t i = 0; i < segs.size(); ++i)
-        CL_CHECK(clEnqueueWriteBuffer(cl_.queue, segs[i].b, CL_FALSE, segs[i].off, segs[i].n, s.ring[i].data(), 0, nullptr, nullptr));
-      clFinish(cl_.queue);
-      written_hi_ = s.pos;  // (the ring slots past it hold a later conversation's positions now: never rewound into)
-      // the rings hold only [pos - n_swa, pos) of this conversation now: the slots below it still hold the abandoned
-      // one, so no rewind, snapshot or save may reach below it (rewind() checked written_hi_ alone, which let a later
-      // rewind to just before pos read those stale keys; audit 2026-10-31)
-      swa_lo_ = std::max(swa_lo_, std::max(0, s.pos - hp.n_swa) / 16 * 16);
-      last_drafts_.clear();
-    }
     const size_t sb = state_bytes(), cb = conv_bytes();
     size_t k = 0;
     for (auto& L : layers_)
@@ -2077,7 +1960,6 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
 #include "engine_nemochonk.h"  // (NemoChonk's description: the same)
 #include "engine_load.h"  // (the kernels the forward passes use)
 #include "engine_stream.h"  // (expert streaming)
-#include "engine_load_gemma.h"  // (the Gemma 4 weights)
 #include "engine_alloc.h"  // (the activation buffers and the memory plan)
   bool nv16_said_ = false;  // (the NVFP4 per-16 line said: engine_moe.h)
   bool ink_attn_pp_said_ = false;  // (the ARC_INK_ATTN_PP line said: engine_inkling.h)
@@ -2279,10 +2161,10 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
                ? "-cl-intel-256-GRF-per-thread " : w8dec_grf();
   }
 
-  // Gemma's final logit soft-capping happens in the output head's GEMV (heads only ever see <= 8 rows).
+  // The final logits' soft cap (Muse Glimmer) happens in the output head's GEMV (heads only ever see <= 8 rows).
   // (head: the product is the output head, the plan's GemvParams / GemvMtParams::head)
   std::string head_defs(bool head) const {
-    if (!head || hp.softcap <= 0.0f || q2_nocap_) return "";
+    if (!head || hp.softcap <= 0.0f) return "";
     char b[48];
     snprintf(b, sizeof b, " -DSOFTCAP=%.9ef", hp.softcap);
     return b;
@@ -2296,57 +2178,48 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   }
   // C[:, c_off : c_off+N] (+)= act * W^T for the current chunk. A single token uses the raw-row GEMV.
   // acc: 0 = store, 1 = accumulate into C, 2 = C = silu(C) * result (fused SwiGLU, GEMM path only)
-  // ---- two int8 passes (Gemma 4, always; QUEUE F21.4): every activation row is stored twice by quant_store16,
-  // the int8 values and, at fixed offsets in the same buffers, their rounding residual in int8; a matrix product
-  // runs on both and adds them (the f32 reference simulating this: Gemma 4 26B KL 0.0985 -> 0.0053 together with
-  // two-pass attention). The offsets come from alloc_buffers' sizes (max_chunk rows of the widest input).
+  // ---- two int8 passes (Qwen3 dense, the precise modes; QUEUE F21.4): every activation row is stored twice by
+  // quant_store16, the int8 values and, at fixed offsets in the same buffers, their rounding residual in int8; a matrix
+  // product runs on both and adds them. The offsets come from alloc_buffers' sizes (max_chunk rows of the widest
+  // input).
   bool q2_ = false;
-  bool frows_ = false;  // (the float K / V rows (f16 K, f16 V) and f32 queries of attn_fa_g: Gemma 4's two-pass mode)
-  // (the K rows in f16 (ops.cl -DK_F16): Qwen3 dense (ARC_Q3_KF32=1: f32) and Gemma 4 since 2026-11-11 (ARC_G4_KF16=0: f32))
+  bool frows_ = false;  // (the float K / V rows (f16 K, f16 V) and f32 queries of attn_fa_g: float_attn_model)
+  // (the K rows in f16 (ops.cl -DK_F16): Qwen3 dense and Nemotron-H (ARC_Q3_KF32=1: f32))
   bool kf16_ = false;
   size_t kc_bytes() const { return kf16_ ? 2 : 4; }
-  // (two-pass matmul inputs: Gemma 4's mode, and Flash Next's dense matmuls with ARC_FN_Q2=1, an F21.13 experiment:
-  //  363-token KL against f32 0.0483 -> 0.0384, 4K prompt 191 -> 160 tok/s; its experts stay one pass)
+  // (two-pass matmul inputs: Qwen3 dense's, the precise modes', and Flash Next's dense matmuls with ARC_FN_Q2=1, an
+  //  F21.13 experiment: 363-token KL against f32 0.0483 -> 0.0384, 4K prompt 191 -> 160 tok/s; its experts stay one
+  //  pass)
   bool q2mm_ = false;
-  // (Gemma 4 E2B / E4B prompts: the global layers' attention on the int8 K / V copy, attn_ps, instead of the float
-  //  attention; f32 reference simulation, 480 tokens: KL 0.00081 -> 0.00145 with q / K / V / P rounded as attn_ps
-  //  does; 13,921-token prompt: attn_global 11.8 s of 29.7 s GPU. Generation stays float. ARC_G4_ATT8=0: off)
-  bool g4_att8_ = false;
   cl_mem qf_ = nullptr, mh2_ = nullptr;
   cl_mem msum_ = nullptr;  // (two-pass mode: the down input.s per-16 sums, int16 [F / 16][S], the residual.s after; moe_quant -DMSUM)
   size_t q2m_hq_ = 0, q2m_sc_ = 0;  // (the experts' down input: residual offsets in mhq_ / mhsc_, bytes)
   bool q2_off_ = false;
   bool bare_ = false;  // (no language model, Bare: the products' kernels only)
-  bool q2_nocap_ = false;  // (the output head's two passes run without their softcap epilogue)
   cl_mem fa_part_ = nullptr;  // (attn_fa_g -DFA_SPLIT partials: 8 rows x heads x 64 splits x (head dim + 2) floats)
   cl_mem fa_cnt_ = nullptr;   // (attn_fa -DFA_FCOMB: the splits finished per row and head group, back to 0 after each)
   bool q2_fuse_ = false, q2_fused_ = false;  // (matmul -> matmul1: run the fused two-pass GEMV; it ran)
   size_t q2_aq_ = 0, q2_sc_ = 0, q2_ab_ = 0;  // bytes
   std::string q2_defs_;
   gemm::Accuracy acc_need_ = gemm::Accuracy::OnePass;  // (what matmul1 holds every route to: q2_init)
-  gemm::AccuracyModel accuracy_model() const { return {hp.gemma, hp.gemma && hp.n_ple > 0, hp.qwen3}; }
+  gemm::AccuracyModel accuracy_model() const { return {hp.qwen3}; }
   void q2_init() {
-    q2_ = hp.gemma;  // (Gemma 4's only mode since 2026-10-22: KL < 0.01 against f32, the one-pass mode removed)
-    if (fn_precise()) q2_ = true;  // (Flash Next's precise mode: two passes, the experts too)
+    q2_ = fn_precise();  // (Flash Next's precise mode: two passes, the experts too)
     // (Qwen3 dense: float attention as well, the int8 one is far off: f32 reference, 72-token prompt, q / K / V rounded
     //  to int8 per row KL 0.159, per 32 values 0.123; f16 K / V 0.0066 with the int8 matmul inputs)
-    frows_ = (q2_ && hp.gemma) || float_attn_model();
-    // (Gemma 4 E2B / E4B (per-layer embeddings): one int8 pass for the matmuls, the float attention kept; the
-    //  user's limit is KL 0.015 and the one-pass E4B measured 0.0010 with int8 attention as well (2026-10-23).
-    //  ARC_G4_Q2MM=1: two passes there too, as before)
+    frows_ = float_attn_model();
     // (Qwen3 dense, Qwen3-ASR: two passes too. 72-token prompt against f32: one pass KL 0.0064 prompt / 0.0093 decode,
     //  two passes < 0.00001; 2048-token prompt 1376 -> 901 tok/s, generation 24.5 -> 22.2 tok/s)
-    // (the model's accuracy class decides, zero/gemm/accuracy.h; ARC_G4_ONE=1 and ARC_Q3_Q2=0, one pass on a model that
-    //  needs two, are test switches for a KL bisect)
+    // (the model's accuracy class decides, zero/gemm/accuracy.h; ARC_Q3_Q2=0, one pass on a model that needs two,
+    //  is a test switch for a KL bisect)
     const auto env = [](const char* n) { return getenv(n) ? (atoi(getenv(n)) != 0 ? 1 : 0) : -1; };
-    const gemm::AccuracyEnv ae{env("ARC_G4_ONE"), env("ARC_G4_Q2MM"), env("ARC_Q3_Q2")};
+    const gemm::AccuracyEnv ae{env("ARC_Q3_Q2")};
     const bool two = gemm::accuracy_run(accuracy_model(), ae) == gemm::Accuracy::TwoPass;
     const char* test = gemm::accuracy_test(accuracy_model(), ae);
     acc_need_ = test ? gemm::Accuracy::OnePass : gemm::accuracy_of(accuracy_model());
     if (test && !opt.dry && first_for_device("accuracy"))
       LOG_WRN("inferzero: %s, a test switch: one int8 pass, too coarse for this model (KL)\n", test);
     q2mm_ = two || fn_precise() || (two_pass_model() && getenv("ARC_FN_Q2") && atoi(getenv("ARC_FN_Q2")) > 0);
-    g4_att8_ = q2_ && hp.gemma && hp.n_ple > 0 && !(getenv("ARC_G4_ATT8") && atoi(getenv("ARC_G4_ATT8")) == 0);
     if (!q2mm_) return;
     const size_t M = max_chunk;
     const int maxK = aq_max_k();
@@ -2355,7 +2228,6 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     q2_ab_ = M * (maxK / 16) * 2;
     q2_defs_ = " -DQ2_AQ=" + std::to_string(q2_aq_) + " -DQ2_SC=" + std::to_string(q2_sc_ / 4) + " -DQ2_AB=" +
                std::to_string(q2_ab_ / 2);
-
   }
   // (models of one head size whose attention runs in float, f16 K / V rows without an int8 copy, layer_float_attn:
   //  Qwen3 dense and Nemotron-H. Nemotron-H 30B IQ4_XS, 480 tokens of code: with int8 attention KL 0.0099 and 96.9 %
@@ -2381,13 +2253,10 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   void matmul(const char* name, const GpuWeight& w, int Mp, cl_mem C, int ldc, int c_off, int acc, bool act32,
               const std::source_location plan_loc = std::source_location::current()) {
     const PlanScope plan_scope(this, &w, plan_loc);  // (ARC_GEMM_PLAN=1: this weight's type and memory, and its caller)
-    // (the output head with a logit softcap: the cap applies to the sum of both passes, not to each; the head GEMVs
-    //  cap in their epilogue, so both run without it and softcap_rows caps the sum)
-    const bool cap = q2mm_ && !q2_off_ && &w == &lm_head_ && hp.softcap > 0.0f;
-    // (softcap_rows is Gemma 4's kernel (ops_attn_g.cl): another model's two-pass head with a softcap waits for a cap
-    //  pass of the shared ops; Muse Glimmer runs one pass, its cap in the head GEMVs' epilogue)
-    if (cap && !hp.gemma) throw std::logic_error("two-pass output head with a logit softcap outside Gemma 4");
-    q2_nocap_ = cap;
+    // (a two-pass output head with a logit softcap: the cap belongs to the sum of both passes, and the head GEMVs cap
+    //  in their epilogue. No model has both: Muse Glimmer runs one pass)
+    if (q2mm_ && !q2_off_ && &w == &lm_head_ && hp.softcap > 0.0f)
+      throw std::logic_error("two-pass output head with a logit softcap");
     // (one token: the GEMV runs both passes over one read of the weights, -DQ2F; it says so in q2_fused_)
     q2_fuse_ = q2mm_ && !q2_off_ && cur_T_ <= 4;  // (2-4 tokens: gemv_mt_v only, see matmul1)
     q2_fused_ = false;
@@ -2404,16 +2273,6 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       aq_ = a;
       asc_ = s;
       absum_ = b;
-    }
-    if (cap) {
-      q2_nocap_ = false;
-      if (cur_T_ > 8) throw std::logic_error("two-pass output head over more than 8 rows (no softcap there)");
-      cl_kernel k = kernel("ops", "", "softcap_rows");
-      int ld = cur_T_ == 1 ? 0 : ldc, off = c_off, N = w.N;
-      float cp = hp.softcap;
-      set_args(k, 0, C, ld, off, N, cp);
-      size_t gws[2] = {((size_t)N + 255) / 256 * 256, (size_t)cur_T_};
-      run(name, k, 2, gws, nullptr);
     }
   }
   // A matrix in host memory (plan_tight): the one-token GEMV's piece size in MB, 0 = one launch (matmul1, #99).
@@ -2492,9 +2351,9 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     return gemm_qtype == (int)GGML_Q8_0 || gemm_qtype == kGemmQ8M ? 32 : 40;
   }
   // (--prof's bytes of int8 attention: a position's K and V in one kv head, hd int8 values each and their f32 scales,
-  //  one a row (Qwen, SB = 1) or hd / 64 (Gemma 4's rings, sb_opt). A launch reads each kv head's positions in its
-  //  range at least once, its rows' int8 queries and scales, and writes its output: the split partials (o and the two
-  //  softmax terms a split, head and row) or o_'s floats)
+  //  one a row (Qwen, SB = 1) or hd / 64 (the precise KV8 cache, sb_opt). A launch reads each kv head's positions in
+  //  its range at least once, its rows' int8 queries and scales, and writes its output: the split partials (o and the
+  //  two softmax terms a split, head and row) or o_'s floats)
   //  (ARC_KV_V4R: V in 4 bits, hd / 2 bytes)
   uint64_t kv_pos_bytes(int hd) const {
     if (kv_v4r() && hd == 256) return (uint64_t)hd + hd / 2 + 8;
@@ -2556,7 +2415,6 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   // ---------------------------------------------------------------- forward pieces
   void embed(const int* tokens, int T, int Mp) {
     cur_T_ = T;
-    attn_in_ready_ = ffn_in_ready_ = false;
     const size_t row_bytes = tok_embd_->nbytes / hp.n_vocab;
     if (hp.streams() || hp.ds41) {  // Flash Next, DeepSeek-V4.1, NemoChonk: hc_n copies of the embedding per row
       const int E = hp.n_embd;
@@ -2597,18 +2455,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       dequant_row(tok_embd_->type, tok_embd_->data + (size_t)tokens[t] * row_bytes, Ef,
                   &x_host_[(size_t)t * hp.n_embd]);
       std::fill_n(&x_host_[(size_t)t * hp.n_embd + Ef], hp.n_embd - Ef, 0.0f);
-      if (hp.gemma) {  // Gemma scales the embeddings by sqrt(n_embd)
-        const float sc = std::sqrt((float)hp.n_embd);
-        for (int i = 0; i < hp.n_embd; ++i) x_host_[(size_t)t * hp.n_embd + i] *= sc;
-      }
       if (hp.embd_norm) embd_norm_row(&x_host_[(size_t)t * hp.n_embd]);
-      if (hp.n_ple) {  // per-layer token embeddings, scaled by sqrt(n_ple)
-        const size_t np = (size_t)hp.n_ple * hp.n_layer, rb = ple_tok_embd_->nbytes / hp.n_vocab;
-        float* dst = &ple_host_[(size_t)t * np];
-        dequant_row(ple_tok_embd_->type, ple_tok_embd_->data + (size_t)tokens[t] * rb, (int)np, dst);
-        const float sc = std::sqrt((float)hp.n_ple);
-        for (size_t i = 0; i < np; ++i) dst[i] *= sc;
-      }
     }
     // blocking: x_host_ is refilled by the next chunk while this write may still be queued behind earlier work. A
     // one-token step: from staging of its own, no round trip (write_nowait, design-step-waits.md step 2)
@@ -2617,14 +2464,6 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     } else {
       CL_CHECK(clEnqueueWriteBuffer(cl_.queue, x_, CL_TRUE, 0, (size_t)Mp * hp.n_embd * 4, x_host_.data(), 0, nullptr,
                                     nullptr));
-    }
-    if (hp.n_ple) {
-      if (T == 1)
-        write_nowait(nw_ple_tok_, ple_tok_, 0, ple_host_.data(), (size_t)T * hp.n_ple * hp.n_layer * 4);
-      else
-        CL_CHECK(clEnqueueWriteBuffer(cl_.queue, ple_tok_, CL_TRUE, 0, (size_t)T * hp.n_ple * hp.n_layer * 4,
-                                      ple_host_.data(), 0, nullptr, nullptr));
-      ple_inputs(T, Mp);
     }
   }
 
@@ -2699,8 +2538,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     else if (tp_att_idle_) tp_attn_idle(L.attn_out_norm);  // (ARC_TP_ATT_KVSPLIT: no attention here, its weights, KV)
     else layer_attn(L, T, Mp);
     if (dbg_rows) dbg_row(T - 1);
-    if (hp.moe_layer(L.il) && !hp.gemma) layer_moe(L, T, Mp);
-    else layer_ffn(L, T, Mp);  // (Gemma 4's 26B: the experts beside the dense FFN, ffn_out)
+    if (hp.moe_layer(L.il)) layer_moe(L, T, Mp);
+    else layer_ffn(L, T, Mp);
     if (dbg_rows) dbg_row(T - 1);
     if (dfl_) dfl_capture(L.il, T, Mp);
   }
@@ -2716,21 +2555,6 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     dbg_.push_back(std::move(v));
   }
 
-#include "engine_gemma.h"  // (what Gemma 4's layers have of their own)
-
-  // x_ = (x_ + rmsnorm(big_) * w) * s over the first T rows, then the next GEMV input from the new x_ (rmsnorm * w2,
-  // or plain with norm2 = false) into aq_ / asc_ / absum_
-  void add_norm_quant(cl_mem w, int T, int Mp, float s, cl_mem w2, bool norm2, int act32,
-                      const std::source_location plan_loc = std::source_location::current()) {
-    const PlanFrom plan_from(this, plan_loc);  // (ARC_GEMM_PLAN=1: the model file's line)
-    // (registers for the row's superblocks of each sub-group only: ANQ_MAX 4 spilled 3.7 KB per thread)
-    if (!k_add_nq_) k_add_nq_ = kernel("ops", "-DANQ_MAX=" + std::to_string((hp.n_embd / 256 + 15) / 16), "add_norm_quant");
-    int E = hp.n_embd, nrm = norm2 ? 1 : 0, MM = Mp, a32 = act32;
-    float eps = hp.eps, sc = s;
-    set_args(k_add_nq_, 0, x_, big_, w, E, eps, sc, w2, nrm, MM, aq_, asc_, absum_, a32);
-    size_t gws[2] = {256, (size_t)T}, lws[2] = {256, 1};
-    run("add_rmsnorm", k_add_nq_, 2, gws, lws);
-  }
   // A 1-8 token pass's row kernels that quantize for the next GEMV (swiglu_quant on the Qwen and MoE paths,
   // rmsnorm_quant, gated_norm_quant, attn_gate_quant): their superblocks over many work-groups, the valid rows only
   // (the GEMVs read only those), instead of one work-group per padded row, where one Xe core did a whole row: a Pro
@@ -2757,53 +2581,27 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       run(name, k_swiglu_, 2, gws, lws);
     }
   }
-  // RoPE table of the current rows (pos .. pos + T - 1) for the sliding (0) or global (1) layers, computed once per
-  // pass (T <= 8) or per chunk
-  cl_mem rope_table(int type, int hd, float base, cl_mem ff, int p, int T) {
-    if (rt_pos_[type] == p && rt_T_[type] == T) return rope_tab_[type];
+  // the float attention's RoPE table of the current rows (pos .. pos + T - 1), computed once per pass or per chunk
+  cl_mem rope_table(int hd, float base, int p, int T) {
+    if (rt_pos_ == p && rt_T_ == T) return rope_tab_;
     if (!k_rope_tab_) k_rope_tab_ = kernel("ops", "", "rope_table");
-    int h = hd, p0 = p, uff = ff ? 1 : 0;
+    int h = hd, p0 = p;
     float b = base;
-    set_args(k_rope_tab_, 0, rope_tab_[type], h, p0, b, ff ? ff : rope_tab_[type], uff);
+    set_args(k_rope_tab_, 0, rope_tab_, h, p0, b);
     size_t gws[2] = {(size_t)hd / 2, (size_t)T};
     run("attn_prep", k_rope_tab_, 2, gws, nullptr);
-    rt_pos_[type] = p;
-    rt_T_[type] = T;
-    return rope_tab_[type];
+    rt_pos_ = p;
+    rt_T_ = T;
+    return rope_tab_;
   }
 
   // quantizes rows of an f32 matrix (K columns) for a GEMM / GEMV input, without normalization
   void quant_rows(cl_mem src, int K, int Mp, int T, int act32) {
-    int KK = K, MM = Mp, TT = T, a32 = act32, fused = 1, gelu = 0;
-    set_args(k_swiglu_, 0, src, KK, MM, TT, aq_, asc_, absum_, a32, fused, gelu);
+    int KK = K, MM = Mp, TT = T, a32 = act32, fused = 1;
+    set_args(k_swiglu_, 0, src, KK, MM, TT, aq_, asc_, absum_, a32, fused);
     size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
     run("quant", k_swiglu_, 2, gws, lws);
     h8_last_K_ = -1;  // (new rows in aq_: an H8Share scope's rotation is no longer theirs)
-  }
-
-  // Gemma 4 E2B/E4B: per-layer inputs of the current chunk = combination of a per-layer token embedding and a
-  // projection of the (scaled) token embedding. ple_tok_ was uploaded by embed().
-  void ple_inputs(int T, int Mp) {
-    const int E = hp.n_embd, NP = hp.n_ple * hp.n_layer, a32 = act32_for(false);
-    quant_rows(x_, E, Mp, T, a32);
-    linear("gemm_ple_model", ple_model_proj_, Mp, ple_, NP, 0, 0, a32);
-    if (!k_ple_comb_) k_ple_comb_ = kernel("ops", "", "ple_combine");
-    int nl = hp.n_layer, TT = T;
-    float pre = 1.0f / std::sqrt((float)E), eps = hp.eps, post = 1.0f / std::sqrt(2.0f);
-    set_args(k_ple_comb_, 0, ple_, ple_tok_, ple_proj_norm_, nl, TT, pre, eps, post);
-    size_t gws[2] = {(size_t)16 * hp.n_layer, (size_t)T}, lws[2] = {16, 1};
-    run("ple", k_ple_comb_, 2, gws, lws);
-  }
-
-  // x_ = (x_ + rmsnorm(big_) * w) * s over the first T rows (Gemma sandwich norm + residual + layer scale)
-  void add_rmsnorm(cl_mem w, int T, float s, const std::source_location plan_loc = std::source_location::current()) {
-    const PlanFrom plan_from(this, plan_loc);  // (ARC_GEMM_PLAN=1: the model file's line)
-    if (!k_add_norm_) k_add_norm_ = kernel("ops", "", "add_rmsnorm");
-    int E = hp.n_embd;
-    float eps = hp.eps, sc = s;
-    set_args(k_add_norm_, 0, x_, big_, w, E, eps, sc);
-    size_t gws[2] = {256, (size_t)T}, lws[2] = {256, 1};
-    run("add_rmsnorm", k_add_norm_, 2, gws, lws);
   }
 
   // Flash-decoding of query rows 0..T-1 (positions pos0..pos0+T-1, keys up to each row's position, from
@@ -2828,16 +2626,11 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     launch_bytes(rows * attn_comb_bytes(hd, nh, ns));
     run("attn_combine", k_attn_comb_, rows > 1 ? 2 : 1, g, l);
   }
-  void attn_decode_rows(const char* name, Layer& L, int cap, int nkv, int hpg, int hd, int pos0, int T, int win,
-                        int n_q_heads = 0) {
-    // the Gemma 4 assistant drafter's layers (n_q_heads given) keep the original kernels and split choices
-    const bool drafter = n_q_heads != 0;
-    // heads per sub-group: one at HD 512 (registers); else as the prompt kernels. (Gemma 4's own layers run their
-    // float attention in layer_float_attn; only its assistant drafter comes here)
+  void attn_decode_rows(const char* name, Layer& L, int cap, int nkv, int hpg, int hd, int pos0, int T, int win) {
+    // heads per sub-group: one at HD 512 (registers); else as the prompt kernels
     const int hs = hd >= 512 ? 1 : attn_hs_for(hpg), nsp = hpg / hs;
     // (the split's values are the attention plan's since 2026-12-05, zero/gemm/attn_plan.h: the GPU kind's entry, or
-    //  ARC_ATTN_PLAN's keys dsg / dsmax / dgrf / kw8 / ds / dslen / dsfrom, or the switches below; the Gemma 4 assistant
-    //  drafter's layers read the same values, as they read the switches before)
+    //  ARC_ATTN_PLAN's keys dsg / dsmax / dgrf / kw8 / ds / dslen / dsfrom, or the switches below)
     // (experiments: ARC_ATTN_DEC_GRF=128 builds the decode attention kernels with the default register file, twice
     //  the threads per EU; ARC_ATTN_DEC_SG sets the sub-groups the key split aims for, default 512, at most 512: apart_
     //  holds that many splits a row, audit 2026-11-18; ARC_ATTN_DEC_SMAX the keys a split at most, default 256)
@@ -2850,7 +2643,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     auto opts = [&](int tpw, int hs_ = 0) {
       return dec_grf + (dec_kw8 ? "-DDEC_KW8 " : "") + "-DHD=" + std::to_string(hd) + " -DHPG=" + std::to_string(hpg) +
              " -DHS=" + std::to_string(hs_ ? hs_ : hs) + " -DTPW=" + std::to_string(tpw) + sb_opt(hd) +
-             (drafter ? std::string() : v4r_opt());  // (ARC_KV_V4R: the model's own cache only)
+             v4r_opt();
     };
     // split length: the longest (fewest partials to combine, up to smax) that still gives `target` sub-groups
     auto pick_split = [&](int lo, int plast, int sg_per_split, int smax, int target, int& S, int& kstart, int& ns) {
@@ -2861,7 +2654,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       kstart = lo / S * S;
       ns = (plast - kstart) / S + 1;
     };
-    int nn = n_q_heads ? n_q_heads : hp.n_head, cp = cap, w = win;
+    int nn = hp.n_head, cp = cap, w = win;
     for (int r0 = 0; r0 < T;) {
       const int left = T - r0;
       // Qwen3.6 35B (8 q heads per kv head, 256-dim heads, one scale per row): attn_dsplit, 4 q heads per sub-group
@@ -2878,7 +2671,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       //  The kind's entry since 2026-12-05 (ds_from: Alchemist's, and DG1's as before; -1 elsewhere)
       const int ds_from_env = ap.ds_from;
       const bool alch_ds = qwen_ds < 0 && hpg < ap.ds_hpg && ds_from_env >= 0;
-      if (!drafter && !hp.gemma && hd == 256 && hpg % 2 == 0 &&
+      if (hd == 256 && hpg % 2 == 0 &&
           (qwen_ds == 1 || (qwen_ds < 0 && hpg >= ap.ds_hpg) || (alch_ds && pos0 + r0 >= ds_from_env))) {
         // (Qwen4's KV8 f16 ring: one row a launch, each reading its own window from the ring as a single token does;
         //  before 2026-12-22 only a pass's last row did, the others read the window from int8: MTP / DFlash2 text
@@ -2892,14 +2685,14 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
         const int qs_len = ap.ds_len;  // (ARC_QWEN_DS_S, at least 256: apart_ holds ctx / 256 + 1 splits)  // (experiment)
         int S = qs_len, kstart = lo / S * S, ns = (plast - kstart) / S + 1;
         int wsplit = -1, wstart = 0;
-        const bool kw8 = kv8_ring() > 0 && n == 1 && win == 0 && !drafter;
+        const bool kw8 = kv8_ring() > 0 && n == 1 && win == 0;
         auto ring_start = [&](int p) {  // (the first key row p reads from the f16 ring)
           const int W = kv8_win(), rv = (kv8_ring_from_ + S - 1) / S * S;
           return std::max(p + 1 > W ? ((p + 1 - W + S - 1) / S) * S : 0, rv);
         };
         // (rows whose keys split alike share the launch, a work-group a row: attn_rows_on)
         int rows = 1;
-        if (attn_rows_on() && tr == 1 && !drafter) {
+        if (attn_rows_on() && tr == 1) {
           for (; rows < left; ++rows) {
             const int p = pos0 + r0 + rows, lo_p = win ? std::max(0, p - win + 1) : 0;
             const bool same = kw8 ? ring_start(p) == ring_start(pos0 + r0)
@@ -2935,12 +2728,12 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       // decoding once the context needs more than one split: Qwen3.6 35B after ~40 tokens of a 2K prompt, Qwen3.8
       // 27B from the first verified token after 1,097 (logits 1.39 apart). Verification rows of every Qwen model now
       // go through attn_decode one by one, as single tokens do.)
-      if (16 * nsp >= 128 || drafter)
+      if (16 * nsp >= 128)
         while (tpw < T - r0 && tpw < 4 && 16 * nsp * tpw * 2 <= 512) tpw *= 2;  // apart_ holds 4 rows of partials
       int n = std::min(tpw, T - r0);
-      if (attn_rows_on() && !drafter && 16 * nsp * tpw < 128) n = T - r0;  // (attn_decode: its loop groups them)
+      if (attn_rows_on() && 16 * nsp * tpw < 128) n = T - r0;  // (attn_decode: its loop groups them)
       // (the rows below ARC_QWEN_DSPLIT_FROM stop at it: the ones past it take attn_dsplit, as when decoded alone)
-      if (!drafter && !hp.gemma && hd == 256 && hpg % 2 == 0 && alch_ds && pos0 + r0 + n > ds_from_env)
+      if (hd == 256 && hpg % 2 == 0 && alch_ds && pos0 + r0 + n > ds_from_env)
         n = std::max(1, ds_from_env - (pos0 + r0));
       if (16 * nsp * tpw >= 128) {
         // (the model's own rows, 2026-12-21: each row's split length and start as when decoded alone, so a group holds
@@ -2948,43 +2741,40 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
         //  exactly 0 in attn_combine, which a split past a row's last key is: a verification row gets the values of
         //  its token decoded alone, the K / V still read once a group. Before, the split followed the group's
         //  sub-groups: Muse Glimmer's 16 q heads a kv head drifted from plain decoding at a 3-row pass after 638
-        //  positions. A drafter's own layers keep the group's split)
+        //  positions)
         auto split_of = [&](int r, int& S, int& ks) {
           int ns1;
           pick_split(win ? std::max(0, pos0 + r - win + 1) : 0, pos0 + r, nsp, dec_smax, dec_sg, S, ks, ns1);
         };
         int S1 = 0, ks1 = 0;
-        if (!drafter) {
-          split_of(r0, S1, ks1);
-          for (int m = 1; m < n; ++m) {
-            int Sm, ksm;
-            split_of(r0 + m, Sm, ksm);
-            if (Sm != S1 || ksm != ks1) { n = m; break; }
-          }
+        split_of(r0, S1, ks1);
+        for (int m = 1; m < n; ++m) {
+          int Sm, ksm;
+          split_of(r0 + m, Sm, ksm);
+          if (Sm != S1 || ksm != ks1) { n = m; break; }
         }
         const int lsz = 16 * nsp * tpw, plast = pos0 + r0 + n - 1, lo = win ? std::max(0, pos0 + r0 - win + 1) : 0;
         int S, kstart, ns, p0 = pos0 + r0, nv = n, q0 = r0;
-        if (drafter) pick_split(lo, plast, lsz / 16, dec_smax, dec_sg, S, kstart, ns);
-        else S = S1, kstart = ks1, ns = (plast - kstart) / S + 1;
+        S = S1, kstart = ks1, ns = (plast - kstart) / S + 1;
         cl_kernel k = kernel("ops", opts(tpw), "attn_split");
         set_args(k, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cp, nn, p0, nv, apart_, w, kstart, S, ns, q0);
         size_t gws[2] = {(size_t)ns * lsz, (size_t)nkv}, lws[2] = {(size_t)lsz, 1};
         launch_bytes(attn_bytes(nkv, hd, plast - lo + 1, n, nn, ns), attn_ops(nn, hd, pos0 + r0, n, win));
-        if (!drafter) v4w_arg(k, L);
+        v4w_arg(k, L);
         run(name, k, 2, gws, lws);
         attn_combine_rows(ns, nn, hd, r0, n);
       } else {
         // (ARC_KV_V4R_WIN's form at 3 q heads a sub-group spilled: the laptop's driver (32.0.101.9175) 5,664 bytes a
         //  thread at HPG 6, the 27B. With the window it takes 2 heads a sub-group there (1 where 2 does not divide
         //  hpg): 0 scratch, each head's sums as before. 2026-12-10)
-        const int hs_d = !drafter && kv_v4w() && hs > 2 ? (hpg % 2 == 0 ? 2 : 1) : hs, nsp_d = hpg / hs_d;
+        const int hs_d = kv_v4w() && hs > 2 ? (hpg % 2 == 0 ? 2 : 1) : hs, nsp_d = hpg / hs_d;
         cl_kernel kd = kernel("ops", opts(1, hs_d), "attn_decode");
         for (int t = r0, rows = 1; t < r0 + n; t += rows) {
           const int p = pos0 + t, lo = win ? std::max(0, p - win + 1) : 0;
           int S, kstart, ns, pp = p, row = t;
           const int nsp = nsp_d;  // (the launch's sub-groups a kv head, for this form)
           pick_split(lo, p, nsp, dec_smax, dec_sg, S, kstart, ns);
-          for (rows = 1; attn_rows_on() && !drafter && t + rows < r0 + n; ++rows) {
+          for (rows = 1; attn_rows_on() && t + rows < r0 + n; ++rows) {
             int S1, k1, n1;
             pick_split(win ? std::max(0, p + rows - win + 1) : 0, p + rows, nsp, dec_smax, dec_sg, S1, k1, n1);
             if (S1 != S || k1 != kstart || n1 != ns || (rows + 1) * ns > apart_splits()) break;
@@ -2992,7 +2782,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
           set_args(kd, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cp, nn, pp, apart_, row, w, kstart, S);
           size_t gws[3] = {(size_t)ns * 16, (size_t)(nkv * nsp), (size_t)rows}, lws[3] = {16, (size_t)nsp, 1};
           launch_bytes(attn_bytes(nkv, hd, p + rows - lo, rows, nn, ns), attn_ops(nn, hd, p, rows, win));
-          if (!drafter) v4w_arg(kd, L);
+          v4w_arg(kd, L);
           run(name, kd, rows > 1 ? 3 : 2, gws, lws);
           attn_combine_rows(ns, nn, hd, row, rows);
         }
@@ -3021,7 +2811,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
 
 #include "xe2/engine_moe_xw.h"  // (the expert GEMMs on XMX from the raw rows, ARC_MOE_RG_XMX: the plan's X1)
 #include "xe2/engine_ink_x.h"  // (Inkling 2's prompt attention on XMX, ARC_ATTN_PLAN=tile=3)
-#include "engine_moe.h"  // (Mixture-of-experts FFN (qwen35moe, Flash Next, Gemma 4 26B))
+#include "engine_moe.h"  // (Mixture-of-experts FFN (qwen35moe, Flash Next))
 #include "engine_moe_seg.h"  // (ARC_MOE_SEG: the experts' gate / up decoded once per layer-major segment)
 
   // Final norm of rows [r0, r0 + n) of x_ (per-32 layout, as the GEMVs expect; the f32 rows are also written to
@@ -3030,11 +2820,11 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   void head_rows(int r0, int n, cl_mem normw, cl_mem hout, const GpuWeight* hw = nullptr) {
     const GpuWeight& H = hw ? *hw : lm_head_;
     const int nl = hw ? hw->N : n_logits();
-    // (a logit softcap outside Gemma 4's own head (its two passes and softcap_rows) is the head GEMVs' epilogue,
-    //  head_defs, at most 8 rows: more would take a GEMM route without it. So more rows go in passes of 8, each
-    //  into its own logits rows (and hout rows): the same GEMV a row as one pass, bit for bit. Muse Glimmer's slots
-    //  verifying drafts together reach 4 x 8 rows; they threw here until 2026-12-21, runz --bench-batch --dflash)
-    if (hp.softcap > 0.0f && !hp.gemma && n > 8) {
+    // (a logit softcap is the head GEMVs' epilogue, head_defs, at most 8 rows: more would take a GEMM route without it.
+    //  So more rows go in passes of 8, each into its own logits rows (and hout rows): the same GEMV a row as one pass,
+    //  bit for bit. Muse Glimmer's slots verifying drafts together reach 4 x 8 rows; they threw here until 2026-12-21,
+    //  runz --bench-batch --dflash)
+    if (hp.softcap > 0.0f && n > 8) {
       const cl_mem lg0 = logits_;
       const size_t hrow = (size_t)(hp.streams() ? hp.hce() : hp.n_embd) * 4;
       for (int c = 0; c < n; c += 8) {

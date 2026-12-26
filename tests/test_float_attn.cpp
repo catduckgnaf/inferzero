@@ -1,7 +1,7 @@
-// The float attention's plan (zero/gemm/float_attn.h) against the two attentions it replaced: Gemma 4's
-// (engine_gemma.h layer_gemma_attn) and Qwen3 dense's (engine_qwen.h layer_qwen3_attn), their choices copied below as
-// they were (main 05ed98d): the kernel, its build options, its grid and its splits, for the real models' shapes and
-// others, 1 to 4,096 rows, shallow and deep positions, an image's span, f16 and f32 K rows, and each ARC_FA_* switch.
+// The float attention's plan (zero/gemm/float_attn.h) against the two attentions it replaced: the
+// one with a sliding window and heads of up to 512, and Qwen3 dense's (engine_qwen.h layer_qwen3_attn), their choices
+// copied below as they were (main 05ed98d): the kernel, its build options, its grid and its splits, for real shapes and
+// others, 1 to 4,096 rows, shallow and deep positions, f16 and f32 K rows, and each ARC_FA_* switch.
 // No GPU needed.
 //   .\build.ps1 tests\test_float_attn.cpp; .\bin\test_float_attn.exe   (ALL OK)
 #include "../zero/gemm/float_attn.h"
@@ -24,7 +24,7 @@ static void grid(Old& o, std::vector<size_t> g, std::vector<size_t> l) {
   for (int i = 0; i < 3; ++i) o.gws[i] = g[i], o.lws[i] = l[i];
 }
 
-static Old gemma(const gemm::FloatAttn& a, int n, int p0, gemm::FloatSpan s, const gemm::FloatAttnEnv& e) {
+static Old windowed(const gemm::FloatAttn& a, int n, int p0, const gemm::FloatAttnEnv& e) {
   const int hd = a.hd, nh = a.nh, nkv = a.nkv, hpg = nh / nkv, win = a.window;
   const int fa_rows = e.rows, fa_gq = e.gq, fa_fs_env = e.fs, fa_gr_env = e.gr, fa_kb_env = e.kb;
   const std::string kdef = a.kf16 ? " -DK_F16" : "";
@@ -34,9 +34,7 @@ static Old gemma(const gemm::FloatAttn& a, int n, int p0, gemm::FloatSpan s, con
     o.name = "attn_fa_g";
     o.defs = "-cl-intel-256-GRF-per-thread -DFA_G -DFA_SPLIT -DHD=" + std::to_string(hd) +
              " -DGQ=" + std::to_string(gq) + kdef;
-    const int nlo = s.lo, nhi = s.hi, last = p0 + n - 1;
-    int hi = last, lo0 = win > 0 ? std::max(0, p0 - win + 1) : 0;
-    if (nhi >= p0 && nlo <= last) hi = std::max(hi, nhi);
+    const int hi = p0 + n - 1, lo0 = win > 0 ? std::max(0, p0 - win + 1) : 0;
     const int nb = hi / 16 - lo0 / 16 + 1, ns = std::min(64, (nb + 7) / 8);
     o.ns = ns;
     grid(o, {16, (size_t)(nh / gq), (size_t)n * ns}, {16, 1, 1});
@@ -107,8 +105,8 @@ int main() {
   const std::vector<int> rows = {1, 2, 5, 8, 9, 16, 31, 512, 1000, 2048, 4096};
   const std::vector<int> at = {0, 1, 15, 16, 127, 1023, 1024, 4096, 40000, 262000};
   struct Shape { int nh, nkv, hd, window; };
-  // (the 12B / 31B, the 26B, E2B / E4B: sliding and global layers; then ratios and sizes no file has yet)
-  const std::vector<Shape> gemmas = {{16, 8, 256, 1024}, {16, 1, 512, 0},  {32, 16, 256, 1024}, {32, 4, 512, 0},
+  // (sliding and global layers, heads of 256 and 512; then other ratios and sizes)
+  const std::vector<Shape> shapes = {{16, 8, 256, 1024}, {16, 1, 512, 0},  {32, 16, 256, 1024}, {32, 4, 512, 0},
                                      {8, 8, 256, 1024},  {16, 2, 512, 0},  {8, 2, 256, 512},    {8, 2, 512, 0},
                                      {8, 1, 256, 512},   {8, 1, 512, 0},   {10, 2, 256, 512},   {32, 1, 512, 0},
                                      {12, 4, 128, 0},    {16, 4, 64, 256}};
@@ -124,19 +122,14 @@ int main() {
   with([](gemm::FloatAttnEnv& e) { e.gh = false; });
   with([](gemm::FloatAttnEnv& e) { e.split = false; });
   with([](gemm::FloatAttnEnv& e) { e.gh = false, e.split = false, e.rows = 16; });
-  for (const Shape& g : gemmas)
+  for (const Shape& g : shapes)
     for (bool f16 : {true, false})
       for (int n : rows)
         for (int p0 : at)
-          for (const auto& e : envs)
-            for (int span = 0; span < (g.window ? 3 : 1); ++span) {
-              const gemm::FloatAttn a{g.nh, g.nkv, g.hd, 262144, g.window, f16};
-              // (none; an image of these rows; one that ended before them)
-              const gemm::FloatSpan s = span == 1   ? gemm::FloatSpan{p0, p0 + n + 255}
-                                        : span == 2 ? gemm::FloatSpan{std::max(0, p0 - 300), p0 - 1}
-                                                    : gemm::FloatSpan{};
-              same("Gemma 4", a, n, p0, gemma(a, n, p0, s, e), gemm::plan_float_attn(a, n, p0, s, e));
-            }
+          for (const auto& e : envs) {
+            const gemm::FloatAttn a{g.nh, g.nkv, g.hd, 262144, g.window, f16};
+            same("windowed", a, n, p0, windowed(a, n, p0, e), gemm::plan_float_attn(a, n, p0, e));
+          }
   // (Qwen3 0.6B to 32B, and Qwen3-ASR's text model: heads of 128)
   for (const Shape& q : {Shape{16, 8, 128, 0}, Shape{12, 2, 128, 0}, Shape{20, 8, 128, 0}, Shape{32, 8, 128, 0},
                          Shape{40, 8, 128, 0}, Shape{64, 8, 128, 0}, Shape{16, 2, 128, 0}, Shape{16, 1, 128, 0}}) {
@@ -145,7 +138,7 @@ int main() {
       for (int n : rows)
         for (int p0 : at) {
           const gemm::FloatAttn a{q.nh, q.nkv, q.hd, 262144, 0, f16};
-          same("Qwen3", a, n, p0, qwen3(a, n, p0), gemm::plan_float_attn(a, n, p0, {}, {}));
+          same("Qwen3", a, n, p0, qwen3(a, n, p0), gemm::plan_float_attn(a, n, p0, {}));
         }
   }
   printf("%d cases, %d failed: %s\n", cases, fails, fails ? "FAILED" : "ALL OK");

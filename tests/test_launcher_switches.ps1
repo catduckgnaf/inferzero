@@ -55,7 +55,8 @@ foreach ($c in @(
     @("B60 + B70 + 27B", @{ pc = @("b-series", "multi-gpu"); os = "windows"; short = "27b"; discrete = 2; notfit = $false }, ""),
     @("B60 + A770 + 27B", @{ pc = @("alchemist", "b-series", "multi-gpu"); os = "windows"; short = "27b"; discrete = 2; notfit = $false }, ""),
     @("B580 + 27B not fitting", @{ pc = @("b-series"); os = "windows"; short = "27b"; discrete = 1; notfit = $true }, "notfit-nomtp"),
-    @("2 x B60 + Gemma 12B", @{ pc = @("b-series", "multi-gpu", "multi-same"); os = "windows"; short = "g12"; discrete = 2; notfit = $false }, ""))) {
+    @("2 x B60 + Glimmer", @{ pc = @("b-series", "multi-gpu", "multi-same"); os = "windows"
+        short = "glimmer"; discrete = 2; notfit = $false }, ""))) {
   $got = (@(Get-BestSetups $best $c[1]) | ForEach-Object { $_.id }) -join ","
   if ($got -ne $c[2]) { $bad.Add("best-setups for $($c[0]): '$got', expected '$($c[2])'") }
 }

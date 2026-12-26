@@ -112,9 +112,10 @@ inline constexpr KindAttn kAttnXeLPG{false, false, 2, 2, 32, 2, false, 1, false,
                                      0, 0, 512, 256, 8, 256, -1, true, 0, true, 1, false, false, 4096, 3, 1};
 // (Arrow Lake H, the Arc 140T: Xe-LPG's values without k4, which no 140T has measured; vb since 2026-12-08, #127.
 //  Since 2026-12-26, by architecture (kinds_xmx8 below): Inkling's prompt attention as on Alchemist, 3 q heads a
-//  sub-group and tile 3 on 8-lane XMX. fz stays 16: a 140T measured attn_fa at 1 slower, 1,894 -> 2,253 ms, #127)
+//  sub-group and tile 3 on 8-lane XMX, and attn_fa at fz 1 (a prompt chunk's past 8,192 keys). An older timing of a
+//  140T had fz 1 slower, 1,894 -> 2,253 ms, #127: such timings do not keep a form off, the user, the same day)
 inline constexpr KindAttn kAttnXeLPGPlus{false, false, 2, 2, 32, 2, false, 1, false, 0, 0, 0,
-                                         0, 0, 512, 256, 8, 256, -1, false, 0, true, 16, false, false, 0, 3, 3};
+                                         0, 0, 512, 256, 8, 256, -1, false, 0, true, 1, false, false, 8192, 3, 3};
 // (Xe3-LPG, the B390: the 16-lane XMX values with vb since 2026-12-08: gee456, #126, Qwen4 pp16384 A B B A on .11,
 //  vb=0 409 / 390 -> vb=1 434 / 423 tok/s, about +7 %. Lunar Lake the same since 2026-12-26, and both, by architecture
 //  (kinds_xmx16 below), the B-series' vb, Inkling's 3 q heads a sub-group and tile 3, and the fast mode's attn_fxq.
@@ -321,12 +322,11 @@ inline const KindEntry& kind_entry(Kind k) {
        kMoeXeLPG, true, true},
       {Kind::XeLPGPlus, false, false, 0, 16, 1, 17, 4, 8, 1, 4, 1, false, kAttnXeLPGPlus, true, 16, false, false, true,
        16, kMoeXeHPG, true, true, 0, true},
-      // (Lunar and Panther Lake: by architecture since 2026-12-26, but for what an owner measured slower there, listed
-      //  at kinds_xmx16)
+      // (Lunar and Panther Lake: by architecture since 2026-12-26, kinds_xmx16)
       {Kind::Xe2LPG, false, true, 0, 16, 1, 17, 4, 8, 1, 4, 1, false, kAttnXmx16, true, 16, true, true, true, 16, {},
-       true, false, 0, true, true, true, true, 1},
+       true, true, 2048, true, true, true, true, 1},
       {Kind::Xe3LPG, false, true, 0, 16, 1, 17, 4, 8, 1, 4, 1, false, kAttnXmx16, true, 16, true, true, true, 16, {},
-       true, true, 0, true, true, true, true, 1},
+       true, true, 2048, true, true, true, true, 1},
       {Kind::XeHPG, true, false, 0, 16, 1, 17, 4, 8, 1, 4, 1, false, kAttnXeHPG, true, 16, false, false, true, 16,
        kMoeXeHPG, true, true, 0, true},
       {Kind::Xe2HPG, true, true, 1280, 16, 1, 17, 4, 8, 1, 4, 1, true, kAttnXe2HPG, true, 16, true, true, true, 16, {},
@@ -640,12 +640,11 @@ inline int batch_default(Kind k, bool integrated, bool sg8, Kmd kmd) {
 }
 // The kinds that share a card's cores: the forms measured on Alchemist (8-lane XMX) or on the B-series (16 lanes) are
 // on by default on the iGPUs with the same XMX since 2026-12-26, without a timing there (the user: "make them active on
-// iGPU that has XMX according to their architecture"). The numbers in defaults_for are the cards'. Off there all the
-// same:
-//  - what an owner measured slower on that iGPU: the 140T hc_down2 (hc_down +32 %), attn_fa's fz 1, the encoders'
-//    XMX attention (+14 %) (#127); a 130V hc_cnorm with hc_upmix (600 against 622 tok/s, #128); a B390 gdn_ahead
-//    (17.5-18.5 against 10.4-11 ms a layer; so not on Lunar Lake either, not timed there) and the down's 2D form,
-//    moe_lean_dn2d (2.95 against 2.78 ms, #126);
+// iGPU that has XMX according to their architecture"). The numbers in defaults_for are the cards'. An owner's older
+// "slower" there does not keep a form off (the user, the same day: those timings came before H8 wide and DPAS / DPASW).
+// They were: the 140T's hc_down2 on DP4a (hc_down +32 %) and attn_fa's fz 1 (#127), a 130V's hc_cnorm with hc_upmix (600
+// against 622 tok/s, #128), a B390's gdn_ahead (17.5-18.5 against 10.4-11 ms a layer) and moe_lean_dn2d (2.95 against
+// 2.78 ms, #126). Off there all the same:
 //  - what fills a card's threads (an A770 has 4,096, a 140T 1,024, a B390 fewer than a B60): gemv_v_rows and
 //    gemv_rows 2, hc_down_wave, the GEMVs' rows by thread count;
 //  - what is about a card's own memory or its link: the GEMVs' reads ahead (gemv_pf, ink_gemv_pf), attn_dsplit from
@@ -879,7 +878,7 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   //  it slower: hc_down 10.0 -> 6.0 GB/s, +32 % time on its DP4a (pengsolaris, #127, 2026-12-19).
   //  Alchemist since 2026-12-23 (#284): 8-lane DPAS sequential pass 0 -> 1, 0 spill at 256 GRF, bit for bit; A770
   //  Qwen4 UD-IQ4_XS pp4096 fast +4.04 %, precise +2.15 %, hc_down 252 -> 173 ms)
-  d.hc_down2 = k == Kind::XeHPG && dpas;
+  d.hc_down2 = x8 && dpas;
   // (2026-12-19, bit for bit: one token's expert gate / up with its K loop unrolled, the loads ahead. A B70 ran it
   //  at 52 % of its bandwidth, 1.31 ms of a 10.8 ms token after 16K (#122). On on Xe-LPG: the laptop's 125H gate /
   //  up -4.0 %, down -6.3 % a launch, generation +1.0 %; the other kinds until measured)
@@ -928,7 +927,7 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   d.moe_tile_ahead_gu16 = k == Kind::Xe2HPG || k == Kind::Xe2LPG;  // (Xe3-LPG: every tile, moe_tile_ahead)
   // (2026-12-19, bit for bit: the down's lean tile with 2D block reads, c + b. On on the B-series: pp_kit moe on a B70,
   //  0.771 against a + b's 0.794 ms and 0.824 against 0.850 in its two sections (WitcherWanderer, #122, .04))
-  d.moe_lean_dn2d = k == Kind::Xe2HPG || k == Kind::Xe2LPG;
+  d.moe_lean_dn2d = x16;
   // (bit for bit: two A770s +2.3-5.5 % with MTP on the 35B MoE models, #228; on the B-series since 2026-12-22, two
   //  Pro B70s with Qwen4 --mtp, 256 tokens, off / on / on / off: 172.6 / 177.6 / 177.7 / 173.8 tok/s (Chief-Parrott)
   //  and 167.0 / 168.9 / 169.3 / 167.8 (WitcherWanderer), the same text and drafts, #122)
@@ -952,8 +951,8 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   d.gemv_mt_q2f = x8;  // (two A770s: +5.5-6.6 % Qwen4 precise MTP, 0 spills, #241)
 
   // (2026-12-25, KL-checked: Q4_K / Q5_K one-token GEMV from 4 rows a sub-group; A770 Windows #125, A B B A:
-  //  9B code +3.0 % / story +2.8 % (+0.5 % over unguarded =1), Qwen4 fast 2G +1.3 % / 1G +3.4 %, 27B +0.2 %,
-  //  Gemma 4 E4B +0.3 % (below 4 rows excluded, -1.0 % unguarded); 0 new spills)
+  //  9B code +3.0 % / story +2.8 % (+0.5 % over unguarded =1), Qwen4 fast 2G +1.3 % / 1G +3.4 %, 27B +0.2 %;
+  //  0 new spills)
   d.gemv_pair64 = x8 ? 4 : 0;
   return d;
 }

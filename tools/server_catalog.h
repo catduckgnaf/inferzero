@@ -7,7 +7,7 @@
 // ---------------------------------------------------------------- model catalog
 // The GGUF models in the Hugging Face cache and in inferzero's model folder: name (org/repo), file, path, size (a
 // split file: all its parts), architecture, trained context, whether an image projector (mmproj-*, with or without
-// a Gemma 4 audio encoder) or a Gemma drafter (mtp-*) sits next to it, Qwen MTP layers, and the model id clients use
+// an audio encoder) or a drafter (mtp-*) sits next to it, Qwen MTP layers, and the model id clients use
 // (the alias; the six models inferzero was tuned on keep their short ids). Projectors, drafters and the later parts
 // of split files are not models.
 struct ModelInfo {
@@ -19,7 +19,7 @@ struct ModelInfo {
   // vision), -vision (vision, no MTP) and -std (neither). base: the file's id; tags: "MTP + vision", ...
   bool supported = false, vision = false, mtp = false, dflash_only = false;
   bool moe = false;  // routed experts (inferzero streams them from the SSD)
-  bool audio = false;  // the image projector also holds a Gemma 4 audio encoder (loaded with it: vision variants only)
+  bool audio = false;  // the image projector also holds an audio encoder the server runs (no model's now)
   bool flashnext = false, qsa = false;  // (Qwen3.8 Flash Next; a trained QSA attention indexer: the catalog's applies words)
   std::string projector;  // the file behind the vision variant, for comparison with --mmproj
   bool qwen4 = false;  // (Qwen4-35B-A3B: its own default mode is balanced, Flash Next's precise)
@@ -260,8 +260,7 @@ static std::vector<std::filesystem::path> model_mmprojs(const std::filesystem::p
   std::vector<fs::path> own;
   for (const fs::path& p : mm) {
     const std::string k = mmproj_key(p.filename().string());
-    // (the same name, or one the other's start followed by '-' / '_': "qwen3" is not "qwen3.5-4b"'s, "gemma-4-26b-it"
-    //  is "gemma-4-26b"'s)
+    // (the same name, or one the other's start followed by '-' / '_': "qwen3" is not "qwen3.5-4b"'s)
     const std::string& lo = k.size() >= mk.size() ? k : mk;
     const std::string& sh = k.size() >= mk.size() ? mk : k;
     if (!sh.empty() && lo.compare(0, sh.size(), sh) == 0 &&
@@ -457,10 +456,6 @@ static std::vector<ModelInfo> scan_models(const std::string& only = "") {
       {"Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S.gguf", {"qwen3.8-flash-next-gsq-rco", "flash"}},
       {"Qwen3.5-9B-UD-Q4_K_XL.gguf", {"qwen3.5-9b", "9b"}},
       {"Qwen3.5-4B-UD-Q4_K_XL.gguf", {"qwen3.5-4b", "4b"}},
-      {"gemma-4-12b-it-qat-q4_0.gguf", {"gemma4-12b", "g12"}},
-      {"gemma-4-E4B_q4_0-it.gguf", {"gemma4-e4b", "e4b"}},
-      {"gemma-4-26B_q4_0-it.gguf", {"gemma4-26b", "g26"}},
-      {"gemma-4-31B_q4_0-it.gguf", {"gemma4-31b", "g31"}},
       // (Unsloth's Inkling 2 Mini, the mainline file; supported since its KL, docs/inkling2.md)
       {"Inkling-2-Mini-UD-Q8_K_XL.gguf", {"inkling-2-mini", "inkling"}},
       // (the launchers' downloads (scripts/model-catalog.ps1): the ids these files had, with a shortcut)
@@ -518,24 +513,17 @@ static std::vector<ModelInfo> scan_models(const std::string& only = "") {
         if (told.insert(m.path).second) zlog::eprintf("inferzero: %s\n", e.what());
       }
     }
-    bool mmproj = false, drafter = false, audio = false;
+    bool mmproj = false, drafter = false;
     for (const auto& mp : model_mmprojs(c.path)) {  // (the projectors that are this model's)
       if (!mmproj) {  // images: a projector inferzero reads
         try {
           const GgufFile g(mp.string());
           const std::string pt = g.get_str("clip.vision.projector_type", "");
-          // (gemma4v: the head sizes the GPU encoder takes, 64 and 72 (26B-A4B))
-          const int64_t ve = g.get_int("clip.vision.embedding_length", 0), vh = g.get_int("clip.vision.attention.head_count", 0);
-          const bool g4v_ok = vh > 0 && ve % vh == 0 && VisionGemma4V::head_ok((int)(ve / vh));
           const bool qwen = m.arch == "qwen35" || m.arch == "qwen35moe" || m.arch == "qwen4exp";
-          mmproj = m.arch == "gemma4" ? pt == "gemma4uv" || (pt == "gemma4v" && g4v_ok)
-                   : m.arch == "inkling2" || m.arch == "inkling2_loop" ? VisionInkling2::usable(g)
+          mmproj = m.arch == "inkling2" || m.arch == "inkling2_loop" ? VisionInkling2::usable(g)
                    : m.arch == "muse-glimmer"                          ? VisionGlimmer::usable(g)
                                                                          : qwen && VisionQwen3VL::usable(g);
           if (mmproj) m.projector = mp.string();
-          // (audio: the encoders load_model loads, AudioGemma4A for gemma4a, AudioGemma4 for gemma4ua)
-          const std::string at = g.get_str("clip.audio.projector_type", "");
-          audio = mmproj && m.arch == "gemma4" && (at == "gemma4a" || at == "gemma4ua");
         } catch (const std::exception&) {
         }
       }
@@ -543,7 +531,7 @@ static std::vector<ModelInfo> scan_models(const std::string& only = "") {
     for (const auto& s : dir_list(c.path.parent_path()))
       if (s.path().extension() == ".gguf")
         drafter = drafter || lower(s.path().filename().string()).rfind("mtp-", 0) == 0;
-    m.supported = m.arch == "qwen35" || m.arch == "qwen35moe" || m.arch == "gemma4";  // (MoE: GSQ or standard experts)
+    m.supported = m.arch == "qwen35" || m.arch == "qwen35moe";  // (MoE: GSQ or standard experts)
     // (Inkling 2, since the real file's KL against ref_forward, 2026-11-24: 0.0048 prompt / 0.0043 decode, docs/inkling2.md)
     m.supported = m.supported || m.arch == "inkling2" || m.arch == "inkling2_loop";
     // (DeepSeek-V4.1, since the server writes its chat format, 2026-12-16, src/chat_deepseek.h)
@@ -562,15 +550,15 @@ static std::vector<ModelInfo> scan_models(const std::string& only = "") {
     m.supported = m.supported || m.arch == "nemotron_h_moe";
     if (m.arch == "nemotron_h_moe") m.note = nemotron_note();
     (void)gsq;
-    m.vision = mmproj;  // (Gemma 4 12B: gemma4uv; E2B / E4B: gemma4v)
-    m.audio = audio;
+    if (m.arch == "gemma4") m.note = Engine::kNoGemma4;
+    m.vision = mmproj;
     // (Qwen3.8 Flash Next: its MTP head in an mtp-*.gguf next to it, QUEUE F34; the engine checks the file)
     // (DeepSeek-V4.1: its drafter is not supported yet; models without an MTP block can still use a DFlash2 drafter)
     // (Nemotron-H and NemoChonk: a block in the file is not run, Engine::has_nextn)
     if (m.arch == "nemotron_h_moe" || m.arch == "nemochonk") nextn = 0;
-    const bool has_mtp_blk = ((m.arch == "gemma4" || m.arch == "qwen4exp") && drafter) ||
+    const bool has_mtp_blk = (m.arch == "qwen4exp" && drafter) ||
                              (nextn > 0 && m.arch != "deepseek41");
-    m.dflash_only = !has_mtp_blk && m.arch != "gemma4" && m.arch != "deepseek41" &&
+    m.dflash_only = !has_mtp_blk && m.arch != "deepseek41" &&
                     m.arch != "inkling2" && m.arch != "inkling2_loop" && !find_dflash(c.path.string()).empty();
     m.mtp = has_mtp_blk || m.dflash_only;
     const auto k = known.find(m.file);
@@ -974,7 +962,7 @@ static std::string ctx_key(const std::string& model, const EngineOptions& eo) {
          (eo.h8_q2 >= 0 ? "q2" + std::to_string(eo.h8_q2) + "|" : std::string()) +
          // (--mtp-model: its head's experts are pinned on the GPU, a Q8_0 head about twice a Q4_0 one; audit 2026-11-17)
          (eo.mtp_model.empty() ? std::string() : "mm" + std::filesystem::path(eo.mtp_model).filename().string() + "|") +
-         (eo.min_chunk ? "/" + std::to_string(eo.min_chunk) : std::string()) + "|" + (eo.mtp ? "mtp" : "-") + "|" +
+         "|" + (eo.mtp ? "mtp" : "-") + "|" +
          (!eo.attn_int8 ? "f32" : precise_model(model, eo.fn_precise) ? "p16" : "i8") +
          (kv8_model(model, eo) ? "|kv8" : std::string()) +
          "|" + std::to_string(device_global_mem()) +
@@ -985,7 +973,7 @@ static std::string ctx_key(const std::string& model, const EngineOptions& eo) {
          (eo.tp_size > 1 && eo.tp_rank > 0 ? "|r" + std::to_string(eo.tp_rank) : std::string()) +
          (eo.pp_size > 1 ? "|pp" + std::to_string(eo.pp_begin) + "-" + std::to_string(eo.pp_end) + "/" +
                                std::to_string(eo.pp_size) + sim : std::string()) +  // (a layer split: a stage's)
-         "|kf" + std::string(getenv("ARC_G4_KF16") ? getenv("ARC_G4_KF16") : "") + "/" +
+         "|kf/" +
          std::string(getenv("ARC_Q3_KF32") ? getenv("ARC_Q3_KF32") : "") +  // (the float K rows' size)
          hc_rows_tag(model) +
          // (the GPU memory kept free, in MiB: a row worked out with another margin is not this plan's. The laptop's 27B
@@ -1113,7 +1101,7 @@ static bool cached_ctx(const std::string& key, const EngineOptions& eo, AutoCtx&
 // ~4x sooner: Qwen3.5 9B, 83 tokens: 1.05 -> 0.27 s; otherwise every request decodes every matrix again), else
 // just in time with the largest context. An explicit --budget (budget_given) keeps the old rule.
 // GPU bytes of the model's image / audio encoders (uploaded on the first image or clip, so the engine's own
-// accounting misses them): --ctx auto keeps them free. 0 without a GPU encoder (Gemma 4 12B's run on the CPU).
+// accounting misses them): --ctx auto keeps them free. 0 without an encoder.
 static size_t encoder_reserve(const std::string& model, const std::string& mmproj_opt, int img_max) {
   if (mmproj_opt == "-") return 0;
   namespace fs = std::filesystem;
@@ -1282,7 +1270,7 @@ static AutoCtx auto_ctx(const std::string& model, EngineOptions eo, bool budget_
   };
   bool res = false;
   // (0 when not even the smallest context fits: the caller refuses the model. It was raised to the floor and loaded
-  //  anyway: Gemma 4 12B next to Whisper and Qwen3-ASR on a 16.55-GiB share ran out of GPU memory halfway through
+  //  anyway: a 12B next to Whisper and Qwen3-ASR on a 16.55-GiB share ran out of GPU memory halfway through
   //  its load and ended the server, 2026-11-04)
   auto floor_of = [&](int c) { return c > 0 ? std::max(tight ? 1024 : 4096, c) : 0; };
   if (budget_given) {
@@ -1488,17 +1476,17 @@ static AutoCtx auto_ctx(const std::string& model, EngineOptions eo, bool budget_
 // --ctx auto with MTP drafting (skipzx-lab, #45, 2026-11-21): the MTP head and the default prompt chunk's buffers
 // (4,096 tokens) can leave a 16 GB card little context (the 27B on an A770: 8,192 tokens with --mtp, 28,672 without).
 // A smaller chunk costs a prompt little (--ctx 32768 --chunk 1024 --mtp: a 20K prompt in 17.7 s against 16.6 s plain
-// at 4,096) and frees its buffers for the KV cache. So when the context would be below kMtpCtxWant (or none fits), chunks of 2,048
-// and then 1,024 tokens are tried, and the one with the most context is kept (the larger chunk on a tie). Only with
-// --mtp, an automatic chunk (no --chunk) and a chunk no smaller than what the model needs (min_chunk: Gemma's
-// images). Buffers only: the results are the same. probe(EngineOptions) returns the AutoCtx of those options.
+// at 4,096) and frees its buffers for the KV cache. So when the context would be below kMtpCtxWant (or none fits),
+// chunks of 2,048 and then 1,024 tokens are tried, and the one with the most context is kept (the larger chunk on a
+// tie). Only with
+// --mtp and an automatic chunk (no --chunk). Buffers only: the results are the same. probe(EngineOptions) returns the
+// AutoCtx of those options.
 static constexpr int kMtpCtxWant = 32768;
 template <class Probe>
 static AutoCtx mtp_trade_chunk(EngineOptions& eo, AutoCtx a, Probe probe, bool say) {
   if (!eo.mtp || eo.chunk != 0 || a.ctx >= kMtpCtxWant) return a;  // (0: not even the floor fits: tried too)
   const int from = a.ctx;
   for (int ch : {2048, 1024}) {
-    if (eo.min_chunk > ch) break;
     EngineOptions e2 = eo;
     e2.chunk = ch;
     AutoCtx b;
@@ -1691,8 +1679,8 @@ struct ModelVariant {
 };
 static std::map<std::string, bool> model_words(const ModelInfo& m) {
   // (h8: the prompt GEMMs can run H8 on this model, as Engine::h8_auto_wanted's model half: a dense Qwen3.5 / 3.8,
-  //  not MoE, Gemma, Flash Next or Qwen3; whether the GPU takes H8 is the launchers' PC words)
-  // (moe_std, 2026-11-22: a standard Qwen MoE (qwen35moe: the 35B-A3B), not Flash Next or Gemma 4's)
+  //  not MoE, Flash Next or Qwen3; whether the GPU takes H8 is the launchers' PC words)
+  // (moe_std, 2026-11-22: a standard Qwen MoE (qwen35moe: the 35B-A3B), not Flash Next)
   // (by_layers, 2026-12-25: the layer split takes it, Engine::load_weights' rule: every model but DeepSeek)
   // (dflash, 2026-12-21: drafts with a DFlash2 GGUF and has no MTP block (Muse Glimmer): the MTP block's switches are
   //  not its, and its Drafting is Off or DFlash2)
@@ -1873,14 +1861,13 @@ static int list_models(size_t speech = 0, int gpus = 1, const std::filesystem::p
     if (m.supported) {  // the values the server picks for this variant when not given (the launcher fills them in)
       Json d = Json::object();
       bool moe = m.arch == "qwen35moe" || m.arch == "qwen4exp";
-      const bool gemma = m.arch == "gemma4";
       int64_t n_embd = 0;
       std::string pt;  // image projector type
       bool qwen4 = false;
       try {
         const GgufFile g(m.path);
         n_embd = g.get_int(m.arch + ".embedding_length", 0);
-        moe = moe || g.get_int(m.arch + ".expert_count", 0) > 0;  // (Gemma 4 26B-A4B)
+        moe = moe || g.get_int(m.arch + ".expert_count", 0) > 0;
         qwen4 = qwen4_file(g);
       } catch (const std::exception&) {}
       if (m.vision) {
@@ -1891,7 +1878,7 @@ static int list_models(size_t speech = 0, int gpus = 1, const std::filesystem::p
         }
       }
       // (what the server runs: the chunk --ctx auto chose (a smaller one for --mtp's context, a MoE model's 8,192),
-      //  else the engine's default (zero/engine.h max_chunk): DeepSeek-V4.1 1,024; Gemma 4's MoE 2,048;
+      //  else the engine's default (zero/engine.h max_chunk): DeepSeek-V4.1 1,024;
       //  Flash Next 4,096 on a split or a
       //  GPU of 20 GiB or more (an iGPU's 15), else 2,048
       //  (Qwen4 on an A770 / B580 4,096: src/prompt_plan.h hc_chunk); MoE 4,096;
@@ -1904,22 +1891,21 @@ static int list_models(size_t speech = 0, int gpus = 1, const std::filesystem::p
       const int hc = prompt_plan::hc_chunk(qwen4, gpus > 1, igpu, gm, zrt::pci_device_id());
       int chunk = a.chunk > 0 ? a.chunk : m.arch == "deepseek41" ? 1024
                   : m.arch == "inkling2" || m.arch == "inkling2_loop" ? 512
-                  : gemma && moe ? 2048 : m.arch == "qwen4exp" ? hc : moe ? 4096
+                  : m.arch == "qwen4exp" ? hc : moe ? 4096
                   : a.host_gb > 0 ? 1024 : a.resident && !res_long ? 512 : 4096;
-      if (gemma && m.vision) chunk = std::max(chunk, 2048);  // (an image is one chunk)
       d.set("chunk", chunk);
       // (the engine's: zero/engine_drafters.h mtp_block_drafts, Flash Next 3; zero/xe2/engine_xe2.h xe2_mtp_drafts, a
       //  7 on a discrete XMX card: 4 on Alchemist and cards of 1,280 threads or fewer (B60 / B65 / B580), 3 on the
       //  others (the B70); a DFlash2 drafter 7. The repair list A2, 2026-11-22: Flash Next was counted as MoE (5) and
       //  the 27B's 7 shown on every card)
-      int drafts = !m.mtp ? 0 : !eo.dflash.empty() ? 7 : gemma ? (moe ? 3 : 2) : m.flashnext ? 3 : moe ? 5
+      int drafts = !m.mtp ? 0 : !eo.dflash.empty() ? 7 : m.flashnext ? 3 : moe ? 5
                    : n_embd >= 5120 ? 7 : n_embd <= 2560 ? 3 : 2;
       if (drafts == 7 && eo.dflash.empty() && !igpu && g_dev_xmx)
         drafts = g_dev_sg8 || (zrt::hw_threads() > 0 && zrt::hw_threads() <= 1280) ? 4 : 3;
       d.set("mtp_drafts", drafts);
       const bool glim_v = pt == "muse-glimmer-1.5" || pt == "muse-glimmer";
-      d.set("image_min", !m.vision || pt == "inkling2v" || glim_v ? 0 : gemma ? 1120 : 256);
-      d.set("image_max", !m.vision ? 0 : pt == "gemma4v" ? 1120 : glim_v ? 1024 : 2048);
+      d.set("image_min", !m.vision || pt == "inkling2v" || glim_v ? 0 : 256);
+      d.set("image_max", !m.vision ? 0 : glim_v ? 1024 : 2048);
       d.set("think_budget", 8192);
       d.set("prefix_cache_gb", 8);
       d.set("prompt_cache_gb", 0);

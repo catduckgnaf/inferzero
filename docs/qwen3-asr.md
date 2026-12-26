@@ -52,11 +52,9 @@ The GGUF conversion of [Qwen/Qwen3-ASR-1.7B](https://huggingface.co/Qwen/Qwen3-A
 - **In the server** the engine is held one group of parts at a time: a voice clip from a chat or a `/v1/audio/*`
   request waiting for it goes before the next group of a Transcripts job. A group that fails is tried once more from its first part not
   yet transcribed; if it fails again the job is `failed` with the error, and the transcript of the parts before it is
-  saved. Gemma 4 E4B transcripts send up to `--slots` parts at once (a request each), so the server's slots batch
-  them; one slot: one part after another. A meeting recorded
+  saved. A meeting recorded
   with two tracks is cut at pauses into parts of about 25 s per track (a segment each), so the two speakers' turns
-  interleave by time instead of coming out as one long monologue per track (Gemma 4 E4B still takes 2-minute
-  parts there).
+  interleave by time instead of coming out as one long monologue per track.
 
 ## Accuracy against f32 references
 
@@ -163,15 +161,15 @@ Notes from the runs:
 | zero/engine.h, zero/engine_qwen.h | the Qwen3 dense text model (`load_hparams_qwen3`, `layer_float_attn`; q / k / v and gate / up stacked; f16 K rows, ops.cl -DK_F16) |
 | zero/audio_qwen3a.h, zero/kernels/asr.cl | the audio encoder |
 | zero/asr_qwen3.h | a transcription: prompt, decoding, output parsing, parts, model lookup |
-| tools/server_whisper_asr.h | Qwen3-ASR and Gemma 4 E4B inside the speech service (included in its class) |
-| tools/server_speech.h | starting the speech service, Gemma 4 E4B through the chat models, `/v1/audio/*` |
+| tools/server_whisper_asr.h | Qwen3-ASR inside the speech service (included in its class) |
+| tools/server_speech.h | starting the speech service, `/v1/audio/*` |
 | zero/asr_testz.cpp, tools/ref_qwen3a.cpp, tools/ref_forward.cpp | the command line and the f32 references |
 
 ## Using it
 
 Since 2026-10-28 (the user's choice after the comparisons above) the server's transcript models are **Qwen3-ASR
-(the default), Gemma 4 E4B and Whisper large-v3**; Whisper turbo is no longer used when large-v3 is in the cache, and
-Gemma 4 12B does not transcribe.
+(the default) and Whisper large-v3**; Whisper turbo is no longer used when large-v3 is in the cache. (Gemma 4 E4B was
+a third until its code was taken out, 2026-12-26.)
 
 ```
 serverz -m <chat model> --whisper auto        (zero-server start -Whisper auto)
@@ -179,9 +177,8 @@ serverz -m <chat model> --whisper auto        (zero-server start -Whisper auto)
 
 - `--whisper auto` loads faster-whisper large-v3 (turbo only when large-v3 is not in the cache) and, next to it,
   Qwen3-ASR 1.7B (else 0.6B) GGUF from the Hugging Face cache (`--asr auto` is the default with `--whisper`;
-  `--asr <file.gguf>` a given one, `--asr off` none; the mmproj with projector `qwen3a` is found next to it). Gemma 4
-  E4B is offered when the model list has it with its audio encoder. `/props` shows
-  `"whisper": {"model": "whisper-large-v3", "asr": "qwen3-asr-1.7b", "chat_asr": "gemma4-e4b", ...}`.
+  `--asr <file.gguf>` a given one, `--asr off` none; the mmproj with projector `qwen3a` is found next to it). `/props` shows
+  `"whisper": {"model": "whisper-large-v3", "asr": "qwen3-asr-1.7b", ...}`.
   GPU memory: large-v3 and Qwen3-ASR 7.79 GiB together (turbo and Qwen3-ASR before f16 K: 5.31). In the server
   Qwen3-ASR decodes as fast as on the command line: the 2:34 recording's 507 tokens in 19.1-19.2 s three times, the
   command line in between 18.9-25.1 s (the laptop's own variation; one 24.1-s server run was that too). Whisper
@@ -197,20 +194,17 @@ serverz -m <chat model> --whisper auto        (zero-server start -Whisper auto)
   request naming Whisper get 400, a live recording has no text while recording (the pass after Stop writes it), no
   word times. `/props` shows `"whisper": {"model": "qwen3-asr-1.7b", "whisper": false, ...}` and the web UI hides
   "Model: Whisper".
-- `POST /v1/audio/transcriptions`: no `model`, OpenAI's `whisper-1` or `qwen3-asr` -> Qwen3-ASR; `gemma4-e4b` /
-  `e4b` -> Gemma 4 E4B (in parts of up to 2 minutes cut at quiet points, a segment each; the server loads E4B as its
-  chat model when another one is loaded); `whisper` or its id -> Whisper large-v3 (word times); any other chat model:
-  400. A tag is ignored (`gemma4-e4b:latest`). Every response format; `prompt` and `terms` become the context;
-  translations (`/v1/audio/translations`) stay Whisper's (Qwen3-ASR, E4B or another chat model named: 400). With
+- `POST /v1/audio/transcriptions`: no `model`, OpenAI's `whisper-1` or `qwen3-asr` -> Qwen3-ASR; `whisper` or its id -> Whisper large-v3 (word times); any other chat model:
+  400. A tag is ignored (`qwen3-asr:latest`). Every response format; `prompt` and `terms` become the context;
+  translations (`/v1/audio/translations`) stay Whisper's (Qwen3-ASR or a chat model named: 400). With
   `--whisper off` there is no speech service: naming `whisper` or `qwen3-asr` gives 400, a chat model that hears
   audio transcribes.
 - `--asr auto` takes the Q8_0 file when the cache has several; the mmproj whose output width matches the text model
   (1.7B: 2048, 0.6B: 1024). The BF16 file loads too (since 2026-10-29), but the engine holds its matrices as Q8_0:
   its transcript of a 2:43 recording was word for word the Q8_0 file's, and it loads in 17.6 s instead of 5.4 s. In the default (`--asr` not given) a Qwen3-ASR that cannot be loaded is logged and the
   server goes on with Whisper alone.
-- Voice messages and audio files in a chat: written by Qwen3-ASR (unless the setting "The model hears it" is on and
-  the chat's model hears audio).
-- Transcripts tab: a model choice per file or recording (Qwen3-ASR / Gemma 4 E4B / Whisper large-v3), changeable any
+- Voice messages and audio files in a chat: written by Qwen3-ASR, or by Whisper (Settings > Voice > Speech).
+- Transcripts tab: a model choice per file or recording (Qwen3-ASR / Whisper large-v3), changeable any
   time; each file keeps the model it was added with. A live recording's text as it is spoken is Whisper's; the chosen
   model does the pass after Stop.
 

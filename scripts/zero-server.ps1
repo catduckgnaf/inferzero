@@ -4,7 +4,7 @@
 #                                     (and %USERPROFILE%\.inferzero\models), listed by its full name; Enter keeps the
 #                                     running one. Waits until the server is ready.
 #   zero-server start -Model 27b       the same without asking: a shortcut (27b 35b 35b-s 35b-mtp qwen4 inkling
-#                                     glimmer nemotron flash 9b 4b g12 e4b g26 g31, with -mtp / -vision / -std / -nodf
+#                                     glimmer nemotron flash 9b 4b, with -mtp / -vision / -std / -nodf
 #                                     / -df for a variant), a model id, part of a model's name (e.g. swift) or a path
 #                                     to a .gguf file
 #        [-SessionCacheGb N]          save conversations to disk when switching (N GB, all models together; default 8, 0 = off)
@@ -20,7 +20,7 @@
 #                                     background): the microphone as "Me", the app's sound (or the speakers') as
 #                                     "Others"; record-stop ends it and the server transcribes it (the Meetings tab);
 #                                     record-status
-#   zero-server start -Whisper auto    also speech to text (Qwen3-ASR by default, Whisper, Gemma 4 E4B): the web UI's
+#   zero-server start -Whisper auto    also speech to text (Qwen3-ASR by default, Whisper): the web UI's
 #                                     Transcripts / Meetings tabs, voice messages, /v1/audio/transcriptions
 #   zero-server start ... -DryRun      check the options, print the server's command line and a GPU memory estimate
 #   zero-server start -Preset work     the options saved with save-preset -Preset work (the command line wins)
@@ -551,24 +551,22 @@ clients. Options take one dash or two, any case.
   zero-server logs [-Follow]        the server's log                    zero-server doctor    a check to paste into a bug report
   zero-server model-dirs [-Add D] [-Remove D]   the folders searched for models (with the Hugging Face cache)
   zero-server version [-Check]      this package, and whether a newer one is out
-  zero-server pull <keys>           download models: 4b 9b 35b 27b qwen4 inkling glimmer nemotron flash g12 g31
-                                    e4b asr whisper (pull alone lists them)
+  zero-server pull <keys>           download models: 4b 9b 35b 27b qwen4 inkling glimmer nemotron flash
+                                    asr whisper (pull alone lists them)
   zero-server presets               the saved presets;  save-preset -Preset <name> [options] saves one
   zero-server clear-cache           delete saved conversations;  record / record-stop / record-status: meetings
 
 Common options for start / restart:
-  -Model 27b | 35b | qwen4 | inkling | glimmer | nemotron | 9b | 4b | g12 | e4b | g26 | g31 | flash | none
-                                 (zero-server list: every id and shortcut; g26: a file you downloaded
-                                 yourself, pull does not fetch it)
+  -Model 27b | 35b | qwen4 | inkling | glimmer | nemotron | 9b | 4b | flash | none
+                                 (zero-server list: every id and shortcut)
   -Ctx <N|auto>      context in tokens (auto: the largest that fits)
   -Preset <name>     the options of a saved preset (an option on the command line wins)
   -Drafter auto|mtp|dflash|dspark|off|<folder>|<file>   speculative decoding: which drafter, or none
   -Vision on|off     images / audio input (off: more context)
-  -Npu on|off        part of each prompt on the NPU (27B, Gemma 4 12B)
+  -Npu on|off        part of each prompt on the NPU (27B)
   -Whisper auto|off  speech to text (Transcripts / Meetings tabs)
   -Slots <N>         conversations at once          -Host 0.0.0.0   reachable from other computers
-  -Gpus <N>          one model split over N GPUs (Qwen3.5 / 3.6 / 3.8, Qwen4, Flash Next, Inkling 2, DeepSeek-V4.1;
-                     not Gemma 4)
+  -Gpus <N>          one model split over N GPUs (Qwen3.5 / 3.6 / 3.8, Qwen4, Flash Next, Inkling 2, DeepSeek-V4.1)
   -Mode fast|balanced|precise   speed against accuracy (Qwen4, Flash Next; NemoChonk: fast or precise)
   -DryRun           check the options, print the server's command line and a GPU memory estimate; start nothing
 
@@ -605,7 +603,7 @@ values and paths, WHEN IT FAILS what an error means.
                                  port, other serverz / runz processes: a report to paste into a GitHub issue
   zero-server version [-Check]    this package's version and commit; -Check asks GitHub for the latest release
   zero-server pull <key,key>      download models of the catalog into the Hugging Face cache (no Python):
-                                 4b 9b 35b 27b qwen4 inkling glimmer nemotron flash g12 g31 e4b asr whisper;
+                                 4b 9b 35b 27b qwen4 inkling glimmer nemotron flash asr whisper;
                                  pull alone lists them (also get)
   zero-server pack -Model <m>     an inferzero package of a MoE model (its experts in a file of their own, in
                                  %USERPROFILE%\.inferzero\zero\models; inferzero reads it, other programs do not); its
@@ -617,8 +615,8 @@ values and paths, WHEN IT FAILS what an error means.
   zero-server help [options|writing|errors|all]   help (also --help, -h)
 
 Options for start / restart:
-  -Model <shortcut|text|path>    27b 35b 35b-s 35b-mtp qwen4 inkling glimmer nemotron flash 9b 4b g12 e4b g26 g31
-                                 (g26: your own file); a variant with -mtp (MTP, no images),
+  -Model <shortcut|text|path>    27b 35b 35b-s 35b-mtp qwen4 inkling glimmer nemotron flash 9b 4b;
+                                 a variant with -mtp (MTP, no images),
                                  -vision (images, no MTP) or -std (neither), e.g. 9b-std, 27b-std; a model id
                                  (as in Pi's /model), part of a model's name (e.g. swift) or a .gguf path.
                                  none: speech to text only (Qwen3-ASR; -Whisper auto adds Whisper), the web UI's
@@ -627,7 +625,7 @@ Options for start / restart:
                                  Without it: a numbered list of the models in the Hugging Face cache.
   -Preset <name>                 the options saved with save-preset (options on the command line win)
   -Drafter auto|mtp|dflash|dspark|off|<folder>|<file>   which drafter speculative decoding uses: auto (the
-                                 model's best), mtp (the MTP block or Gemma drafter only = the -nodf id), dflash
+                                 model's best), mtp (the MTP block only = the -nodf id), dflash
                                  (DFlash2 only = -df), dspark (Inkling 2's DSpark drafter; Inkling 2 takes it with
                                  auto too), off (= -NoMtp), a DFlash2 drafter's folder (= -DFlash <folder>) or a
                                  DSpark drafter's .gguf (= -DSpark <file>)
@@ -643,16 +641,16 @@ Options for start / restart:
                                  also restarts a server that runs a fixed context.
   -Chunk <N>                     prompt chunk size (default per model: 27B 4096; the 35B 8192 where that keeps its
                                  context and weights on the GPU, else 4096; Flash Next 4096 on 20 GB or more (iGPU
-                                 15) or a split, else 2048; Gemma 4 26B 2048; 4B / 9B / E4B 512, on a discrete card of
+                                 15) or a split, else 2048; 4B / 9B 512, on a discrete card of
                                  12 GB or more 4096; Inkling 2 2048-8192 by the card's memory (an iGPU up to 4096);
-                                 Gemma with images at least 2048; with MTP 2048 / 1024 where the
+                                 with MTP 2048 / 1024 where the
                                  context would be under 32K); smaller = less GPU memory, more context
   -SessionCacheGb <N>            save conversations to disk when switching sessions (GB, all models together; default 8, 0 = off)
   -NoMtp                         no speculative decoding
   -Gpus <N>                      split the model over N GPUs (2-64, 1 = one GPU; Qwen3.5 / 3.6 / 3.8 dense, 35B-A3B,
                                  Qwen4, Flash Next, Inkling 2, DeepSeek-V4.1): each GPU holds 1 / N of the weights
-                                 and the KV, the context is sized for that share (docs/multi-gpu.md). Gemma 4 runs
-                                 on one GPU. A split has no DFlash2 drafting or saved conversations yet; MTP and
+                                 and the KV, the context is sized for that share (docs/multi-gpu.md).
+                                 A split has no DFlash2 drafting or saved conversations yet; MTP and
                                  Inkling 2's DSpark work on both splits; images: Qwen and Flash Next. Kept on a
                                  restart and a model switch, like -Slots
                                  -Gpus 1,0,2 names the cards by number instead, in any order, the first the main
@@ -661,7 +659,7 @@ Options for start / restart:
                                  leaves the -Gpus list; alone, the one GPU's card. Not with -GpuOrder
   -SplitLayer                    with -Gpus: each GPU a range of the layers (serverz --split layer), for a model one
                                  card cannot hold (Qwen dense, the 35B-A3B, Qwen4, Flash Next and Inkling 2; not
-                                 Gemma or DeepSeek)
+                                 DeepSeek)
   -TensorSplit <a,b,..>          with -SplitLayer: each GPU's share of the layers (GPU 0's first; default equal)
   -GpuOrder <a,b,..>             the card to use (e.g. 1), or a split's cards, the main one first (e.g. 1,0), by the
                                  driver's numbers (ARC_GPU_ORDER; default: measured on alike cards, the best-linked
@@ -670,9 +668,9 @@ Options for start / restart:
                                  KV cache and states and take turns step by step (a prompt piece, a token), so
                                  neither waits for the other's whole answer; while both write, their next tokens
                                  run in one pass. Each slot gets the
-                                 context that fits N of them (-Ctx auto; 27B: 2 x 49,152, 35B: 2 x 65,536, g26 2 x 32,768)
+                                 context that fits N of them (-Ctx auto; 27B: 2 x 49,152, 35B: 2 x 65,536)
   -Npu on|off                    the NPU (Intel AI Boost) computes part of each prompt chunk next to the GPU
-                                 (Qwen3.8 27B +15 %, Gemma 4 12B +10 %, 0.4 GB of RAM; other models stay off). Kept when
+                                 (Qwen3.8 27B +15 %, 0.4 GB of RAM; other models stay off). Kept when
                                  the model changes (zero-pi, Pi's /model) and on a restart; off again after stop
   -Mode fast|balanced|precise    speed against accuracy, for the models with more than one mode: Qwen4 and Flash Next
                                  (all three), NemoChonk (fast and precise; balanced is its precise). The others are
@@ -684,7 +682,7 @@ Options for start / restart:
                                    precise   the closest to full precision (keys and values in f16); no saved
                                              conversations. Flash Next's default
   -Whisper auto|on|off|<folder>  speech to text at /v1/audio/transcriptions (OpenAI's API) and the Transcripts tab:
-                                 Qwen3-ASR (default), Gemma 4 E4B or Whisper large-v3 (turbo when large-v3 is not
+                                 Qwen3-ASR (default) or Whisper large-v3 (turbo when large-v3 is not
                                  in the Hugging Face cache; <folder>: a faster-whisper folder); Whisper and Qwen3-ASR
                                  take ~8 GB of GPU memory off the context (docs/qwen3-asr.md). Kept like -Npu
   -WhisperDevice gpu|npu         Whisper's encoder on the iGPU (default) or the NPU
@@ -696,18 +694,18 @@ Options for start / restart:
   -WhisperMaxMinutes <N>        the longest upload or chat clip (default 180); the Transcripts library takes files up
                                  to 6 hours, or N when it is more
   -NoStream                      every expert on the GPU: no expert file, no SSD reads; MoE models then get a
-                                 smaller context. Without it, MoE models (35B, Flash Next, Gemma 4 26B) keep their
+                                 smaller context. Without it, MoE models (35B, Flash Next) keep their
                                  experts (MTP layer included) on the SSD and the most used ones in a GPU cache
                                  and read the next layer's missing experts while the GPU computes (35B and Flash
                                  Next: 131,072 tokens of context by default, up to 262,144 with -Ctx). The first start writes the expert file (35B: 16 GB, ~2.5 min; Flash Next:
-                                 56 GB, ~9.5 min; Gemma 4 26B: 13 GB, ~1 min) to %USERPROFILE%\.inferzero\zero (safe
+                                 56 GB, ~9.5 min) to %USERPROFILE%\.inferzero\zero (safe
                                  to delete: it is written again).
   -Vision on|off                 image / audio input (default on). off: the projector (mmproj) is not loaded and
                                  --ctx auto keeps no GPU memory for it, so the context is longer
   -Port <N>                      port (default 8090; also for status / stop)
   -MtpDrafts <2..7>              drafts per step (default: Qwen 27B-class 7, on discrete cards 4 (Alchemist, B60 /
                                  B65 / B580) or 3 (B70 and others); 7 with DFlash2; Qwen MoE 5; 4B, Qwen4 and Flash
-                                 Next 3; 9B 2; Gemma 4's drafter 3)
+                                 Next 3; 9B 2)
   -DriverReserveGb <N>           GPU memory left to the driver, GiB (default 0.5; 0 to 8)
   -ExpertRamGb <N>               a MoE model's experts kept in RAM, GiB (default: automatic; 0 = none)
   -ExpertCacheGb <N> / -ExpertCachePct <P>   the experts' cache on the GPU, GiB or % of them (default: what fits)
@@ -730,7 +728,7 @@ Options for start / restart:
                                  step; the text is the same as without it. off (or -NoMtp): no drafter. Other
                                  models never get it
   -ThinkBudget <N>              default reasoning budget in tokens (default 8192; requests can override it)
-  -ImageMinTokens / -ImageMaxTokens <N>  tokens per image (defaults: Qwen 256..2048, Gemma 4 12B 1120)
+  -ImageMinTokens / -ImageMaxTokens <N>  tokens per image (defaults: Qwen 256..2048)
   -BudgetGb <GB>                 keep decoded weights resident when the model and its decoded copy fit in GB: faster
                                  prompts for that much more GPU memory (system RAM on an integrated GPU). Not given:
                                  chosen with the context (-Opt fit=...). 0: none kept, decoded just in time (less memory,
@@ -809,7 +807,7 @@ presets, Start / Stop, the running server's memory, speeds and live log, a tray 
 Copy the start command, Record, a doctor report, the update check).
 
 The server is started as bin\serverz.exe with --ctx, --mtp (when the model has
-an MTP block or a Gemma drafter), --dspark (Inkling 2 with its DSpark drafter found), --draft for the -nodf / -df
+an MTP block), --dspark (Inkling 2 with its DSpark drafter found), --draft for the -nodf / -df
 variants, --think-budget 8192 and the options above;
 its other options (bin\serverz.exe --help all) keep their defaults.
 
@@ -1424,7 +1422,7 @@ if ($drafterPick -and $drafterPick -ne "dspark" -and $m -ne $none -and $m.mtp) {
   #  pick goes in as --draft itself when the file has a DFlash2 drafter)
   elseif ($drafterPick -ne "auto" -and $m.dflash) { $script:draftPick = $drafterPick }
   elseif ($drafterPick -eq "dflash") { throw "-Drafter dflash: no DFlash2 drafter was found for $($m.alias); give its folder: -Drafter <folder>" }
-  # (mtp / auto on a model without a DFlash2 drafter: its MTP block or Gemma drafter is the only one, as it is)
+  # (mtp / auto on a model without a DFlash2 drafter: its MTP block is the only one, as it is)
 }
 # a restart (another model, other options) keeps the running server's slots unless -Slots is given: zero-pi on
 # another model dropped them (and the second Pi / client then waited for the only slot)

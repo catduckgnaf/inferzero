@@ -42,7 +42,7 @@ before and after the NPU round; results in `bench/results/npu-2026-10-25.jsonl`)
 - Off: logits bit-identical to the engine without the NPU code (27B and Qwen3.6 35B, prompt and generation).
 - On: bit-identical run to run; MTP and DFlash2 drafting give the same logits as plain decoding (with the NPU on
   both); the MTP block's prompt pass uses the NPU too. Generation is unchanged (it never uses the NPU).
-- Every model, measured on 2026-10-25 (`--npu force` where `--npu on` leaves it off; KL vs the f32 reference;
+- (Gemma 4's rows below are of its code before 2026-12-26, which is taken out.) Every model, measured on 2026-10-25 (`--npu force` where `--npu on` leaves it off; KL vs the f32 reference;
   4K prompts, off / NPU alternated; the NPU's results bit-identical run to run on each):
 
   | Model | Prompt tok/s off -> NPU | KL off -> NPU | `--npu on` |

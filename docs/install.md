@@ -131,14 +131,13 @@ From the sources: once the graphics driver, Visual Studio Build Tools (C++) and 
 
 ```powershell
 .\setup.cmd                    # checks, builds, asks which models to download, connects Pi
-.\setup.cmd -Models 27b,4b     # download these without asking (27b 35b 35b-gsq qwen4 inkling glimmer nemotron flash 9b 4b g12 g31 e4b, whisper asr: speech to text; all, none)
+.\setup.cmd -Models 27b,4b     # download these without asking (27b 35b 35b-gsq qwen4 inkling glimmer nemotron flash 9b 4b, whisper asr: speech to text; all, none)
 .\setup.cmd -Tests             # also build the test tools and run the regression tests (needs the 4B)
 ```
 
 It checks the requirements (and says where to get what is missing), builds `bin\serverz.exe`, `runz.exe`,
 `clinfo.exe`, `transcribez.exe` and `zero_recorder.exe` when they are missing or older than the sources, checks the GPU (OpenCL 3.0, DP4a, sub-groups, GPU
-memory), downloads the chosen models into the Hugging Face cache without Python (Gemma with its drafter and image
-projector; `35b-gsq` is converted by `bin\convert_gsq.exe`),
+memory), downloads the chosen models into the Hugging Face cache without Python (`35b-gsq` is converted by `bin\convert_gsq.exe`),
 and
 connects Pi (`zero-pi`, `zero-server`, Pi's model list with each model's context). Running it again only does what
 is missing: a model the server already finds (in the Hugging Face cache, as a package in
@@ -160,7 +159,7 @@ and refused when loaded; its folder can be deleted.
 |---|---|---|
 | OS | Windows 11, 64-bit | Windows 11 Home 25H2 (build 26200) |
 | GPU | Intel Core Ultra with Intel Arc integrated graphics: Meteor Lake / Arrow Lake (Xe-LPG), and Lunar Lake / Panther Lake (Xe2 / Xe3: the 8-lane kernels are built with 16 lanes there, and the prompt GEMMs use XMX after a start-up check; a user's Arc B390 runs the 27B's 4K prompt at 583-592 tok/s, the 35B's at 1,370). The engine needs OpenCL 3.0 with `cl_intel_subgroups` and `cl_khr_integer_dot_product` (DP4a). Discrete Arc cards work experimentally, one or several for one model (`--gpus N`): the B-series (B580, Pro B60, Pro B70) and the A-series (Alchemist: A770, A750, A580). A dense model that nearly fills a card keeps part of its weights in RAM (a B580 12 GB runs the 27B that way): [xe2-tuning.md](xe2-tuning.md), [multi-gpu.md](multi-gpu.md). The kernels are compiled through OpenCL, so a card OpenCL does not list (an eGPU without Resizable BAR, as a user reports) cannot run them unless another card of the same kind is listed. | Core Ultra 5 125H, Arc iGPU 112 EU; users: Arc Pro B60 x1-4, Pro B70, B580, A770 x1-2, Arc 140T, Arc B390 |
-| Memory | 16 GB works for the 4B / E4B models; 32 GB for the 12B–35B models and long contexts. The iGPU can use part of the RAM (`bin\clinfo.exe`, "global mem": set in Intel Graphics Software; 20.4 GiB of 32 GB on the test laptop now); inferzero uses all of it but 0.5 GiB for the driver, the rest of the RAM stays with Windows. Each model's context follows that setting. | 32 GB LPDDR5x-6400 |
+| Memory | 16 GB works for the 4B / 9B models; 32 GB for the 27B–35B models and long contexts. The iGPU can use part of the RAM (`bin\clinfo.exe`, "global mem": set in Intel Graphics Software; 20.4 GiB of 32 GB on the test laptop now); inferzero uses all of it but 0.5 GiB for the driver, the rest of the RAM stays with Windows. Each model's context follows that setting. | 32 GB LPDDR5x-6400 |
 | CPU | AVX2 (every Core Ultra has it; the build uses `/arch:AVX2`). On Linux, a CPU without AVX2 / FMA (Ivy Bridge, an older Xeon) runs a build made on it: `bash build.sh` builds for the CPU it runs on there (issue #50) | |
 | Graphics driver | Intel Arc & Iris Xe graphics driver (it contains the OpenCL runtime; nothing else to install) | 32.0.101.9033 |
 | Compiler | Visual Studio 2026 Build Tools with the **Desktop development with C++** workload (MSVC + Windows SDK); not for the ready-to-use package | VS Build Tools 18 |
@@ -217,16 +216,15 @@ Optional tools (tests and benchmarks):
 
 ```powershell
 .\build.ps1 tools\tok_test.cpp tools\chat_render.cpp tools\ref_forward.cpp tools\gguf_dump.cpp tools\tool_stream_test.cpp
-.\build.ps1 zero\vision_testz.cpp tools\gemma4v_ref.cpp tools\gemma4a_ref.cpp
+.\build.ps1 zero\vision_testz.cpp tools\glimmer_vit_ref.cpp tools\inkling2v_ref.cpp
 .\build.ps1 bench\gemv_bench.cpp bench\attn_dec_bench.cpp bench\attn_bench.cpp bench\bw_bench.cpp
 ```
 
-(In a release, `vision_testz` and the other test tools are in the kit.) `zero\vision_testz` times an image through a model's encoder (Gemma 4 or Qwen3-VL `mmproj`, `ARC_PROF=1` per kernel)
+(In a release, `vision_testz` and the other test tools are in the kit.) `zero\vision_testz` times an image through a model's encoder (a Qwen3-VL `mmproj`, `ARC_PROF=1` per kernel)
 and with `ARC_VIS_LM=file` writes the model's log-probabilities for 32 tokens after the image, to compare two encoder
-builds or against `tools\gemma4v_ref` (the Gemma 4 encoder in f32 on the CPU). On a GPU with XMX,
+builds or against the f32 references (`tools\glimmer_vit_ref`, `tools\inkling2v_ref`). On a GPU with XMX,
 `bin\vision_testz MODEL MMPROJ bench\small-text.png --compare --steps 128` times the encoder's XMX forms against today's
-and prints their effect on the answer. An audio clip with E4B's `mmproj`
-the same against `tools\gemma4a_ref` (its audio conformer in f32; `ARC_AUDIO_EMB` runs the model on those rows). `runz --bench-batch N --prof-gen`
+and prints their effect on the answer. `runz --bench-batch N --prof-gen`
 shows each kernel's GPU time of a decoding step alone and batched; `ARC_KLIST=1` prints the cache file and build
 options of every kernel, to read the driver's own assembly with Intel's `ocloc disasm`
 (docs/kernel-audit-2026-10-27.md). The source builds warning-free at
@@ -235,11 +233,11 @@ options of every kernel, to read the driver's own assembly with Intel's `ocloc d
 ## 6. Download models
 
 No Python: `powershell -File scripts\get-models.ps1 4b asr` downloads models by the keys of `setup.cmd -Models`
-(`scripts\model-catalog.ps1`; a Gemma model with its drafter copied next to it), and
+(`scripts\model-catalog.ps1`), and
 `powershell -File scripts\hf-get.ps1 <org/name> <file or folder> ...` any repository's files. Both use curl.exe,
 resume after a cut, check each file's SHA256 and put the files in the Hugging Face cache
 (`%USERPROFILE%\.cache\huggingface\hub`, or `HF_HUB_CACHE` / `HF_HOME`), which is where `zero-server` / `zero-pi`
-look for them, so no paths have to be configured. For the Gemma models, the drafter (`mtp-*.gguf`) and the image
+look for them, so no paths have to be configured. An image
 projector (`mmproj-*.gguf`) must sit in the same folder as the model. (Hugging Face's own `hf download` fills the
 same cache, if you have it.)
 
@@ -248,10 +246,6 @@ same cache, if you have it.)
 | `27b` | Qwen3.8 27B GSQ-RCO (with MTP head) | `powershell -File scripts\get-models.ps1 27b` | 12.1 GB |
 | `9b` | Qwen3.5 9B (with MTP head) | `powershell -File scripts\get-models.ps1 9b` | 6.1 GB |
 | `4b` | Qwen3.5 4B (with MTP head) | `powershell -File scripts\get-models.ps1 4b` | 3.0 GB |
-| `g12` | Gemma 4 12B QAT (Google, Q4_0) + image projector; drafter from Unsloth, copied into the model's snapshot folder | `powershell -File scripts\get-models.ps1 g12` | 7.0 + 0.2 + 0.3 GB |
-| `g31` | Gemma 4 31B QAT (Google, Q4_0) + image projector; drafter from Unsloth, copied into the model's snapshot folder. On a 32 GB laptop part of its weights go into host memory (see USAGE.md) | `powershell -File scripts\get-models.ps1 g31` | 17.7 + 1.2 + 0.3 GB |
-| `e4b` | Gemma 4 E4B QAT (Google, Q4_0); drafter from Unsloth, copied into the model's snapshot folder | `powershell -File scripts\get-models.ps1 e4b` (images, audio) | 5.2 + 0.1 GB |
-| `g26` | Gemma 4 26B-A4B QAT (Google, Q4_0) + image projector; drafter `mtp-gemma-4-26B-A4B-it.gguf` from Unsloth's Gemma 4 26B-A4B QAT GGUF repository, copied next to the model (optional: ~25 tok/s with it) | `powershell -File scripts\hf-get.ps1 google/gemma-4-26B-A4B-it-qat-q4_0-gguf gemma-4-26B_q4_0-it.gguf gemma-4-26B-it-mmproj.gguf` | 14.4 + 1.2 GB |
 | `35b` | Qwen3.6 35B-A3B UD-IQ4_XS (Unsloth's MTP repository: MTP block + image projector) | `powershell -File scripts\get-models.ps1 35b` | 18.2 GB + projector |
 | `35b-mtp` | Qwen3.6 35B-A3B UD-Q3_K_M of the same repository | `powershell -File scripts\hf-get.ps1 unsloth/Qwen3.6-35B-A3B-MTP-GGUF Qwen3.6-35B-A3B-UD-Q3_K_M.gguf mmproj-BF16.gguf` | |
 | (`35b`) | Qwen3.6 35B-A3B, 2-bit GSQ, no MTP (what `setup.cmd -Models 35b` downloads) | see step 7 (download 12.6 GB, then convert) | 11.7 GB |
@@ -263,16 +257,14 @@ same cache, if you have it.)
 | | DFlash2 drafters (optional, see `--dflash` below) | `powershell -File scripts\hf-get.ps1 z-lab/Qwen3.8-27B-DFlash2 config.json model.safetensors` / `powershell -File scripts\hf-get.ps1 incoai/Qwen3.6-35B-A3B-DFlash2 config.json model.safetensors` | 3.85 / 1.05 GB |
 | | Speech to text (optional, `zero-server start -Whisper auto`): Whisper large-v3, and Qwen3-ASR 1.7B (the default speech model; its mmproj next to it) | `powershell -File scripts\get-models.ps1 whisper asr` | 2.9 + 2.4 GB |
 
-With their `mmproj` file next to the model, Gemma 4 12B and E4B read images and audio, and Gemma 4 26B, Qwen3.5
+With their `mmproj` file next to the model, Qwen3.5
 4B / 9B, Qwen3.8 27B, Qwen3.6 35B, Qwen4 35B, Flash Next, Inkling 2 Mini and Muse Glimmer read images (all encoders run
 on the GPU).
-Transcripts use Qwen3-ASR (the default), Whisper large-v3 (turbo only when large-v3 is not cached) or Gemma 4 E4B
-([docs/qwen3-asr.md](qwen3-asr.md#using-it)); Gemma 4 12B is refused for transcripts: it has no audio encoder
-(its projector maps raw 40-ms waveform frames straight into the model), and on noisy recordings of mixed Indonesian
-and English it made up sentences or repeated a word where E4B's conformer transcribed them.
+Transcripts use Qwen3-ASR (the default), or Whisper large-v3 (turbo only when large-v3 is not cached;
+[docs/qwen3-asr.md](qwen3-asr.md#using-it)).
 
 Shortcuts (`zero-pi <shortcut>`, `zero-server start -Model <shortcut>`): `27b`, `35b`, `35b-s`, `35b-mtp`, `qwen4`, `inkling`, `glimmer`, `nemotron`, `flash`,
-`9b`, `4b`, `g12`, `e4b`, `g26`. Other GGUFs of these architectures get an id from their file name (`zero-pi --pick`
+`9b`, `4b`. Other GGUFs of these architectures get an id from their file name (`zero-pi --pick`
 lists them). `35b` is the UD-IQ4_XS file above, or UD-Q3_K_M / the GSQ file when that is the one
 downloaded (with several, the first found keeps the shortcut); `35b-s` is Unsloth's UD-Q3_K_S. Variant suffixes:
 `-mtp` (MTP, no images), `-vision` (images, no MTP), `-std` (neither), and for a model with a DFlash2 drafter
@@ -304,7 +296,7 @@ speculative decoding. `zero-server` / `zero-pi` find the converted file in `%USE
 ## 8. First run
 
 ```powershell
-.\scripts\zero-server.ps1 start -Model e4b      # or 27b, 35b, qwen4, inkling, glimmer, nemotron, flash, 9b, 4b, g12, g26
+.\scripts\zero-server.ps1 start -Model 4b      # or 27b, 35b, qwen4, inkling, glimmer, nemotron, flash, 9b
 ```
 
 This starts inferzero. The first start of each model compiles its GPU
@@ -361,7 +353,7 @@ powershell -ExecutionPolicy Bypass -File tests\run_tests.ps1 -ListModels   # whi
 
 It runs the model-free checks first (HTTP parser, API formats, JSON, sampler, expert-cache pools, tool-call
 streaming, attention and routing kernels, chat templates against the GGUFs' Jinja templates), then per model found
-(4B, 27B, 35B, Flash Next, Gemma 4 12B / E4B / 26B) the KL and greedy checks and MTP / DFlash2 =
+(4B, 27B, 35B, Flash Next) the KL and greedy checks and MTP / DFlash2 =
 plain decoding, then a server smoke test; a missing model is a SKIP, not a failure. It ends with `ALL TESTS PASSED`. Stop `zero-server` first: the
 test uses port 8091 and needs the GPU memory.
 
@@ -374,5 +366,4 @@ test uses port 8091 and needs the GPU memory.
 | `running scripts is disabled on this system` | Run the script through `powershell -ExecutionPolicy Bypass -File ...` (see the top of this section). |
 | `Model file ... not found` | Download it with `scripts\get-models.ps1` or `scripts\hf-get.ps1` (step 6); `zero-server` searches `%USERPROFILE%\.inferzero\models` and the Hugging Face cache (models on another drive: [USAGE.md, section 8](../USAGE.md#8-troubleshooting)). |
 | The first start of a model takes minutes | The driver compiles the kernels once; later starts use `%USERPROFILE%\.inferzero\kernels`. |
-| Gemma does not use its drafter | `mtp-gemma-4-*-it.gguf` must be in the same folder as the model GGUF (download it from the same repository). |
 | Later problems (the server stops while loading, Windows gets slow, Pi's `web_search`, slow first sessions, models on another drive) | [USAGE.md, section 8](../USAGE.md#8-troubleshooting). |

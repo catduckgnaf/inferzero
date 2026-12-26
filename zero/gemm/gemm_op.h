@@ -43,7 +43,7 @@ enum class Route : int {
   ExpertGemm,   // moe_gemm: decode_w8 then gemm.cl -DMOE_TILES (gemm_x8.cl on 8-lane XMX)
   ExpertTile,   // layer_moe, GSQ experts (not moe_std): moe.cl moe_gateup / moe_down over the tiles
   ExpertCpu,    // xcpu_run: expert-cache misses computed by the CPU (ARC_XCPU)
-  F32,          // gemv_bf16 / gemv_f32 / hc_gemm_f32 / ink_mm_f32
+  F32,          // gemv_bf16 / hc_gemm_f32 / ink_mm_f32
   VitF16,       // the vision / audio encoders on f16 rows: ops_vit.cl vit_gemm_f16, vit_x.cl vit_gemm_x (XMX)
   // (the attention routes, gemm::AttnRoute's: zero/gemm/attn_plan.h, the Qwen models' attention)
   AttnQ8,       // attn_q8 (ops_attn.cl, DP4a; with Flash Next / Qwen4's sparse masks -DQSA)

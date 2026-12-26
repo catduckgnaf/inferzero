@@ -22,7 +22,7 @@ class VisionInkling2 : public ImageGridEncoder {
 
   VisionInkling2(const std::string& path, Engine& eng)
       : ImageGridEncoder(path, eng, {"the vision encoder (Inkling 2)", "vit_gemm", "vit_attn", "vit_ln",
-                                     "vit_bias_act", "vit_add", 2, false, true}) {
+                                     "vit_bias_act", "vit_add", 2, true}) {
     if (!usable(f_)) throw std::runtime_error("mmproj: this Inkling 2 vision projector's shape is not supported");
     n_embd = (int)f_.get_int("clip.vision.embedding_length", 0);
     n_ff = (int)f_.get_int("clip.vision.feed_forward_length", 0);

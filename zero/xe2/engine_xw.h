@@ -512,7 +512,7 @@
   // chunk a stage, and ARC_GEMM_RG 2 for chunks of 2,048+ tokens and 8 below (its best at 4K and at 512: 4K 405.0 ->
   // 469.9 tok/s, +16 %; 512 247.8 -> 268.8). ARC_GEMM_XW_BIG=1 alone lost 10 % there: it took Alchemist's settings.
   // Confirmed on two more machines before it became the default: mejoudeh's 255H (#84, Windows, driver 9030), the 27B
-  // Q4_K_S +13 % / +14 % at 4K / 8K, Gemma 4 mxfp4 unchanged; tof06's 285H (#11, Linux, driver 26.40), +8.5 % (329.6 ->
+  // Q4_K_S +13 % / +14 % at 4K / 8K; tof06's 285H (#11, Linux, driver 26.40), +8.5 % (329.6 ->
   // 357.7; the big tile alone -7 %, EPI2 alone -3 %: the pair is the gain), generation unchanged in every run (5.23-5.26
   // tok/s: the prompt GEMMs only). Each of these switches set by hand still wins. Bit for bit, checked at start as every
   // big-tile form. Only the 140T preset takes it (p140_big: p140_, an iGPU with 8-lane sub-groups); no other GPU changes
@@ -664,13 +664,13 @@
   // cards (no fused EUs: no such DPAS)
   // (on by default since 2026-11-23 on discrete 8-lane cards, Alchemist: skipzx-lab's A770, the 27B 4K 1,703.7-1,715.0 ->
   //  1,774.4 / 1,772.1 tok/s (+3.6 %), gate + up 584.7 -> 538.9 ms, down 360.5 -> 343.5, the start check passing on his
-  //  card, #45. Not without 8-lane XMX; ARC_GEMM_XW_DPASW=0 / 1 decides. Opt-in on the Arc 140T: its driver does not
-  //  list the extension; since 2026-12-26 gemm_xw8.cl declares the function itself and ocloc 26.40 builds it for arl-h,
-  //  32 dpasw and no dpas. Nobody has run it there, and an instruction the GPU does not have could hang it)
+  //  card, #45. Not without 8-lane XMX; ARC_GEMM_XW_DPASW=0 / 1 decides. On the Arc 140T / 130T since 2026-12-26, by
+  //  architecture: an owner reports that a 140T has it (#127, 2026-12-24). Its driver does not list the extension, so
+  //  gemm_xw8.cl declares the function itself; ocloc 26.40 builds that for arl-h, 32 dpasw and no dpas)
   bool xw_dpasw_env() const {
     static const char* e = getenv("ARC_GEMM_XW_DPASW");
     if (e) return atoi(e) != 0;
-    return xw_lanes() == 8 && cl_.sg8 && cl_.xmx && !zrt::integrated();
+    return xw_lanes() == 8 && cl_.sg8 && cl_.xmx;
   }
   // (the start check's verdict on the split DPAS, per key; false after a check failed with it: the plain DPAS)
   // (ARC_GEMM_XW_K32, the k32 stages in 4 buffers, and ARC_GEMM_XW_SNAKE, the boustrophedon walk, were removed on

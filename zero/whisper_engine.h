@@ -433,8 +433,8 @@ class WhisperEngine : public whisper::Backend {
   // (ARC_WH_Q2: also the residual of the rounding, quantized the same way, for the second pass)
   void quant(cl_mem src, int K, int Mp, int valid) {
     cl_kernel k = ok("swiglu_quant");
-    int KK = K, MM = Mp, TT = valid, a32 = 1, fused = 1, gelu = 0;
-    set_args(k, 0, src, KK, MM, TT, e_.aq_, e_.asc_, e_.absum_, a32, fused, gelu);
+    int KK = K, MM = Mp, TT = valid, a32 = 1, fused = 1;
+    set_args(k, 0, src, KK, MM, TT, e_.aq_, e_.asc_, e_.absum_, a32, fused);
     size_t g[2] = {256, (size_t)Mp}, l[2] = {256, 1};
     run("quant", k, 2, g, l);
   }

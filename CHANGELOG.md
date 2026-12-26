@@ -5,10 +5,15 @@
 - **Laptops with XMX get the graphics cards' faster kernels by default:** the Arc 140T / 130T those of Alchemist, the
   Arc 140V / 130V and the B390 / B370 those of the B-series, for prompts, generation and drafting of Qwen4 and the
   other MoE models, Inkling 2 and dense models. These defaults follow the architecture and were **not measured on these
-  laptops**; what an owner had measured slower there stays off. Each switch, and the value that turns it off:
+  laptops**. XMX is used there without the start's speed check against DP4a. Each switch, and the value that turns it off:
   [docs/xe2-tuning.md](docs/xe2-tuning.md#the-igpus-with-xmx-take-the-cards-forms-2026-12-26). In every mode Qwen4's
   text can differ from the last release's: its experts and larger products take the forms whose KL was measured on the
   cards.
+- **Gemma 4's code is taken out, to be written anew.** This version does not run Gemma 4: runz, the server and the model
+  list say so for such a file, in one line, and a chat request that names a Gemma 4 model gets a 400 instead of another
+  model's answer. With it go its drafter, its image and audio encoders, its chat format, its entries in the launchers
+  and in `setup`, Gemma 4 E4B as a transcript model, and the switches `ARC_G4_*`. The releases before this one keep
+  running it. Every other model computes what it did.
 - **A change in a chat of a few thousand tokens no longer reads it all again on a card the model barely fits.** Where a
   Qwen model's weights are decoded just in time (the 27B on a 12 GB card), the points the server can go back to were
   8,192 to 16,384 tokens apart, so a shorter prompt had none: another last question in a 5,100-token chat read 5,072

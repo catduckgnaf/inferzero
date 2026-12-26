@@ -288,7 +288,6 @@ class Service {
     p.set("device", npu ? "npu" : "gpu");
     p.set("max_minutes", max_seconds / 60);
     if (!asr_id.empty()) p.set("asr", asr_id);
-    if (!chat_asr_id.empty()) p.set("chat_asr", chat_asr_id);  // (Gemma 4 E4B as a transcript model)
     return p;
   }
 
@@ -297,14 +296,14 @@ class Service {
   bool read_options(const std::function<std::string(const char*)>& field, bool translate, whisper::Options& opt,
                     std::string& bad) const {
     std::shared_lock<std::shared_timed_mutex> eg(engines_mu_);  // (eng_, m_, asr_id: not while set_loaded frees them)
-    if (!eng_ && !asr_eng_ && !names_chat_asr(apic::strip_tag(field("model")))) {  // (Gemma 4 E4B needs neither)
+    if (!eng_ && !asr_eng_) {
       bad = "speech to text is unloaded: load Whisper or Qwen3-ASR again in the web UI's Settings (GPU memory)";
       return false;
     }
     opt.task = translate ? "translate" : "transcribe";
-    // the speech model: Qwen3-ASR unless the request names another one (Gemma 4 E4B, or Whisper itself); Whisper
+    // the speech model: Qwen3-ASR unless the request names Whisper itself; Whisper
     // when Qwen3-ASR is not loaded and for translations
-    const std::string mdl = apic::strip_tag(field("model"));  // (gemma4-e4b:latest, as audio_route)
+    const std::string mdl = apic::strip_tag(field("model"));  // ("whisper:latest", as audio_route)
     if (!eng_ && translate) {
       bad = "translations need Whisper: load it in the web UI's Settings (GPU memory)";
       return false;
@@ -313,17 +312,7 @@ class Service {
       bad = "model: Whisper is not loaded: load it in the web UI's Settings (GPU memory)";
       return false;
     }
-    if (names_chat_asr(mdl)) {
-      if (chat_asr_id.empty() || !chat_asr) {
-        bad = "model: no Gemma 4 E4B with its audio encoder among this server's models";
-        return false;
-      }
-      if (translate) {
-        bad = "model: Gemma 4 E4B transcribes here (translations: Whisper)";
-        return false;
-      }
-      opt.engine = "e4b";
-    } else if (names_asr(mdl) && asr_id.empty()) {
+    if (names_asr(mdl) && asr_id.empty()) {
       bad = "model: Qwen3-ASR is not loaded: load it in the web UI's Settings (GPU memory)";
       return false;
     } else if (names_asr(mdl) && translate) {
@@ -435,7 +424,7 @@ class Service {
       engine_now(opt);
       Whisper w(*this);
       auto run = [&](const std::vector<float>& a, const whisper::Options& o, const whisper::Progress& cb) {
-        return o.engine.empty() ? w.tr().run(a, o, cb) : o.engine == "e4b" ? chat_run(a, o, cb) : asr_run(a, o, cb);
+        return o.engine.empty() ? w.tr().run(a, o, cb) : asr_run(a, o, cb);
       };
       r = run(audio, opt, [&](double done, double total, const std::vector<whisper::Segment>& segs) {
         if (!stream) return !rs.client_gone();
@@ -2145,11 +2134,11 @@ class Service {
   std::string next_queued() const {  // (lib_mu_ held) the oldest
     std::string best;
     double bc = 0;
-    // (a job waits while speech to text is unloaded, unless Gemma 4 E4B writes it: they all failed one after another;
+    // (a job waits while speech to text is unloaded: they all failed one after another;
     //  set_loaded wakes the worker when one is loaded again)
     const bool speech = has_whisper() || asr_loaded();
     for (const auto& [k, m] : metas_)
-      if (m["status"].str() == "queued" && (speech || names_chat_asr(m["options"]["model"].str())) &&
+      if (m["status"].str() == "queued" && speech &&
           (best.empty() || m["created"].as_number() < bc)) {
         best = k;
         bc = m["created"].as_number();
@@ -2232,7 +2221,7 @@ class Service {
     opt.window_turn = [this](const std::function<void()>& f) { turn_.run(false, f); };
     // a live recording of several tracks (the microphone, the other side): each track transcribed alone, its segments
     // marked with its speaker, all of them merged by time (Qwen3-ASR: each track cut at pauses into ~25-s parts, a
-    // segment each, so the turns interleave; Gemma 4 E4B cut at pauses into 10-30-s parts, one or more tracks)
+    // segment each, so the turns interleave)
     const int tracks = std::max(1, (int)meta["tracks"].as_number(1));
     const fs::path src = dir / ("source." + meta["ext"].str());
     std::vector<std::vector<float>> audio;
@@ -2249,11 +2238,11 @@ class Service {
     auto last_save = t0;
     whisper::Result r;
     bool stopped = false;
-    std::string part_err;  // (a part of Qwen3-ASR / E4B failed twice: the text so far is saved, the job failed)
+    std::string part_err;  // (a part of Qwen3-ASR failed twice: the text so far is saved, the job failed)
     try {
       std::shared_lock<std::shared_timed_mutex> eg(engines_mu_);  // (no unload while it runs: set_loaded)
       engine_now(opt);
-      if (opt.engine != "e4b" && !eng_ && !asr_eng_) throw std::runtime_error("speech to text is unloaded");
+      if (!eng_ && !asr_eng_) throw std::runtime_error("speech to text is unloaded");
       Whisper w(*this);
       double before = 0;  // (the tracks done)
       for (size_t k = 0; k < audio.size() && !stopped && part_err.empty(); ++k) {
@@ -2273,10 +2262,9 @@ class Service {
           stopped = cancel_running_ || stop_;
           return !stopped;
         };
-        whisper::Result rk = opt.engine.empty()   ? w.tr().run(audio[k], opt, cb)
-                             : opt.engine == "e4b" ? chat_run(audio[k], opt, cb, &part_err, kChatPauseParts)
-                                                   : asr_run(audio[k], opt, cb, true, &part_err,
-                                                             audio.size() > 1 ? kAsrTrackPartSeconds : 0);
+        whisper::Result rk = opt.engine.empty() ? w.tr().run(audio[k], opt, cb)
+                             : asr_run(audio[k], opt, cb, true, &part_err,
+                                       audio.size() > 1 ? kAsrTrackPartSeconds : 0);
         const std::string who = audio.size() > 1 ? meta["speakers"][(int)k].str("Track " + std::to_string(k + 1)) : "";
         for (whisper::Segment& g : rk.segments) g.speaker = who;
         r.segments.insert(r.segments.end(), rk.segments.begin(), rk.segments.end());
@@ -2411,7 +2399,7 @@ class Service {
     int live_waiting_ = 0, demand_ = 0;
   };
 
-#include "server_whisper_asr.h"  // (Qwen3-ASR and Gemma 4 E4B: their public and private part)
+#include "server_whisper_asr.h"  // (Qwen3-ASR: its public and private part)
 
   // Whisper's transcriber on its engine (with gpu_turn); none when the service runs Qwen3-ASR alone, whose requests
   // read_options sends to it (tr() then throws instead of reaching a null engine)

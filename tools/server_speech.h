@@ -1,5 +1,5 @@
 // The server's speech side around its service (tools/server_whisper.h: Whisper, Qwen3-ASR, the transcript library):
-// starting it (--whisper, --asr), Gemma 4 E4B as a transcript model through the chat models, and the OpenAI audio
+// starting it (--whisper, --asr), and the OpenAI audio
 // endpoints (POST /v1/audio/transcriptions and /translations). Part of tools/server.cpp (included after
 // server_whisper.h, server_load.h and server_catalog.h); docs/qwen3-asr.md, docs/whisper-native.md.
 #pragma once
@@ -11,10 +11,10 @@
 
 namespace srvsp {
 
-// The chat request that has a model with an audio encoder (Gemma 4 E4B) transcribe or translate a clip (its bytes,
+// The chat request that has a model with an audio encoder transcribe or translate a clip (its bytes,
 // a file extension): the clip and an instruction in one user turn, no thinking, temperature 0 unless given. A cap of 8
-// tokens a second of audio (speech is ~4; max_tokens <= 0) and a mild repeat penalty unless given: greedy, Gemma 4 E4B
-// fell into a loop on a 29-s clip of mixed Indonesian and English and wrote 16,687 tokens in 489 s.
+// tokens a second of audio (speech is ~4; max_tokens <= 0) and a mild repeat penalty unless given: greedy, a small
+// model fell into a loop on a 29-s clip of mixed Indonesian and English and wrote 16,687 tokens in 489 s.
 inline Json audio_chat_body(const std::string& data, const std::string& ext, const std::string& model,
                             const std::string& language, const std::string& prompt, bool translate, double secs,
                             double temperature = 0.0, double max_tokens = 0, double repeat_penalty = 1.1) {
@@ -113,45 +113,6 @@ inline std::unique_ptr<srvwh::Service> start(const std::string& whisper_opt_in, 
   return wh;
 }
 
-// Gemma 4 E4B as a transcript model of the service (srvwh::Service::chat_run): a model of the catalog (or the loaded
-// one) with "E4B" in its name and its audio encoder; each part of a clip a chat request to it through dispatch, made
-// here without a connection (the server loads it when another model is loaded). The service's /props entry is set
-// again (so, cur_so, the loaded server's). Nothing when there is no such model.
-inline void attach_e4b(srvwh::Service& wh, const std::vector<ModelInfo>& catalog, Loaded* cur,
-                       std::function<void(const HttpRequest&, HttpResponse&)>& dispatch, ServeOpts& so, ServeOpts& cur_so) {
-  std::string e4b;
-  auto is_e4b = [](const std::string& n) { return lower_ascii(n).find("e4b") != std::string::npos; };
-  for (const ModelInfo& m : catalog)
-    if (e4b.empty() && m.supported && m.audio && m.arch == "gemma4" && (is_e4b(m.name) || is_e4b(m.file))) e4b = m.alias;
-  if (e4b.empty() && cur && cur->srv && cur->srv->has_audio() && is_e4b(cur->alias)) e4b = cur->alias;
-  if (e4b.empty()) return;
-  wh.chat_asr_id = e4b;
-  wh.chat_asr_slots = [&so] { return so.eo.slots; };  // (--slots, also for the model loaded later; POST /slots changes it)
-  wh.chat_asr =[&dispatch, e4b](const std::string& wav, double secs, const std::string& lang, const std::string& context) {
-    HttpRequest rq;
-    rq.method = "POST";
-    rq.path = "/v1/chat/completions";
-    rq.local_peer = true;
-    rq.headers["content-type"] = "application/json";
-    // (the speech service's own request: a model switch for it is not the user's choice, server.cpp leaves
-    //  last-model.txt as it is)
-    rq.headers["x-arc-speech"] = "1";
-    rq.body = audio_chat_body(wav, "wav", e4b, lang, context, false, secs).dump();
-    HttpResponse rs(plat::kNoSocket);
-    int status = 0;
-    std::string out;
-    rs.on_send = [&](int st, const std::string& b) { status = st; out = b; };
-    dispatch(rq, rs);
-    Json j;
-    Json::try_parse(out, j);
-    if (status != 200) throw std::runtime_error("Gemma 4 E4B: " + j["error"]["message"].str("HTTP " + std::to_string(status)));
-    return j["choices"][0]["message"]["content"].str();
-  };
-  so.whisper_props = wh.props();
-  cur_so.whisper_props = so.whisper_props;
-  if (cur && cur->srv) cur->srv->whisper_props_ = so.whisper_props;
-}
-
 // What the audio endpoints need of the server around them.
 struct AudioRoute {
   srvwh::Service* wh = nullptr;                                     // the speech service (null: --whisper off)
@@ -160,7 +121,7 @@ struct AudioRoute {
   std::function<void(HttpResponse&)> no_model;                      // the answer then
   std::function<void(const HttpRequest&, HttpResponse&)>* dispatch = nullptr;
 };
-// POST /v1/audio/transcriptions and /translations (multipart upload): the speech service (Qwen3-ASR, Gemma 4 E4B,
+// POST /v1/audio/transcriptions and /translations (multipart upload): the speech service (Qwen3-ASR,
 // Whisper itself; translations Whisper's) unless the request names another chat model (400 then); without the
 // service, the clip goes to a chat model with an audio encoder (the speech service's models named: 400). False when
 // the request is not one of them.
@@ -179,18 +140,18 @@ inline bool audio_route(const HttpRequest& rq, HttpResponse& rs, const AudioRout
   // (nothing of the service loaded: as without it, unless the request names one of its models. Every server has the
   //  service now, to load speech models from Settings)
   const bool live = a.wh && (a.wh->has_whisper() || a.wh->asr_loaded());
-  if (a.wh && ((live && !chat_model) || a.wh->names_chat_asr(want))) {
+  if (live && !chat_model) {
     a.wh->handle(rs, form, translate);
     return true;
   }
-  // (with the speech service only its models transcribe, and Whisper translates: Gemma 4 12B, which hears audio
-  //  without an encoder, wrote a translated summary of the user's recording and garbled a clear one; the user's
+  // (with the speech service only its models transcribe, and Whisper translates: a 12B chat model that hears audio
+  //  wrote a translated summary of the user's recording and garbled a clear one; the user's
   //  choice, 2026-10-28)
   if (live) {
     rs.send(400, "application/json",
             std::string("{\"error\":{\"message\":\"model: ") +
                 (translate ? "translations take Whisper (no model, whisper-1 or whisper)"
-                           : "transcription takes qwen3-asr (the default), whisper or Gemma 4 E4B (" + a.wh->chat_asr_id + ")") +
+                           : "transcription takes qwen3-asr (the default) or whisper") +
                 "\",\"type\":\"invalid_request_error\"}}");
     return true;
   }

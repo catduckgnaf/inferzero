@@ -283,8 +283,9 @@ don't have it (3.5):
 
 A model that reads images, audio or speech brings an encoder: a projector file next to the model (`mmproj-*.gguf`),
 or a speech model of its own. The ones here are:
-- **vision:** Qwen3-VL's ViT (`zero/vision_qwen3vl.h`) and Gemma 4's (`zero/vision_gemma4v.h`);
-- **audio:** Gemma 4's conformer (`zero/audio_gemma4a.h`) and Qwen3's (`zero/audio_qwen3a.h`);
+- **vision:** Qwen3-VL's ViT (`zero/vision_qwen3vl.h`), Muse Glimmer's (`zero/vision_glimmer.h`) and Inkling 2's
+  (`zero/vision_inkling2.h`);
+- **audio:** Qwen3's (`zero/audio_qwen3a.h`);
 - **speech:** Qwen3-ASR (`zero/asr_qwen3.h`) and Whisper (`zero/whisper_engine.h`).
 
 Their kernels are `ops_vit.cl`, `asr.cl` and `whisper.cl`. A new encoder, or a new model using an existing one, must
@@ -370,7 +371,7 @@ attention kernels are its own; for a new model's attention, follow `zero/engine_
   - something the shared layer lacks (another norm, FFN or weight layout) is added there, for every encoder, not
     written a second time in the model's file. The matrix products and the attention go through `linear_f16` and
     `vit_attention` (`zero/gemm/strategies/`), so they get every GPU kind's form, XMX included;
-  - a layer of another shape (Gemma 4's audio conformer, with a convolution in each layer) may keep its own chain, on
+  - a layer of another shape (an audio conformer, with a convolution in each layer) may keep its own chain, on
     the same products;
   - its kernels go in `ops_vit.cl` (vision) or a part of its own;
   - its f32 reference goes in `tools/<name>_ref.cpp`;
@@ -382,7 +383,7 @@ attention kernels are its own; for a new model's attention, follow `zero/engine_
 
 - **No new GEMM or GEMV kernel, and no copy of an existing kernel with small changes.** If an existing kernel needs a
   variant, add a `-D` build option to it: off by default, and the kernel bit for bit unchanged without it.
-- **No change to another model's results.** A Qwen3.5 dense model, a mixture-of-experts model and Gemma 4 give the
+- **No change to another model's results.** A Qwen3.5 dense model, a mixture-of-experts model and Muse Glimmer give the
   same logits before and after the branch (`runz --dump-logits`, hashes equal, on one GPU and under `ARC_TP_SIM` with
   `--gpus 2`). The hashes go in the pull request.
 - **No new `ARC_*` switch** unless a measurement needs one. Fewer is the goal.

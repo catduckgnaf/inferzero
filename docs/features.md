@@ -25,7 +25,7 @@ the generation, decides how long each answer takes.
 
 Mixture-of-experts models stream their experts from the SSD into a GPU cache while the GPU computes; only the
 experts in use stay in memory. Qwen3.6 35B-A3B runs with a 131K-262K context; Qwen3.8 Flash Next (52 GB of experts)
-runs on a 32 GB laptop; Gemma 4 26B-A4B, Qwen4 35B-A3B (experimental) and Inkling 2 Mini likewise.
+runs on a 32 GB laptop; Qwen4 35B-A3B (experimental) and Inkling 2 Mini likewise.
 
 - **On discrete cards, a RAM tier** keeps experts read from the SSD in RAM too (`--expert-ram-gb N`, sized
   automatically). Since 2026-12-04 it holds the experts the GPU's cache does not (`ARC_XTIER_COMP`, `=0` the old
@@ -60,7 +60,7 @@ runs on a 32 GB laptop; Gemma 4 26B-A4B, Qwen4 35B-A3B (experimental) and Inklin
 
 ## 3. Speculative decoding that never changes the answer
 
-The model's MTP block, the Gemma 4 assistant drafters and the DFlash2 block drafter guess several tokens; the model
+The model's MTP block and the DFlash2 block drafter guess several tokens; the model
 checks them in one pass and keeps only those it would have chosen. Python code on the 35B runs at ~50 tok/s with
 DFlash2, and the text is identical to plain decoding.
 
@@ -126,17 +126,15 @@ A new message processes only itself:
   message is no longer processed again on every request. A system prompt that quotes a chat template's markers (a
   document about chat formats) resumes at its real end too (2026-12-20): a later question on a 32,592-token document
   took 0.7 s instead of 4.0 s on the laptop's Qwen3.5 4B.
-- **Gemma 4** (since 2026-10-31): a tool call is rendered without its reasoning every turn, so the prompt does not
-  change before the tool results, and the snapshots keep a copy of the sliding-window rings, so the cache goes back
-  further than the rings reach. After a 20K-token tool result, a one-line follow-up on Gemma 4 E4B took 0.8 s
-  (38.4 s before).
+- **Models with sliding windows**: the snapshots keep a copy of the sliding-window rings, so the cache goes back
+  further than the rings reach.
 - **Session cache**: other conversations are saved to disk and loaded when they come back (8 GB for all models
   together by default, set in the launcher or with `-SessionCacheGb`; other models' oldest go first); **system
   prompts** are kept on disk per project (Pi).
 - **Counting a prompt** without answering it: `POST /v1/chat/completions/input_tokens`, tools, images and audio
   included (2026-12-17).
 - **Two conversations at once** (`--slots 2`, up to 8): their next tokens run in one engine pass (27B prose 7.3 ->
-  10.5 tok/s together, Gemma 4 26B 19.8 -> 26.2). Qwen4 in its precise mode batches too since 2026-12-10 (4 slots on
+  10.5 tok/s together). Qwen4 in its precise mode batches too since 2026-12-10 (4 slots on
   the laptop: 1.73-1.80x the total speed of one; not yet with `--mtp`). Inkling 2 runs one slot. A batched
   verification holds at most 8 rows, so each answer equals what it gets alone: two MTP conversations (1 + 3 rows
   each) share a pass, DFlash2 conversations take turns (after 2026.12.21.03).
@@ -153,8 +151,7 @@ Markdown, CSV), and every answer says which section or page it comes from:
 - For **all** of a long document (a summary, a review, its weak points) **`digest_file`** has the server read it
   part by part with the loaded model, each section (or function, in source files) kept whole, and returns notes of
   every part with their pages. The notes are saved as `<name> (notes).md` in the chat's files, so the next
-  question reads them at once. With a 16K context: README.md (57 KB) 3 parts in 3 minutes on Qwen3.5 4B; a 159 KB
-  source file 4 parts on Gemma 4 E4B.
+  question reads them at once. With a 16K context: README.md (57 KB) 3 parts in 3 minutes on Qwen3.5 4B.
 - **Scanned PDFs**: the loaded vision model transcribes the pages when they are read, and the text is kept with
   the file.
 - The model also **writes** files: DOCX, PDF, RTF and XLSX from Markdown (tables become sheets, Rp amounts and
@@ -181,7 +178,7 @@ as tables; `tabel`, `rumus`, `json: tanggal, total`).
 ## 8. Tool calls that stay well formed
 
 While a model writes a tool call, only tokens that keep it valid for the tool's JSON schema are drawn (Qwen and
-Gemma 4 formats): no lost required argument, no argument in the wrong place, enum values only. The rest of the call
+NemoChonk formats): no lost required argument, no argument in the wrong place, enum values only. The rest of the call
 is the model's own choice. The check runs 4-41x faster since 2026-12-02. A Qwen model's
 call counts even when it forgets to close its reasoning first (2026-12-17); when it stops inside its reasoning, the
 server closes it and the model goes on to its answer or tool call, never to an empty reply (2026.12.20.02, #215).
@@ -202,7 +199,7 @@ the user), chats search.
 - **Downloads**: with Web search on, the model can save a file of any type from the web to the chat's files
   (2026-12-15).
 - **Talk**: the microphone stays open, the answer is spoken sentence by sentence, can be interrupted, and looks
-  things up while it talks (Gemma 4 E4B / 12B hear the audio themselves; Qwen3-ASR writes it down for any model).
+  things up while it talks (Qwen3-ASR writes your speech down for any model).
 - **Transcripts and Meetings**: audio and video files, recordings from the browser (microphone or a tab, mono or
   stereo, WAV, MP3 or M4A at a chosen bitrate) and meeting recordings, with speakers and times.
 - **One chat on several devices** (2026-12-24): an answer is shown on every device while it is written and goes on when
@@ -226,7 +223,7 @@ the user), chats search.
 
 ## 9a. Pictures
 
-Qwen3.5 / 3.6 / 3.8, Qwen4, Flash Next, Gemma 4, Muse Glimmer and Inkling 2 (since 2026-12-18, one GPU) read pictures
+Qwen3.5 / 3.6 / 3.8, Qwen4, Flash Next, Muse Glimmer and Inkling 2 (since 2026-12-18, one GPU) read pictures
 with their projector (`mmproj`) next to the model. The encoder runs on the GPU, also when the model is split over
 several.
 
@@ -249,15 +246,14 @@ several.
 
 ## 10. More hardware
 
-- **NPU next to the GPU** for prompts (`--npu on`): Qwen3.8 27B +15 %, Gemma 4 12B +10 %
+- **NPU next to the GPU** for prompts (`--npu on`): Qwen3.8 27B +15 %
   ([npu-experiment.md](npu-experiment.md)).
 - **Several GPUs** for one model (`runz` / `serverz --gpus N`):
   - `--split tensor` (the default) cuts every layer over the GPUs: Qwen dense, the 35B-A3B, Flash Next, Qwen4,
     DeepSeek-V4.1-Flash, Inkling 2 (2026-12-18) and Muse Glimmer (2026-12-20). Each GPU reads 1/N of the weights per
     token, and the KL on 2-4 shards matches one GPU's.
   - `--split layer` (since 2026-11-21) gives each GPU a range of layers, for slow links, unlike cards and models one
-    card cannot hold: every model but DeepSeek-V4.1, Gemma 4 since 2026.12.24.01 (its 31B on Pro B50s: 1.1 tok/s on one
-    card, 9.9 on two, 22.6 with its drafter, #285). Without
+    card cannot hold: every model but DeepSeek-V4.1. Without
     `--tensor-split a,b,...` the shares follow each GPU's free memory (2026-12-10). On two A770s, one in a PCIe 3.0
     x4 slot, Qwen4 generated 42.0 tok/s by layers against 16.9 on the tensor split.
   - batched slots, images (2026-12-15) and MTP drafting (`--mtp`, 2026-12-10 by tensors, 2026-12-16 by layers) work
