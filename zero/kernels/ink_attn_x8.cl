@@ -1,7 +1,7 @@
 // ink_attn_x8: Inkling 2's prompt attention on 8-lane XMX (Alchemist, the Arc 140T), on f16 DPAS: ink_attn_x.cl's for
 // 16 lanes, arranged for GPUs without 2D block reads (QUEUE: Inkling's prompt attention for 8-lane XMX). The
 // engine runs its local form (32 keys, 10 groups of rows, 2 loaders) with the attention plan's tile=3 on 8-lane XMX
-// (zero/xe2/engine_ink_x.h, 2026-12-18); bench/pp_kit.cpp times every form. tile.h.cl goes in front.
+// (zero/gemm/strategies/ink_attn.h, 2026-12-18); bench/pp_kit.cpp times every form. tile.h.cl goes in front.
 //
 // A sub-group takes 8 rows of one query head and walks the keys in spans of 16, a span's keys as two halves of 8:
 //   scores  S[8 rows][8 keys] += Q[8][16 dims] . K[16 dims][8 keys], 8 products a half
