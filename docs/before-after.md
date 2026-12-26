@@ -694,7 +694,7 @@ That property is what every speed change is held to:
   GSQ-RCO IQ3_S over two simulated B60s (`serverz --plan-gpus "1,2"`, the laptop, nothing loaded): 33 s -> 1.0 s, the
   same plan text. A load that is not dry takes the code it took.
 - **2026-12-24, probes, no engine route: the expert tile with narrow weights and with one scale a column and a token**
-  (catduckgnaf, `queue_catduckgnaf.md` item 1b; `bench/pp_kit_narrow.h` / `.cl`: `pp_kit narrow`;
+  (catduckgnaf, PR #297; `bench/pp_kit_narrow.h` / `.cl`: `pp_kit narrow`;
   `bench/dpas_narrow.cpp`; `tools/ref_forward.cpp` `REF_EXPW=snap` or `one2` to `one8`). The engine's tile takes a
   scale per 32 values, so its sums leave the DPAS accumulators every 32 values. With one scale a column and a token
   they stay there. 16-lane XMX only; the engine is unchanged.

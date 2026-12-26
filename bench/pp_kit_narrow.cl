@@ -1,5 +1,5 @@
 // The 16-lane XMX expert tile with narrow weights and with its scales out of the loop (bench/pp_kit_narrow.h; not used
-// by the engine; queue_catduckgnaf.md item 1b). The tile list, slots and outputs are gemm.cl's -DMOE_TILES.
+// by the engine; PR #297). The tile list, slots and outputs are gemm.cl's -DMOE_TILES.
 // -DWB=8 / 4 / 2: bits a stored weight, in the DPAS's own order: a column's 32 values are WB consecutive words of its
 //   lane, so a chunk of 64 values is 2 * WB block-read words and nothing is unpacked.
 // -DWB=6: the IQ2 codebooks' values +-8, +-25, +-43 exactly, as 2 w = 17 q + r: q = +-1, +-3, +-5 in 4 bits, r = +-1 in
