@@ -13,7 +13,7 @@ static void check(const char* what, bool ok, uint32_t a, uint32_t b, int q8) {
 static bool before(uint32_t t) { return is_w8_type(t) && t != GGML_Q8_0 && t != GGML_Q4_0 && w8_variant(t) < 2; }
 
 int main() {
-  const uint32_t added[] = {GGML_Q8_0, GGML_Q4_0, GGML_IQ4_NL, GGML_Q5_0};
+  const uint32_t added[] = {GGML_Q8_0, GGML_Q4_0, GGML_IQ4_NL, GGML_Q5_0, GGML_MXFP4};
   for (uint32_t t = 0; t < 64; ++t)
     for (int q8 : {0, 1, 2}) {
       bool is_added = false;

@@ -5,9 +5,11 @@
 
 namespace gemm {
 // The types ARC_MOE_GEMM_Q8=1 / 2 lets in: the GEMM's native Q8_0 form (QTYPE 8), which decode_w8 writes exactly for
-// them. Not NVFP4 (folded per 32 there) nor the types with mins (Q4_1, Q5_1)
+// them (MXFP4: integers of -12 .. 12 times a power of two per 32). Not NVFP4 (folded per 32 there) nor the types
+// with mins (Q4_1, Q5_1)
 inline bool moe_q8_type(uint32_t t, int q8) {
-  return q8 != 0 && (t == GGML_Q8_0 || t == GGML_Q4_0 || t == GGML_IQ4_NL || t == GGML_Q5_0);
+  return q8 != 0 && (t == GGML_Q8_0 || t == GGML_Q4_0 || t == GGML_IQ4_NL || t == GGML_Q5_0 ||
+                     t == GGML_MXFP4);
 }
 // One matrix (gate, up or down) in a one-pass model
 inline bool moe_gemm_type(uint32_t t, int q8) {

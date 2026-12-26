@@ -81,6 +81,31 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-26, MXFP4 experts on the prompt's faster path in one-pass models** (`moe_q8_type`,
+  `zero/gemm/expert_types.h`). They joined the types that decode + GEMM and moe_rg take with one scale per 32 values;
+  before, their gate / up ran per tile in every prompt chunk, and from 1,280 rows a chunk the down too. Not bit for bit:
+  the paths round differently. NemoChonk UD-Q4_K_XL, `--fast`, measured on `feat/nemochonk-features` at 399004bd:
+
+  | tok/s, Linux | Before | After |
+  |---|---|---|
+  | B60 + 4x B50, `--split layer`, 12K prompt, A B B A, two passes each | 448, 448, 448, 450 | 763, 761, 763, 760 |
+  | the same, one chat, code / story, drafting | 38-39 / 31-32 | 38-39 / 31-32 |
+  | one B60, most experts in RAM or on the SSD, 4K prompt, mean of 6 (range) | 362 (341-402) | 416 (384-444) |
+
+  | KL against f32, mean (max) | Before | After | Same top token |
+  |---|---|---|---|
+  | C++, 480 positions | 0.00208 (0.089) | 0.00197 (0.039) | 472 / 471 |
+  | C++, 2,048 | 0.00152 (0.089) | 0.00157 (0.061) | 2,022 / 2,026 |
+  | prose, 480 | 0.00297 (0.095) | 0.00309 (0.093) | 467 / 465 |
+  | prose, 2,048 | 0.00250 (0.095) | 0.00245 (0.093) | 1,997 / 1,996 |
+  | Markdown tables, 480 | 0.00246 (0.016) | 0.00409 (**0.418**) | 473 / 474 |
+  | Markdown tables, 2,048 | 0.00222 (0.036) | 0.00270 (**0.418**) | 2,001 / 1,994 |
+  | eight beginnings of 64 tokens | 0.00486 (0.093) | 0.00510 (0.061) | 496 / 495 of 512 |
+
+  The 0.418 is position 7 of the tables: 22 of 28 expert layers choose other experts there than before, and it leaves
+  the precise run at layers 13 to 15 (#283). `gemm_check --stage values` (new) finds no difference between decode_w8 and
+  the file in 56.6 million values. `ARC_MOE_GEMM_Q8=0` gives the old logits. Memory: about 0.2 GiB a card.
+
 - **2026-12-26, Qwen4's one-scale experts, two-plane H8 products and one-pass down projection on every Alchemist card**
   (`precise_one`, `hc_w8_one`, `zero/gemm/kind_defaults.h`; Antiquete, #321). Both defaults asked for the A770's 4,096
   threads, although every Alchemist card runs the same 8-lane DPAS kernels. Now they follow the kind and DPAS. The

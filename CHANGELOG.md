@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Long prompts are faster on MoE files with MXFP4 experts in the fast mode.** Their experts took the slower per-tile
+  kernels, which the start of the server said ("slower expert kernels"). They now take the same path as the other types
+  with one scale per 32 values. NemoChonk UD-Q4_K_XL on a B60 and four B50s (`--split layer`): a 12K prompt from 449 to
+  762 tokens/s. `ARC_MOE_GEMM_Q8=0` turns it off. The precise mode is as before.
 - **Qwen4's faster prompts on every Alchemist card, not on the A770 alone.** In the default and precise modes the A750,
   A580, A380 and the smaller cards now take the experts with one scale and the wide H8 products, and in fast mode the
   mixers' down projection in one pass, as the A770 does since 2026-12-24 and 25. On Antiquete's A750 a 30,121-token
