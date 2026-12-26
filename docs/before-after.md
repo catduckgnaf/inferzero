@@ -81,6 +81,17 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-26, the split DPAS works in the 8-lane expert kernels, still opt-in** (`ARC_MOE_DPASW=1` with
+  `ARC_MOE_X8=1` or `ARC_MOE_RG_XMX=1`). The tile loop of `gemm_x8.cl` and of `moe_rg` was bounded by the work-group's
+  own id, so the compiler turned the fused pair off (`require_disable_eufusion`) and each sub-group got its own four
+  activation rows twice; the start check then kept DP4a, so no answer was wrong. The bound now goes through
+  `work_group_broadcast`, in the split build only. The box's A770, Linux, Qwen3.6 35B-A3B UD-IQ4_XS, a 4,096-token
+  prompt chunk, GPU ms, plain / split / split / plain, with `ARC_XMX_FORCE=1`: `gemm_x8` 2,253 / 1,858 / 1,854 / 2,247
+  (-17 %), `moe_rg` 2,254 / 1,807 / 1,794 / 2,217 (-19 %). The default there, DP4a after the speed check, needs
+  1,568 / 1,563, so it stays the default, on the 140T / 130T too, where these kernels are also only a switch. The
+  logits are equal, plain and split, for both kernels at chunks of 4,096, 2,048 and 512, code and prose, with the split
+  form named in the log. `tests/test_dpasw_pairs.sh`: 17 forms on dg2-g10 and on arl-h, all paired, 0 spills. The
+  memory is the same.
 - **2026-12-26, MXFP4 experts on the prompt's faster path in one-pass models** (`moe_q8_type`,
   `zero/gemm/expert_types.h`). They joined the types that decode + GEMM and moe_rg take with one scale per 32 values;
   before, their gate / up ran per tile in every prompt chunk, and from 1,280 rows a chunk the down too. Not bit for bit:

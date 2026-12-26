@@ -166,6 +166,8 @@ saves a round trip; most items take a minute on a small change.
   - local memory sized for an explicit work-group size;
   - register spills counted (ocloc 26.40, `tools/kernel_isa.sh`, for DG2 and BMG) and named in the description; a form
     that spills is fine where it measures faster ([docs/spills.md](docs/spills.md), "The rule");
+  - a kernel with the split DPAS (dpasw, Alchemist and the 140T / 130T) has its line in `tests/test_dpasw_pairs.sh`,
+    which fails where the compiler turned the fused pair off;
   - **no more kernel launches than the budget:** `tests/test_launch_budget.ps1` (on Linux
     `tests/test_launch_budget.sh`, the same checks and rows) passes on your card's rows
     (`tests/launch_budget.txt`: a generated token's launches and a 512-row prompt chunk's, per model). A count above its
