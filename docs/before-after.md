@@ -81,6 +81,31 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-26, opt-in 2-GPU layer-split prompt chunk pipeline (`ARC_PP_PIPE=1`, #319)** (bit for bit; off by default,
+  no extra threads or host buffers when off). On a linear 2-GPU `--split layer` run with all experts VRAM-resident,
+  stage 0 (GPU 1) runs chunk `c + 1` while stage 1 (GPU 0) runs chunk `c`, using two lazy 4,096-row host buffers
+  (256 MiB fixed for Qwen4 vs 512 MiB at 16K / 1,024 MiB at 32K serial; falls back serially on OOM). No kernels
+  changed; `--slots 2` and partial expert caches stay serial. `runz --dump-logits` matches bit for bit across Qwen4
+  balanced / fast, Tiel-Coder 35B and Qwen3.5-9B. 2x Arc A770 16 GB, Windows 11, driver `32.0.101.9261`, warm A/B/B/A
+  (`--gpus 2 --split layer --n 64`, no `--prof`):
+
+  | Case | TTFT `=0` -> `=1` (ms) | Prompt tok/s `=0` -> `=1` | Gen tok/s `=0` -> `=1` |
+  |---|---:|---:|---:|
+  | Qwen4 balanced 8K plain | 5,970.9 -> 4,697.7 (-21.3 %) | 1,372.0 -> 1,743.9 | 37.06 -> 37.19 |
+  | Qwen4 balanced 16K plain | 11,420 -> 7,598 (-33.5 %) | 1,435 -> 2,156 | 37.61 -> 37.66 |
+  | Qwen4 balanced 32K plain | 23,291 -> 13,712 (-41.1 %) | 1,407 -> 2,390 | 37.08 -> 37.19 |
+  | Qwen4 balanced 8K MTP | 5,669.3 -> 4,422.9 (-22.0 %) | 1,445.0 -> 1,852.2 | 55.30 -> 55.79 |
+  | Qwen4 balanced 16K MTP | 11,465.1 -> 7,511.2 (-34.5 %) | 1,429.0 -> 2,181.3 | 50.49 -> 50.51 |
+  | Qwen4 balanced 32K MTP | 24,144.4 -> 14,340.5 (-40.6 %) | 1,357.2 -> 2,285.0 | 46.79 -> 46.73 |
+  | Qwen4 balanced 16K `ARC_BATCH=0` | 12,355 -> 8,150 (-34.0 %) | 1,326 -> 2,010 | 11.44 -> 11.41 |
+  | Qwen4 fast 8K plain | 3,692.0 -> 2,942.1 (-20.3 %) | 2,218.9 -> 2,784.5 | 50.67 -> 50.84 |
+  | Qwen4 fast 16K plain | 6,729.2 -> 4,635.6 (-31.1 %) | 2,434.8 -> 3,534.4 | 50.45 -> 50.74 |
+  | Qwen4 fast 32K plain | 13,459.9 -> 8,146.8 (-39.5 %) | 2,434.5 -> 4,022.2 | 49.97 -> 49.85 |
+  | Tiel-Coder 35B 16K MTP | 5,190.9 -> 3,349.0 (-35.5 %) | 3,156.3 -> 4,892.3 | 90.17 -> 89.77 |
+
+  `serverz --gpus 2 --split layer --ctx 40960 --mtp`, 22,989-tok source: balanced TTFT 16.71 s -> 10.24 s (-38.7 %,
+  identical MTP 141/248 and text), fast (`ARC_MTP_AUTO=0`) TTFT 9.66 s -> 5.94 s (-38.5 %, identical MTP 141/248).
+
 - **2026-12-26, how much of a MoE model's KL is its router's near-ties (measured, no change to the engine)**
   (`tools/ref_forward` `REF_ROUTES_IN`: the f32 reference takes the experts the engine chose, from
   `ARC_DUMP_ROUTES`; it prints how many choices differ from its own and how far each lies below its cut;

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Opt-in 2-GPU `--split layer` prompt chunk pipeline (`ARC_PP_PIPE=1`, #319):** off by default with zero overhead
+  when off and bit-identical logits. Overlaps stage 0 chunk `c + 1` with stage 1 chunk `c` on 2-GPU linear splits
+  whose experts fit in VRAM, cutting TTFT 20-41 % on 2x A770 16 GB (Windows 11, Qwen4 35B balanced / fast and
+  Tiel-Coder 35B, 8K-32K prompts; generation flat). `--slots 2`, partial caches and 3+ GPUs stay serial.
+
 - **A change in a chat of a few thousand tokens no longer reads it all again on a card the model barely fits.** Where a
   Qwen model's weights are decoded just in time (the 27B on a 12 GB card), the points the server can go back to were
   8,192 to 16,384 tokens apart, so a shorter prompt had none: another last question in a 5,100-token chat read 5,072
