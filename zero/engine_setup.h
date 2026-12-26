@@ -985,8 +985,8 @@
       // (XMX slower than DP4a in the speed check of an iGPU: the GPU's own defaults, as on one without XMX)
       if (got.slow) xe2_ = false;
     }
-    // (ARC_MOE_XW8=1 on an 8-lane iGPU whose XMX is off (its start check refused it): moe_xw8's tiles checked alone (xmx_check mode 2) and used by themselves, the dense
-    //  GEMMs on DP4a as before. Once per kind of GPU in a process. The Researcher's review of 365ef767)
+    // (ARC_MOE_XW8=1 on an 8-lane iGPU whose XMX is off (its start check refused it): moe_xw8's tiles checked
+    //  alone (xmx_check mode 2) and used by themselves, the dense GEMMs on DP4a as before. Once per kind of GPU in a process. The Researcher's review of 365ef767)
     // (ARC_MOE_XW8_TEST=2 / 3, a test on an 8-lane iGPU without XMX (the 125H): this path with the DPAS emulated, right
     //  / wrong, as ARC_XMX_TRY=2 / 3 are for the rest, which they would turn on)
     moe_xw8_solo_ = false;
@@ -1428,7 +1428,8 @@
       const bool spd_env = getenv("ARC_XMX_SPEED") && atoi(getenv("ARC_XMX_SPEED")) != 0;
       const bool force = getenv("ARC_XMX_FORCE") && atoi(getenv("ARC_XMX_FORCE")) != 0;
       // (also discrete cards with 8-lane DPAS, the Alchemist A-series: gemm_x8 lost 1.6x on a 140T and is unmeasured there)
-      if (mode == 0 && bad.empty() && !force && !p140_ && (spd_env || (cl_.sg8 && !zrt::integrated() && !getenv("ARC_XMX_TRY")))) {
+      if (mode == 0 && bad.empty() && !force && !p140_ &&
+          (spd_env || (cl_.sg8 && !zrt::integrated() && !getenv("ARC_XMX_TRY")))) {
         const int SM = 512, SN = 17408, SK = 5120, sng = SN / 16, snsb = SK / 256;
         std::vector<uint32_t> sw((size_t)sng * snsb * 4 * 16 * 16), sh((size_t)sng * snsb * 10 * 16);
         for (auto& v : sw) v = rnd();

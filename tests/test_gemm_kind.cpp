@@ -322,7 +322,8 @@ int main() {
     for (int k = 0; k < (int)K::Count; ++k)
       if ((K)k != K::XeHPG && (K)k != K::XeLPGPlus) other_d2 = other_d2 || d((K)k, 0).hc_down2;
     def("hc_down2 on Alchemist and the 140T with DPAS only (2026-12-23, 2026-12-26)",
-        d(K::XeHPG, 4096).hc_down2 && d(K::XeLPGPlus, 1024).hc_down2 && !gemm::defaults_for(K::XeHPG, false, 4096, false).hc_down2 && !other_d2);
+        d(K::XeHPG, 4096).hc_down2 && d(K::XeLPGPlus, 1024).hc_down2 &&
+            !gemm::defaults_for(K::XeHPG, false, 4096, false).hc_down2 && !other_d2);
   }
   {
     bool other_ux8 = false;

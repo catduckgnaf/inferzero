@@ -642,9 +642,9 @@ inline int batch_default(Kind k, bool integrated, bool sg8, Kmd kmd) {
 // on by default on the iGPUs with the same XMX since 2026-12-26, without a timing there (the user: "make them active on
 // iGPU that has XMX according to their architecture"). The numbers in defaults_for are the cards'. An owner's older
 // "slower" there does not keep a form off (the user, the same day: those timings came before H8 wide and DPAS / DPASW).
-// They were: the 140T's hc_down2 on DP4a (hc_down +32 %) and attn_fa's fz 1 (#127), a 130V's hc_cnorm with hc_upmix (600
-// against 622 tok/s, #128), a B390's gdn_ahead (17.5-18.5 against 10.4-11 ms a layer) and moe_lean_dn2d (2.95 against
-// 2.78 ms, #126). Off there all the same:
+// They were: the 140T's hc_down2 on DP4a (hc_down +32 %) and attn_fa's fz 1 (#127), a 130V's hc_cnorm with hc_upmix
+// (600 against 622 tok/s, #128), a B390's gdn_ahead (17.5-18.5 against 10.4-11 ms a layer) and moe_lean_dn2d (2.95
+// against 2.78 ms, #126). Off there all the same:
 //  - what fills a card's threads (an A770 has 4,096, a 140T 1,024, a B390 fewer than a B60): gemv_v_rows and
 //    gemv_rows 2, hc_down_wave, the GEMVs' rows by thread count;
 //  - what is about a card's own memory or its link: the GEMVs' reads ahead (gemv_pf, ink_gemv_pf), attn_dsplit from
