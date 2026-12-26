@@ -189,6 +189,9 @@ struct Hparams {
   bool one_mixer = false, mamba2 = false;
   int n_embd_file = 0;
   float mamba_eps = 0.0f;  // (ssm_norm's eps; eps is the padded rows')
+  // (drafts only while at most this many conversations generate, more make plain steps in one pass; 0: any number. Set
+  //  for a model once it is measured: tok/s in all with and without drafts, by the number of conversations)
+  int draft_chats = 0;
   int hce() const { return hc_n * n_embd; }  // residual floats per token
   int gdn_vd() const { return ssm_nv > 0 ? ssm_d_inner / ssm_nv : 0; }  // (a head's values: Qwen's 128)
   int gdn_nab() const { return (1 + gdn_steps) * ssm_nv; }  // (alpha, and a beta an update)
