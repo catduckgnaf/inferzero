@@ -360,7 +360,8 @@ elseif (-not (Test-Path .\bin\make_tiny_nanbeige.exe) -or -not (Test-Path .\bin\
   }
 }
 # NemoChonk on a small model of random weights (tools/make_tiny_nemochonk.cpp): the prompt's KL and token by token in
-# its one form and in the two passes of ARC_FN_Q2=1, the same with the experts on the CPU, slots, snapshots; two shards. Every weight type and form, on Linux:
+# its one form and in the two passes of ARC_FN_Q2=1, the same with the experts
+# on the CPU, slots, snapshots; two shards. Every weight type and form, on Linux:
 # tests/test_tiny_nemochonk.sh
 if ($SkipGpu) { Skip "NemoChonk on a small model" "-SkipGpu" }
 elseif (-not (Test-Path .\bin\make_tiny_nemochonk.exe) -or -not (Test-Path .\bin\ref_forward.exe)) {

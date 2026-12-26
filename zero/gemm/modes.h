@@ -48,8 +48,8 @@ inline ModeForm mode_form(ModeKind k, int mode, bool nc_two = false) {
   // (not one_scale: its experts are padded to 768 rows, which that tile does not take)
   constexpr ModeForm kFlashNext[3] = {
       {0, KvForm::Own, false, false}, {1, KvForm::F16, true, false}, {2, KvForm::Int8Blocks, true, false}};
-  // (NemoChonk: one pass passes mode 1's limits too, so it is every mode's form. UD-IQ2_XXS, 2,304 positions, a B580 and
-  //  an A770: KL 0.0027 prose, 0.0029 code, 99.0 / 98.9 % the same top token; the two passes 0.0002-0.0004)
+  // (NemoChonk: one pass passes mode 1's limits too, so it is every mode's form. UD-IQ2_XXS, 2,304 positions, a B580
+  //  and an A770: KL 0.0027 prose, 0.0029 code, 99.0 / 98.9 % the same top token; the two passes 0.0002-0.0004)
   constexpr ModeForm kNemoChonk = {2, KvForm::Own, false, false};
   constexpr ModeForm kNemoChonkTwo = {2, KvForm::F16, true, false};
   // (Nemotron-H: one pass gave KL 0.0405 on 480 tokens of code, 92.2 % the same top token; mode 0's candidate)

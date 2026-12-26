@@ -675,7 +675,8 @@ Options for start / restart:
                                  (Qwen3.8 27B +15 %, Gemma 4 12B +10 %, 0.4 GB of RAM; other models stay off). Kept when
                                  the model changes (zero-pi, Pi's /model) and on a restart; off again after stop
   -Mode fast|balanced|precise    speed against accuracy, for the models with more than one mode: Qwen4 and
-                                 Flash Next. The others are unchanged. Kept like -Npu; the web UI's model menu changes it too
+                                 Flash Next. The others are unchanged. Kept like -Npu; the web UI's model
+                                 menu changes it too
                                    fast      about 1.7x the prompt speed, less exact on code and tables (Flash Next's
                                              KL on markdown 0.0033 -> 0.0415, prose 0.0073 -> 0.0109)
                                    balanced  nearly as exact as precise, faster, with less memory (keys and values
