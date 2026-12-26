@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **The first start after an update compiles its kernels on several threads.** They were compiled one after another,
+  each when it was first needed. inferzero now remembers which kernels a model used and, after an update of itself or of
+  the driver, compiles those first on up to 8 threads (`ARC_KERNEL_THREADS`; 1 turns it off). On a Linux PC with an
+  A770 and a B580: Qwen3.5 4B 49-51 s to 10 s, Qwen4 35B 220-228 s to 56-57 s. A model's very first start, and the
+  first start of this version, take as long as before (#123).
 - **Stopping the server keeps the open chat.** With a session cache on (the launchers' default), Ctrl+C, `docker stop`,
   a closed console window and the Linux launcher ended the server without saving the chat it held, so the next start
   read it all again; and with `--no-webui` `zero-server stop` and `restart` could not save it either, without a word.
