@@ -96,8 +96,15 @@ That property is what every speed change is held to:
   | B580, balanced, 4K prompt | 3,043, 3,044 | 2,785, 2,766 | 2,923, 2,911 |
 
   In fast mode the first run of each was still reading experts, so one run each is left: A770 73.00 / 68.16 / 70.26,
-  B580 94.27 / 86.22 / 91.23. While drafting (fast): A770 code 101.50, 101.65 -> 102.85, 102.48; B580 code 114.89,
-  103.99 -> 109.00, 108.48, story 83.39, 86.42 -> 82.76, 80.19: the same work, so the spread is the runs'.
+  B580 94.27 / 86.22 / 91.23. While drafting (fast), the A770 (every expert on the card): code 101.50, 101.65 ->
+  102.85, 102.48, 23.7-24.0 -> 23.7 ms a check; story 71.81 -> 71.85, 20.9 ms a check both. The B580 (70 % of the
+  experts on the card): code 114.89, 103.99 -> 109.00, 108.48; story, one fixed cache list restored before every run,
+  86.31, 92.28, 86.33 -> 80.50, 86.69, 71.02, 80.88, with the same slots, misses and accepted drafts. That spread
+  follows the reading of the missed experts, 885-1,721 ms of a run: the checks without it take 1,357-1,597 -> 1,177-1,750
+  ms, 1,439 -> 1,410 on average. (One old run at 45 tok/s left out: the box was busy.)
+
+  What a loaded drafter still costs, about 2.5 % of generation and 3-4 % of a 4K prompt, is its layer's keys and values.
+  Launches a token on the B580, fast: 794 without a drafter, 829 -> 812 with one.
 
 - **2026-12-26, how much of a MoE model's KL is its router's near-ties (measured, no change to the engine)**
   (`tools/ref_forward` `REF_ROUTES_IN`: the f32 reference takes the experts the engine chose, from
