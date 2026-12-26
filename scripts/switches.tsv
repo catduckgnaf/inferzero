@@ -236,7 +236,7 @@ ARC_HC_UPMIX_AHEAD	a model's own path: Flash Next	yes	docs	opt-in everywhere (bi
 ARC_HC_UPMIX_X8	a model's own path: Flash Next	yes	kind	the default on Alchemist since 2026-12-23 (#284, bit for bit, hc_upmix on 8-lane int8 DPAS, 128 registers: 8 tokens fast Q8S/Q4S, 16 precise/Q8_0; =0 off, =2 emulates on 8-lane GPUs without XMX), opt-in elsewhere
 ARC_HC_UPN	a model's own path: Flash Next	yes	kind	the default since 2026-12-07 with HC_RINV (bit for bit, single tokens; Xe-LPG, a B580 and a B390 faster); =0 off
 ARC_HC_W8	a model's own path: Flash Next	yes	kind	the default on the B-series, Xe3-LPG, Xe-LPG and the 140T since 2026-12-08, Lunar Lake since 2026-12-09, Alchemist since 2026-12-10 (DP4a, KL-checked; a 140V +5.6 % precise pp4096; an A770 +4.7 %, +18.7 % with MOE_Q2_GEMM, #125; a B580's mixers 4x faster, two 125Hs +9-10 % precise pp4096, a 140T +10.9 % with MOE_Q2_GEMM and vb), =0 off; opt-in elsewhere
-ARC_HC_W8_ONE	a model's own path: Flash Next	yes	kind	catalog + tuner
+ARC_HC_W8_ONE	a model's own path: Flash Next	yes	kind	on for Alchemist since 2026-12-25 (every Alchemist card with DPAS since 2026-12-26) (KL-checked, not bit for bit: an A770's 4K prompt -4.7 % GPU time, the KL level, #125, #307; docs/before-after.md), off elsewhere
 ARC_HCF_NB	a model's own path: Flash Next	yes	kind	catalog + tuner
 ARC_HCF_ROWS	a model's own path: Flash Next	yes	docs	catalog + tuner
 ARC_HEAD_Q	the generation GEMVs and the head	yes	docs	registry row
@@ -314,7 +314,7 @@ ARC_MOE_GU_MC	the experts	yes	docs	decide in item 7: an opt-in form, kept or del
 ARC_MOE_GU_SWQ	the experts	yes	kind	catalog + tuner
 ARC_MOE_GU2	the experts	yes	docs	decide in item 7: an opt-in form, kept or deleted with its check
 ARC_MOE_LEAN	the experts	yes	kind	catalog + tuner
-ARC_MOE_ONE	the experts	yes	kind	on in Qwen4's fast mode on a B580 and a B60, in its precise modes there and on an A770, else opt-in (KL-checked): the speed and KL on each GPU kind decide
+ARC_MOE_ONE	the experts	yes	kind	on in Qwen4's fast mode on a B580 and a B60, in its precise modes there and on every Alchemist card with DPAS, else opt-in (KL-checked): the speed and KL on each GPU kind decide
 ARC_MOE_ONE_RES	the experts	yes	kind	with ARC_MOE_ONE: the experts' matrices that keep their weights' residual
 ARC_MOE_PLAN	the experts	yes	sweep,kind	catalog + tuner
 ARC_MOE_Q2_DOWN	the experts	yes	kind	opt-in (KL-checked: 0.0057 / 0.0033 prose / code against moe_rg's 0.0035 / 0.0018; the laptop +1.7 % pp4096 inside its drift): the Xe-LPG / 140T owners to measure, then the default where it wins; =2 (2026-12-22) the down types without mins (IQ2_XS, IQ2_S, ...) on the plain tile, XMX where on, =3 both: the default on the B-series and Alchemist since 2026-12-23 (B580 +7.6 %, A770 +11.4 % precise pp4096; KL 0.0080 / 0.0062 prose / code against 0.0070 / 0.0066)
