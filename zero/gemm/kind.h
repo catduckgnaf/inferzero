@@ -50,4 +50,15 @@ inline Kind kind_of(uint32_t id, bool integrated, bool xehpc, bool sg8) {
   return sg8 ? Kind::XeHPG : Kind::Xe2HPG;  // (a discrete ID not known here: Alchemist has 8 lanes, Xe2 does not)
 }
 
+// True when two PCI device IDs share the same discrete Battlemage die and kernel target, so a tensor split on one
+// Level Zero driver can combine them (BMG-G21: B580 0xE20B, B570 0xE20C, Pro B60 0xE211, Pro B50 0xE212;
+// BMG-G31: Pro B65 0xE222, Pro B70 0xE223).
+inline bool same_tp_die(uint32_t a, uint32_t b) {
+  if (a == b) return true;
+  const bool g21_a = a >= 0xE200 && a <= 0xE21F, g21_b = b >= 0xE200 && b <= 0xE21F;
+  if (g21_a && g21_b) return true;
+  const bool g31_a = a >= 0xE220 && a <= 0xE22F, g31_b = b >= 0xE220 && b <= 0xE22F;
+  return g31_a && g31_b;
+}
+
 }  // namespace gemm

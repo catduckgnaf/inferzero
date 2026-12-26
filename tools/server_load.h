@@ -281,11 +281,11 @@ static std::unique_ptr<Loaded> load_model(const std::string& model, const std::s
           ClRt rt;
           std::string err;
           if (rt.init() && ClRt::open_devices(so.gpus, false, err) == so.gpus)
-            s.sysman_cap_override = Engine::snapshot_tp_sysman_cap(so.gpus, false);
+            s.sysman_cap_override = Engine::snapshot_tp_sysman_caps(so.gpus, false)[0];
         }
 #endif
         try {
-          return auto_ctx(model, s, so.budget_given, enc);
+          return auto_ctx_tp(model, s, so.budget_given, enc, true);
         } catch (const std::exception& e) {
           if (zrt::plan_as.on) throw;
           LOG_WRN("--ctx auto: the split over %d GPUs could not be sized (%s): sized as on one GPU\n", so.gpus, e.what());

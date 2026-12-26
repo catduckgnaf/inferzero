@@ -36,7 +36,7 @@ Environment variables, read once per process (the one-GPU switches: [xe2-tuning.
 | `ARC_TP_ATT_QSPLIT=1` | off | a MoE model's attention divided by q-head where it would otherwise stay whole on every GPU, Flash Next and Qwen4 included ("Mixture of experts") |
 | `ARC_TP_ATT_KVSPLIT=1` | off | a MoE model's attention divided by kv-head over the first GPUs when there are more GPUs than kv-heads (the 35B over 3); the others skip it ("Mixture of experts"). The launchers' switch "Attention by kv-head (3+ GPUs)" (`-Opt kv_split`, `--opt kv_split`) |
 | `ARC_TP_SH_SPLIT=1` | off | a MoE model's shared expert divided by columns, in tiles of 256, where it is at least 512 wide and a multiple of 256 (the Qwen3.5 / 3.6 35B, Qwen4); other widths (Flash Next's 640) stay whole, with a line in the log. With more GPUs than tiles, the last ones hold none of it ("Mixture of experts"; #184 by catduckgnaf) |
-| `ARC_TP_WEIGHTS=a,b,...` | even shares | the tensor split's shares by weight, one positive number per GPU in rank order (`1.1,1.1,0.8`): each GPU's DeltaNet heads, FFN columns, experts and vocabulary rows in that proportion, for cards with different memory or speed. A wrong count or value stops the load with an error. `runz --gpus N` prints each GPU's weight bytes per block (2026-12-10, #139 / #137 by catduckgnaf) |
+| `ARC_TP_WEIGHTS=a,b,...` | even shares | the tensor split's shares by weight, one positive number per GPU in rank order (`1.1,1.1,0.8` or `2,2,1,1,1,1`): each GPU's DeltaNet heads, FFN columns, experts and vocabulary rows in that proportion, for cards with different memory or speed (also works with `ARC_TP_ATT_QSPLIT=1`). A wrong count or value stops the load with an error. `runz --gpus N` prints each GPU's weight bytes per block (2026-12-10, #139 / #137 by catduckgnaf) |
 | `ARC_TP_RG_GU=0` | on | a split MoE model's expert gate / up on `moe_rg`; `0`: per tile |
 | `ARC_TP_TIMEOUT=s` | 120 (5 to 3,600) | the failsafe's limit for a sum, counted again from each expert read from the SSD ("When a GPU hangs") |
 | `ARC_XRAM_GB=N` / `0` | up to 32 GiB per GPU, 128 GiB in all | experts kept in RAM ("Experts in RAM") |
@@ -92,8 +92,12 @@ between two GPUs per chunk or token.
 - **Unlike cards (2026-11-22):** each stage compiles its kernels for its own GPU (`rcl::device_for` in `zero/clrt.h`)
   and reads that GPU's features (8 or 16 lanes, XMX, 2D loads), so a B60 and an A770 can share a model. GPUs are taken
   GPU 0's kind first, then other discrete cards, then integrated ones. On unlike cards each runs its own kernel forms,
-  so the logits are a KL check against one card, not bit for bit. The tensor split stays one kind (its shards share
-  GPU 0's kernels).
+  so the logits are a KL check against one card, not bit for bit. The tensor split allows same-die Battlemage GPUs on
+  one driver (BMG-G21 such as Pro B60 + Pro B50, or BMG-G31 such as Pro B65 + Pro B70; exact-ID matches come first
+  unless `ARC_GPU_ORDER` is set; `ARC_TP_WEIGHTS` sets each card's share, `--ctx auto` takes the smallest
+  context of the shards, each probed on its own card, every card plans with its own free memory, and the smallest card
+  decides whether the decoded weights stay resident), and otherwise stays one device ID (its shards share GPU 0's
+  kernel target).
 - **Two Level Zero drivers:** Linux's compute runtime can list unlike cards on separate drivers (a B60 on one, an A770
   on the other, #57). The layer split takes GPUs from every driver, GPU 0's first. A GPU on another driver gets that
   driver's own context (`Dev::zctx`) for its memory, kernels and lists. The stages hand rows over through host memory,

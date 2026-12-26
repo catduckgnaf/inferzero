@@ -267,6 +267,17 @@ int main() {
     def("hc_upmix_x8 on Alchemist with DPAS only (2026-12-23)",
         d(K::XeHPG, 4096).hc_upmix_x8 && !gemm::defaults_for(K::XeHPG, false, 4096, false).hc_upmix_x8 && !other_ux8);
   }
+  def("same_tp_die accepts identical PCI device IDs",
+      gemm::same_tp_die(0xE212, 0xE212) && gemm::same_tp_die(0x56A0, 0x56A0) && gemm::same_tp_die(0, 0));
+  def("same_tp_die accepts mixed BMG-G21 cards (B60/B50/B580/B570)",
+      gemm::same_tp_die(0xE211, 0xE212) && gemm::same_tp_die(0xE20B, 0xE212) &&
+          gemm::same_tp_die(0xE212, 0xE20C));
+  def("same_tp_die accepts mixed BMG-G31 cards (B65/B70)", gemm::same_tp_die(0xE222, 0xE223));
+  def("same_tp_die rejects cross-die Battlemage cards (G21 vs G31)",
+      !gemm::same_tp_die(0xE211, 0xE223) && !gemm::same_tp_die(0xE212, 0xE223));
+  def("same_tp_die rejects cross-architecture and zero/non-matching pairs",
+      !gemm::same_tp_die(0xE211, 0x56A0) && !gemm::same_tp_die(0xE212, 0x7D55) &&
+          !gemm::same_tp_die(0xE211, 0));
   printf(fails ? "%d FAILED\n" : "ALL OK\n", fails);
   return fails ? 1 : 0;
 }
