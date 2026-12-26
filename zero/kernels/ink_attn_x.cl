@@ -1,6 +1,6 @@
 // ink_attn_x: Inkling 2's prompt attention as flash attention on 16-lane XMX, on f16 DPAS (QUEUE: Inkling's attention
-// on the B-series). The engine runs its plain rows with ARC_ATTN_PLAN=tile=3 (zero/xe2/engine_ink_x.h), in place of
-// ink_attn_pt and ink_attn_pp (ops_inkling.cl); bench/pp_kit.cpp times every form.
+// on the B-series). The engine runs its plain rows with ARC_ATTN_PLAN=tile=3 (zero/gemm/strategies/ink_attn.h), in
+// place of ink_attn_pt and ink_attn_pp (ops_inkling.cl); bench/pp_kit.cpp times every form.
 // tile.h.cl goes in front.
 //
 // A sub-group takes 8 rows of one query head (DPAS's rows) and walks the keys 16 at a time, in spans that start at a
