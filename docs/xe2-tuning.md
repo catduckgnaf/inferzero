@@ -111,6 +111,7 @@ Left off on purpose:
 - **It is about the card's own memory:** the GEMVs' reads ahead (`ARC_GEMV_DB`, `ARC_GEMV_PF`), `ARC_QWEN_DSPLIT_FROM`.
 - **An owner timed it slower with the very kernel of today:** `ARC_ATTN_PLAN`'s `fz=1` on the 140T (1,894 -> 2,253 ms,
   #127); on the B390 `ARC_GDN_AHEAD` (10.4-11 -> 17.5-18.5 ms a layer, #126; off on Lunar Lake too, not timed there).
+  Both stay off (the user, 2026-12-26) until an owner times them faster.
 
 **On although an owner timed it slower there before.** Those timings came before the wide H8 tile and DPAS / DPASW, so
 they do not keep a form off: `ARC_HC_DOWN2` on the 140T (its DP4a form, `hc_down` +32 %, #127) and `ARC_HC_CNORM` with
