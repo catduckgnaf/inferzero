@@ -957,7 +957,9 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   // (2026-12-25, KL-checked: Q4_K / Q5_K one-token GEMV from 4 rows a sub-group; A770 Windows #125, A B B A:
   //  9B code +3.0 % / story +2.8 % (+0.5 % over unguarded =1), Qwen4 fast 2G +1.3 % / 1G +3.4 %, 27B +0.2 %;
   //  0 new spills)
-  d.gemv_pair64 = x8 ? 4 : 0;
+  // (2026-12-26: Xe-LPG at any row count, as measured on a Core Ultra 5 245K's iGPU, A B B A: generation of the 9B
+  //  +24 %, the 4B +11 %; KL as before; the 27B, two rows a sub-group, not slower)
+  d.gemv_pair64 = x8 ? 4 : k == Kind::XeLPG ? 1 : 0;
   return d;
 }
 

@@ -469,8 +469,9 @@ class PpEngine {
         bad = "unknown error";
       }
       if (bad.empty()) {
-        LOG_INF("inferzero: ARC_PP_PIPE=%d: %d-GPU layer-split prompt chunk pipeline on, pieces of %d tokens\n",
-                pp_pipe_env(), stages(), pipe_step());
+        if (pipe_experts_ok())
+          LOG_INF("inferzero: ARC_PP_PIPE=%d: %d-GPU layer-split prompt chunk pipeline on, pieces of %d tokens\n",
+                  pp_pipe_env(), stages(), pipe_step());
         if (pp_pipe_env() > 1 && pipe_step() != pp_pipe_env())
           LOG_WRN("inferzero: ARC_PP_PIPE=%d is not a part of the %d-token chunk: pieces of %d tokens\n", pp_pipe_env(),
                   stages_[0]->max_chunk, pipe_step());
@@ -553,10 +554,16 @@ class PpEngine {
       return (e.hp.moe && e.stream_) ? "partial expert cache (layer-major)" : "layer-major";
     return nullptr;
   }
+  // (asked for every prompt, as a cache can shrink later; the first time a stage lacks some, the log says so)
   bool pipe_experts_ok() const {
     for (int r = 0; r < stages(); ++r) {
       const Engine& e = *stages_[r];
-      if (e.hp.moe && e.stream_ && !e.all_experts_cached()) return false;
+      if (e.hp.moe && e.stream_ && !e.all_experts_cached()) {
+        if (!pipe_said_.exchange(true))
+          LOG_WRN("inferzero: ARC_PP_PIPE left out (stage %d / GPU %d does not hold all of its experts: a smaller "
+                  "--chunk or --ctx, or another --tensor-split, makes room)\n", r, gpu_of(r, stages()));
+        return false;
+      }
     }
     return true;
   }
@@ -877,6 +884,7 @@ class PpEngine {
   uint64_t pipe_gen_ = 0;                            // (a new call)
   int pipe_limit_ = 0, pipe_begun_ = 0, pipe_busy_ = 0;  // (chunks to run, begun by stage 0; workers still in the call)
   bool pipe_failed_ = false, pipe_stop_ = false, pipe_enabled_ = false;
+  mutable std::atomic<bool> pipe_said_{false};  // (pipe_experts_ok's line)
   // segment k's stage, its visits and rows set for the call
   Engine& seg_on(int k) {
     const Seg& g = sched_[k];

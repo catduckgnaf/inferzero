@@ -69,6 +69,7 @@ int main() {
           only([](const D& g) { return g.hc_q6s; }, like_a770) &&
           only([](const D& g) { return g.gemv_mt_q2f; }, like_a770) &&
           only([](const D& g) { return g.gemv_pair64 == 4; }, like_a770) &&
+          only([](const D& g) { return g.gemv_pair64 == 1; }, [](K k) { return k == K::XeLPG; }) &&
           only([](const D& g) { return g.gv_sgnpop; }, sgnpop) &&
           only([](const D& g) { return g.p140_q8; }, like_a770) &&
           only([](const D& g) { return g.ink_o_conv; }, like_a770) &&
@@ -349,9 +350,10 @@ int main() {
   {
     bool other_p64 = false;
     for (int k = 0; k < (int)K::Count; ++k)
-      if (!like_a770((K)k)) other_p64 = other_p64 || d((K)k, 4096).gemv_pair64 != 0;
-    def("gemv_pair64 at 4+ rows a sub-group on Alchemist (2026-12-25) and the 140T (2026-12-26) only",
-        d(K::XeHPG, 4096).gemv_pair64 == 4 && gemm::defaults_for(K::XeHPG, false, 4096, false).gemv_pair64 == 4 &&
+      if (!like_a770((K)k) && (K)k != K::XeLPG) other_p64 = other_p64 || d((K)k, 4096).gemv_pair64 != 0;
+    def("gemv_pair64 at 4+ rows a sub-group on Alchemist and the 140T, at any on Xe-LPG (2026-12-26), no other kind",
+        d(K::XeLPG, 512).gemv_pair64 == 1 && d(K::XeHPG, 4096).gemv_pair64 == 4 &&
+            gemm::defaults_for(K::XeHPG, false, 4096, false).gemv_pair64 == 4 &&
             !other_p64);
   }
   def("same_tp_die accepts identical PCI device IDs",
