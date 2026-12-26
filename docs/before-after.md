@@ -119,10 +119,13 @@ That property is what every speed change is held to:
   | Generation after the long prompt | 31.80 | 29.93 (-5.9 %) |
   | Expert cache | 1.60 GiB | 1.47 GiB |
 
-  Not in turns: all runs of one build, then the other's. The same card held to an A380's 1,024 threads and 5.5 GiB:
-  prompt 762.9 -> 1,030.4 (+35.1 %), generation 25.84 -> 23.51 (-9.0 %) and 24.90 -> 23.31 (-6.4 %), cache 0.60 -> 0.47
-  GiB. That is not an A380, which has a quarter of the A750's cores: a real one, an A580 and the fast mode's part are
-  not measured.
+  Not in turns: all runs of one build, then the other's. The generation loss is the smaller cache's: 5 % (long) and 9 %
+  (short) more expert misses, and with the cache back at 1.62 GiB (0.15 GiB more memory given) 41.70 and 30.81 tok/s.
+  Fast mode there, the down projection in one pass alone (`ARC_HC_W8_ONE` 0 / 1 / 1 / 0, the same prompt and cache):
+  1,644.1 / 1,677.8 / 1,683.5 / 1,577.6 tok/s, +4.3 %; 32 generated tokens 33.28 / 36.54 / 36.19 / 36.80. The same card
+  held to an A380's 1,024 threads and 5.5 GiB: prompt 762.9 -> 1,030.4 (+35.1 %), generation 25.84 -> 23.51 (-9.0 %)
+  and 24.90 -> 23.31 (-6.4 %), cache 0.60 -> 0.47 GiB. That is not an A380, which has a quarter of the A750's cores: a
+  real one and an A580 are not measured.
 
 - **2026-12-26, the MTP block's upkeep ends at its keys and values** (`kv_only_`, `zero/engine_drafters.h`). With a
   drafter loaded, every token and prompt chunk of the main model also runs through the MTP block, so that its cache is
