@@ -53,12 +53,17 @@
     TP_MIRROR(ckpt_inside(at), TpMirror::kNone, 0);
     ck_want_ = at;
   }
-  // whether a call of n tokens goes layer by layer in segments (forward_layer_major)
-  bool by_segments(int n) const {
-    return lm_prompts() && !x_views_.empty() && n > max_chunk && !hp.inkling && (!hp.ds41 || ds_lm_on());
+  // whether a call of n tokens goes layer by layer in segments (forward_layer_major); piece: a pipelined call's
+  // (ARC_PP_PIPE), 0 for any other
+  bool by_segments(int n, int piece = 0) const {
+    return lm_prompts() && !x_views_.empty() && n > (piece ? std::min(piece, max_chunk) : max_chunk) && !hp.inkling &&
+           (!hp.ds41 || ds_lm_on());
   }
-  // and whether the places ckpt_inside() names in it are taken: DeltaNet models (CkptGather)
-  bool ckpt_inside_ok(int n) const { return hp.ssm_d_state > 0 && !qsa_tail_buf_ && by_segments(n); }
+  // and whether the places ckpt_inside() names in it are taken: DeltaNet models (CkptGather). Not in a pipelined call:
+  // its stages are at different places until it ends, so its checkpoints are the caller's own, at its end
+  bool ckpt_inside_ok(int n) const {
+    return hp.ssm_d_state > 0 && !qsa_tail_buf_ && by_segments(n) && !(pp_front_ && pp_pipe_piece() > 0);
+  }
   // a checkpoint's bytes on this GPU, known before one is taken (snapshot_host's parts)
   size_t ckpt_one_bytes() const {
     if (hp.inkling) {  // (ink_snapshot_host: the conv arena, the drafter's feature row, a full window of every ring)

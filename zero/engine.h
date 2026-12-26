@@ -48,6 +48,7 @@
 extern char** environ;  // (the ARC_* switches in the warm-up marker: Engine::warm_key_extra)
 #endif
 #include <atomic>
+#include <condition_variable>
 #include <mutex>
 #include <thread>
 
@@ -1263,6 +1264,39 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   }
   const float* pp_in_ = nullptr;
   std::vector<float>* pp_out_ = nullptr;
+  // ARC_PP_PIPE (zero/mgpu/engine_pp.h): a prompt call's stages at once, each on a thread of its own. The rows between
+  // two stages, counted as they are ready: the later one waits for each piece's rows before it reads them
+  struct PpFlow {
+    std::mutex mu;
+    std::condition_variable cv;
+    size_t ready = 0;
+    bool failed = false;
+    void reset() { std::lock_guard<std::mutex> lk(mu); ready = 0, failed = false; }
+    void put(size_t rows) {
+      { std::lock_guard<std::mutex> lk(mu); ready = std::max(ready, rows); }
+      cv.notify_all();
+    }
+    void fail() {
+      { std::lock_guard<std::mutex> lk(mu); failed = true; }
+      cv.notify_all();
+    }
+    void wait(size_t rows) {
+      std::unique_lock<std::mutex> lk(mu);
+      cv.wait(lk, [&] { return failed || ready >= rows; });
+      if (ready < rows) throw std::runtime_error("a GPU's stage before this one failed");
+    }
+  };
+  PpFlow* pp_flow_in_ = nullptr;   // (set for a pipelined call only)
+  PpFlow* pp_flow_out_ = nullptr;
+  int pp_call_n_ = 0;  // (the served last stage: the tokens of the forward() being mirrored; 0: another call)
+  // ARC_PP_PIPE: 0 / unset off, 1 pieces of 2,048 tokens, else the piece's tokens (a multiple of 128)
+  static int pp_pipe_piece() {
+    static const int v = [] {
+      const int e = getenv("ARC_PP_PIPE") ? atoi(getenv("ARC_PP_PIPE")) : 0;
+      return e <= 0 ? 0 : e == 1 ? 2048 : std::max(128, e / 128 * 128);
+    }();
+    return v;
+  }
   // (Inkling 2, whose token visits its loop core's layers several times: a call runs the segment of visits
   //  [pp_seg_lo_, pp_seg_hi_), set by PpEngine's schedule; a stage may get several segments of one forward, the first
   //  and the last said by pp_seg_first_ / pp_seg_final_. Every other model: one call a stage, its whole range)
@@ -1278,6 +1312,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       ink_pp_t0_ = t0;
       return;
     }
+    if (pp_flow_in_) pp_flow_in_->wait((size_t)t0 + T);
     const size_t W = hp.hce();
     std::fill(x_host_.begin(), x_host_.begin() + (size_t)Mp * W, 0.0f);
     std::copy(pp_in_ + (size_t)t0 * W, pp_in_ + (size_t)(t0 + T) * W, x_host_.begin());
@@ -1290,6 +1325,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     const size_t W = hp.hce();
     CL_CHECK(clEnqueueReadBuffer(cl_.queue, src, CL_TRUE, 0, (size_t)T * W * 4, pp_out_->data() + (size_t)t0 * W, 0, nullptr,
                                  nullptr));
+    if (pp_flow_out_) pp_flow_out_->put((size_t)t0 + T);
   }
   // (set before a forward() by a caller that feeds a prompt in pieces, for that call: the prompt's tokens right after
   //  the call's n in the same array, whose n-gram rows it may read in ahead; a hint, nothing else reads them)
@@ -1300,7 +1336,10 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   bool dfl_later = false;
   const std::vector<float>& forward(const int* tokens, int n) {
     deferred_ = false;  // (engine_compact.h: this call's head, if deferred, sets it again)
+    if (pp_front_ && tp_depth_ == 0) pp_call_n_ = n;
     TP_MIRROR_ROWS(forward(tokens, n), TpMirror::kLogits, 0);
+    // (a pipelined call: every stage in the same pieces, each handed on as soon as it is through)
+    const int pipe = pp_flow_in_ || pp_flow_out_ ? pp_pipe_piece() : 0;
     const int more = std::exchange(prompt_more, 0);  // (after the mirror: a layer split's earlier stages copy it there)
     const bool later = std::exchange(dfl_later, false);
     if (!pp_end()) pp_out_->assign((size_t)n * pp_w_out(), 0.0f);  // (a stage before the last: its rows, not logits)
@@ -1312,15 +1351,16 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     struct DflCommit { Engine& e; int p0; ~DflCommit() { if (e.dfl_) e.dfl_commit_prompt(p0); } } dfl_commit{*this, pos};
     if (dfl_) dfl_window(pos, n, later);
     struct CkDone { std::vector<int>& w; ~CkDone() { w.clear(); } } ck_done{ck_want_};  // (ckpt_inside: this call only)
-    if (by_segments(n)) {
+    if (by_segments(n, pipe)) {
       // layer-major in segments of up to lm_seg_ tokens (each matrix is decoded once per segment)
+      const int seg = pipe ? std::min(pipe, lm_seg_) : lm_seg_;
       prog_total_ = n;
-      for (int s0 = 0; s0 < n; s0 += lm_seg_) {
+      for (int s0 = 0; s0 < n; s0 += seg) {
         prog_base_ = s0;
         pp_base_ = s0;  // (a layer split's stage: this segment's first row of pp_in_ / pp_out_)
         const auto& l =
-            forward_layer_major(tokens + s0, std::min(lm_seg_, n - s0), std::max(0, n - s0 - lm_seg_) + more);
-        if (s0 + lm_seg_ >= n) {
+            forward_layer_major(tokens + s0, std::min(seg, n - s0), std::max(0, n - s0 - seg) + more);
+        if (s0 + seg >= n) {
           prog_base_ = prog_total_ = pp_base_ = 0;
           return l;
         }
@@ -1336,7 +1376,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     // matmuls, whose passes cost more (a 12B, ~11 / 22 / 27 tokens 1.1 / 1.2 / 1.25 -> 0.6 / 0.85 / 1.1 s; ~40: 1.25 ->
     // 1.4)
     const int few = q2mm_ ? 32 : 40;
-    const int step = !keep_rows && !w8_resident && !stream_ && n <= few && max_chunk >= 64 ? 8 : max_chunk;
+    const int step = !keep_rows && !w8_resident && !stream_ && n <= few && max_chunk >= 64 ? 8
+                     : pipe ? std::min(pipe, max_chunk) : max_chunk;
     // (progress inside a chunk, from the layers the GPU has finished: zrt::mark_add. A 4,096-token chunk is ~22 s on a
     //  125H; not for a short one, nor a layer split's stage, whose layers are not the prompt's share done. A mark
     //  submits the list being recorded (ARC_BATCH), so there one every 8 layers; short is under 1,024 tokens on a
