@@ -1301,9 +1301,10 @@
       for (int i = 0; i < N; ++i) memcpy(s.data() + (size_t)i * rb, data + (size_t)ids[i] * rb, rb);
       return s;
     });
-    cl_mem raw = nullptr;
+    cl_mem head = nullptr;
     try {
-      raw = upload_padded(type, sub.data(), sub.size());
+      const zrt::OomThrows oom;  // (an allocation that fails throws here: it ends the process otherwise)
+      head = upload_padded(type, sub.data(), sub.size());
     } catch (const zrt::GpuWaitError&) {
       throw;
     } catch (const std::exception& e) {  // (no room for it: a smaller head only saves time)
@@ -1314,7 +1315,7 @@
     draft_head_.N = N;
     draft_head_.K = lm_head_.K;
     draft_head_.type = type;
-    draft_head_.raw = raw;
+    draft_head_.raw = head;
     draft_head_.host = up_host_;
     draft_ids_ = ids;
     if (const int raw = mtp_vocab_tier_env(); raw > 0 && !opt.dry) {
