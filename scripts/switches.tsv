@@ -267,6 +267,7 @@ ARC_JSON_FIRST	the server and its files	no	docs	stays: the failsafe
 ARC_JSON_FREE	the server and its files	no	docs	stays: the failsafe
 ARC_JSON_PREFIX	the server and its files	no	docs	registry row
 ARC_KCACHE_GB	the kernels' build and cache	no	docs	registry row
+ARC_KERNEL_THREADS	the kernels' build and cache	no	userdoc	registry row
 ARC_KIT_DISCRETE	logs, profiles and the KL tools	no	kind	stays hidden: test / log / profile
 ARC_KL_FLIPS	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
 ARC_KL_FROM	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile

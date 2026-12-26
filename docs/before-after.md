@@ -239,6 +239,21 @@ That property is what every speed change is held to:
   a user gets: 36 choices that miss by 0.0005 at most make the precise mode's whole 0.00438. Give the two together,
   with the line of distances.
 
+- **2026-12-26, after an update the kernels a model used before are compiled ahead on several threads**
+  (`ARC_KERNEL_THREADS`, up to 8 by default; 1: one after another, as before; polar4079, #123). Linux, a Core Ultra 5
+  245K, the kernel cache emptied before each run, the driver's own compiler cache off; the whole time of a
+  `runz --bench-pp` run (Qwen4: without the benchmark's wait for the PLE table, 55-151 s of disk reads), two runs each:
+
+  | Threads | Qwen3.5 4B, A770: whole run | of it compiled ahead (141 kernels) | Qwen4 UD-IQ4_XS, B580: whole run | of it compiled ahead (191 kernels) |
+  |---|---|---|---|---|
+  | 1 (before) | 48.6, 48.6 s | | 228, 220 s | |
+  | 2 | 27.1, 26.2 s | 23.5, 22.7 s | 131, 124 s | 109, 106 s |
+  | 4 | 15.5, 15.6 s | 12.0, 12.2 s | 78, 81 s | 60, 60 s |
+  | 8 | 10.4, 10.4 s | 6.9, 6.8 s | 57, 56 s | 36, 37 s |
+
+  With the cache full: 3.1-4.1 s (4B), 22 s (Qwen4). Other programs ran on the PC meanwhile. Every run left the same
+  binaries, byte for byte (143 and 192 files). Not faster: a model's very first start, which has no list yet.
+  Windows is not measured.
 - **2026-12-26, prompt checkpoints inside a just-in-time prompt call** (DeltaNet models whose weights are decoded as
   the layers run; reported by the Optimizer's 27B runs). Between two of the engine's segments of 8,192-16,384 tokens the
   server had no point to go back to, so a changed last message in a shorter chat read all of it again. Now each

@@ -109,6 +109,7 @@ zero/       the engine: engine.h (the forward passes, dispatch) with its parts, 
             Zero) + ze_min.h, xcache.h + expert_store.h + io_beat.h (MoE experts on the SSD, in RAM, GPU cache;
             xtrace_replay.h replays a route trace through the cache; tier_free.h and xram_plan.h: the RAM tier's free
             space and its room on Windows), hc_rows.h (how Flash Next's and Qwen4's mixers are stored),
+            kernel_ahead.h (after an update, the kernels a model used before compiled on several threads),
             kernel_kit.h (runz --kernel-kit: each kernel's forms timed alone), gemm_check.h + gemm_plan.h (the
             products' checks, the log of which kernel each takes),
             gguf_pack.h (MoE model packages), serverz.cpp / runz.cpp / transcribez.cpp,
