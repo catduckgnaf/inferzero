@@ -179,7 +179,8 @@ inline constexpr KindMoe kMoeXeLPG{true};
 // (Alchemist: both on since 2026-12-24, an A770 LE under Linux's xe driver, 256 tokens, there and back, the same text:
 //  the Qwen3.6 35B UD-IQ4_XS 68.7 -> 72.7 tok/s with the routing, 74.5 with qin too; Qwen4 UD-IQ4_XS precise 56.0 ->
 //  57.9 -> 59.4)
-// (the 140T / 130T too since 2026-12-26, by architecture; qin alone a 140T measured level, 18.60 against 18.53 tok/s, #127)
+// (the 140T / 130T too since 2026-12-26, by architecture; qin alone a 140T measured level, 18.60 against 18.53 tok/s,
+//  #127)
 inline constexpr KindMoe kMoeXeHPG{.qin = true, .route = true};
 
 // (New fields go last: kind_entry's rows below are positional, and a field put in the middle shifts every value
@@ -637,13 +638,14 @@ inline int batch_default(Kind k, bool integrated, bool sg8, Kmd kmd) {
   if (k == Kind::XeLPGPlus) return 64;
   return sg8 && !integrated ? 64 : 0;
 }
-// The kinds that share a card's cores: the forms measured on Alchemist (8-lane XMX) or on the B-series (16 lanes) are on
-// by default on the iGPUs with the same XMX since 2026-12-26, without a timing there (the user: "make them active on
-// iGPU that has XMX according to their architecture"). The numbers in defaults_for are the cards'. Off there all the same:
+// The kinds that share a card's cores: the forms measured on Alchemist (8-lane XMX) or on the B-series (16 lanes) are
+// on by default on the iGPUs with the same XMX since 2026-12-26, without a timing there (the user: "make them active on
+// iGPU that has XMX according to their architecture"). The numbers in defaults_for are the cards'. Off there all the
+// same:
 //  - what an owner measured slower on that iGPU: the 140T hc_down2 (hc_down +32 %), attn_fa's fz 1, the encoders'
-//    XMX attention (+14 %) (#127); a 130V hc_cnorm with hc_upmix (600 against 622 tok/s, #128); a B390 gdn_ahead (17.5-18.5
-//    against 10.4-11 ms a layer; so not on Lunar Lake either, not timed there) and the down's 2D form, moe_lean_dn2d
-//    (2.95 against 2.78 ms, #126);
+//    XMX attention (+14 %) (#127); a 130V hc_cnorm with hc_upmix (600 against 622 tok/s, #128); a B390 gdn_ahead
+//    (17.5-18.5 against 10.4-11 ms a layer; so not on Lunar Lake either, not timed there) and the down's 2D form,
+//    moe_lean_dn2d (2.95 against 2.78 ms, #126);
 //  - what fills a card's threads (an A770 has 4,096, a 140T 1,024, a B390 fewer than a B60): gemv_v_rows and
 //    gemv_rows 2, hc_down_wave, the GEMVs' rows by thread count;
 //  - what is about a card's own memory or its link: the GEMVs' reads ahead (gemv_pf, ink_gemv_pf), attn_dsplit from
@@ -774,8 +776,8 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
     //  47.5; fast +0.5 / +0.8 %, bit for bit. The fast mode's gate / up keeps its form: 8 rows lost 11 % there)
     if (threads == 1024) d.moe_hc_gr_gu_2p = 8, d.moe_hc_rl_dn = 2;
   }
-  // (Lunar and Panther Lake: the B50's rows, whose larger groups leave the fewest sub-groups to fill the threads; the fast
-  //  mode's gate / up 4 groups for every type, as on every B-series card of 1,280 threads or fewer)
+  // (Lunar and Panther Lake: the B50's rows, whose larger groups leave the fewest sub-groups to fill the threads; the
+  //  fast mode's gate / up 4 groups for every type, as on every B-series card of 1,280 threads or fewer)
   if (x16 && xmx_igpu)
     d.moe_hc_gr_gu_2p = 8, d.moe_hc_rl_dn = 2, d.moe_hc_rl_gu_1p = 4, d.moe_hc_rl_gu_any = true;
   // (Alchemist, 2026-12-12, the 27B GSQ IQ3_S tg128, A B B A, #125: 22.80 -> 23.06 tok/s (lact-lab, Windows), 22.52 ->
