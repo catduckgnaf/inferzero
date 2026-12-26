@@ -225,6 +225,24 @@ inline int sock_send(socket_t s, const char* d, int n) {
   }
 #endif
 }
+// the same without waiting: the count taken now, 0 when the peer takes nothing at the moment, < 0 on an error
+inline int sock_send_now(socket_t s, const char* d, int n) {
+#ifdef _WIN32
+  u_long on = 1, off = 0;
+  ioctlsocket(s, FIONBIO, &on);
+  const int r = ::send(s, d, n, 0);
+  const int e = r < 0 ? WSAGetLastError() : 0;
+  ioctlsocket(s, FIONBIO, &off);
+  return r < 0 && e == WSAEWOULDBLOCK ? 0 : r;
+#else
+  while (true) {
+    const ssize_t r = ::send(s, d, (size_t)n, MSG_NOSIGNAL | MSG_DONTWAIT);
+    if (r < 0 && errno == EINTR) continue;
+    if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
+    return (int)r;
+  }
+#endif
+}
 // up to n bytes: the count read, 0 at the end of the stream, < 0 on an error or the receive time limit
 inline int sock_recv(socket_t s, char* d, int n) {
 #ifdef _WIN32

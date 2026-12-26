@@ -218,7 +218,7 @@
     const std::string req_n = std::to_string(++counter_);  // (this request's number: its id and its tool calls' ids)
     const std::string id = "chatcmpl-arc" + req_n;
     const long long created = (long long)time(nullptr);
-    if (stream) rs.sse_begin();
+    if (stream) rs.sse_begin(true);  // (the events go out with the engine locked: they wait for no client)
 
     // ---- prompt processing (with prefix reuse)
     const auto t_prompt = clk::now();

@@ -149,7 +149,10 @@ class HttpResponse {
     done_ = true;
   }
   // Server-sent events: begin, then write events, then end (the connection is closed afterwards).
-  void sse_begin() {
+  // no_wait: an event never waits for the client, what it does not take yet is kept and sent with the next one or
+  // after the handler (flush). For a handler that holds what others need: a chat's events go out with the engine
+  // locked, and one client that read no more held every other conversation up for the send limit, 60 s and more
+  void sse_begin(bool no_wait = false) {
     status_ = 200;
     if (on_event) return;
     std::string h = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n";
@@ -157,6 +160,14 @@ class HttpResponse {
     h += "Connection: close\r\n\r\n";
     raw(h);
     streaming_ = true;
+    no_wait_ = no_wait;
+  }
+  // the kept rest of a no_wait stream, waiting for the client up to the socket's send limit (the server, after the handler)
+  void flush() {
+    no_wait_ = false;
+    std::string d;
+    d.swap(kept_);
+    if (!d.empty()) raw(d);
   }
   bool sse_event(const std::string& data) { return on_event ? on_event(data) : raw("data: " + data + "\n\n"); }
   bool sse_comment(const std::string& text) {
@@ -206,6 +217,26 @@ class HttpResponse {
   int status_ = 0;
   size_t bytes_ = 0;
   std::string err_;
+  bool no_wait_ = false;  // (sse_begin)
+  std::string kept_;      // what the client has not taken yet
+  std::chrono::steady_clock::time_point took_;  // when it last took something
+  static constexpr size_t kKeptMost = (size_t)64 << 20;
+  // kept_ as far as the client takes it now; dead as with a waiting send: nothing taken for 60 s (or 64 MB kept)
+  void send_kept() {
+    const auto now = std::chrono::steady_clock::now();
+    size_t off = 0;
+    while (off < kept_.size()) {
+      const int n = plat::sock_send_now(s_, kept_.data() + off, (int)std::min<size_t>(kept_.size() - off, 1 << 20));
+      if (n < 0) { ok_ = false; break; }
+      if (n == 0) break;
+      off += n;
+    }
+    bytes_ += off;
+    kept_.erase(0, off);
+    if (off > 0 || kept_.empty()) took_ = now;
+    if (kept_.size() > kKeptMost || now - took_ > std::chrono::seconds(60)) ok_ = false;
+    if (!ok_) kept_.clear();
+  }
   std::string cors() const {
     if (cors_origin.empty()) return "";
     return "Access-Control-Allow-Origin: " + cors_origin + "\r\nVary: Origin\r\n" +
@@ -223,6 +254,12 @@ class HttpResponse {
     }
   }
   bool raw(const std::string& d) {
+    if (no_wait_ && ok_) {
+      if (kept_.empty()) took_ = std::chrono::steady_clock::now();
+      kept_ += d;
+      send_kept();
+      return ok_;
+    }
     size_t off = 0;
     while (ok_ && off < d.size()) {
       const int n = plat::sock_send(s_, d.data() + off, (int)std::min<size_t>(d.size() - off, 1 << 20));
@@ -737,5 +774,6 @@ class HttpServer {
       }
     }
     if (!rs.done() && !rs.streaming()) rs.send(404, "application/json", "{\"error\":{\"message\":\"not found\"}}");
+    rs.flush();
   }
 };
