@@ -115,6 +115,12 @@ That property is what every speed change is held to:
   | 9B code / prose, 2,048 | 0.00094 / 0.00109 | 0.00102 / 0.00106 |
   | 4B code / prose, 480 | 0.00090 / 0.00094 | 0.00088 / 0.00087 |
   | 4B code / prose, 2,048 | 0.00083 / 0.00099 | 0.00080 / 0.00096 |
+  | Qwen4 UD-IQ2_XXS fast, code / prose, 2,048 | 0.01066 / 0.00867 | 0.01030 / 0.00830 |
+
+  Qwen4's same top token without near-ties, off and on: 96.4 and 96.9 % (code), 97.8 and 97.4 % (prose). Only its fast
+  mode takes the form: balanced runs these matrices in the fused two-pass GEMV, which leaves it out, so its results are
+  the same off and on (0.00497 code, 0.00408 prose).
+
 - **2026-12-26, MXFP4 experts on the prompt's faster path in one-pass models** (`moe_q8_type`,
   `zero/gemm/expert_types.h`). They joined the types that decode + GEMM and moe_rg take with one scale per 32 values;
   before, their gate / up ran per tile in every prompt chunk, and from 1,280 rows a chunk the down too. Not bit for bit:
