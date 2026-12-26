@@ -1365,13 +1365,37 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   const float* pp_in_ = nullptr;
   std::vector<float>* pp_out_ = nullptr;
   // ARC_PP_PIPE (zero/mgpu/engine_pp.h): a prompt call's stages at once, each on a thread of its own. The rows between
-  // two stages, counted as they are ready: the later one waits for each piece's rows before it reads them
+  // two stages, counted as they are ready: the later one waits for each piece's rows before it reads them. They lie in
+  // a ring of cap rows (row t at t % cap), so a long call does not hold all its rows in host memory: the earlier stage
+  // waits until the later one has taken the rows its next ones overwrite. cap is two pieces: a read and a write are at
+  // most a piece each, so one of the two can always go on
   struct PpFlow {
     std::mutex mu;
     std::condition_variable cv;
-    size_t ready = 0;
-    bool failed = false;
-    void reset() { std::lock_guard<std::mutex> lk(mu); ready = 0, failed = false; }
+    size_t ready = 0, taken = 0, cap = 0;
+    bool failed = false, left = false;  // (left: the later stage reads no more, the earlier one need not wait for it)
+    void reset(size_t cap_) {
+      std::lock_guard<std::mutex> lk(mu);
+      ready = taken = 0, cap = cap_, failed = left = false;
+    }
+    void room(size_t rows) {
+      std::unique_lock<std::mutex> lk(mu);
+      cv.wait(lk, [&] { return failed || left || rows <= taken + cap; });
+    }
+    void took(size_t rows) {
+      { std::lock_guard<std::mutex> lk(mu); taken = std::max(taken, rows); }
+      cv.notify_all();
+    }
+    void leave() {
+      { std::lock_guard<std::mutex> lk(mu); left = true; }
+      cv.notify_all();
+    }
+    // rows [t0, t0 + T) of the call as one or two spans of the ring: f(row in the ring, rows after t0, rows)
+    template <typename F> void spans(size_t t0, size_t T, F&& f) const {
+      const size_t at = t0 % cap, a = std::min(T, cap - at);
+      f(at, (size_t)0, a);
+      if (a < T) f((size_t)0, a, T - a);
+    }
     void put(size_t rows) {
       { std::lock_guard<std::mutex> lk(mu); ready = std::max(ready, rows); }
       cv.notify_all();
@@ -1416,7 +1440,14 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     if (pp_flow_in_) pp_flow_in_->wait((size_t)t0 + T);
     const size_t W = hp.hce();
     std::fill(x_host_.begin(), x_host_.begin() + (size_t)Mp * W, 0.0f);
-    std::copy(pp_in_ + (size_t)t0 * W, pp_in_ + (size_t)(t0 + T) * W, x_host_.begin());
+    if (pp_flow_in_) {
+      pp_flow_in_->spans(t0, T, [&](size_t at, size_t o, size_t n) {
+        std::copy(pp_in_ + at * W, pp_in_ + (at + n) * W, x_host_.begin() + o * W);
+      });
+      pp_flow_in_->took((size_t)t0 + T);
+    } else {
+      std::copy(pp_in_ + (size_t)t0 * W, pp_in_ + (size_t)(t0 + T) * W, x_host_.begin());
+    }
     CL_CHECK(clEnqueueWriteBuffer(cl_.queue, dst, CL_TRUE, 0, (size_t)Mp * W * 4, x_host_.data(), 0, nullptr, nullptr));
   }
   // A later stage's rows into x_, from row t0 of the call, and what its first layer finds ready on one GPU.
@@ -1440,9 +1471,17 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   void pp_save(int t0, int T, cl_mem src) {
     if (hp.inkling) return ink_pp_io(pp_seg_hi_, t0, T, false);  // (the hand-off after this segment)
     const size_t W = hp.hce();
+    if (pp_flow_out_) {
+      pp_flow_out_->room((size_t)t0 + T);
+      pp_flow_out_->spans(t0, T, [&](size_t at, size_t o, size_t n) {
+        CL_CHECK(clEnqueueReadBuffer(cl_.queue, src, CL_TRUE, o * W * 4, n * W * 4, pp_out_->data() + at * W, 0, nullptr,
+                                     nullptr));
+      });
+      pp_flow_out_->put((size_t)t0 + T);
+      return;
+    }
     CL_CHECK(clEnqueueReadBuffer(cl_.queue, src, CL_TRUE, 0, (size_t)T * W * 4, pp_out_->data() + (size_t)t0 * W, 0, nullptr,
                                  nullptr));
-    if (pp_flow_out_) pp_flow_out_->put((size_t)t0 + T);
   }
   // (set before a forward() by a caller that feeds a prompt in pieces, for that call: the prompt's tokens right after
   //  the call's n in the same array, whose n-gram rows it may read in ahead; a hint, nothing else reads them)
@@ -1454,7 +1493,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     // (a pipelined call: every stage in the same pieces, each handed on as soon as it is through)
     const int pipe = pp_flow_in_ || pp_flow_out_ ? pp_pipe_piece() : 0;
     const int more = std::exchange(prompt_more, 0);  // (after the mirror: a layer split's earlier stages copy it there)
-    if (!pp_end()) pp_out_->assign((size_t)n * pp_w_out(), 0.0f);  // (a stage before the last: its rows, not logits)
+    // (a stage before the last: its rows, not logits; a pipelined call's ring is sized by pipe_start)
+    if (!pp_end() && !pp_flow_out_) pp_out_->assign((size_t)n * pp_w_out(), 0.0f);
     if (pos + n > ctx) throw std::runtime_error("context overflow");
     // (an Inkling stage's segment before its last of this forward: the next one starts at the same position)
     struct SegPos { Engine& e; int p0; ~SegPos() { if (!e.pp_seg_final_) e.pos = p0; } } seg_pos{*this, pos};

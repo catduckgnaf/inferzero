@@ -576,8 +576,9 @@ class PpEngine {
     pipe_errs_.assign(S - 1, nullptr);
     // (every stage's rows sized and its fields set before any thread runs: the later ones hold pointers to them)
     for (int k = 0; k + 1 < S; ++k) {
-      rows_[k].assign((size_t)n * stages_[k]->hp.hce(), 0.0f);
-      flows_[k]->reset();
+      const size_t cap = std::min<size_t>(n, (size_t)2 * Engine::pp_pipe_piece());
+      rows_[k].assign(cap * stages_[k]->hp.hce(), 0.0f);
+      flows_[k]->reset(cap);
     }
     for (int k = 0; k < S; ++k) {
       Engine& s = seg_on(k);
@@ -594,6 +595,7 @@ class PpEngine {
           } catch (...) {
             pipe_errs_[k] = std::current_exception();
             flows_[k]->fail();
+            if (k) flows_[k - 1]->leave();  // (the stage before must not wait for this one)
           }
         });
     } catch (...) {  // (no thread: the stages after it would wait for ever)
@@ -604,6 +606,7 @@ class PpEngine {
   }
   // the stages' threads ended; throws the first stage's error unless the caller's own is on its way
   void pipe_finish(bool threw) {
+    if (stages() > 1) flows_[stages() - 2]->leave();  // (the last stage is through, or failed with rows left)
     for (std::thread& t : pipe_threads_) t.join();
     pipe_threads_.clear();
     pipe_live_ = false;
