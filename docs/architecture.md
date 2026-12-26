@@ -129,8 +129,8 @@ zero/       the engine: engine.h (the forward passes, dispatch) with its parts, 
             probes), gemm/ (the shared GEMM layer: gemm_op.h the products and plans, kind.h / kind_defaults.h the GPU
             kinds and their defaults, catalog.h, accuracy.h the int8 passes a model needs, modes.h the forms of the
             three modes, attn_plan.h / float_attn.h / moe_plan.h / expert_types.h the plans of the attention and the
-            experts, layer.h the calls and the planner, strategies/ gemv.h / tile.h / f32.h / f16.h / expert.h / ink_attn.h /
-            mixer.h / attn.h / attn_float.h /
+            experts, layer.h the calls and the planner, strategies/ gemv.h / tile.h / f32.h / f16.h / expert.h /
+            mixer.h / attn.h / attn_float.h / ink_attn.h /
             vit_attn.h: the GEMV, prompt tile, f32, encoder, MoE expert, mixer and attention strategies with their
             switches and route functions), xe2/ (other
             switches and defaults of GPUs with XMX: engine_xe2.h the defaults per GPU kind, the Arc

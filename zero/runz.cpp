@@ -3170,7 +3170,8 @@ static int run_main(int argc, char** argv) {
             pass.drafts = eng.mtp_draft(token, eng.opt.mtp_drafts, &hist);
             pass.copied = eng.last_draft_copy();
             const auto c1 = std::chrono::steady_clock::now();
-            draft_low = std::min(draft_low, sp_add(sp_draft, part_ln, part_sy));
+            const uint64_t dl = sp_add(sp_draft, part_ln, part_sy);
+            if (!pass.drafts.empty()) draft_low = std::min(draft_low, dl);  // (a step that drafted nothing is not one)
             const std::vector<float>& logits = eng.verify(token, pass.drafts);
             const auto c2 = std::chrono::steady_clock::now();
             const int rows = 1 + (int)pass.drafts.size();
