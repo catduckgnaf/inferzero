@@ -2125,7 +2125,9 @@ static int server_main(int argc, char** argv) {
   auto names_gemma4 = [&](const std::string& want0) {
     const std::string want = model_name(want0);
     for (const ModelInfo& m : catalog)
-      if (m.arch == "gemma4" && (alias_is(m, want) || m.name == want || m.file == want)) return true;
+      if (m.arch == "gemma4" && (alias_is(m, want) || m.name == want || m.file == want ||
+                                 std::filesystem::path(m.file).stem().string() == want))  // (-m <file>'s name)
+        return true;
     return want.rfind("gemma4-", 0) == 0;  // (the ids the four files had: gemma4-12b, gemma4-e4b, ...)
   };
   auto former_entry = [&](const std::string& want) -> const ModelInfo* {
