@@ -762,6 +762,22 @@ class Server {
   uint64_t slot_clock_ = 0, turns_ = 0;
   std::condition_variable slot_cv_, turn_cv_;
   std::atomic<int> waiting_{0};  // requests waiting for the engine lock (to start, or for their next step)
+  // ARC_PROMPT_YIELD_MS=N: between two calls of a prompt the generating requests get the engine for N ms (0, the
+  // default: one step). Without it two chats beside a 60K prompt stood still for up to 9 s
+  int yielding_ = 0;           // prompts that gave way
+  clk::time_point yield_end_;  // (from here on the next step gives the engine back)
+  void yield_to_steps(std::unique_lock<std::mutex>& lk, int slot) {
+    static const int ms = getenv("ARC_PROMPT_YIELD_MS") ? std::max(0, atoi(getenv("ARC_PROMPT_YIELD_MS"))) : 0;
+    if (ms == 0 || slots_.size() < 2 || gen_active_ == 0) return;
+    ++yielding_;
+    yield_end_ = clk::now() + std::chrono::milliseconds(ms);
+    turn_cv_.wait_until(lk, yield_end_, [&] { return gen_active_ == 0; });
+    --yielding_;
+    ++turns_;
+    turn_cv_.notify_all();
+    slots_[slot].since = clk::now();
+    use_slot(slot);
+  }
   void use_slot(int s) {
     if (s != cur_slot_ || eng_.bound_slot() != s) {  // (the engine can be on another slot after a failed step)
       eng_.bind(s);  // (first: if it throws, the server's fields still match the slot the engine holds)
@@ -803,6 +819,13 @@ class Server {
   }
   // between two steps of a request in `slot`: a request starting, or one whose engine time is behind, goes first
   void take_turns(std::unique_lock<std::mutex>& lk, int slot) {
+    if (yielding_ > 0 && clk::now() >= yield_end_) {  // (a prompt's wait for the steps is over: its next call)
+      const uint64_t t = turns_;
+      turn_cv_.wait_for(lk, std::chrono::seconds(1), [&] { return turns_ != t; });
+      slots_[slot].since = clk::now();
+      use_slot(slot);
+      return;
+    }
     if (slots_.size() < 2 || waiting_ == 0) return;
     SlotSrv& me = slots_[slot];
     const clk::time_point now = clk::now();

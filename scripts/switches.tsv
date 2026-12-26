@@ -391,10 +391,12 @@ ARC_PROF_GVTYPE	logs, profiles and the KL tools	no	docs	stays hidden: test / log
 ARC_PROF_LAYERS	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
 ARC_PROF_REQ	logs, profiles and the KL tools	no	none	stays hidden: test / log / profile
 ARC_PROF_W8TYPE	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
+ARC_PROMPT_CALL	command submission	no	userdoc	stays: a user option
 ARC_PROMPT_CKPT_GB	the server and its files	no	docs	stays: a user option
 ARC_PROMPT_GRF	the prompt GEMMs	yes	kind	the default (256) on Alchemist and the 140T since 2026-12-11 (bit for bit, prompts only; an A770's W8 decode 52.4 -> 15.9 ms in a 27B 4K prompt, a 140T's 160.9 -> 92.0), =128 off; =256 elsewhere to try
 ARC_PROMPT_LAYERS	the server and its files	no	docs	stays: a user option
 ARC_PROMPT_WARM	memory and the memory plan	no	none	stays hidden: test / log / profile
+ARC_PROMPT_YIELD_MS	command submission	no	userdoc	stays: a user option
 ARC_Q3_KF32	a model's own path: Qwen3	yes	docs	registry row
 ARC_Q3_Q2	a model's own path: Qwen3	yes	docs	stays hidden: test / log / profile
 ARC_QSA	a model's own path: Flash Next	yes	user,test	stays: a user option
