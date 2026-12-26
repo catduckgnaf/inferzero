@@ -33,6 +33,11 @@
   prompt chunk to keep its cache up to date, although only its keys and values were needed. Now it stops there: Qwen4
   35B UD-IQ2_XXS in balanced mode generates 3 % faster on an A770 and 2 % on a B580, and reads a 4K prompt 4 and 5 %
   faster, the same text. That is about half of what a loaded drafter costs. Drafting itself is as fast as before.
+- **Long prompts on two cards with `--split layer`, opt-in: `ARC_PP_PIPE=1` lets both cards work at once** (lact-lab,
+  #319, #320). The first card reads the next chunk while the second finishes the last one. The same logits bit for bit;
+  on lact-lab's two A770s Qwen4 in balanced mode reads a 16K prompt at 2,156 tokens/s instead of 1,435, and on a B580
+  with an A770 it is 2,011 instead of 1,511. It needs exactly two cards and a model whose experts all fit in their
+  memory; elsewhere the prompt is read as before, and the start says why.
 - **A change in a chat of a few thousand tokens no longer reads it all again on a card the model barely fits.** Where a
   Qwen model's weights are decoded just in time (the 27B on a 12 GB card), the points the server can go back to were
   8,192 to 16,384 tokens apart, so a shorter prompt had none: another last question in a 5,100-token chat read 5,072

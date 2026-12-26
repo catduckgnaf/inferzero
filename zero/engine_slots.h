@@ -474,8 +474,7 @@
     }
   }
   // (the mirrored call runs on every shard; snapshot_host inside it is nested, so each shard fills its own)
-  void ckpt_take() {
-    TP_MIRROR(ckpt_take(), TpMirror::kNone, 0);
+  void ckpt_take_local() {
     HostSnap keep = std::move(hsnap_);
     snapshot_host();
     const int p = hsnap_.pos;
@@ -485,6 +484,10 @@
     }
     hsnap_ = std::move(keep);
     ckpt_count_ram();
+  }
+  void ckpt_take() {
+    TP_MIRROR(ckpt_take(), TpMirror::kNone, 0);
+    ckpt_take_local();
   }
   // after every change of the stored checkpoints: the RAM those of all slots take
   void ckpt_count_ram() {
@@ -513,11 +516,14 @@
     if (i >= 0 && i < (int)ckpts_.size()) ckpts_.erase(ckpts_.begin() + i);
     ckpt_count_ram();
   }
+  void ckpt_drop_after_local(int p) {
+    while (!ckpts_.empty() && ckpts_.back().pos > p) ckpts_.pop_back();
+    ckpt_count_ram();
+  }
   // every checkpoint past position p
   void ckpt_drop_after(int p) {
     TP_MIRROR(ckpt_drop_after(p), TpMirror::kNone, 0);
-    while (!ckpts_.empty() && ckpts_.back().pos > p) ckpts_.pop_back();
-    ckpt_count_ram();
+    ckpt_drop_after_local(p);
   }
   // every GPU of a split model holds checkpoint i, at this one's position (zero/mgpu/engine_pp.h)
   bool ckpt_everywhere(int i) const;

@@ -20,6 +20,7 @@
   int prompt_seg() const {
     return opt.prompt_layers > 0 && !by_chunk_ && prompt_order_choice() && !x_views_.empty() ? lm_seg_ : max_chunk;
   }
+  size_t pp_pipe_seg() const { return pp_pipe_seg_for(*this); }
   int prompt_seg_len() const { return x_views_.empty() ? max_chunk : lm_seg_; }  // (forward's own, whoever calls)
   // (a tensor split, whose shards size their caches each on its own: chunk by chunk when one of them made no buffer;
   //  the server asks them all once they are loaded. With shares on both sides of the limit the others keep a buffer

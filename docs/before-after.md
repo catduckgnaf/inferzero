@@ -181,6 +181,36 @@ That property is what every speed change is held to:
 
   What a loaded drafter still costs, about 2.5 % of generation and 3-4 % of a 4K prompt, is its layer's keys and values.
   Launches a token on the B580, fast: 794 without a drafter, 829 -> 812 with one.
+- **2026-12-26, a layer split's prompt chunks pipelined over two cards, opt-in** (`ARC_PP_PIPE=1`, lact-lab, #319,
+  #320; `zero/mgpu/engine_pp.h`). The first stage runs chunk c + 1 while the second runs chunk c, through two host
+  buffers of a chunk's rows (Qwen4: 256 MiB together at 4,096 rows, where the serial path holds the whole prompt's rows,
+  512 MiB at 16K). No kernel changed, bit for bit; off by default, with no thread and no buffer then. Serial as before
+  with `--slots 2`, an expert cache that does not hold every expert, a DFlash2 drafter, three cards or more, or when the
+  buffers cannot be allocated.
+  lact-lab's two A770 16 GB, Windows 11, driver `32.0.101.9261`, A B B A (`--gpus 2 --split layer --n 64`):
+
+  | Case | TTFT `=0` -> `=1` (ms) | Prompt tok/s `=0` -> `=1` | Gen tok/s `=0` -> `=1` |
+  |---|---:|---:|---:|
+  | Qwen4 balanced 8K plain | 5,970.9 -> 4,697.7 (-21.3 %) | 1,372.0 -> 1,743.9 | 37.06 -> 37.19 |
+  | Qwen4 balanced 16K plain | 11,420 -> 7,598 (-33.5 %) | 1,435 -> 2,156 | 37.61 -> 37.66 |
+  | Qwen4 balanced 32K plain | 23,291 -> 13,712 (-41.1 %) | 1,407 -> 2,390 | 37.08 -> 37.19 |
+  | Qwen4 balanced 8K MTP | 5,669.3 -> 4,422.9 (-22.0 %) | 1,445.0 -> 1,852.2 | 55.30 -> 55.79 |
+  | Qwen4 balanced 16K MTP | 11,465.1 -> 7,511.2 (-34.5 %) | 1,429.0 -> 2,181.3 | 50.49 -> 50.51 |
+  | Qwen4 balanced 32K MTP | 24,144.4 -> 14,340.5 (-40.6 %) | 1,357.2 -> 2,285.0 | 46.79 -> 46.73 |
+  | Qwen4 balanced 16K `ARC_BATCH=0` | 12,355 -> 8,150 (-34.0 %) | 1,326 -> 2,010 | 11.44 -> 11.41 |
+  | Qwen4 fast 8K plain | 3,692.0 -> 2,942.1 (-20.3 %) | 2,218.9 -> 2,784.5 | 50.67 -> 50.84 |
+  | Qwen4 fast 16K plain | 6,729.2 -> 4,635.6 (-31.1 %) | 2,434.8 -> 3,534.4 | 50.45 -> 50.74 |
+  | Qwen4 fast 32K plain | 13,459.9 -> 8,146.8 (-39.5 %) | 2,434.5 -> 4,022.2 | 49.97 -> 49.85 |
+  | Tiel-Coder 35B 16K MTP | 5,190.9 -> 3,349.0 (-35.5 %) | 3,156.3 -> 4,892.3 | 90.17 -> 89.77 |
+
+  Their server (`--ctx 40960 --mtp`), a source file of 22,989 tokens: balanced 16.71 -> 10.24 s to the first token, fast
+  9.66 -> 5.94 s, the same text and drafts accepted.
+  Our B580 + A770, Linux, Qwen4 UD-IQ2_XXS balanced, 16,384 tokens, off / on / on / off: 1,495.6 / 2,020.8 / 2,002.1 /
+  1,527.2 tok/s (+33 %; a first run from a cold disk left out). The 64 tokens after it: 49.1 / 48.4 / 46.3 / 51.6 tok/s,
+  6 % less in the two runs with it on, although the median step is the same (15.8-16.0 ms): a few slow steps, not
+  explained yet. With `--mtp` the prompt goes from 1,467.9 to 2,041.5, the same drafts accepted. The logits are equal in
+  every pair, and in the run whose buffers are made to fail (serial then, 1,526.3). Qwen3.5 9B stays serial there
+  (just-in-time weights) and says so.
 
 - **2026-12-26, how much of a MoE model's KL is its router's near-ties (measured, no change to the engine)**
   (`tools/ref_forward` `REF_ROUTES_IN`: the f32 reference takes the experts the engine chose, from

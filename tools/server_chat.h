@@ -320,7 +320,7 @@
       if (lost_segment) return eng_.max_chunk;
       for (int k = 0; k < (int)slots_.size(); ++k)
         if (k != my_slot && slots_[k].busy) return eng_.max_chunk;
-      return eng_.prompt_seg();
+      return std::max<size_t>(eng_.prompt_seg(), eng_.pp_pipe_seg());
     };
     // the checkpoints of the next call, known before it runs: which stay with the new ones beside them, and the ones
     // inside it told to the engine. The others go only once the call is done (take_ckpts): a cancelled call leaves
@@ -368,11 +368,28 @@
             prompt_turn();
             const size_t base = done;
             prompt_plan::Piece pc;
-            pc.to = slots_.size() > 1 ? std::min(upto, done + jit_slot_piece())
-                                      : prompt_plan::jit_to(done, upto, grid.step);
+            const size_t pipe_seg = (lost_segment || slots_.size() > 1) ? 0 : eng_.pp_pipe_seg();
+            if (pipe_seg > 0) {
+              pc.to = std::min(upto, done + pipe_seg);
+              if (grid.step > 0) {
+                const size_t mc = (size_t)std::max(1, eng_.max_chunk);
+                const size_t seg = (size_t)std::max(1, eng_.prompt_seg_len());
+                for (size_t s = done; s < pc.to;) {
+                  const size_t t = prompt_plan::jit_to(s, pc.to, grid.step);
+                  if (eng_.ckpt_inside_ok((int)(t - s)))
+                    for (int p : prompt_plan::jit_inside(s, t, mc, seg))
+                      if (((size_t)p - done) % mc == 0) pc.inside.push_back(p);
+                  if (t < pc.to && grid.at(t) && (t - done) % mc == 0) pc.inside.push_back((int)t);
+                  s = t;
+                }
+              }
+            } else {
+              pc.to = slots_.size() > 1 ? std::min(upto, done + jit_slot_piece())
+                                        : prompt_plan::jit_to(done, upto, grid.step);
+              if (grid.step > 0 && eng_.ckpt_inside_ok((int)(pc.to - done)))
+                pc.inside = prompt_plan::jit_inside(done, pc.to, (size_t)eng_.max_chunk, (size_t)eng_.prompt_seg_len());
+            }
             const size_t to = pc.to;
-            if (grid.step > 0 && eng_.ckpt_inside_ok((int)(to - done)))
-              pc.inside = prompt_plan::jit_inside(done, to, (size_t)eng_.max_chunk, (size_t)eng_.prompt_seg_len());
             const bool ckpt = plan_ckpts(pc);
             eng_.progress = [&](int d, int) { report_in(base + d); };
             eng_.prompt_more = (int)(P.size() - to);
