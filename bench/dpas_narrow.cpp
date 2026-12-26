@@ -1,4 +1,4 @@
-// The DPAS with 2-bit and 4-bit operands (queue_catduckgnaf.md item 1b, idea 1): does the driver build each form, are
+// The DPAS with 2-bit and 4-bit operands (PR #297): does the driver build each form, are
 // its results exact, and how fast does it run against int8? 16-lane sub-groups (B-series, Lunar Lake, Panther Lake).
 //
 // usage (from the package folder): bin/dpas_narrow [--ms 300]

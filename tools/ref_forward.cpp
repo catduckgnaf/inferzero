@@ -378,7 +378,7 @@ static float bf16f(uint16_t h) {
   return f;
 }
 
-// (REF_EXPW, the experts' weights in the forms of bench/pp_kit_narrow.h, queue_catduckgnaf.md item 1b: snap = IQ2_XXS /
+// (REF_EXPW, the experts' weights in the forms of bench/pp_kit_narrow.h, PR #297: snap = IQ2_XXS /
 //  IQ2_XS / IQ2_S codebook values 8, 25, 43 as 8.5 x (1, 3, 5), which fit 4 bits, every scale kept; oneN = N bits and
 //  one scale for the whole row, the scale of the least squared error, N from 2 to 8)
 // 0: unset; -1: snap; 2..8: oneN's bits; -2: any other value, which main() refuses before the model is read
