@@ -91,7 +91,7 @@ on the card. A slower one on your iGPU: set its switch to the value in the last 
 | `ARC_MOE_Q2_DOWN` | 2 | 2 | 2 | 0 |
 | `ARC_MOE_RG_XMX`, `ARC_MOE_RG_FOLD` (on before on the B390) | – | 1, 1 | 1, 1 | 0, 0 |
 | `ARC_MOE_LEAN` (on before on the B390, there without the down's 2D form) | – | 1 | 1 | 0 |
-| `ARC_MTP_VOCAB` (the drafter's head; about 110 MB, with `--mtp` only) | 65536 | 65536 (before) | 65536 | 0 |
+| `ARC_MTP_VOCAB` (the drafter's head; with `--mtp` only, about 110 MB on the 35B models, 210 MB on Qwen3.5 9B) | 65536 | 65536 (before) | 65536 | 0 |
 | `ARC_MOE_GEMM_Q8` | – | 1 | 1 | 0 |
 | `ARC_MOE_T1_AHEAD` (Q4_K experts only) | – | 1 | 1 | 0 |
 | `ARC_MOE_RL_GU_S`, `ARC_MOE_RL_DN_S` (a check's 2-8 rows) | 2, 2 | 2, 2 | 2, 2 | 1, 1 |

@@ -802,8 +802,8 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   //  125H, Qwen4 UD-IQ4_XS fast, --mtp, 256 tokens, unset 65536 65536 unset: code 31.30 / 37.75 / 37.78 / 33.08 tok/s,
   //  story 19.23 / 22.09 / 22.21 / 20.40; the same text in every run. Lunar Lake since 2026-12-22: a1ex4's 140V, Qwen4
   //  UD-IQ4_XS fast, --mtp, 256 tokens, code 42.3 -> 48.0 tok/s, chat 26.7 -> 30.2, tool call 33.4 -> 40.7, the same
-  //  drafts accepted (#128). The 140T / 130T and the B390 / B370 since 2026-12-26 (the user), about 110 MB with
-  //  drafting: a 140T +12.6 % in fast mode, +6.7 % in the default one (pengsolaris, #127), the B390 not measured. The
+  //  drafts accepted (#128). The 140T / 130T and the B390 / B370 since 2026-12-26 (the user), with drafting about
+  //  110 MB (the 35B models; Qwen3.5 9B 210): a 140T +12.6 % in fast mode, +6.7 % in the default one (pengsolaris, #127), the B390 not measured. The
   //  other kinds unmeasured: the full head)
   d.mtp_vocab = x16 || k == Kind::XeLPG || k == Kind::XeLPGPlus ? 65536 : 0;
   // (gdn_state's state rows a sub-group, ARC_GDN_ROWS: 4 doubles its sub-groups, the same bits; 8 on every kind until a
