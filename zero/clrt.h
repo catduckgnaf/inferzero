@@ -3391,27 +3391,84 @@ struct ClRt {
     if (n > 8) out += " and " + std::to_string(n - 8) + " more";
     return out.empty() ? "(none found)" : out;
   }
+  // (a sign of life for a split model's waits, as an expert read is: its start and its end counted (zero/io_beat.h),
+  //  so a shard compiling a program, the first pass after an update, is slow, not hung. 4 Pro B60s' first runz after
+  //  an update gave up at the first chunk, "no sum completed for 120 s", while the shards compiled; PR #100)
+  struct BuildBeat {
+    BuildBeat() { g_kernel_builds.fetch_add(1, std::memory_order_relaxed), g_kernel_builds_live.fetch_add(1); }
+    ~BuildBeat() { g_kernel_builds_live.fetch_sub(1), g_kernel_builds.fetch_add(1, std::memory_order_relaxed); }
+  };
+  // the options a build asked with opts_in gets (ARC_GRF's all= applied, unless raw)
+  static std::string build_opts(const std::string& opts_in, bool grf_raw) {
+    const zrt::GrfSpec& grf = zrt::grf_spec();
+    return !grf_raw && grf.all && zrt::grf_of(opts_in) != grf.all && (grf.all == 128 || zrt::grf_256_ok())
+               ? zrt::grf_set(opts_in, grf.all) : opts_in;
+  }
+  // the kernel cache's file of (source, options) on this GPU and driver; only with a cache folder
+  std::filesystem::path bin_path(const std::string& src, const std::string& opts) const {
+    char hex[17];
+    snprintf(hex, sizeof(hex), "%016llx", (unsigned long long)fnv1a(src + "\x01" + opts + "\x01" + device_id));
+    return cache_dir / (std::string(hex) + ".bin");
+  }
+  // OpenCL's native binary of (source, options); a failed build: err set, its log in `log`, nothing returned. Called
+  // from several threads at once by the compile ahead (zero/kernel_ahead.h): it touches no member but the compiler's
+  // device and context, which OpenCL allows to share
+  std::vector<uint8_t> compile_native(const std::string& src, const std::string& opts, cl_int& err,
+                                      std::string& log) const {
+    std::vector<uint8_t> bin;
+    const char* s = src.c_str();
+    const size_t sn = src.size();
+    err = 0;
+    void* prog = zrt::rcl::createProgramWithSource(clctx, 1, &s, &sn, &err);
+    err = zrt::rcl::buildProgram(prog, 1, &cldev, opts.c_str(), nullptr, nullptr);
+    if (err != 0) {
+      size_t ln = 0;
+      zrt::rcl::getProgramBuildInfo(prog, cldev, 0x1183, 0, nullptr, &ln);
+      log.assign(ln, 0);
+      zrt::rcl::getProgramBuildInfo(prog, cldev, 0x1183, ln, log.data(), nullptr);
+      zrt::rcl::releaseProgram(prog);
+      return bin;
+    }
+    size_t bn = 0;
+    zrt::rcl::getProgramInfo(prog, 0x1165, sizeof(bn), &bn, nullptr);
+    try {
+      bin.resize(bn);
+    } catch (...) {
+      zrt::rcl::releaseProgram(prog);
+      throw;
+    }
+    uint8_t* bp = bin.data();
+    zrt::rcl::getProgramInfo(prog, 0x1166, sizeof(bp), &bp, nullptr);
+    zrt::rcl::releaseProgram(prog);
+    return bin;
+  }
+  // a binary into the kernel cache, whole or not at all
+  void save_bin(const std::filesystem::path& path, const std::vector<uint8_t>& bin) const {
+    std::error_code ec;
+    std::filesystem::create_directories(cache_dir, ec);
+    const std::filesystem::path tmp = kcache_tmp(path);
+    bool ok = false;
+    {
+      std::ofstream o(tmp, std::ios::binary);
+      o.write((const char*)bin.data(), (std::streamsize)bin.size());
+      o.close();
+      ok = !o.fail();
+    }
+    if (ok) std::filesystem::rename(tmp, path, ec);  // (a short write (disk full) is never installed)
+    else std::filesystem::remove(tmp, ec);
+  }
   cl_program build(const std::string& src, const std::string& opts_in, bool grf_raw = false, bool soft_in = false) {
     const bool soft = soft_in || soft_fail;
     const zrt::GrfSpec& grf = zrt::grf_spec();
-    const std::string opts = !grf_raw && grf.all && zrt::grf_of(opts_in) != grf.all && (grf.all == 128 || zrt::grf_256_ok())
-                                 ? zrt::grf_set(opts_in, grf.all) : opts_in;
-    // (a sign of life for a split model's waits, as an expert read is: its start and its end counted (zero/io_beat.h),
-    //  so a shard compiling a program, the first pass after an update, is slow, not hung. 4 Pro B60s' first runz after
-    //  an update gave up at the first chunk, "no sum completed for 120 s", while the shards compiled; PR #100)
-    struct Beat {
-      Beat() { g_kernel_builds.fetch_add(1, std::memory_order_relaxed), g_kernel_builds_live.fetch_add(1); }
-      ~Beat() { g_kernel_builds_live.fetch_sub(1), g_kernel_builds.fetch_add(1, std::memory_order_relaxed); }
-    } beat;
+    const std::string opts = build_opts(opts_in, grf_raw);
+    const BuildBeat beat;
     std::filesystem::path path;
     std::vector<uint8_t> bin;
     if (!cache_dir.empty()) {
-      char hex[17];
-      snprintf(hex, sizeof(hex), "%016llx", (unsigned long long)fnv1a(src + "\x01" + opts + "\x01" + device_id));
-      path = cache_dir / (std::string(hex) + ".bin");
+      path = bin_path(src, opts);
       // (ARC_KLIST=1: which cached binary holds which options, for reading its assembly: ocloc disasm)
       static const bool klist = getenv("ARC_KLIST") && atoi(getenv("ARC_KLIST")) != 0;
-      if (klist) zlog::eprintf("kernel binary %s.bin: %s\n", hex, opts.c_str());
+      if (klist) zlog::eprintf("kernel binary %s: %s\n", path.filename().string().c_str(), opts.c_str());
       std::ifstream f(path, std::ios::binary);
       if (f) bin.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
       if (!bin.empty()) kcache_touch(path);  // (its last use, for the sweep's trim)
@@ -3420,16 +3477,9 @@ struct ClRt {
   compile:
     if (bin.empty()) {
       cl_int err = 0;
-      const char* s = src.c_str();
-      const size_t sn = src.size();
-      void* prog = zrt::rcl::createProgramWithSource(clctx, 1, &s, &sn, &err);
-      err = zrt::rcl::buildProgram(prog, 1, &cldev, opts.c_str(), nullptr, nullptr);
+      std::string log;
+      bin = compile_native(src, opts, err, log);
       if (err != 0) {
-        size_t ln = 0;
-        zrt::rcl::getProgramBuildInfo(prog, cldev, 0x1183, 0, nullptr, &ln);
-        std::string log(ln, 0);
-        zrt::rcl::getProgramBuildInfo(prog, cldev, 0x1183, ln, log.data(), nullptr);
-        zrt::rcl::releaseProgram(prog);
         if (soft) throw std::runtime_error("kernel build failed: " + log.substr(0, 200));
         // (which build failed: its options and the program's kernels, so a compiler crash can be built alone with
         //  ocloc; until 2026-12-18 only the build log and clrt.h's line, #229)
@@ -3439,32 +3489,8 @@ struct ClRt {
                       opts.c_str(), kernel_names(src).c_str(), src.size(), (unsigned long long)fnv1a(src));
         CL_CHECK(err);
       }
-      size_t bn = 0;
-      zrt::rcl::getProgramInfo(prog, 0x1165, sizeof(bn), &bn, nullptr);
-      try {
-        bin.resize(bn);
-      } catch (...) {
-        zrt::rcl::releaseProgram(prog);
-        throw;
-      }
-      uint8_t* bp = bin.data();
-      zrt::rcl::getProgramInfo(prog, 0x1166, sizeof(bp), &bp, nullptr);
-      zrt::rcl::releaseProgram(prog);
       loadp::kernel_compiled();  // (the server's warm-up counts them in its progress line, src/load_progress.h)
-      if (!path.empty()) {
-        std::error_code ec;
-        std::filesystem::create_directories(cache_dir, ec);
-        const std::filesystem::path tmp = kcache_tmp(path);
-        bool ok = false;
-        {
-          std::ofstream o(tmp, std::ios::binary);
-          o.write((const char*)bin.data(), (std::streamsize)bin.size());
-          o.close();
-          ok = !o.fail();
-        }
-        if (ok) std::filesystem::rename(tmp, path, ec);  // (a short write (disk full) is never installed)
-        else std::filesystem::remove(tmp, ec);
-      }
+      if (!path.empty()) save_bin(path, bin);
     }
     // The OpenCL build option -cl-intel-256-GRF-per-thread does not survive into a Level Zero module made from the
     // native binary: the kernels ran with the default register file and spilled (attn_decode at HD 256: 4 KB per

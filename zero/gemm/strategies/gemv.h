@@ -84,7 +84,7 @@ std::string gv_words_def(const GpuWeight& w) const {
   return on && !cl_.sg8 && w.type == GGML_IQ3_S && !w.iq3t ? " -DGV_WORDS" : "";
 }
 // ARC_GEMV_PAIR64=1 / 0 (else the kind's, gemm::GpuDefaults::gemv_pair64: Alchemist >= 4 rows a sub-group since
-// 2026-12-25, #125; off on the other kinds):
+// 2026-12-25, #125, the 140T too; Xe-LPG at any row count since 2026-12-26; off on the other kinds):
 // the one-token gemv of Q4_K and Q5_K reads four superblocks a step in block reads, and a lane takes both nibbles of
 // the 32 code bytes it loads (decode.cl -DGEMV_PAIR64), where the window loop loads each code byte for two lanes. The
 // same integer sums, the float math grouped differently: not bit for bit. In place of the kind's reads ahead (g.pf),

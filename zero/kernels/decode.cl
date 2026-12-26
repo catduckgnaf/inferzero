@@ -1730,7 +1730,7 @@ __kernel void amax_probe(__global const float* v, int n, __global ulong* amax) {
 #endif
 #define WIDE_C 7  // (block-read words a lane for two windows: 4 x 112 bytes = 7 x 64)
 #endif
-// ---- -DGEMV_PAIR64 (ARC_GEMV_PAIR64=1, opt-in: Q4_K / Q5_K, one token) ---------------------------------------
+// ---- -DGEMV_PAIR64 (ARC_GEMV_PAIR64, a default per GPU kind: Q4_K / Q5_K, one token) --------------------------
 // Four superblocks a step. They come in large block reads and go through local memory as blocks, and every lane then
 // takes 64 values: the pair (l & 3) of superblock sp + l / 4, whose 32 code bytes hold two 32-blocks (low and high
 // nibbles). The window loop decodes 32 values a lane, assembles its words from single bytes of the window and loads

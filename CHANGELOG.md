@@ -7,10 +7,16 @@
   one step, a prompt chunk that reads experts, and the fast and precise modes. `tests/launch_budget.txt` names each
   one's run and `tests/test_launch_budget.ps1` / `.sh` compare its count (`-Feature` / `--feature` for one alone).
   `ARC_LAUNCH_STATS=1` prints these counts in runz, vision_testz, asr_testz and transcribez.
+- **Laptops and desktops with an Arc iGPU without XMX (Core Ultra 100 and 200S) generate faster with Q4_K and Q5_K
+  files.** On a Core Ultra 5 245K Qwen3.5 9B UD-Q4_K_XL went from 9.8 to 12.1 tokens/s and the 4B from 17.6 to 19.5,
+  as accurate as before. `ARC_GEMV_PAIR64=0` turns it off.
 - **Long prompts are faster on MoE files with MXFP4 experts in the fast mode.** Their experts took the slower per-tile
   kernels, which the start of the server said ("slower expert kernels"). They now take the same path as the other types
   with one scale per 32 values. NemoChonk UD-Q4_K_XL on a B60 and four B50s (`--split layer`): a 12K prompt from 449 to
   762 tokens/s. `ARC_MOE_GEMM_Q8=0` turns it off. The precise mode is as before.
+- **`ARC_MOE_DPASW=1` now works in the older expert kernels of the A-series cards** (`ARC_MOE_X8=1`,
+  `ARC_MOE_RG_XMX=1`). Before, the start check always found it wrong and kept DP4a. It is about 20 % faster than those
+  kernels without it on an A770, but slower than the default, so the default does not change.
 - **Laptops with XMX get the graphics cards' faster kernels by default:** the Arc 140T / 130T those of Alchemist, the
   Arc 140V / 130V and the B390 / B370 those of the B-series, for prompts, generation and drafting of Qwen4 and the
   other MoE models, Inkling 2 and dense models. These defaults follow the architecture and were **not measured on these
@@ -43,6 +49,12 @@
   on lact-lab's two A770s Qwen4 in balanced mode reads a 16K prompt at 2,156 tokens/s instead of 1,435, and on a B580
   with an A770 it is 2,064 instead of 1,535. It needs exactly two cards and a model whose experts all fit in their
   memory; elsewhere the prompt is read as before, and the start says why.
+- **The first start after an update compiles its kernels on several threads.** They were compiled one after another,
+  each when it was first needed. inferzero now remembers which kernels a model used and, after an update of itself or of
+  the driver, compiles those first on up to 8 threads (`ARC_KERNEL_THREADS`; 1 turns it off). On a Linux PC with an
+  A770 and a B580: Qwen3.5 4B 49-51 s to 10 s, Qwen4 35B 220-228 s to 56-57 s. A model's very first start, and the
+  first start of this version, take as long as before (#123). With less than 6.5 GiB of RAM free it uses fewer
+  threads, and after a start that ended in the middle of this the next one compiles them one after another.
 - **A change in a chat of a few thousand tokens no longer reads it all again on a card the model barely fits.** Where a
   Qwen model's weights are decoded just in time (the 27B on a 12 GB card), the points the server can go back to were
   8,192 to 16,384 tokens apart, so a shorter prompt had none: another last question in a 5,100-token chat read 5,072
