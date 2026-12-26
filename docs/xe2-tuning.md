@@ -59,6 +59,60 @@ them (#124) and takes gate / up at 8 rows a sub-group and the down in 2 groups o
 At exactly 1,280 threads (B580, B60) the precise mode also takes gate / up in 2 groups of its rows and the down launch 8
 rows a sub-group (`moe_hc_rl_gu_2p`, `moe_hc_gr_dn_2p`, since 2026-12-23): +1.3-1.6 % on a B580; not measured on a B60.
 
+## The iGPUs with XMX take the cards' forms (2026-12-26)
+
+An Arc 140T / 130T has the 8-lane XMX cores of Alchemist, an Arc 140V / 130V (Lunar Lake) and a B390 / B370 (Panther
+Lake) the 16-lane ones of the B-series. Since 2026-12-26 a form that was measured on the card is on by default on the
+iGPU with the same XMX: **set by architecture, not measured there**. Where an older row of this page says otherwise for
+these iGPUs, this table is the newer one. The kernels are the cards' own, so what moves the logits has the KL measured
+on the card. A slower one on your iGPU: set its switch to the value in the last column, and please say so in its issue
+(#126 the B390, #127 the 140T, #128 Lunar Lake). `kinds_xmx8` / `kinds_xmx16` in `zero/gemm/kind_defaults.h`.
+
+| Switch | 140T / 130T | 140V / 130V | B390 / B370 | Off |
+|---|---|---|---|---|
+| `ARC_HC_UPMIX_X8` (Qwen4's mixers on 8-lane DPAS, 8 tokens a tile) | 1 | – | – | 0 |
+| `ARC_HC_UPMIX_2D` (their rows in 2D block reads) | – | 1 | 1 | 0 |
+| `ARC_HC_DEC` (one token's mixers and a check's rows) | 2 | 3 | 3 | 0 |
+| `ARC_HC_CNORM_VEC` | 1 | 1 | 1 | 0 |
+| `ARC_HC_CNORM_ILP` | – | 1 | 1 | 0 |
+| `ARC_HC_UP1_QUANT` | 1 | 1 | 1 | 0 |
+| `ARC_HC_Q6S` (the mixers' Q6_K rows as 6-bit steps) | 1 | – | – | 0 |
+| `ARC_HC_W8_ONE` (fast mode; other logits) | 1 | – | – | 0 |
+| `ARC_MOE_ONE` (Qwen4's experts with one scale a column; other logits) | precise modes | every mode | every mode | 0 |
+| `ARC_H8_DENSE` (other logits), `ARC_H8_W2` (the precise modes' second plane) | 1, 2 | 1, 2 | 1, 2 | 0, 0 |
+| `ARC_140T_Q8` (other logits) | 1 | – | – | 0 |
+| `ARC_F32_XMX` (a prompt chunk's f32 products) | – | 1 | 1 | 0 |
+| `ARC_W8_FAST` | 3 | 3 | 3 | 0 |
+| `ARC_MOE_Q2_GEMM` (on before but on the B390) | 1 | 1 | 1 | 0 |
+| `ARC_MOE_Q2_DOWN` | 2 | 2 | 2 | 0 |
+| `ARC_MOE_RG_XMX`, `ARC_MOE_RG_FOLD` (on before on the B390) | – | 1, 1 | 1, 1 | 0, 0 |
+| `ARC_MOE_LEAN` (on before on the B390, there without the down's 2D form) | – | 1 | 1 | 0 |
+| `ARC_MOE_GEMM_Q8` | – | 1 | 1 | 0 |
+| `ARC_MOE_T1_AHEAD` (Q4_K experts only) | – | 1 | 1 | 0 |
+| `ARC_MOE_RL_GU_S`, `ARC_MOE_RL_DN_S` (a check's 2-8 rows) | 2, 2 | 2, 2 | 2, 2 | 1, 1 |
+| `ARC_MOE_GR_GU` 8, `ARC_MOE_RL_DN` 2 precise; `ARC_MOE_RL_GU` 4 fast (one token of Qwen4, a B50's) | – | on | on | 1, 1, 1 |
+| `ARC_MOE_PLAN=qin` | 1 | – | – | `qin=0` |
+| `ARC_MT_STACK` | 1 | 1 | 1 | 0 |
+| `ARC_ROPE_TAB` | 1 | 1 | 1 | 0 |
+| `ARC_GV_SGNPOP`, `ARC_GEMV_PAIR64`, `ARC_GEMV_MT_Q2F` | 1, 4+ rows, 1 | – | – | 0, 0, 0 |
+| `ARC_DFL_P` (Qwen4's DFlash2) | 0.5 | 0.5 | 0.5 | 0.3 |
+| `ARC_ATTN_PLAN` (`vb` on before on the 140T and the B390) | – | `vb=1`, Qwen4 `qfx=1` | Qwen4 `qfx=1` | `vb=0`, `qfx=0` |
+| Inkling 2: `ARC_INK_SG`, `ARC_INK_F32SG`, its prompt attention on XMX | 3, 2, on | 3, 2, on | 3, 2, on | 0, 0, `ARC_ATTN_XMX=0` |
+| `ARC_VIT_XMX`, `ARC_VIT_ATTN_XMX` (the encoders) | 1 (before), 0 | 1, 1 | 1, 1 | 0, 0 |
+
+Left off on purpose:
+- **An owner measured it slower there:** `ARC_HC_DOWN2` on the 140T (`hc_down` +32 %), `ARC_VIT_ATTN_XMX` on the 140T
+  (+14 %), `ARC_HC_CNORM` with `ARC_HC_UPMIX` on a 130V, `ARC_GDN_AHEAD` on the B390 (17.5-18.5 against 10.4-11 ms a
+  layer; off on Lunar Lake too, not timed there), the down projection's 2D form of `ARC_MOE_LEAN` on the B390.
+- **It fills a card's threads:** `ARC_GEMV_ROWS`, `ARC_HC_DOWN_WAVE`, the GEMVs' rows by thread count.
+- **It is about the card's own memory:** the GEMVs' reads ahead (`ARC_GEMV_DB`, `ARC_GEMV_PF`), `ARC_QWEN_DSPLIT_FROM`.
+- **It needs more memory:** `ARC_MTP_VOCAB=65536` on the 140T and the B390, about 110 MB with `--mtp`. A 140T gained
+  12.6 % in fast mode and 6.7 % in the default one with it (#127).
+- **The driver does not list it:** the split DPAS (`dpasw`) on the 140T, `ARC_GEMM_XW_DPASW=1` to try. ocloc 26.40 lists
+  `cl_intel_subgroup_split_matrix_multiply_accumulate` for Alchemist only, yet it builds the big tile's split form for the
+  140T (`arl-h`) with the function declared by hand. Not run on a 140T: an instruction the GPU does not have could hang it.
+  Where it runs, the start check compares it with the plain form bit for bit. Lunar and Panther Lake have no such DPAS.
+
 ## Data Center GPU Max (Xe-HPC) defaults (2026-11-21)
 
 A Data Center GPU Max (Ponte Vecchio, device IDs 0x0BD0-0x0BDB) takes the B-series column above, with these
