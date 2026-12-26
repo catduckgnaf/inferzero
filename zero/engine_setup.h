@@ -800,7 +800,8 @@
   // ARC_MOE_DPASW=1 (2026-11-24, opt-in): the split DPAS (dpasw, a fused EU pair) in the 8-lane expert kernels, gemm_x8's
   // tiles (-DX8_DPASW) and moe_rg's 8-lane form (-DRG_DPASW): a work-group's two sub-groups share the token operand, each
   // reading half. 8 lanes with XMX only (Alchemist, the Arc 140T / 130T; the big tile's ARC_GEMM_XW_DPASW gained
-  // 3.6 % on an A770, #45). Covered by the same checks as the plain forms (xmx_check's tiles, moe_rg's first use), bit for bit against DP4a
+  // 3.6 % on an A770, #45). Covered by the same checks as the plain forms (xmx_check's tiles, moe_rg's first use),
+  // bit for bit against DP4a
   bool moe_dpasw_on() const {
     static const bool on = getenv("ARC_MOE_DPASW") && atoi(getenv("ARC_MOE_DPASW")) != 0;
     return on && cl_.sg8 && cl_.xmx;
