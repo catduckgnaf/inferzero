@@ -33,9 +33,10 @@ int main(int argc, char** argv) {
       s += read_file(std::string("zero/kernels/") + f);
     return s;
   };
-  const std::string src = ops_src();
   ClRt cl;
   if (!cl.init()) return 1;
+  // (no 8-lane sub-groups, Xe2 / Xe3: the engine's -DNO_SG8, or gdn_recur stops the whole build there)
+  const std::string src = (cl.sg8 ? "" : "#define NO_SG8\n") + ops_src();
   std::mt19937 rng(7);
   std::normal_distribution<float> nd(0.0f, 1.0f);
   int fails = 0;
