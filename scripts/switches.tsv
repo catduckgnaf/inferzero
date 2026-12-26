@@ -26,6 +26,7 @@ ARC_ATTN_PLAN	attention	yes	sweep,kind,userdoc	catalog + tuner: the attention pl
 ARC_ATTN_XEMU	tests	no	kind,test	stays hidden: test / log / profile
 ARC_ATTN_XMX	attention	yes	sweep,kind,test	catalog + tuner
 ARC_BATCH	command submission	no	user,sweep,kind,userdoc,test	stays: a user option
+ARC_BATCH_WAIT_MS	command submission	no	userdoc	stays: a user option
 ARC_BENCH_RUNS	logs, profiles and the KL tools	no	sweep,test	stays hidden: test / log / profile
 ARC_CHECK_ROUTES	tests	no	docs	stays: the failsafe
 ARC_CONV_GRF	DeltaNet	yes	docs	retire
