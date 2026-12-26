@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Long prompts are faster on MoE files with MXFP4 experts in the fast mode.** Their experts took the slower per-tile
+  kernels, which the start of the server said ("slower expert kernels"). They now take the same path as the other types
+  with one scale per 32 values. NemoChonk UD-Q4_K_XL on a B60 and four B50s (`--split layer`): a 12K prompt from 449 to
+  762 tokens/s. `ARC_MOE_GEMM_Q8=0` turns it off. The precise mode is as before.
 - **A change in a chat of a few thousand tokens no longer reads it all again on a card the model barely fits.** Where a
   Qwen model's weights are decoded just in time (the 27B on a 12 GB card), the points the server can go back to were
   8,192 to 16,384 tokens apart, so a shorter prompt had none: another last question in a 5,100-token chat read 5,072
