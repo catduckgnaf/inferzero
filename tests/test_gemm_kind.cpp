@@ -59,12 +59,17 @@ int main() {
     return same;
   };
   using D = gemm::GpuDefaults;
+#ifdef _WIN32
+  const auto sgnpop = [](K) { return false; };  // (gv_sgnpop is a default under Linux only: Windows not measured)
+#else
+  const auto sgnpop = like_a770;
+#endif
   def("the A770's forms on the 140T too, no other kind (2026-12-26)",
       only([](const D& g) { return g.hc_upmix_x8; }, like_a770) &&
           only([](const D& g) { return g.hc_q6s; }, like_a770) &&
           only([](const D& g) { return g.gemv_mt_q2f; }, like_a770) &&
           only([](const D& g) { return g.gemv_pair64 == 4; }, like_a770) &&
-          only([](const D& g) { return g.gv_sgnpop; }, like_a770) &&
+          only([](const D& g) { return g.gv_sgnpop; }, sgnpop) &&
           only([](const D& g) { return g.p140_q8; }, like_a770) &&
           only([](const D& g) { return g.ink_o_conv; }, like_a770) &&
           only([](const D& g) { return g.ink_dec_kb == 3; }, like_a770) &&
