@@ -150,6 +150,10 @@ saves a round trip; most items take a minute on a small change.
   - its start line shows when it is in use, and the log says when it is set but left out (for example when a load-time
     check takes another path);
   - every caller of a changed default is checked, and the other GPUs and models stay unchanged;
+  - a gain on a discrete card goes to the iGPUs with the same XMX in the same change, on by architecture and without
+    waiting for a timing: Alchemist's to the Arc 140T / 130T, the B-series' to the 140V / 130V and the B390 / B370
+    (`kinds_xmx8` / `kinds_xmx16`, `zero/gemm/kind_defaults.h`). If it cannot, the change says why. A gain that needs no
+    XMX is tried on an iGPU without it (Meteor Lake, Arrow Lake-S) too, and is on there where it measures faster;
   - your measured runs show the switch's start line, so each number is known to come from the path you meant.
 - **The plans' unit tests** (no GPU, seconds; `build.ps1 tests\test_x.cpp` or `./build.sh test_x`, then run it):
   `test_attn_plan`, `test_gemm_kind`, and `test_float_attn` / `test_accuracy` where the tree has them, before every
