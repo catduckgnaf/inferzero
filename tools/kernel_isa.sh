@@ -4,7 +4,8 @@
 # for the users' compiler: since 2026-11-23 every DG2 (A770) / BMG (B-series) spill check runs on the compute
 # runtime the users have (26.40.40196.8, IGC 2.42.6), not oneAPI's ocloc (26.24 on Windows), which called a 32 x 48
 # GEMM tile spill-free in its K loop where 26.40 spills it (skipzx-lab's A770, #45: 1,440 B a thread, -18.6 % at 4K).
-#   tools/kernel_isa.sh DEVICE FILE.cl KERNEL "BUILD OPTIONS" [LABEL]
+#   tools/kernel_isa.sh DEVICE FILE.cl[,FILE2.cl...] KERNEL "BUILD OPTIONS" [LABEL]   (several files: joined in order,
+#   as the engine builds decode_moe.cl after decode.cl)
 #   e.g. tools/kernel_isa.sh dg2-g10 zero/kernels/gemm_xw8.cl gemm_xw8 "-cl-intel-256-GRF-per-thread -DXW_SLM ..."
 # OCLOC_ROOT: the unpacked runtime's root (default ~/intel-ocloc-26.40/root: usr/bin/ocloc-26.40.1 and its
 # libraries under usr/lib/x86_64-linux-gnu and usr/local/lib), or OCLOC: an ocloc on the PATH's way.
@@ -20,6 +21,11 @@ else
 fi
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
+case $file in
+  *,*) IFS=, read -ra parts <<< "$file"
+       cat "${parts[@]}" > "$out/joined.cl" || exit 1
+       file=$out/joined.cl ;;
+esac
 log=$("$oc" compile -device "$dev" -file "$file" -options "$opts" -output k -out_dir "$out" 2>&1)
 bin=$(find "$out" -maxdepth 1 -name "*.bin" | head -1)
 if [ -z "$bin" ]; then
@@ -38,4 +44,20 @@ asm=$(find "$out" -name ".text.$kern.asm" | head -1)
 sc=$(grep -ciE 'scratch|ugm[^;]*\.ss\[' "$asm")  # (grep -c prints 0 and fails on no match: no '|| echo' here)
 ins=$(grep -cE "^\s+\(?[A-Za-z0-9~&|.]*\)?\s*[a-z][a-z0-9_.]* \(" "$asm")
 spl=$(printf '%s\n' "$log" | grep -ioE "allocated [0-9]+ regs and spilled[^,;]*" | head -1)
-echo "== $label: scratch messages $sc, instructions ~$ins${spl:+ | compiler: $spl}"
+# (the split DPAS, dpasw, works on a fused EU pair only: a kernel whose .ze_info says require_disable_eufusion runs
+#  without the pair, and each sub-group gets its own four activation rows twice: wrong results. The compiler sets it
+#  when a branch or a loop around the split DPAS hangs on the group's own id or on memory read with it; pass such a
+#  bound through work_group_broadcast. A kernel with dpasw and that flag fails here; 2026-12-26)
+dw=$(grep -cE '\bdpasw' "$asm")
+info=$(find "$out" -name "*ze_info*" | head -1)
+off=$([ -n "$info" ] &&
+  awk -v k="$kern" '/- name: /{on=($NF==k)} on&&/require_disable_eufusion: *true/{print 1; exit}' "$info")
+fuse=""
+[ "$dw" -gt 0 ] && fuse=", dpasw $dw"
+[ "$dw" -gt 0 ] && [ -z "$info" ] && fuse="$fuse (no .ze_info: the pairing not checked)"
+[ -n "$off" ] && fuse="$fuse, EU fusion off"
+echo "== $label: scratch messages $sc, instructions ~$ins$fuse${spl:+ | compiler: $spl}"
+if [ "$dw" -gt 0 ] && [ -n "$off" ]; then
+  echo "== $label: ERROR: a split DPAS with EU fusion off (require_disable_eufusion): wrong results"
+  exit 1
+fi
