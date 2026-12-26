@@ -9,6 +9,10 @@
 // compiled at its first launch, as before, and so is every kernel of a model's very first start.
 // A list is a hint: a row that no longer builds, or that nothing asks for any more, costs its compile time and nothing
 // else. What runs is always what ClRt::build finds under the hash of the source and options it asked for.
+// A start that ends in the middle of this (the compiler crashed the process on a row, as in #229, or the system stopped
+// it for memory) must not end the same way every time: a marker beside the list is there while the threads run. A start
+// that finds one compiles nothing ahead, only what it asks for, and writes the list anew from that (the row that broke
+// it may be one nothing asks for any more); the marker goes with that list's writing.
 // ARC_KERNEL_THREADS=n: the threads (1: nothing ahead).
 struct AheadRow {
   std::string which, name, defs;  // (Engine::kernel's arguments)
@@ -36,6 +40,10 @@ std::filesystem::path ahead_path() const {
                           std::to_string(opt.tp_rank) + "/" + std::to_string(opt.tp_size) + "|" +
                           std::to_string(opt.pp_begin) + "-" + std::to_string(opt.pp_end) + "|" + gpu;
   return cl_.cache_dir.parent_path() / "lists" / (ahead_hex(key) + ".txt");
+}
+std::filesystem::path ahead_marker() const {
+  std::filesystem::path p = ahead_path();
+  return p.replace_extension(".busy");
 }
 // every kernel file's bytes and the driver, hashed: another value is an update
 std::string ahead_stamp() const {
@@ -76,13 +84,21 @@ void compile_ahead() {
       ahead_.emplace(ahead_text(r), std::move(r));
     }
   }
-  const int want = std::min(ahead_threads(), (int)ahead_.size());
   std::error_code ec0;
+  const std::filesystem::path marker = ahead_marker();
+  if (std::filesystem::exists(marker, ec0)) {
+    LOG_WRN("inferzero: the last start ended while it compiled kernels ahead: this one compiles them one by one, as "
+            "it needs them\n");
+    ahead_.clear();
+    return;
+  }
+  const int want = std::min(ahead_threads(), (int)ahead_.size());
   const bool emptied = !std::filesystem::exists(cl_.cache_dir, ec0) || std::filesystem::is_empty(cl_.cache_dir, ec0);
   if ((stamp == ahead_stamp_ && !emptied) || want < 2) return;
   // (one engine at a time: a split model's shards need the same kernels, the second finds the first one's in the cache)
   static std::mutex one;
   std::lock_guard<std::mutex> g(one);
+  if (FILE* f = plat::fopen_path(marker, "wb")) fclose(f);
   std::vector<const AheadRow*> rows;
   for (const auto& kv : ahead_) rows.push_back(&kv.second);
   const auto t0 = std::chrono::steady_clock::now();
@@ -94,8 +110,9 @@ void compile_ahead() {
   auto work = [&](int id) {
     zrt::cur = dev;  // (this engine's GPU, for the register file's rule)
     for (;;) {
-      // (the compiler takes several hundred MB a thread: with little RAM left only the first one goes on)
-      if (id > 0 && plat::ram_available() < (3ull << 30)) return;
+      // (the compiler takes several hundred MB a thread: with little RAM left only the first one goes on, and each
+      //  further one needs room for those before it, which may not have taken theirs yet)
+      if (id > 0 && plat::ram_available() < (3ull << 30) + ((uint64_t)id << 29)) return;
       const size_t i = at++;
       if (i >= rows.size()) return;
       try {
@@ -135,6 +152,7 @@ void compile_ahead() {
   work(0);
   for (auto& t : th) t.join();
   zrt::cur = dev;
+  std::filesystem::remove(marker, ec0);
   if (made > 0)
     LOG_INF("inferzero: %d kernels compiled ahead on %d threads in %.1f s (first start after an update; "
             "ARC_KERNEL_THREADS)\n", made.load(), (int)th.size() + 1,
@@ -178,4 +196,5 @@ void ahead_save() {
   }
   if (ok) std::filesystem::rename(tmp, path, ec);
   if (!ok || ec) std::filesystem::remove(tmp, ec);
+  else std::filesystem::remove(ahead_marker(), ec);  // (this start came through)
 }
