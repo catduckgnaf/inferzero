@@ -386,7 +386,7 @@
     const bool dense = b1 <= ntop && !qsa_always;  // every row sees at most ntop blocks
     // (sparse, without the 27B's QSA_PRE: the tail and the indexer queries in one launch, qsa_tq, the same values; the
     //  plan's qsl=0 keeps the two launches. Step 2 of the decode attention, 2026-12-09)
-    const bool tq = !dense && !L.ix_kp && QR > 1 && attn_plan().qsl;
+    const bool tq = !dense && !kv_only_ && !L.ix_kp && QR > 1 && attn_plan().qsl;
     if (!tq && QR > 1) {  // (a key a block: no tail)
       cl_kernel k = kernel("ops", defs, "qsa_tail");
       int tt = T;
@@ -394,7 +394,7 @@
       size_t g1 = D, l1 = D;
       run("qsa", k, 1, &g1, &l1);
     }
-    if (dense) return false;
+    if (dense || kv_only_) return false;  // (kv_only_: no attention follows, so no queries, scores or mask)
     if (tq) {
       cl_kernel k = kernel("ops", defs, "qsa_tq");
       int tt = T;
@@ -911,6 +911,7 @@
       if (L.att.ring) att_wrote(pos + T);  // (a ring's slots taken: engine_rings.h; a batch's, at its commit)
     }
     const bool qsa = batch_.empty() && L.qr > 0 && qsa_prepare(L, T, Mp, a_in);
+    if (kv_only_) return;  // (the MTP block's upkeep, zero/engine_drafters.h: nothing reads its output)
     // (the route and its values: the attention plan, zero/gemm/strategies/attn.h; the same order as before: the float
     //  attention, the sparse masks, up to 8 rows, attn_ps past its start, attn_fx where built, attn_q8)
     gemm::AttnRoute ar = batch_.empty() ? attn_route(qsa, T, pos) : gemm::AttnRoute::Dec;
