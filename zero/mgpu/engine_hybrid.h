@@ -40,8 +40,30 @@ struct Engine::Hybrid {
   std::atomic<uint64_t> seq{0};
   std::atomic<bool> quit{false}, failed{false}, pipe{false};  // (pipe: a prompt runs over the stages at once)
   std::string why;
+  // ARC_HYBRID=2: each part timed, with a wait more before and after a group (so the replies are slower): a line every
+  // 1,024 groups, us a group: the layer's GPU's input copied out, its own slice, the wait for the others, the outputs
+  // copied in by the layer's GPU; each GPU as a helper from the job seen to its outputs written
   uint64_t groups = 0;
-  double wait_us = 0;
+  double us_in = 0, us_own = 0, us_wait = 0;
+  std::vector<double> us_back, us_help;
+  std::vector<uint64_t> n_back, n_help;
+  static bool timed() {
+    static const bool v = getenv("ARC_HYBRID") && atoi(getenv("ARC_HYBRID")) == 2;
+    return v;
+  }
+  using Clock = std::chrono::steady_clock;
+  static double us(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::micro>(b - a).count(); }
+  void say() {
+    std::string b, h;
+    char t[32];
+    for (size_t r = 0; r < cards.size(); ++r) {
+      snprintf(t, sizeof t, " %.0f", n_back[r] ? us_back[r] / n_back[r] : 0.0), b += t;
+      snprintf(t, sizeof t, " %.0f", n_help[r] ? us_help[r] / n_help[r] : 0.0), h += t;
+    }
+    zlog::eprintf("inferzero: ARC_HYBRID=2: %llu groups, us each: input out %.0f, own slice %.0f, then waiting %.0f; by "
+                  "stage: outputs in%s, as a helper%s\n", (unsigned long long)groups, us_in / groups, us_own / groups,
+                  us_wait / groups, b.c_str(), h.c_str());
+  }
 
   static bool on() {
     static const bool v = getenv("ARC_HYBRID") && atoi(getenv("ARC_HYBRID")) != 0;
@@ -70,16 +92,17 @@ struct Engine::Hybrid {
       seen = s;
       if (r != owner && !failed.load()) {
         try {
+          const auto t0 = Clock::now();
           Engine& e = *c.e;
           const int T0 = e.cur_T_;
           e.cur_T_ = T;
           copy(in_m, e.aq_, 0, 0, (size_t)T * E);
           copy(in_m, e.asc_, o_sc, 0, (size_t)Mp * (E / 32) * 4);
-          copy(in_m, e.absum_, o_sum, 0, (size_t)Mp * (E / 16) * 2);
           e.h8_last_K_ = -1;
           slices(c);
           zrt::sync();
           e.cur_T_ = T0;
+          us_help[r] += us(t0, Clock::now()), ++n_help[r];
         } catch (const std::exception& x) {
           why = x.what();
           failed = true;
@@ -167,6 +190,7 @@ struct Engine::Hybrid {
                     (c->e->gpu_bytes - g0) / 1073741824.0);
       cards.push_back(std::move(c));
     }
+    us_back.assign(S, 0), us_help.assign(S, 0), n_back.assign(S, 0), n_help.assign(S, 0);
     in = (char*)zrt::host_alloc(o_end);
     out = (float*)zrt::host_alloc((size_t)8 * W * 4);
     in_m = zrt::wrap(in, o_end);
@@ -179,8 +203,6 @@ struct Engine::Hybrid {
     quit = true;
     for (auto& c : cards)
       if (c->th.joinable()) c->th.join();
-    if (groups) zlog::eprintf("inferzero: ARC_HYBRID: %llu groups, %.1f us each waiting for the other GPUs\n",
-                              (unsigned long long)groups, wait_us / groups);
   }
 };
 
@@ -189,21 +211,29 @@ inline bool Engine::hyb_qkvz(Layer& L, int T, int Mp, cl_mem bigc, cl_mem zc, bo
   if (!hyb_ || T > 8 || Mp > 8 || T != cur_T_ || hyb_->pipe.load(std::memory_order_relaxed)) return false;
   Hybrid& h = *hyb_;
   const size_t E = h.E;
+  const bool tm = Hybrid::timed();
+  if (tm) zrt::sync();
+  const auto t0 = Hybrid::Clock::now();
   Hybrid::copy(aq_, h.in_m, 0, 0, (size_t)T * E);
   Hybrid::copy(asc_, h.in_m, 0, h.o_sc, (size_t)Mp * (E / 32) * 4);
-  Hybrid::copy(absum_, h.in_m, 0, h.o_sum, (size_t)Mp * (E / 16) * 2);
-  zrt::sync();
+  zrt::sync();  // (no activation sums: Q8_0 rows have no mins)
+  const auto t1 = Hybrid::Clock::now();
   h.il = L.il, h.T = T, h.Mp = Mp, h.owner = hyb_stage_, h.a32 = a32;
   const uint64_t s = h.seq.fetch_add(1, std::memory_order_acq_rel) + 1;
   h.slices(*h.cards[hyb_stage_]);
   zrt::sync();
-  const auto t0 = std::chrono::steady_clock::now();
+  const auto t2 = Hybrid::Clock::now();
   for (int r = 0; r < (int)h.cards.size(); ++r)
     while (h.cards[r]->done.load(std::memory_order_acquire) < s) _mm_pause();
-  h.wait_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
-  ++h.groups;
+  const auto t3 = Hybrid::Clock::now();
   if (h.failed) throw std::runtime_error("ARC_HYBRID: a GPU's slice failed: " + h.why);
   Hybrid::copy(h.out_m, bigc, 0, 0, (size_t)T * h.C * 4);
   Hybrid::copy(h.out_m, zc, (size_t)8 * h.C * 4, 0, (size_t)T * h.Di * 4);
+  if (tm) {
+    zrt::sync();
+    h.us_back[hyb_stage_] += Hybrid::us(t3, Hybrid::Clock::now()), ++h.n_back[hyb_stage_];
+    h.us_in += Hybrid::us(t0, t1), h.us_own += Hybrid::us(t1, t2), h.us_wait += Hybrid::us(t2, t3);
+    if (++h.groups % 1024 == 0) h.say();
+  }
   return true;
 }
