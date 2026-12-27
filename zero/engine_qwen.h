@@ -95,11 +95,13 @@
       // (q, k, v and the gate matrices of their own, each with its type: the conv's row [q | k | v], see ops.cl
       //  GDN_STEPS; the input rows made by the caller, Hparams::streams)
       const int cq = nk * hp.ssm_d_state, ck = cq * hp.gdn_steps;
-      H8Share sh(this);
-      linear("gemm_q", L.wq, Mp, bigc, C, 0, false, a_in);
-      linear("gemm_k", L.wk, Mp, bigc, C, cq, false, a_in);
-      linear("gemm_v", L.wv, Mp, bigc, C, cq + ck, false, a_in);
-      linear("gemm_z", L.z, Mp, zc, Di, 0, false, a_in);
+      if (!hyb_qkvz(L, T, Mp, bigc, zc, a_in)) {
+        H8Share sh(this);
+        linear("gemm_q", L.wq, Mp, bigc, C, 0, false, a_in);
+        linear("gemm_k", L.wk, Mp, bigc, C, cq, false, a_in);
+        linear("gemm_v", L.wv, Mp, bigc, C, cq + ck, false, a_in);
+        linear("gemm_z", L.z, Mp, zc, Di, 0, false, a_in);
+      }
       gdn_ab_input(L, Mp, a_in, gbc);
     } else if (cur_T_ == 1 && L.qz.raw) {
       if (!hp.hc) rmsnorm_quant(x_, 0, L.attn_norm, E, Mp, T, a_in);

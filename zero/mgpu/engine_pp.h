@@ -489,6 +489,17 @@ class PpEngine {
         LOG_INF("inferzero: ARC_PP_PIPE=1 left out (%s)\n", why);
       }
     }
+    if (!o.dry && !sim() && Engine::Hybrid::on()) {
+      std::vector<Engine*> es;
+      std::vector<zrt::Dev*> ds;
+      for (int r = 0; r < stages(); ++r) es.push_back(stages_[r].get()), ds.push_back(zrt::devs[gpu_of(r, stages())]);
+      try {
+        hyb_ = std::make_unique<Engine::Hybrid>(es, ds);
+        for (int r = 0; r < stages(); ++r) es[r]->hyb_ = hyb_.get(), es[r]->hyb_stage_ = r;
+      } catch (const std::exception& e) {
+        zlog::eprintf("inferzero: ARC_HYBRID=1 left out: %s\n", e.what());
+      }
+    }
     mtp_on_ = stages_.back()->mtp_placed();
     if (!o.dry && o.mtp) {
       zlog::eprintf("inferzero: MTP drafting on the split: %s\n",
@@ -504,6 +515,9 @@ class PpEngine {
   }
   ~PpEngine() {  // (the workers joined before the stages are freed; each stage freed on its own GPU)
     pipe_join();
+    for (auto& s : stages_)
+      if (s) s->hyb_ = nullptr;
+    hyb_.reset();
     zrt::Dev* const saved = zrt::cur;
     for (int r = stages() - 1; r >= 0; --r) {
       zrt::cur = zrt::devs[gpu_of(r, stages())];
@@ -745,6 +759,11 @@ class PpEngine {
   }
   const std::vector<float>* forward_pipelined(const int* tokens, int n, bool served) {
     if (served && broken_) throw std::runtime_error("a GPU's stage failed earlier: restart (or load the model again)");
+    struct HybOff {  // (the stages all run: no GPU is free to help another)
+      Engine::Hybrid* h;
+      HybOff(Engine::Hybrid* x) : h(x) { if (h) h->pipe = true; }
+      ~HybOff() { if (h) h->pipe = false; }
+    } hyb_off{hyb_.get()};
     const int S = stages();
     Engine& last = *stages_.back();
     const int pos0 = last.pos;
@@ -894,6 +913,7 @@ class PpEngine {
     e.pp_out_ = k + 1 < (int)sched_.size() ? &rows_[k] : nullptr;
     return e;
   }
+  std::unique_ptr<Engine::Hybrid> hyb_;  // (ARC_HYBRID=1, zero/mgpu/engine_hybrid.h)
   bool broken_ = false;
   bool mtp_on_ = false;
   std::function<bool()> cancel_saved_;  // (the last stage's cancel, off during a mirrored call)

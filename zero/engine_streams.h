@@ -4,6 +4,10 @@
 // Next's blocks leave theirs, goes back as streams = mix x streams + write x r. The parts themselves are the shared
 // layers (layer_gdn, layer_attn, the experts), which take a prepared input wherever Hparams::streams() holds.
 
+  struct Hybrid;  // (zero/mgpu/engine_hybrid.h, ARC_HYBRID=1: owned by PpEngine)
+  Hybrid* hyb_ = nullptr;
+  int hyb_stage_ = 0;
+  bool hyb_qkvz(Layer& L, int T, int Mp, cl_mem bigc, cl_mem zc, bool a32);
   std::array<float, 3> out_hcl_ = {};  // (the head's read)
   cl_mem hcm_ = nullptr;  // (the experts' input rows, f32: read before the layer's first part writes, used after it)
   std::vector<float> small_f32(const std::string& name, size_t n) {

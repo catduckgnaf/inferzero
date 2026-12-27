@@ -247,6 +247,8 @@ inline constexpr std::string_view kArcSwitches[] = {
     "ARC_HOST_KEEP_GB",
     "ARC_HOST_WEIGHTS_GB",
     "ARC_HW_THREADS",
+    "ARC_HYBRID",
+    "ARC_HYBRID_SHARES",
     "ARC_IGNORE_HANG",
     "ARC_IGPU_RAM_CHECK",
     "ARC_INK_ATTN_DEC",
