@@ -30,10 +30,11 @@ struct Engine::Hybrid {
   };
   std::vector<std::unique_ptr<Card>> cards;  // [stage]
   int E = 0, C = 0, Di = 0;
-  char* in = nullptr;    // [aq 8 x E][asc 8 x E / 32 f32][absum 8 x E / 16 i16]
+  static constexpr int kPad = 16;  // (the padded rows of a pass of up to 8, forward's Mp: the scales' stride)
+  char* in = nullptr;    // [aq 8 x E][asc E / 32 x kPad f32]
   float* out = nullptr;  // [8 x C][8 x Di]
   cl_mem in_m = nullptr, out_m = nullptr;
-  size_t o_sc = 0, o_sum = 0, o_end = 0;
+  size_t o_sc = 0, o_end = 0;
   // the job: written by the layer's GPU's thread before seq
   int il = 0, T = 0, Mp = 0, owner = 0;
   bool a32 = false;
@@ -148,7 +149,7 @@ struct Engine::Hybrid {
       acc += sh[r];
       cut[r + 1] = r + 1 == S ? W : std::min(W, (int)(W * acc / sum / 128 + 0.5) * 128);
     }
-    o_sc = (size_t)8 * E, o_sum = o_sc + (size_t)8 * (E / 32) * 4, o_end = o_sum + (size_t)8 * (E / 16) * 2;
+    o_sc = (size_t)8 * E, o_end = o_sc + (size_t)kPad * (E / 32) * 4;
     size_t held = 0;
     for (int r = 0; r < S; ++r) {
       auto c = std::make_unique<Card>();
@@ -208,7 +209,9 @@ struct Engine::Hybrid {
 
 // q / k / v into bigc and the gate's rows into zc over all the GPUs; false: not this pass, the caller's own products
 inline bool Engine::hyb_qkvz(Layer& L, int T, int Mp, cl_mem bigc, cl_mem zc, bool a32) {
-  if (!hyb_ || T > 8 || Mp > 8 || T != cur_T_ || hyb_->pipe.load(std::memory_order_relaxed)) return false;
+  if (!hyb_ || T > 8 || Mp > Hybrid::kPad || T != cur_T_ || hyb_->pipe.load(std::memory_order_relaxed)) return false;
+  static std::atomic<bool> said{false};
+  if (!said.exchange(true)) zlog::eprintf("inferzero: ARC_HYBRID: the first group of a reply runs on all the GPUs\n");
   Hybrid& h = *hyb_;
   const size_t E = h.E;
   const bool tm = Hybrid::timed();
