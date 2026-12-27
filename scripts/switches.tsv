@@ -430,7 +430,7 @@ ARC_SELFTEST_START	tests	no	docs	stays hidden: test / log / profile
 ARC_SLOT_BYTES	memory and the memory plan	no	docs	stays hidden: test / log / profile
 ARC_SPEECH_OOM	tests	no	none	stays hidden: test / log / profile
 ARC_SPILL_REBUILD	the kernels' build and cache	no	docs	the default since 2026-12-09 (bit for bit: a kernel built at 128 registers that the driver says spills is built again at 256 and that build used, one log line; a kernel that still spills, or was built at 256, then takes its narrower form where zrt::narrow_form lists one, gemm QTYPE 101 -DTP=8 first; not on Xe-LP for the 256 step, under --spill-scan, or where ARC_GRF decides); =0 off; =2 a test: every kernel taken as spilling and both steps used where they build, the logits equal to =0's
-ARC_STREAM_WIDE	fallbacks	no	docs	=1: the residual streams' read of a 1-8 token pass as sub-groups of their own, as before 2026-12-27
+ARC_STREAM_WIDE	a model's own path: NemoChonk	yes	kind	=1: a 1-8 token pass's stream_read as sub-groups of their own, each summing the whole row, as before 2026-12-27; the default since then is one work-group a row (every GPU; not bit for bit; four B50s and a B60 +4 % plain)
 ARC_SYSMAN_VRAM	memory and the memory plan	no	kind	stays: a Linux discrete-GPU escape hatch when a driver's Sysman free-VRAM number is wrong
 ARC_TEST_DRIVER	tests	no	kind	stays hidden: test / log / profile
 ARC_TIGHT_SMALL	the prompt GEMMs	yes	kind	registry row
