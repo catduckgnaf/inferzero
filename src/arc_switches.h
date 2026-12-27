@@ -434,6 +434,7 @@ inline constexpr std::string_view kArcSwitches[] = {
     "ARC_SLOT_BYTES",
     "ARC_SPEECH_OOM",
     "ARC_SPILL_REBUILD",
+    "ARC_STREAM_WIDE",
     "ARC_SYSMAN_VRAM",
     "ARC_TEST_DRIVER",
     "ARC_TIGHT_SMALL",

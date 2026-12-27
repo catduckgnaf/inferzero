@@ -41,8 +41,12 @@
     int E = hp.n_embd, a32 = std::max(act32, 0);
     float eps = hp.eps;
     set_args(k, 0, x_, r0, rd, w, E, Mp, T, eps, dst, aq_, asc_, absum_, a32);
-    size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
-    if (wide_rows(T)) run_rows_wide("stream_read", k, E, T);
+    // (a 1-8 token pass: one work-group of 256 a valid row, each lane 1/256 of the row's squares, as a prompt's rows. As
+    //  sub-groups of their own, run_rows_wide, each read the whole row of all three streams: 25 us a launch on a B50,
+    //  101 of them a token of NemoChonk. The sum's order is the prompt's, so not bit for bit. ARC_STREAM_WIDE=1: that)
+    static const bool wide = getenv("ARC_STREAM_WIDE") && atoi(getenv("ARC_STREAM_WIDE")) != 0;
+    size_t gws[2] = {256, (size_t)(wide_rows(T) ? T : Mp)}, lws[2] = {256, 1};
+    if (wide && wide_rows(T)) run_rows_wide("stream_read", k, E, T);
     else run("stream_read", k, 2, gws, lws);
     h8_last_K_ = -1;
   }
