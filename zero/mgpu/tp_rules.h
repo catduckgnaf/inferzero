@@ -13,6 +13,8 @@ namespace tp_rules {
 // the block kinds a layer's weights belong to (a layer holds one mixer and the FFN kinds its model has)
 enum class Block {
   DeltaNet,      // Qwen3.5 / 3.6 / 3.8 recurrent layers
+  DeltaNetSteps, // NemoChonk's recurrent layers: several updates a token (Hparams::gdn_steps), q, k and v matrices of
+                 // their own, their updates one after the other
   Attention,     // full attention, split by kv-head groups (or by q-head: ARC_TP_ATT_QSPLIT)
   InkAttention,  // Inkling 2's attention beside Attention's q / k / v / output: its gate, relative buckets, sinks,
                  // clips and K / V convolutions, by the same heads
@@ -25,6 +27,9 @@ enum class Block {
 // the unit a rule's ranges follow, each as Engine::tp_runs makes it
 enum class Unit {
   KQkv,     // DeltaNet's fused q | k | v channels: the shard's k-heads in q and k, then their v-heads
+  KHeads,   // the shard's k-heads (as many v-heads read them, one each), Rule::per values a head
+  StepHeads,  // the same heads in each of the token's updates, update after update (Hparams::gdn_steps)
+  StepConv,   // the conv's channels [q | k an update | v an update]: the shard's heads in each part
   VHeads,   // the shard's v-heads (the k-heads' readers), r-major; Rule::per values a head
   QHeads,   // the shard's q-heads, per values a head from the tensor's rows (attn_q: query and gate rows)
   KvHeads,  // the shard's kv-heads, head_dim values a head
@@ -36,7 +41,8 @@ enum class Unit {
 
 // values a unit counts in a tensor: DeltaNet's state size, one, the head size; Inkling 2's taps of its short
 // convolutions (a kv-head's rows of a conv projection)
-enum class Per { One, State, Head, Conv };
+// (Value: a DeltaNet head's values, Hparams::gdn_vd)
+enum class Per { One, State, Head, Conv, Value };
 
 struct Rule {
   Block block;
@@ -57,6 +63,18 @@ inline constexpr Rule kRules[] = {
     {Block::DeltaNet, "ssm_a", true, Unit::VHeads, Per::One, false},
     {Block::DeltaNet, "ssm_dt.bias", true, Unit::VHeads, Per::One, false},
     {Block::DeltaNet, "ssm_out.weight", true, Unit::VHeads, Per::State},
+    // (NemoChonk, 2026-12-27: as many v-heads as k-heads; its head norm's weight covers the whole row)
+    {Block::DeltaNetSteps, "attn_q.weight", false, Unit::KHeads, Per::State},
+    {Block::DeltaNetSteps, "attn_k.weight", false, Unit::StepHeads, Per::State},
+    {Block::DeltaNetSteps, "attn_v.weight", false, Unit::StepHeads, Per::Value},
+    {Block::DeltaNetSteps, "attn_gate.weight", false, Unit::KHeads, Per::Value},
+    {Block::DeltaNetSteps, "attn_output.weight", true, Unit::KHeads, Per::Value},
+    {Block::DeltaNetSteps, "ssm_conv1d.weight", false, Unit::StepConv, Per::One},
+    {Block::DeltaNetSteps, "ssm_alpha.weight", false, Unit::KHeads, Per::One},
+    {Block::DeltaNetSteps, "ssm_beta.weight", false, Unit::StepHeads, Per::One},
+    {Block::DeltaNetSteps, "ssm_a.weight", true, Unit::KHeads, Per::One, false},
+    {Block::DeltaNetSteps, "ssm_dt.bias", true, Unit::KHeads, Per::One, false},
+    {Block::DeltaNetSteps, "ssm_norm.weight", true, Unit::KHeads, Per::Value, false},
     {Block::Attention, "attn_q.weight", false, Unit::QHeads, Per::One},
     {Block::Attention, "attn_k.weight", false, Unit::KvHeads, Per::Head},
     {Block::Attention, "attn_v.weight", false, Unit::KvHeads, Per::Head},

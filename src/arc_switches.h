@@ -450,6 +450,7 @@ inline constexpr std::string_view kArcSwitches[] = {
     "ARC_TP_EVSUM",
     "ARC_TP_F16_LIMIT",
     "ARC_TP_HANG",
+    "ARC_TP_LAT_DENSE",
     "ARC_TP_LINKS_SIM",
     "ARC_TP_LM",
     "ARC_TP_OOM",

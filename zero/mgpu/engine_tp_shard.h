@@ -73,6 +73,11 @@
   struct TpGlobal { int nk = 0, nv = 0, nh = 0, nkv = 0, ff = 0, ffs = 0, vocab = 0; };
   TpGlobal tpg_;
   using TpRange = std::pair<int64_t, int64_t>;
+  // (ARC_TP_LAT_DENSE=1, NemoChonk: beside its routed experts the DeltaNet by heads, the shared expert and the dense
+  //  FFN by columns; the attention, the latent projections and the router stay whole)
+  bool tp_steps_ = false;
+  // (k-heads a shard takes at a time: ssm_out's columns in blocks of 256)
+  int64_t tp_kunit() const { return tp_steps_ ? 256 / hp.gdn_vd() : 2; }
   bool tp_dense_whole_ = false;  // (only the routed experts are split: every other part whole on every shard)
   TpRange tpk_, tpkv_, tpf_, tpf_sh_, tpv_;  // this shard's heads, FFN / shared-expert columns, vocabulary
   TpRange tpe_{0, 0};               // (MoE) this shard's routed experts
@@ -293,7 +298,15 @@
     //  GPUs; everything else whole on every shard, tp_dense_whole_: about a tenth of its weights)
     // (Nemotron-H MoE the same: its experts work at the model's own width, their sum goes into the residual)
     const bool lat = hp.n_embd_exp > 0 && moe;
-    tp_dense_whole_ = lat;
+    static const bool lat_dense = getenv("ARC_TP_LAT_DENSE") && atoi(getenv("ARC_TP_LAT_DENSE")) != 0;
+    const int vh = hp.gdn_vd();
+    tp_steps_ = lat && lat_dense && hp.streams() && hp.gdn_steps > 1 && hp.ssm_nk == hp.ssm_nv && vh > 0 &&
+                256 % vh == 0 && hp.ssm_d_inner % 256 == 0 && hp.ssm_d_inner / 256 >= N && hp.n_ff % 256 == 0 &&
+                hp.n_ff / 256 >= N && hp.n_ff_shexp % 256 == 0 && hp.n_ff_shexp / 256 >= N;
+    if (lat && lat_dense && !tp_steps_ && r == 0 && !opt.dry)
+      zlog::eprintf("inferzero: ARC_TP_LAT_DENSE left out: this model's heads or FFN columns do not divide over %d "
+                    "GPUs\n", N);
+    tp_dense_whole_ = lat && !tp_steps_;
     if (hp.inkling && !ink)
       throw std::runtime_error("multi-GPU (--gpus): Inkling 2 splits with its experts streamed (the default); "
                                "ARC_INK_RESIDENT=1 and ARC_ZERO_NO_STREAM run on one GPU");
@@ -390,10 +403,12 @@
     need(hp.n_vocab % 16 == 0 && hp.n_vocab / 16 >= N, "vocabulary");  // (each GPU some rows of it: MG8)
     // (a model without DeltaNet has no such heads to share out: ARC_TP_WEIGHTS refused it; latent experts: whole on
     //  every GPU)
-    tpk_ = lat ? TpRange{0, hp.ssm_nk} : hp.ssm_nk > 0 ? tp_range(hp.ssm_nk, 2, N, r) : TpRange{0, 0};
+    tpk_ = tp_steps_ ? tp_range(hp.ssm_nk, tp_kunit(), N, r)
+           : lat     ? TpRange{0, hp.ssm_nk} : hp.ssm_nk > 0 ? tp_range(hp.ssm_nk, 2, N, r) : TpRange{0, 0};
     tpf_sh_ = {0, tpg_.ffs};
     static const bool want_sh_split = getenv("ARC_TP_SH_SPLIT") && atoi(getenv("ARC_TP_SH_SPLIT")) != 0;
-    if (want_sh_split && moe && !hp.gemma && !hp.inkling && !lat && tpg_.ffs >= 512 && tpg_.ffs % 256 == 0) {
+    if ((tp_steps_ || (want_sh_split && !lat)) && moe && !hp.gemma && !hp.inkling && tpg_.ffs >= 512 &&
+        tpg_.ffs % 256 == 0) {
       tp_sh_split_ = true;
       tpf_sh_ = tp_sh_range(tpg_.ffs, N, r);
       hp.n_ff_shexp = (int)(tpf_sh_.second - tpf_sh_.first);
@@ -410,7 +425,8 @@
             : tp_att_qsplit_ ? tpkv_  // (set with tpq_ above)
                              : tp_range(hp.n_head_kv, 1, N, r);
     // (latent experts: the dense layers' FFN whole)
-    tpf_ = lat ? TpRange{0, hp.n_ff} : moe ? TpRange{0, 0} : tp_range(hp.n_ff, 256, N, r);
+    tpf_ = tp_steps_ ? tp_range(hp.n_ff, 256, N, r)
+           : lat     ? TpRange{0, hp.n_ff} : moe ? TpRange{0, 0} : tp_range(hp.n_ff, 256, N, r);
     if (moe) tpe_ = tp_range(hp.n_expert, 1, N, r);
     tpv_ = tp_range(hp.n_vocab, 16, N, r);
     const int hpg = hp.n_head / hp.n_head_kv;
@@ -422,7 +438,7 @@
     hp.n_head = tp_att_qsplit_ ? (int)(tpq_.second - tpq_.first) : hp.n_head_kv * hpg;
     hp.n_ff = (int)(tpf_.second - tpf_.first);
     mtp_pin_ = moe && opt.mtp;
-    if (r == 0 && opt.mtp) mtp_g_nh_ = tpg_.nh, mtp_g_nkv_ = tpg_.nkv, mtp_g_ff_ = tpg_.ff;
+    if (r == 0 && opt.mtp) mtp_g_nh_ = tpg_.nh, mtp_g_nkv_ = tpg_.nkv, mtp_g_ff_ = std::max(tpg_.ff, tpg_.ffs);
     // (DFlash2, 2026-12-21: the drafter and its features on GPU 0, every shard the head over its vocabulary rows,
     //  Engine::dfl_select_split. The MTP block follows the main layers' tensor ranges, each shard its own state)
     opt.npu = 0;  // (slots stay: batched decoding over a split model, TpEngine::forward_batch)
@@ -559,6 +575,13 @@
     for (int64_t r = 0; r < tpg_.nv / tpg_.nk; ++r) v.push_back({(k0 + r * nk) * unit, (k1 + r * nk) * unit});
     return v;
   }
+  // the shard's heads (per values each) in each of a token's updates, the first update's rows from `at` on
+  TpRuns tp_steps(int64_t at, int64_t per) const {
+    TpRuns v;
+    for (int64_t s = 0; s < hp.gdn_steps; ++s)
+      v.push_back({at + (s * tpg_.nk + tpk_.first) * per, at + (s * tpg_.nk + tpk_.second) * per});
+    return v;
+  }
   // The split rules (zero/mgpu/tp_rules.h): the block kinds whose rules layer il's tensors follow. One mixer (DeltaNet
   // on a recurrent layer, else the attention unless it is whole on every shard), then the FFN kinds the split divides.
   // plan: tp_weight_share's conditions (its attention also needs kv-heads)
@@ -566,14 +589,14 @@
     using B = tp_rules::Block;
     int n = 0;
     if (tp_dense_whole_) return 0;
-    if (il < hp.n_layer && !hp.ds41 && hp.recurrent(il)) out[n++] = B::DeltaNet;
+    if (il < hp.n_layer && !hp.ds41 && hp.recurrent(il)) out[n++] = tp_steps_ ? B::DeltaNetSteps : B::DeltaNet;
     else if (!tp_att_whole_ && (plan ? tpg_.nkv > 0 : il <= hp.n_layer)) {
       out[n++] = B::Attention;
       if (hp.inkling) out[n++] = B::InkAttention;
       if (hp.attn_gate == gemm::AttnGate::Own) out[n++] = B::AttnGate;
     }
     if (il < hp.n_layer && tp_sh_split_) out[n++] = B::SharedExpert;
-    if (il <= hp.n_layer && !hp.moe) out[n++] = B::DenseFfn;
+    if ((il <= hp.n_layer && !hp.moe) || (tp_steps_ && il < hp.n_layer && !hp.moe_layer(il))) out[n++] = B::DenseFfn;
     return n;
   }
   // the rule layer il's tensor suffix s follows, or nullptr: whole on every shard
@@ -605,6 +628,7 @@
     const int64_t per = r.per == P::State  ? hp.ssm_d_state
                         : r.per == P::Head ? hp.head_dim
                         : r.per == P::Conv ? ink_.nc
+                        : r.per == P::Value ? hp.gdn_vd()
                                            : 1;
     const int64_t g0 = tpkv_.first, g1 = tpkv_.second, hpg = tpg_.nkv ? tpg_.nh / tpg_.nkv : 0;
     const int64_t q0 = tp_att_qsplit_ ? tpq_.first : g0 * hpg, q1 = tp_att_qsplit_ ? tpq_.second : g1 * hpg;
@@ -616,6 +640,15 @@
         return rows;
       }
       case U::VHeads: return tp_vheads(per);
+      case U::KHeads: return {{tpk_.first * per, tpk_.second * per}};
+      case U::StepHeads: return tp_steps(0, per);
+      case U::StepConv: {
+        const int64_t S = hp.ssm_d_state, nk = tpg_.nk, R = hp.gdn_steps;
+        TpRuns c{{tpk_.first * S, tpk_.second * S}};
+        for (auto x : tp_steps(nk * S, S)) c.push_back(x);
+        for (auto x : tp_steps((1 + R) * nk * S, hp.gdn_vd())) c.push_back(x);
+        return c;
+      }
       case U::QHeads: {  // (each head's rows: query then gate, 2 * head_dim)
         const int64_t pq = (int64_t)t.dims[1] / tpg_.nh;
         return {{q0 * pq, q1 * pq}};
@@ -677,7 +710,10 @@
     using U = tp_rules::Unit;
     if (const tp_rules::Rule* r = tp_rule(il, s, true); r && r->planned) switch (r->unit) {
         case U::KQkv:
-        case U::VHeads: return part(tpg_.nk, 2);
+        case U::VHeads:
+        case U::KHeads:
+        case U::StepHeads:
+        case U::StepConv: return part(tpg_.nk, tp_kunit());
         case U::QHeads:
         case U::KvHeads:
         case U::HeadQkv:
@@ -717,7 +753,8 @@
   // (tp_out), Flash Next's block output (tp_out_hc), or any buffer a block reads the whole output from
   void tp_out_to(const char* name, const GpuWeight& w, int Mp, int act32, cl_mem dst, bool add) {
     // (attention kept whole on every shard: its output is the same everywhere, added as in one piece)
-    if (!tp_on() || tp_dense_whole_ || (tp_att_whole_ && !strcmp(name, "gemm_o")))
+    // (the latent sum's way back, gemm_lat_up: whole too, its input is the summed experts)
+    if (!tp_on() || tp_dense_whole_ || (tp_att_whole_ && !strcmp(name, "gemm_o")) || !strcmp(name, "gemm_lat_up"))
       return linear(name, w, Mp, dst, hp.n_embd, 0, add ? 1 : 0, act32);
     if (dst == x_ && add && tpo_ && tpo_out(name, w, Mp, act32)) return;  // (ARC_TP_OVERLAP: the sum on the sum thread)
     if (!tp_part_) tp_part_ = buf((size_t)max_chunk * hp.n_embd * 4);

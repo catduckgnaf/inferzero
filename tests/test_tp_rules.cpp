@@ -37,6 +37,15 @@ int main() {
   // Spark-X's fused q | k | v of a full-attention layer: rows by its heads, not DeltaNet's k-heads
   r = tp_rules::find(Block::Attention, "attn_qkv.weight");
   CHECK(r && !r->cols && r->unit == Unit::HeadQkv && r->per == tp_rules::Per::Head && r->planned);
+  // NemoChonk's DeltaNet: q by its heads, k / v / beta by the heads of each update, the conv's channels in all parts
+  r = tp_rules::find(Block::DeltaNetSteps, "attn_q.weight");
+  CHECK(r && !r->cols && r->unit == Unit::KHeads && r->per == tp_rules::Per::State);
+  r = tp_rules::find(Block::DeltaNetSteps, "attn_v.weight");
+  CHECK(r && !r->cols && r->unit == Unit::StepHeads && r->per == tp_rules::Per::Value);
+  r = tp_rules::find(Block::DeltaNetSteps, "ssm_conv1d.weight");
+  CHECK(r && !r->cols && r->unit == Unit::StepConv);
+  r = tp_rules::find(Block::DeltaNetSteps, "attn_output.weight");
+  CHECK(r && r->cols && r->unit == Unit::KHeads && r->per == tp_rules::Per::Value);
   // a tensor in another block kind's rules, or in none, is whole
   CHECK(!tp_rules::find(Block::DeltaNet, "attn_q.weight"));
   CHECK(!tp_rules::find(Block::DenseFfn, "ffn_gate_exps.weight"));
