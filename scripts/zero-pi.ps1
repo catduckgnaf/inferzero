@@ -162,8 +162,7 @@ LAUNCHER OPTIONS
                                  NemoChonk: fast or precise). Kept when you switch models and on a restart; /model
                                  changes it for one model (its id with -fast or -precise)
                                    fast      about 1.7x the prompt speed, less exact on code and tables
-                                   balanced  Pi's default: nearly as exact as precise, faster, with less memory (on
-                                             Flash Next its accuracy is not measured yet)
+                                   balanced  the default: nearly as exact as precise, faster, with less memory
                                    precise   the closest to full precision; no saved conversations
                                  Not given: a running server keeps the mode it was started or switched to
   --gpus <N>, -Gpus              one model split over N GPUs (1-64; tensor parallel: Qwen3.5 / 3.6 / 3.8, Qwen4,

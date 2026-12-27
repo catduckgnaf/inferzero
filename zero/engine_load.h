@@ -883,15 +883,15 @@
   // at 139 tok/s (the int8 inputs dominate). What is left is mostly the int8 attention (q / K / V per row: simulated
   // in the f32 reference, +0.11 % at layer 3 as in the engine; per-32 scales +0.06 %): float attention with the QSA
   // masks is the next step.
-  // (Flash Next's default since 2026-11-22, the user's choice once its PLE block and Q4_K prompt rows were made exact:
-  //  KL on 480 tokens of markdown 0.0415 (the fast mode) -> 0.0033, prose 0.0109 -> 0.0073, at about 60 % of the fast
-  //  mode's prompt speed. ARC_FN_PRECISE=0 / --mode fast)
+  // (Flash Next's default from 2026-11-22 to 2026-12-27, the user's choice once its PLE block and Q4_K prompt rows
+  // were made exact: KL on 480 tokens of markdown 0.0415 (the fast mode) -> 0.0033, prose 0.0109 -> 0.0073, at about
+  // 60 % of the fast mode's prompt speed. ARC_FN_PRECISE=0 / --mode fast)
   // The modes, ARC_FN_PRECISE (the user, 2026-12-22: "make faster precise as default"): 0 the fast mode; 1 precise
   // with the f16 K/V cache (Qwen4's default until 2026-12-22; --mode precise); 2 precise with the int8 K/V
   // cache, four 64-dim scale blocks a row and a f16 window of the last 128 tokens (the faster precise mode of #233;
   // --mode balanced). The same on Qwen4 and Flash Next (since 2026-12-24; before, 2 ran as 1 on Flash Next).
-  // Unset, or "on": the model's own, 2 on Qwen4, 1 on Flash Next, whose KL with the int8 cache has
-  // not been measured (2 with ARC_FN_QWEN4=1). ARC_KV8_PRECISE, the switch of before, where ARC_FN_PRECISE is unset:
+  // Unset, or "on": 2 on every model, Flash Next too since 2026-12-27 (its KL with the int8 cache on prose
+  // and code: #308, docs/design-three-modes.md). ARC_KV8_PRECISE, the switch of before, where ARC_FN_PRECISE is unset:
   // =1 as 2, =0 as 1 (a line at load)
   // (fn_mode_env: the switches' value, in engine_slots.h with the other public ones the server reads)
   // (Nemotron-H has the precise mode only: one int8 pass gave KL 0.0405 on 480 tokens of code, 92.2 % the same top
@@ -905,7 +905,7 @@
   }
   gemm::ModeForm mode_form() const {
     const int m = mode_asked();
-    return gemm::mode_form(mode_kind(), m >= 0 ? m : gemm::mode_default(mode_kind(), fn_qwen4_env()));
+    return gemm::mode_form(mode_kind(), m >= 0 ? m : gemm::kModeDefault);
   }
   bool fn_precise() const { return mode_form().two_pass; }
   // (each of precise mode's parts alone, for measuring which one carries the default mode's error (the plan's F1,
@@ -1043,7 +1043,8 @@
     static const int env = getenv("ARC_HC_Q6S") ? (atoi(getenv("ARC_HC_Q6S")) != 0 ? 1 : 0) : -1;
     return env >= 0 ? env == 1 : gemm_defaults().hc_q6s;
   }
-  GpuWeight hc_mixer_weight(const hcrows::Src& src, int N, int K) {
+  // (int8_ok: hcrows::requantized)
+  GpuWeight hc_mixer_weight(const hcrows::Src& src, int N, int K, bool int8_ok = false) {
     const auto values = [&] { return hc_rows_f32(src, N, K); };
     const auto q8_weight = [&] {
       const HostRows q8 = host_rows(matrix_bytes(GGML_Q8_0, N, K), [&] { return hc_q8_rows(values(), N, K, src); });
@@ -1052,8 +1053,9 @@
     if (!hc_bf16()) return q8_weight();  // (Flash Next's Q8_0 rows of before, ARC_FN_HCBF16=0)
     const bool q8ok = hc_q8exact();
     const hcrows::Form form = hcrows::form(src, N, K, q8ok);
-    // (the 140T: requantized, above; Q4S too there, whose prompt rows hc_gemm_f32 takes, the form that lost it)
-    const bool requant = (form == hcrows::Form::F32 || form == hcrows::Form::Q4S) && q8ok && hc_f32_rows_refused();
+    // (the 140T: requantized, above; Q4S too there, whose prompt rows hc_gemm_f32 would take, the form that lost it,
+    //  unless ARC_HC_EXACT=1 and the int8 GEMMs can take them all: hc_w8_ok)
+    const bool requant = q8ok && hcrows::requantized(form, hc_f32_rows_refused(), hc_exact_env(), int8_ok);
     ++hc_rows_n_[requant ? 5 : (int)form];
     if (requant || form == hcrows::Form::Q8) return q8_weight();
     const bool q4 = form == hcrows::Form::Q4S;
@@ -1127,7 +1129,15 @@
     const GgufTensor& t = f_.get(name);
     const int K = hp.hc_lr, N = hp.hce(), KP = hc_lr_pad();
     if ((int)t.dims[0] != K || (int)t.dims[1] != N) throw std::runtime_error("unexpected tensor shape: " + name);
-    return hc_mixer_weight({&t}, N, KP);
+    return hc_mixer_weight({&t}, N, KP, hc_f32_rows_refused() && hc_exact_env() && hc_int8_pair(name, N, KP));
+  }
+  // whether the int8 GEMMs can take this up projection's mixer (hc_w8_ok's conditions on the rows): its down
+  // projection loads as Q8_0, which on the 140T / 130T every one does but BF16's
+  bool hc_int8_pair(const std::string& up, int N, int KP) const {
+    const std::string tail = "_up.weight";
+    if (N % 256 || KP % 256 || up.size() <= tail.size() || up.compare(up.size() - tail.size(), tail.size(), tail) != 0)
+      return false;
+    return !hcrows::bf16_exact(f_.get(up.substr(0, up.size() - tail.size()) + "_down.weight"));
   }
 
   // Qwen3.8 Flash Next's MTP head in a file of its own (QUEUE F34, GitHub #7): --mtp-model FILE, else an mtp-*.gguf next

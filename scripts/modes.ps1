@@ -15,14 +15,14 @@ function Get-ModeText([string]$mode) {
   return ""
 }
 # a switch of before 2026-12-25 (-Fast, --faster-precise, ... ) in today's words; "" for any other
-# (-Precise meant the model's own default: no one name for it)
+# (-Precise meant the model's own default)
 function Get-OldModeHint([string]$name) {
   switch ($name.TrimStart("-").ToLower() -replace '-', '') {
     "fast" { return "-Mode fast" }
     "noprecise" { return "-Mode fast" }
     "fasterprecise" { return "-Mode balanced" }
     "precisef16" { return "-Mode precise" }
-    "precise" { return "-Mode balanced (Qwen4's default) or -Mode precise (Flash Next's)" }
+    "precise" { return "nothing (balanced, the default) or -Mode precise" }
   }
   return ""
 }

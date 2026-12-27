@@ -38,7 +38,7 @@
     return a == "--fast" ? "--mode fast"
          : a == "--faster-precise" ? "--mode balanced"
          : a == "--precise-f16" ? "--mode precise"
-         : a == "--precise" ? "--mode balanced (Qwen4's default) or --mode precise (Flash Next's)" : nullptr;
+         : a == "--precise" ? "nothing (balanced, the default) or --mode precise" : nullptr;
   }
   static int fn_mode_env() {
     static const int m = [] {
@@ -52,21 +52,20 @@
     }();
     return m;
   }
-  // ARC_FN_QWEN4=1 (opt-in, 2026-12-24, the user: "Implement Qwen4 changes to QFN"): Flash Next takes what was held to
-  // Qwen4 until its KL is measured: the int8 K/V cache as precise mode's own default (fn_mode; ARC_FN_PRECISE=2 gives
-  // it without this switch too), and the GPU kind's defaults: hc_cnorm (bit for bit); with other logits gdn_ahead in
-  // every mode, h8_dense and qfx in the fast mode, precise_one's dense products in two planes (h8p_precise,
-  // ARC_H8_W2=2) in the precise ones; and a DFlash2 drafter's learned mix of the streams (dfl_mixed). Each one's own
-  // switch still wins. Not ARC_MOE_ONE, which does not take experts padded to 768 rows, nor the 4,096-token chunks of
-  // small cards (its larger experts need the cache), nor the image encoder's XMX forms (Flash Next magnifies the
-  // encoder's rounding)
+  // ARC_FN_QWEN4=1 (opt-in, 2026-12-24, the user: "Implement Qwen4 changes to QFN"): Flash Next takes what was held
+  // to Qwen4 until its KL is measured, the GPU kind's defaults (the int8 K/V cache is the default without it since
+  // 2026-12-27): hc_cnorm (bit for bit); with other logits gdn_ahead in every mode, h8_dense and qfx in the fast
+  // mode, precise_one's dense products in two planes (h8p_precise, ARC_H8_W2=2) in the precise ones; and a DFlash2
+  // drafter's learned mix of the streams (dfl_mixed). Each one's own switch still wins. Not ARC_MOE_ONE, which does
+  // not take experts padded to 768 rows, nor the 4,096-token chunks of small cards (its larger experts need the
+  // cache), nor the image encoder's XMX forms (Flash Next magnifies the encoder's rounding)
   static bool fn_qwen4_env() {
     static const bool on = getenv("ARC_FN_QWEN4") && atoi(getenv("ARC_FN_QWEN4")) != 0;
     return on;
   }
   bool q4_forms() const { return hp.qwen4 || (hp.hc && fn_qwen4_env()); }
   // (precise mode with the int8 K/V cache, Qwen4 and Flash Next: ARC_FN_PRECISE=2, Qwen4's default since 2026-12-22,
-  //  Flash Next's when asked for or with ARC_FN_QWEN4=1; not with ARC_FN_KV16, and kv8_precise_on not with
+  //  Flash Next's since 2026-12-27; not with ARC_FN_KV16, and kv8_precise_on not with
   //  --attn-f32 either)
   bool kv8_hc() const { return mode_form().kv == gemm::KvForm::Int8Blocks && !fn_kv16(); }
   bool kv8_precise_on() const { return kv8_hc() && opt.attn_int8; }
@@ -462,7 +461,10 @@
     if (r == 0) return;
     const uint64_t N = tp_on() ? (uint64_t)std::max(1, opt.tp_size) : 1;
     const uint64_t cap = xc_ ? xc_->st.ram_cap() : 0, used = xc_ ? xc_->st.ram_bytes() : 0;
-    const uint64_t tier_left = plat::ram_gpu_takes((cap > used ? cap - used : 0) * N), avail = plat::ram_available();
+    // (ARC_XRAM_PLAIN's own part is ordinary memory, which the pages the GPU driver keeps do not serve)
+    const uint64_t plain = xc_ ? xc_->st.plain.room() * N : 0;
+    const uint64_t tier_left = plat::ram_gpu_takes((cap > used ? cap - used : 0) * N) + plain;
+    const uint64_t avail = plat::ram_available();
     const uint64_t keep = (2ull << 30) + tier_left;
     ckpt_cap_ = std::min(r, avail > keep ? (avail - keep) / N : 0);
     if (!tp_on() || opt.tp_rank == 0) {
@@ -570,6 +572,13 @@
   //  ARC_HC_Q8EXACT=0: f32. engine_load.h hc_mixer_weight, and the --ctx auto key)
   static bool hc_q8exact_env() {
     static const bool on = !getenv("ARC_HC_Q8EXACT") || atoi(getenv("ARC_HC_Q8EXACT")) != 0;
+    return on;
+  }
+  // ARC_HC_EXACT=1 (2026-12-26, opt-in; the Arc 140T / 130T only, the other kinds have them): the mixers' Q4_K rows as
+  // their own steps, exact, where that kind requantizes them to Q8_0 (engine_load.h hc_f32_rows_refused, hc_rows.h
+  // requantized, and the --ctx auto key)
+  static bool hc_exact_env() {
+    static const bool on = getenv("ARC_HC_EXACT") && atoi(getenv("ARC_HC_EXACT")) != 0;
     return on;
   }
   static double driver_slack() {

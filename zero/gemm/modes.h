@@ -61,10 +61,8 @@ inline ModeForm mode_form(ModeKind k, int mode) {
     default: return kOther;
   }
 }
-// The mode a model runs when none is asked for: 2, but on Flash Next, whose int8 cache's KL has not been measured on
-// the real model: 1, and 2 with ARC_FN_QWEN4=1 (qwen4_forms)
-inline int mode_default(ModeKind k, bool qwen4_forms) {
-  return k == ModeKind::FlashNext && !qwen4_forms ? 1 : 2;
-}
+// The mode every model runs when none is asked for (Flash Next too since 2026-12-27, its int8 cache's KL measured on
+// prose and code, #308)
+constexpr int kModeDefault = 2;
 
 }  // namespace gemm

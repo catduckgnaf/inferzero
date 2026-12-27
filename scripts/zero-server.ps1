@@ -678,9 +678,9 @@ Options for start / restart:
                                    fast      about 1.7x the prompt speed, less exact on code and tables (Flash Next's
                                              KL on markdown 0.0033 -> 0.0415, prose 0.0073 -> 0.0109)
                                    balanced  nearly as exact as precise, faster, with less memory (keys and values
-                                             in int8). Qwen4's default; not measured yet on Flash Next
+                                             in int8). The default
                                    precise   the closest to full precision (keys and values in f16); no saved
-                                             conversations. Flash Next's default
+                                             conversations
   -Whisper auto|on|off|<folder>  speech to text at /v1/audio/transcriptions (OpenAI's API) and the Transcripts tab:
                                  Qwen3-ASR (default) or Whisper large-v3 (turbo when large-v3 is not
                                  in the Hugging Face cache; <folder>: a faster-whisper folder); Whisper and Qwen3-ASR

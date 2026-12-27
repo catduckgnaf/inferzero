@@ -1046,7 +1046,7 @@ void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
     }
   }
 }
-// ARC_MOE_ONE (2026-12-24; unset: Qwen4's fast mode on a B580 and a B60, GpuDefaults::moe_one_fast): the prompt's
+// ARC_MOE_ONE (2026-12-24; unset: Qwen4 on the kinds of GpuDefaults::moe_one_fast and moe_one_precise): the prompt's
 // experts with one weight scale a column and one activation scale a token (zero/kernels/moe_one.cl), on XMX of 16 or
 // 8 lanes, or on DP4a without XMX, where decode + GEMM runs all three matrices. decode_w8_one writes the weights in
 // that form, moe_one_act the activation rows, and the tile keeps its sums in the DPAS accumulators over all of K. A
@@ -1057,7 +1057,7 @@ void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
 int moe_one_cols() const {
   static const int v = getenv("ARC_MOE_ONE") ? std::max(0, atoi(getenv("ARC_MOE_ONE"))) : -1;
   const gemm::GpuDefaults& d = gemm_defaults();
-  return v >= 0 ? v : mode_form().one_scale && (q2_ ? d.precise_one : d.moe_one_fast) ? 1 : 0;
+  return v >= 0 ? v : mode_form().one_scale && (q2_ ? d.moe_one_precise : d.moe_one_fast) ? 1 : 0;
 }
 // (ARC_MOE_ONE_RES: the matrices with the weights' residual plane, whose products join the residual pass's sums: 1 the
 //  gate and up, 2 the down, 3 all, 0 none. Unset: all in two passes (Qwen4's precise modes), none in one pass (the fast

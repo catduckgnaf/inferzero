@@ -107,8 +107,8 @@ apart with the same program; the cause is not known.
 | Qwen3.5 9B | 428-473 (17-19 s) | 367-396 (83-89 s) | 278 (7.8 min) | 10.3-10.7 | 19.8-20.3 (MTP) | 0.0014 |
 | Qwen3.5 4B | 772-883 (9.3-11 s) | 619-734 (45-53 s) | 366 (6.0 min) | 18.8-21.0 | 33.2-34.5 (MTP) | 0.0010 |
 
-Flash Next's row is its Fast mode. Its default since 2026-11-22 is Precise (KL 0.0033), whose prompts ran at
-about 60 % of that speed then (74.8 tok/s at 3.5K); later speedups of that mode are not measured on this laptop.
+Flash Next's row is its Fast mode. Its Precise mode (KL 0.0033) ran prompts at
+about 60 % of that speed (74.8 tok/s at 3.5K); later speedups of that mode are not measured on this laptop.
 
 </details>
 

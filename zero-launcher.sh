@@ -775,7 +775,7 @@ mode_old() {  # FLAG: what to write for a switch of before 2026-12-25 (nothing: 
     --fast) printf -- '--mode fast';;
     --faster-precise) printf -- '--mode balanced';;
     --precise-f16) printf -- '--mode precise';;
-    --precise) printf -- "--mode balanced (Qwen4's default) or --mode precise (Flash Next's)";;
+    --precise) printf -- "nothing (balanced, the default) or --mode precise";;
   esac
 }
 mode_ready() {  # KEY: 0 where Enter can start; else GL_WHY

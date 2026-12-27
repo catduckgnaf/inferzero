@@ -22,7 +22,7 @@ struct ModelInfo {
   bool audio = false;  // the image projector also holds an audio encoder the server runs (no model's now)
   bool flashnext = false, qsa = false;  // (Qwen3.8 Flash Next; a trained QSA attention indexer: the catalog's applies words)
   std::string projector;  // the file behind the vision variant, for comparison with --mmproj
-  bool qwen4 = false;  // (Qwen4-35B-A3B: its own default mode is balanced, Flash Next's precise)
+  bool qwen4 = false;  // (Qwen4-35B-A3B)
   std::string vopt, vval;  // (an option variant, with_variant: the catalog option and its value; empty: none)
   std::string vbase;       // (and the alias of the entry it was made from)
   // inferzero, a file with a DFlash2 drafter: 0 both drafters, picked per step (the file's id); 1 the MTP block
@@ -900,8 +900,8 @@ static bool device_integrated() {
 static std::string ctx_cache_file() {
   return plat::path_narrow(app_dir()) + ARC_DATA "ctx-auto.txt";
 }
-// (Flash Next's and NemoChonk's precise mode, whose f16 K/V rows take about twice the bytes of int8 ones: Flash
-//  Next's default since 2026-11-22
+// (Flash Next's and NemoChonk's precise mode, whose f16 K/V rows take about twice the bytes of int8 ones, and
+//  their balanced mode, which kv8_model tells apart
 //  (ARC_FN_PRECISE=0 / --mode fast); in the context key, so a size
 //  worked out in one mode is not reused in the other. Audit 2026-11-14. Only these files: the mode is theirs, and
 //  the other models' keys stay as they were now that it is on by default)
@@ -927,19 +927,19 @@ static std::string hc_rows_tag(const std::string& model) {
   }
   // (and the Q8_0-exact rows, 2026-12-07: Qwen4's mixers 0.5 GiB smaller than the f32 of before; "8" when on, "8f"
   //  since a Q8_0 file's own blocks are used, 2026-12-11: 1 GiB less on the GSQ-RCO files)
-  return std::string(Engine::hc_bf16_env() ? "|hcb" : "|hcq") + (Engine::hc_q8exact_env() ? "8f" : "");
+  return std::string(Engine::hc_bf16_env() ? "|hcb" : "|hcq") + (Engine::hc_q8exact_env() ? "8f" : "") +
+         (Engine::hc_exact_env() ? "x" : "");
 }
-// (precise mode with the int8 KV cache, Qwen4's default since 2026-12-22, Flash Next's with ARC_FN_PRECISE=2
+// (precise mode with the int8 KV cache, Qwen4's default since 2026-12-22, Flash Next's since 2026-12-27
 //  (Engine::fn_mode): in the context key and the saved states' folder, as ARC_KV8_PRECISE was, so a size
 //  worked out with the f16 cache is not reused)
 static bool kv8_model(const std::string& model, const EngineOptions& eo) {
   const int m = eo.fn_precise >= 0 ? eo.fn_precise : Engine::fn_mode_env();
-  const bool own = m < 0 || m == Engine::kFnPreciseOwn;  // (the model's own default)
-  if (!eo.attn_int8 || (!own && m != 2)) return false;
+  const bool own = m < 0 || m == Engine::kFnPreciseOwn;  // (the default mode, 2)
+  if (!eo.attn_int8 || (!own && m != gemm::kModeDefault)) return false;
   try {
     const GgufFile g(model);
-    const bool fn = g.get_str("general.architecture", "") == "qwen4exp";
-    return own ? qwen4_file(g) || (fn && Engine::fn_qwen4_env()) : fn;
+    return g.get_str("general.architecture", "") == "qwen4exp";
   } catch (const std::exception&) {
     return false;
   }
@@ -1701,7 +1701,7 @@ static std::vector<int> model_modes(const ModelInfo& m) {
 // (Engine::fn_mode's rule)
 static int model_mode(const ModelInfo& m, int opt = -1) {
   const int v = opt >= 0 ? opt : Engine::fn_mode_env();
-  const int r = v >= 0 && v != Engine::kFnPreciseOwn ? v : m.qwen4 || Engine::fn_qwen4_env() ? 2 : 1;
+  const int r = v >= 0 && v != Engine::kFnPreciseOwn ? v : gemm::kModeDefault;
   return m.flashnext ? r : r == 0 ? 0 : 1;
 }
 static std::vector<ModelVariant> variants_of(const ModelInfo& m, const srvstart::OptionCatalog& cat) {

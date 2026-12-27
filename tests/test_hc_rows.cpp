@@ -195,6 +195,20 @@ static void forms() {
     eq = eq && memcmp(&back, &v[i], 4) == 0;
   }
   CHECK(eq);
+  // the Arc 140T / 130T (f32 rows refused): what loads requantized, and which route a prompt chunk's mixer takes
+  for (int i = 0; i < 5; ++i) {
+    const Form f = (Form)i;
+    for (int m = 0; m < 4; ++m) {
+      const bool exact = m & 1, can = m & 2;
+      CHECK(!hcrows::requantized(f, false, exact, can));  // (the other kinds: never)
+      CHECK(hcrows::requantized(f, true, exact, can) == (f == Form::F32 || (f == Form::Q4S && !(exact && can))));
+    }
+  }
+  for (int on = 0; on < 2; ++on) {
+    CHECK(hcrows::int8_route(true, on != 0, true));  // (Q4S there: the int8 GEMMs, ARC_HC_W8=0 included)
+    CHECK(hcrows::int8_route(true, on != 0, false) == (on != 0));
+    CHECK(!hcrows::int8_route(false, on != 0, false));
+  }
   // the Q4S bytes: the size, and every value back bit for bit as the kernels compute it (s x q - m)
   CHECK(hcrows::exact_rows(*at(q4), &out) && out.size() == (size_t)N * (K / 256) * hcrows::kQ4sBytes);
   dequant_row(GGML_Q4_K, q4.b.data(), N * K, v.data());

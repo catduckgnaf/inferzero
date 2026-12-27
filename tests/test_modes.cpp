@@ -17,17 +17,17 @@ struct Out {  // what the engine makes of a mode
 };
 static constexpr int kOwn = 3;  // (Engine::kFnPreciseOwn)
 
-static Out before(const ModeModel& m, int env, bool qwen4_env, bool kv16) {
-  const bool q4_forms = m.qwen4 || (m.hc && qwen4_env), streams = m.hc || m.hc_lin;
-  const int mode = m.one_mixer ? 1 : env >= 0 && env != kOwn ? env : q4_forms ? 2 : 1;
+static Out before(const ModeModel& m, int env, bool kv16) {
+  const bool streams = m.hc || m.hc_lin;
+  const int mode = m.one_mixer ? 1 : env >= 0 && env != kOwn ? env : m.hc ? 2 : 1;  // (Flash Next: 2 since 2026-12-27)
   const bool precise = mode != 0, two_model = streams || m.one_mixer;
   const bool kv8 = m.hc && mode == 2 && !kv16;
   const bool f16 = streams && ((precise && !kv8) || kv16);
   return {two_model && precise, f16, kv8, two_model && precise, two_model && precise, m.qwen4, m.hc && precise};
 }
-static Out now(const ModeModel& m, int env, bool qwen4_env, bool kv16) {
+static Out now(const ModeModel& m, int env, bool kv16) {
   const ModeKind k = mode_kind(m);
-  const ModeForm f = mode_form(k, env >= 0 && env != kOwn ? env : mode_default(k, qwen4_env));
+  const ModeForm f = mode_form(k, env >= 0 && env != kOwn ? env : kModeDefault);
   const bool streams = m.hc || m.hc_lin, kv8 = f.kv == KvForm::Int8Blocks && !kv16;
   return {f.two_pass, streams && (f.kv != KvForm::Own || kv16) && !kv8, kv8, f.two_pass, f.two_pass, f.one_scale,
           m.hc && f.two_pass};
@@ -51,8 +51,8 @@ int main() {
   for (const auto& t : models) {
     check(mode_kind(t.m) == t.k, t.name, "its kind", -1, 0);
     for (int env = -1; env <= kOwn; ++env)
-      for (int s = 0; s < 4; ++s)
-        check(before(t.m, env, s & 1, s & 2) == now(t.m, env, s & 1, s & 2), t.name, "differs from before",
+      for (int s = 0; s < 2; ++s)
+        check(before(t.m, env, s != 0) == now(t.m, env, s != 0), t.name, "differs from before",
               env, s);
     for (int mode = 0; mode <= 2; ++mode) {
       // (the mode a row names has the same form: a substitute is never itself one)
@@ -60,9 +60,7 @@ int main() {
       check(r.runs == f.runs && r.kv == f.kv && r.two_pass == f.two_pass && r.one_scale == f.one_scale, t.name,
             "the row it names is another form", mode, f.runs);
     }
-    for (int q = 0; q < 2; ++q)
-      check(mode_form(t.k, mode_default(t.k, q)).runs == mode_default(t.k, q), t.name,
-            "its default is a substitute", -1, q);
+    check(mode_form(t.k, kModeDefault).runs == kModeDefault, t.name, "its default is a substitute", -1, 0);
   }
   // (Nemotron-H on one pass: KL 0.0405, so never in modes 1 and 2; its class is OnePass, the table asks for two)
   for (int mode = 1; mode <= 2; ++mode)

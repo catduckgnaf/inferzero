@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Qwen4's long prompts are faster on Intel iGPUs without XMX** (Core Ultra 100 H series, Core Ultra 200S), in every
+  mode: a 4K prompt on a Core Ultra 5 245K from about 150 to 185-210 tokens/s in the balanced and precise modes, and
+  from 390 to 430 in the fast one (UD-IQ2_XXS). `ARC_MOE_ONE=0` turns it off.
+- **Flash Next starts in Balanced.** It is about 5 % faster on long prompts than Precise, its default before, takes about
+  half the memory for keys and values, and saves conversations and system prompts. On an A770 it stays close to full
+  precision: KL 0.0005 on code and 0.0049 on prose, against 0.0004 and 0.0030 (#308, thanks to lact-lab). A mode you
+  chose in the launcher or the web UI is kept; `--mode precise` brings the other back.
+- **`ARC_HC_EXACT=1` (opt-in, Arc 140T / 130T): Qwen4's mixer rows keep their file's own steps** (#127). For files such
+  as UD-IQ2_XXS, whose rows were requantized there: precise mode's KL on 2,048 tokens of code goes from 0.0093 to
+  0.0050. Measured on an A770 taken as a 140T, not on a 140T yet.
 - **The launch budget covers a model's features too** (for contributors): a picture, 30 s of audio, Whisper's encoder
   and decoder, a draft and a check of 2, 4 and 8 rows with each drafter, a card's token in both splits, 2 and 4 chats in
   one step, a prompt chunk that reads experts, and the fast and precise modes. `tests/launch_budget.txt` names each
@@ -10,6 +20,10 @@
 - **Laptops and desktops with an Arc iGPU without XMX (Core Ultra 100 and 200S) generate faster with Q4_K and Q5_K
   files.** On a Core Ultra 5 245K Qwen3.5 9B UD-Q4_K_XL went from 9.8 to 12.1 tokens/s and the 4B from 17.6 to 19.5,
   as accurate as before. `ARC_GEMV_PAIR64=0` turns it off.
+- **`ARC_XRAM_PLAIN=1` (opt-in): experts that fit neither the GPU nor the pinned RAM tier stay in ordinary RAM** (#131).
+  On discrete cards, where the free RAM holds all of them; they came from the SSD or the OS file cache on every use.
+  Meant for split MoE models on Windows, which limits the RAM that GPUs may map: DeepSeek-V4.1 1017 Q8_K_XL on four
+  B60s had a tier 11.5 GiB a GPU short with 973 GiB free. Not measured there yet.
 - **Long prompts are faster on MoE files with MXFP4 experts in the fast mode.** Their experts took the slower per-tile
   kernels, which the start of the server said ("slower expert kernels"). They now take the same path as the other types
   with one scale per 32 values. NemoChonk UD-Q4_K_XL on a B60 and four B50s (`--split layer`): a 12K prompt from 449 to

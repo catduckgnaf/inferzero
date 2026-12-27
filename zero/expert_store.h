@@ -19,6 +19,7 @@
 #include "../src/quants.h"
 #include "../src/stop_signal.h"  // (Linux: the thread that receives a stop)
 #include "io_beat.h"
+#include "plain_tier.h"
 #include "tier_free.h"
 #include <algorithm>
 #include <cctype>
@@ -740,14 +741,15 @@ struct ExpertStore {
   // ---- reads: up to kQD unbuffered reads in flight. dst must be 4 KB aligned (host USM is). set: which of the two
   // sets of read slots (0: the caller's thread, 1: the expert cache's prefetch thread; two threads may read at once).
   // src (out): where the record is now, for the GPU copy: dst, or its place in the RAM tier (to_dst: always dst)
-  struct Req { int layer, expert; void* dst; const void* src = nullptr; };
+  // (home: dst is a record of the tier, read()'s own mark)
+  struct Req { int layer, expert; void* dst; const void* src = nullptr; bool home = false; };
   // keep: records read from the SSD may enter the tier (false: the expert cache's fill at load, ARC_XRAM_FILL=0, so
   // the tier holds what the GPU's cache does not; tier hits are still taken). In complement mode never,
   // whatever keep says
   void read(std::vector<Req>& reqs, int set = 0, bool to_dst = false, bool keep = true) {
     Slot* slots = slots_ + (set ? kQD : 0);
     if (!ram_rec_) {
-      read_ssd(reqs, slots);
+      read_rest(reqs, slots);
       for (Req& r : reqs) r.src = r.dst;
       return;
     }
@@ -771,11 +773,11 @@ struct ExpertStore {
       char* home = nullptr;
       if (m == kPending && ram_resv_[key]) home = ram_resv_[key], ram_resv_[key] = nullptr;
       else if (!m && keep && !comp_) home = ram_take(slot, layers[r.layer].rec);
-      todo.push_back({r.layer, r.expert, home ? home : r.dst});
+      todo.push_back({r.layer, r.expert, home ? home : r.dst, nullptr, home != nullptr});
       at.push_back(i);
     }
     try {
-      read_ssd(todo, slots);
+      read_rest(todo, slots);
     } catch (...) {
       for (const Req& t : todo) {  // (records not read: their reserved slots free again, the memory stays unused)
         std::atomic<char*>& slot = ram_rec_[(size_t)t.layer * n_expert + t.expert];
@@ -867,6 +869,29 @@ struct ExpertStore {
   std::vector<Req> ram_todo_[2];
   std::vector<size_t> ram_at_[2];
 
+  // the records the tier does not hold: from ordinary RAM where they are there (ARC_XRAM_PLAIN), the others from the
+  // file, and then into ordinary RAM too, but for those read into the tier itself
+  void read_rest(const std::vector<Req>& reqs, Slot* slots) {
+    if (!plain.on()) return read_ssd(reqs, slots);
+    std::vector<Req> file;
+    std::vector<PlainTier::Copy> c;
+    for (const Req& r : reqs)
+      if (const char* p = plain.find((size_t)r.layer * n_expert + r.expert))
+        c.push_back({r.dst, p, layers[r.layer].rec});
+      else
+        file.push_back(r);
+    plain.copy(c, plain.out);
+    plain.hits += c.size();
+    read_ssd(file, slots);
+    c.clear();
+    std::vector<std::pair<size_t, char*>> made;
+    for (const Req& r : file) {
+      const size_t key = (size_t)r.layer * n_expert + r.expert, rec = layers[r.layer].rec;
+      if (char* p = r.home ? nullptr : plain.take(key, rec)) c.push_back({p, r.dst, rec}), made.push_back({key, p});
+    }
+    plain.copy(c, plain.in);
+    for (const auto& m : made) plain.publish(m.first, m.second);
+  }
   void read_ssd(const std::vector<Req>& reqs, Slot* slots) {
     if (reqs.empty()) return;
     size_t next = 0, done = 0;
@@ -951,6 +976,7 @@ struct ExpertStore {
     return keys.size();
   }
   std::atomic<uint64_t> reads{0}, bytes_read{0};
+  PlainTier plain;  // (experts in ordinary RAM, ARC_XRAM_PLAIN: read_rest)
 
  private:
   static constexpr int kQD = 16;

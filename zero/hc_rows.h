@@ -165,4 +165,14 @@ inline Form form(const Src& src, int N, int K, bool q8) {
     return Form::F32;
   return t->type == GGML_Q4_K ? Form::Q4S : Form::Q8S;
 }
+// The Arc 140T / 130T, whose f32 mixer rows are refused (#127: hc_gemm_f32 lost the GPU on them): whether a matrix of
+// this form loads as Q8_0 requantized there. f32 rows always; Q4_K's own steps too, unless exact (ARC_HC_EXACT=1) and
+// int8_ok: every prompt chunk's product with them can be one of the int8 GEMMs (int8_route), so none needs hc_gemm_f32
+inline bool requantized(Form f, bool refused, bool exact, bool int8_ok) {
+  return refused && (f == Form::F32 || (f == Form::Q4S && !(exact && int8_ok)));
+}
+// A prompt chunk's mixer on the int8 GEMMs (Engine::hc_w8_ok), not hc_gemm_f32: possible: its rows' types and sizes
+// allow it; on: ARC_HC_W8's choice or the kind's; q4s_refused: Q4_K's own steps on the 140T / 130T, which take the
+// int8 GEMMs whatever the switch says
+inline bool int8_route(bool possible, bool on, bool q4s_refused) { return possible && (on || q4s_refused); }
 }  // namespace hcrows

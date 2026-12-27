@@ -80,7 +80,6 @@ int main() {
       only([](const D& g) { return g.hc_upmix_2d; }, like_b) && only([](const D& g) { return g.f32_xmx; }, like_b) &&
           only([](const D& g) { return g.hc_dec == 3; }, like_b) &&
           only([](const D& g) { return g.moe_t1_ahead_q4k; }, like_b) &&
-          only([](const D& g) { return g.moe_one_fast; }, like_b) &&
           only([](const D& g) { return g.moe_lean; }, like_b) &&
           only([](const D& g) { return g.moe_gemm_q8 == 1; }, like_b));
   const auto both = [&](K k) { return like_a770(k) || like_b(k); };
@@ -143,8 +142,17 @@ int main() {
       d(K::Xe2HPG, 1024).f32_xmx && d(K::Xe2HPG, 2048).f32_xmx && !f32x_rest);
   bool one_rest = gemm::defaults_for(K::Xe2HPG, false, 1024, true).moe_one_fast ||
                   gemm::defaults_for(K::Xe2HPG, false, 1280, true).moe_one_fast;
-  for (int k = 0; k < (int)K::Count; ++k) one_rest = one_rest || (!like_b((K)k) && d((K)k, 1280).moe_one_fast);
+  for (int k = 0; k < (int)K::Count; ++k)
+    one_rest = one_rest || (!like_b((K)k) && (K)k != K::XeLPG && d((K)k, 1280).moe_one_fast);
   for (int th : {0, 1152, 2048}) one_rest = one_rest || d(K::Xe2HPG, th).moe_one_fast;
+  def("... and on Xe-LPG in every mode, without the two weight planes of the dense products",
+      d(K::XeLPG, 512).moe_one_fast && d(K::XeLPG, 896).moe_one_fast && d(K::XeLPG, 512).moe_one_precise &&
+          d(K::XeLPG, 896).moe_one_precise && !d(K::XeLPG, 512).precise_one && !d(K::XeLPG, 896).precise_one);
+  bool one_same = true;
+  for (int k = 0; k < (int)K::Count; ++k)
+    for (int th : {0, 1024, 1280, 2048, 4096})
+      if ((K)k != K::XeLPG) one_same = one_same && d((K)k, th).moe_one_precise == d((K)k, th).precise_one;
+  def("the experts' part of the precise mode's defaults goes with the whole on every other kind", one_same);
   def("Qwen4's fast mode: the experts with one scale a column and a token on a B50, B580, B60, Lunar and Panther Lake",
       d(K::Xe2LPG, 0).moe_one_fast && d(K::Xe3LPG, 0).moe_one_fast && d(K::Xe2HPG, 1024).moe_one_fast &&
           d(K::Xe2HPG, 1280).moe_one_fast && !one_rest);
