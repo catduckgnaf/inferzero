@@ -19,6 +19,8 @@
 #include <vector>
 
 struct Engine::Hybrid {
+  using Clock = std::chrono::steady_clock;
+  static double us(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::micro>(b - a).count(); }
   struct Rows {  // (some rows of a matrix)
     GpuWeight w;
     int off = 0;
@@ -60,6 +62,37 @@ struct Engine::Hybrid {
   uint64_t n_shw = 0, n_head = 0;
   bool a32 = false;
   std::atomic<uint64_t> seq{0};
+  // the input's arrival: the layer's GPU signals an event with its last copy and its thread goes on; the helpers wait
+  // for the event. In order on that GPU's list, so what it still copied in from a job before is done by then too. A ring:
+  // one is reset 64 jobs after its use
+  static constexpr int kEv = 64;
+  ze_event_pool_handle_t ev_pool = nullptr;
+  std::vector<ze_event_handle_t> evs;
+  uint64_t ev_n = 0;
+  ze_event_handle_t ready = nullptr;
+  void make_events() {
+    std::vector<ze_device_handle_t> ds;
+    for (auto& c : cards) ds.push_back(c->dev->dev);
+    ze_event_pool_desc_t pd{ZE_STYPE_EVENT_POOL_DESC, nullptr, 0x1 /* host visible */, (uint32_t)kEv};
+    ZE_CHECK(zeEventPoolCreate(zrt::ctx, &pd, (uint32_t)ds.size(), ds.data(), &ev_pool));
+    for (uint32_t i = 0; i < (uint32_t)kEv; ++i) {
+      ze_event_desc_t ed{ZE_STYPE_EVENT_DESC, nullptr, i, 0x4 /* signal: host scope */, 0x4 /* wait: host scope */};
+      ze_event_handle_t e = nullptr;
+      ZE_CHECK(zeEventCreate(ev_pool, &ed, &e));
+      evs.push_back(e);
+    }
+  }
+  void await_input() {
+    const auto t0 = Clock::now();
+    for (long n = 1;; ++n) {
+      const ze_result_t x = zeEventHostSynchronize(ready, 0);
+      if (x == ZE_RESULT_SUCCESS) return;
+      if (x != ZE_RESULT_NOT_READY) ZE_CHECK(x);
+      if (quit || failed) throw std::runtime_error("stopped");
+      if (n % 4096 == 0 && us(t0, Clock::now()) > 120e6) throw std::runtime_error("the input did not come within 120 s");
+      _mm_pause();
+    }
+  }
   std::atomic<bool> quit{false}, failed{false}, pipe{false};  // (pipe: a prompt runs over the stages at once)
   std::string why;
   // ARC_HYBRID=2: each part timed, with a wait more before and after a group (so the replies are slower): a line every
@@ -73,8 +106,6 @@ struct Engine::Hybrid {
     static const bool v = getenv("ARC_HYBRID") && atoi(getenv("ARC_HYBRID")) == 2;
     return v;
   }
-  using Clock = std::chrono::steady_clock;
-  static double us(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::micro>(b - a).count(); }
   void say() {
     std::string b, h;
     char t[32];
@@ -127,8 +158,12 @@ struct Engine::Hybrid {
   void put_input(Engine& e, const Card& me, int T_, int Mp_, int K = 0) {
     if (!K) K = E;
     copy(e.aq_, me.in_m, 0, 0, (size_t)T_ * K);
-    copy(e.asc_, me.in_m, 0, o_sc, (size_t)Mp_ * (K / 32) * 4);
-    zrt::sync();  // (no activation sums: Q8_0 rows have no mins)
+    // (no activation sums: Q8_0 rows have no mins)
+    ready = evs[ev_n++ % kEv];
+    ZE_CHECK(zeEventHostReset(ready));
+    const zrt::WhyDefault wd("copy");
+    ZE_CHECK(zeCommandListAppendMemoryCopy(zrt::imm(), me.in_m->ptr + o_sc, e.asc_->ptr, (size_t)Mp_ * (K / 32) * 4, ready, 0,
+                                           nullptr));
   }
   // a helper's product into its own memory, then in one copy a row to the host buffer (written there by the kernel, the
   // outputs crossed a slow link as single floats: a B50 on x2 took 108 us for a slice, one on x8 82)
@@ -159,6 +194,7 @@ struct Engine::Hybrid {
       seen = s;
       if (r != owner && (kind != Shexp || r == who) && !failed.load()) {
         try {
+          await_input();
           const auto t0 = Clock::now();
           Engine& e = *c.e;
           const int T0 = e.cur_T_;
@@ -348,6 +384,7 @@ struct Engine::Hybrid {
       c->out_m = zrt::wrap(out, (size_t)8 * W * 4);
       if (hout) c->hout_m = zrt::wrap(hout, (size_t)8 * NV * 4);
     }
+    make_events();
     for (int r = 0; r < S; ++r) cards[r]->th = std::thread([this, r] { work(r); });
     zlog::eprintf("inferzero: ARC_HYBRID=1: a reply's DeltaNet input products on all %d GPUs, parts %d (%.2f GiB held twice)\n", S, parts(),
                   held / 1073741824.0);
@@ -356,6 +393,8 @@ struct Engine::Hybrid {
     quit = true;
     for (auto& c : cards)
       if (c->th.joinable()) c->th.join();
+    for (ze_event_handle_t e : evs) zeEventDestroy(e);
+    if (ev_pool) zeEventPoolDestroy(ev_pool);
   }
 };
 
