@@ -159,6 +159,13 @@ gemm::Plan plan_experts(const Layer& L, int T) {
   x.t1_ahead = tm == 1 && (t1a_e >= 0 ? t1a_e != 0 : (gd.moe_t1_ahead && !t1a_nv) || (gd.moe_t1_ahead_q4k && q4k_gu));
   x.t1_ahead_dn =
       tm == 1 && (t1a_e >= 0 ? t1a_e != 0 : (gd.moe_t1_ahead && !t1a_nv) || (gd.moe_t1_ahead_q4k && q4k_dn));
+  // (2-4 rows in one pass: a loop by the slots a tile holds, decode_moe.cl -DMOE_NRS; bit-identical. Not tiles of 8
+  //  slots, 5-8 rows: they spill on bmg-g21 (ocloc), and stay on the loop for all slots.
+  //  ARC_MOE_ROWS_AHEAD=0 off, 1 / 2 any type with a vector decoder, the down's steps unrolled that many at once; else
+  //  the kind's, GpuDefaults::moe_rows_ahead, for MXFP4 experts)
+  static const int rows_a = getenv("ARC_MOE_ROWS_AHEAD") ? std::clamp(atoi(getenv("ARC_MOE_ROWS_AHEAD")), 0, 2) : -1;
+  const bool fp4 = L.ex_type[0] == GGML_MXFP4 && L.ex_type[1] == GGML_MXFP4 && L.ex_type[2] == GGML_MXFP4;
+  x.rows_ahead = !rows_s || tm > 4 || q2f || hp.inkling ? 0 : rows_a >= 0 ? rows_a : gd.moe_rows_ahead && fp4 ? 1 : 0;
   // (not NVFP4's down rows: Inkling's form (-DFV) spilled 32 bytes a thread on Meteor Lake with R 4, ocloc 26.40)
   x.dn_rl = tm == 1 && L.ex_type[2] != GGML_NVFP4 ? (rl_dn_e ? rl_dn_e : rl_dn_d)
             : rows_s && L.ex_type[2] != GGML_NVFP4      ? (rl_dn_s ? rl_dn_s : gd.moe_rl_dn_rows)
@@ -570,6 +577,9 @@ std::string expert_q2f_defs(const gemm::ExpertParams& x) const {
   return x.q2f ? " -DQ2F" + q2_defs_ + " -DQ2M=" + std::to_string(q2m_hq_) + " -DQ2MS=" + std::to_string(q2m_sc_ / 4)
                : std::string();
 }
+// (ARC_MOE_ROWS_AHEAD: decode_moe.cl -DMOE_NRS, for rows of K values; -DMOE_VBK: Q4_K / Q5_K on vblock too, which
+//  the loops need. A type without a vector decoder keeps its loop, the kernel says so)
+static std::string expert_nrs_defs(int K) { return " -DMOE_NRS -DMOE_VBK -DMOE_NSB=" + std::to_string(K / 256); }
 static std::string expert_nv_defs(const gemm::ExpertParams& x, uint32_t t) {
   return t == GGML_NVFP4 && x.nv_fold ? std::string(" -DNV_FOLD") : std::string();
 }
@@ -649,7 +659,8 @@ bool mm_expert_small_gu(const Layer& L, const gemm::ExpertParams& x, int T, int 
                             (x.gu_rl > 1 ? " -DGU_RL=" + std::to_string(x.gu_rl) : std::string()) + expert_xdefs(x) + hld +
                             expert_q2f_defs(x) + (x.asct ? " -DASCT" : "") + ds_swi_defs() +
                             expert_nv_defs(x, L.ex_type[0]) +
-                            (x.t1_ahead ? " -DMOE_NSB=" + std::to_string(E / 256) + " -DMOE_VBK" : std::string());
+                            (x.t1_ahead ? " -DMOE_NSB=" + std::to_string(E / 256) + " -DMOE_VBK" : std::string()) +
+                            (x.rows_ahead && !x.gu2 ? expert_nrs_defs(E) : std::string());
   // (the first tile build's options with ARC_GEMM_PLAN=1 only: -DGU_TWO in them)
   static const bool plan_on = getenv("ARC_GEMM_PLAN") && atoi(getenv("ARC_GEMM_PLAN")) != 0;
   static bool gopts_said = false;
@@ -721,7 +732,10 @@ void mm_expert_small_dn(const Layer& L, const gemm::ExpertParams& x, int T, cl_m
                                      (x.dn_rl > 1 ? " -DDN_RL=" + std::to_string(x.dn_rl) : std::string()) + expert_xdefs(x) +
                                      (Fp != F ? " -DFV=" + std::to_string(F) : std::string()) + expert_q2f_defs(x) +
                                      expert_nv_defs(x, L.ex_type[2]) +
-                                     (x.dn_qin ? " -DDN_QIN" : "") + (x.t1_ahead_dn ? " -DMOE_VBK" : ""),
+                                     (x.dn_qin ? " -DDN_QIN" : "") + (x.t1_ahead_dn ? " -DMOE_VBK" : "") +
+                                     (x.rows_ahead && !x.dn_qin && Fp == F
+                                          ? expert_nrs_defs(Fp) + " -DDN_NRS_U=" + std::to_string(x.rows_ahead)
+                                          : std::string()),
                        "moe_down_q");
   int NN = E, K = Fp, S = slots_;
   cl_mem hin = x.dn_qin ? mh_ : mhq_;  // (-DDN_QIN: the f32 h, quantized in the kernel; mhsc_ then unread)
