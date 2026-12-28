@@ -27,13 +27,14 @@ struct Engine::Hybrid {
     std::vector<std::vector<Piece>> layers;  // [layer]
     std::thread th;
     std::atomic<uint64_t> done{0};
+    // (the host buffers as this GPU's: the runtime takes a kernel argument for a buffer only if its own GPU knows it)
+    cl_mem in_m = nullptr, out_m = nullptr;
   };
   std::vector<std::unique_ptr<Card>> cards;  // [stage]
   int E = 0, C = 0, Di = 0;
   static constexpr int kPad = 16;  // (the padded rows of a pass of up to 8, forward's Mp: the scales' stride)
   char* in = nullptr;    // [aq 8 x E][asc E / 32 x kPad f32]
   float* out = nullptr;  // [8 x C][8 x Di]
-  cl_mem in_m = nullptr, out_m = nullptr;
   size_t o_sc = 0, o_end = 0;
   // the job: written by the layer's GPU's thread before seq
   int il = 0, T = 0, Mp = 0, owner = 0;
@@ -73,7 +74,7 @@ struct Engine::Hybrid {
   void slices(Card& c) {
     Engine& e = *c.e;
     for (Piece& p : c.layers[il]) {
-      e.linear(p.z ? "hyb_z" : "hyb_qkv", p.w, Mp, out_m, p.z ? Di : C, (p.z ? 8 * C : 0) + p.off, 0, a32);
+      e.linear(p.z ? "hyb_z" : "hyb_qkv", p.w, Mp, c.out_m, p.z ? Di : C, (p.z ? 8 * C : 0) + p.off, 0, a32);
     }
   }
   void work(int r) {
@@ -97,8 +98,8 @@ struct Engine::Hybrid {
           Engine& e = *c.e;
           const int T0 = e.cur_T_;
           e.cur_T_ = T;
-          copy(in_m, e.aq_, 0, 0, (size_t)T * E);
-          copy(in_m, e.asc_, o_sc, 0, (size_t)Mp * (E / 32) * 4);
+          copy(c.in_m, e.aq_, 0, 0, (size_t)T * E);
+          copy(c.in_m, e.asc_, o_sc, 0, (size_t)Mp * (E / 32) * 4);
           e.h8_last_K_ = -1;
           slices(c);
           zrt::sync();
@@ -194,8 +195,11 @@ struct Engine::Hybrid {
     us_back.assign(S, 0), us_help.assign(S, 0), n_back.assign(S, 0), n_help.assign(S, 0);
     in = (char*)zrt::host_alloc(o_end);
     out = (float*)zrt::host_alloc((size_t)8 * W * 4);
-    in_m = zrt::wrap(in, o_end);
-    out_m = zrt::wrap(out, (size_t)8 * W * 4);
+    for (auto& c : cards) {
+      zrt::cur = c->dev;
+      c->in_m = zrt::wrap(in, o_end);
+      c->out_m = zrt::wrap(out, (size_t)8 * W * 4);
+    }
     for (int r = 0; r < S; ++r) cards[r]->th = std::thread([this, r] { work(r); });
     zlog::eprintf("inferzero: ARC_HYBRID=1: a reply's DeltaNet input products on all %d GPUs (%.2f GiB held twice)\n", S,
                   held / 1073741824.0);
@@ -214,11 +218,12 @@ inline bool Engine::hyb_qkvz(Layer& L, int T, int Mp, cl_mem bigc, cl_mem zc, bo
   if (!said.exchange(true)) zlog::eprintf("inferzero: ARC_HYBRID: the first group of a reply runs on all the GPUs\n");
   Hybrid& h = *hyb_;
   const size_t E = h.E;
+  const Hybrid::Card& me = *h.cards[hyb_stage_];
   const bool tm = Hybrid::timed();
   if (tm) zrt::sync();
   const auto t0 = Hybrid::Clock::now();
-  Hybrid::copy(aq_, h.in_m, 0, 0, (size_t)T * E);
-  Hybrid::copy(asc_, h.in_m, 0, h.o_sc, (size_t)Mp * (E / 32) * 4);
+  Hybrid::copy(aq_, me.in_m, 0, 0, (size_t)T * E);
+  Hybrid::copy(asc_, me.in_m, 0, h.o_sc, (size_t)Mp * (E / 32) * 4);
   zrt::sync();  // (no activation sums: Q8_0 rows have no mins)
   const auto t1 = Hybrid::Clock::now();
   h.il = L.il, h.T = T, h.Mp = Mp, h.owner = hyb_stage_, h.a32 = a32;
@@ -230,8 +235,8 @@ inline bool Engine::hyb_qkvz(Layer& L, int T, int Mp, cl_mem bigc, cl_mem zc, bo
     while (h.cards[r]->done.load(std::memory_order_acquire) < s) _mm_pause();
   const auto t3 = Hybrid::Clock::now();
   if (h.failed) throw std::runtime_error("ARC_HYBRID: a GPU's slice failed: " + h.why);
-  Hybrid::copy(h.out_m, bigc, 0, 0, (size_t)T * h.C * 4);
-  Hybrid::copy(h.out_m, zc, (size_t)8 * h.C * 4, 0, (size_t)T * h.Di * 4);
+  Hybrid::copy(me.out_m, bigc, 0, 0, (size_t)T * h.C * 4);
+  Hybrid::copy(me.out_m, zc, (size_t)8 * h.C * 4, 0, (size_t)T * h.Di * 4);
   if (tm) {
     zrt::sync();
     h.us_back[hyb_stage_] += Hybrid::us(t3, Hybrid::Clock::now()), ++h.n_back[hyb_stage_];
