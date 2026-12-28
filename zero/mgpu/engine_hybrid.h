@@ -4,7 +4,7 @@
 // z, of every such layer. The layer's GPU puts the quantized input rows into host memory and waits for its list; each
 // GPU (a thread each) copies them in, runs its slice, writes its outputs to host memory; the layer's GPU copies the
 // outputs in. The same GEMV per row on the same input. The weights are held a second time in slices.
-// Also (ARC_HYBRID_PARTS, a sum: 1 the input products, 2 the shared expert, 4 the head; default all): a MoE layer's whole
+// Also (ARC_HYBRID_PARTS, a sum: 1 the input products, 2 the shared expert, 4 the head, 8 the dense FFN layers; default all): a MoE layer's whole
 // shared expert on one other GPU while the layer's GPU runs its experts, its output fetched before the experts' is added
 // to it, as before; and the head's rows over all the GPUs.
 // ARC_HYBRID_SHARES=a,b,...: GPU g's share of the rows (default: by the cards' threads).
@@ -19,6 +19,10 @@
 #include <vector>
 
 struct Engine::Hybrid {
+  struct Rows {  // (some rows of a matrix)
+    GpuWeight w;
+    int off = 0;
+  };
   struct Piece {
     GpuWeight w;
     bool z = false;  // (of the gate's rows, else of [q | k | v])
@@ -29,6 +33,7 @@ struct Engine::Hybrid {
     zrt::Dev* dev = nullptr;
     std::vector<std::vector<Piece>> layers;  // [layer]
     std::vector<GpuWeight> up_sh, down_sh;  // [layer] (of the layers this GPU helps with)
+    std::vector<Rows> ff_up, ff_dn;  // [layer] (the dense FFN layers' slices)
     GpuWeight head;
     int head0 = 0;  // (its first row)
     std::thread th;
@@ -43,11 +48,12 @@ struct Engine::Hybrid {
   float* out = nullptr;  // [8 x C][8 x Di]
   size_t o_sc = 0, o_end = 0;
   // the job: written by the layer's GPU's thread before seq
-  enum Kind { Qkvz, Shexp, Head };
+  enum Kind { Qkvz, Shexp, Head, FfUp, FfDn };
   Kind kind = Qkvz;
   int il = 0, T = 0, Mp = 0, owner = 0;
   int who = -1;  // (Shexp: the GPU that runs it)
   std::vector<int> sh_who;  // [layer]: that GPU, -1 none
+  int F = 0;                // (the dense FFN's width, 0: not split)
   int NV = 0;               // (the head's rows, 0: not split)
   float* hout = nullptr;    // [8 x NV]
   double us_shw = 0, us_head = 0;
@@ -88,7 +94,7 @@ struct Engine::Hybrid {
     return v;
   }
   static int parts() {
-    static const int v = getenv("ARC_HYBRID_PARTS") ? atoi(getenv("ARC_HYBRID_PARTS")) : 7;
+    static const int v = getenv("ARC_HYBRID_PARTS") ? atoi(getenv("ARC_HYBRID_PARTS")) : 15;
     return v;
   }
   uint64_t post(Kind k, int il_, int T_, int Mp_, int owner_, bool a32_, int who_ = -1) {
@@ -100,9 +106,28 @@ struct Engine::Hybrid {
       while (c->done.load(std::memory_order_acquire) < s) _mm_pause();
     if (failed) throw std::runtime_error("ARC_HYBRID: a GPU's part failed: " + why);
   }
-  void put_input(Engine& e, const Card& me, int T_, int Mp_) {
-    copy(e.aq_, me.in_m, 0, 0, (size_t)T_ * E);
-    copy(e.asc_, me.in_m, 0, o_sc, (size_t)Mp_ * (E / 32) * 4);
+  // calls f(r) for every GPU but `own` as soon as its part is done (their outputs are copied in while others still run)
+  template <class Fn>
+  void each_done(uint64_t s, int own, Fn&& f) {
+    uint64_t left = ((uint64_t)1 << cards.size()) - 1;
+    while (left) {
+      for (int r = 0; r < (int)cards.size(); ++r) {
+        if (!(left >> r & 1) || cards[r]->done.load(std::memory_order_acquire) < s) continue;
+        left &= ~((uint64_t)1 << r);
+        if (r != own && !failed) f(r);
+      }
+      _mm_pause();
+    }
+    if (failed) throw std::runtime_error("ARC_HYBRID: a GPU's part failed: " + why);
+  }
+  // rows [off, off + n) of each of T_ outputs of ld floats, from the host buffer at `base` floats into d
+  static void get_rows(cl_mem h, size_t base, cl_mem d, size_t ld, size_t off, size_t n, int T_) {
+    for (size_t t = 0; t < (size_t)T_ && n; ++t) copy(h, d, (base + t * ld + off) * 4, (t * ld + off) * 4, n * 4);
+  }
+  void put_input(Engine& e, const Card& me, int T_, int Mp_, int K = 0) {
+    if (!K) K = E;
+    copy(e.aq_, me.in_m, 0, 0, (size_t)T_ * K);
+    copy(e.asc_, me.in_m, 0, o_sc, (size_t)Mp_ * (K / 32) * 4);
     zrt::sync();  // (no activation sums: Q8_0 rows have no mins)
   }
   void slices(Card& c) {
@@ -132,14 +157,18 @@ struct Engine::Hybrid {
           Engine& e = *c.e;
           const int T0 = e.cur_T_;
           e.cur_T_ = T;
-          copy(c.in_m, e.aq_, 0, 0, (size_t)T * E);
-          copy(c.in_m, e.asc_, o_sc, 0, (size_t)Mp * (E / 32) * 4);
+          const int K = kind == FfDn ? F : E;
+          copy(c.in_m, e.aq_, 0, 0, (size_t)T * K);
+          copy(c.in_m, e.asc_, o_sc, 0, (size_t)Mp * (K / 32) * 4);
           e.h8_last_K_ = -1;
           if (kind == Shexp) {
             e.ffn_relu2(c.up_sh[il], c.down_sh[il], T, Mp, "hyb_up_sh", "hyb_down_sh");  // (into its hco_)
             copy(e.hco_, c.out_m, 0, 0, (size_t)T * E * 4);
           } else if (kind == Head) {
             if (c.head.N) e.linear("hyb_head", c.head, Mp, c.hout_m, NV, c.head0, 0, a32);
+          } else if (kind == FfUp || kind == FfDn) {
+            const Rows& w = kind == FfUp ? c.ff_up[il] : c.ff_dn[il];
+            if (w.w.N) e.linear(kind == FfUp ? "hyb_up" : "hyb_down", w.w, Mp, c.out_m, kind == FfUp ? F : E, w.off, 0, a32);
           } else {
             slices(c);
           }
@@ -191,7 +220,11 @@ struct Engine::Hybrid {
       acc += sh[r];
       cut[r + 1] = r + 1 == S ? W : std::min(W, (int)(W * acc / sum / 128 + 0.5) * 128);
     }
-    o_sc = (size_t)8 * E, o_end = o_sc + (size_t)kPad * (E / 32) * 4;
+    for (int l = 0; l < hp.n_layer && (parts() & 8); ++l)
+      if (hp.ffn_relu2 && !hp.ffn_kind.empty() && hp.ffn_kind[l] == 1) F = hp.n_ff;
+    if (F % 256 || F > C) F = 0;
+    const int Kx = std::max(E, F);
+    o_sc = (size_t)8 * Kx, o_end = o_sc + (size_t)kPad * (Kx / 32) * 4;
     size_t held = 0;
     for (int r = 0; r < S; ++r) {
       auto c = std::make_unique<Card>();
@@ -277,6 +310,30 @@ struct Engine::Hybrid {
         hout = (float*)zrt::host_alloc((size_t)8 * NV * 4);
       }
     }
+    // the dense FFN layers' rows
+    for (int l = 0; l < hp.n_layer && F; ++l) {
+      if (hp.ffn_kind[l] != 1) continue;
+      for (int dn = 0; dn < 2; ++dn) {
+        const GgufTensor& t = Engine::mat(es[0]->T("blk." + std::to_string(l) + (dn ? ".ffn_down.weight" : ".ffn_up.weight")));
+        const int N = (int)t.dims[1], K = (int)t.dims[0];
+        if (t.type != GGML_Q8_0 || N != (dn ? E : F) || K != (dn ? F : E)) throw std::runtime_error("unexpected FFN shape");
+        const size_t rb = t.nbytes / (size_t)N;
+        acc = 0;
+        for (int r = 0, a = 0; r < S; ++r) {
+          acc += sh[r];
+          const int b = r + 1 == S ? N : std::min(N, (int)(N * acc / sum / 128 + 0.5) * 128);
+          Card& c = *cards[r];
+          zrt::cur = c.dev;
+          std::vector<Rows>& v = dn ? c.ff_dn : c.ff_up;
+          v.resize(hp.n_layer);
+          const size_t g0 = c.e->gpu_bytes;
+          v[l].off = a;
+          if (b > a) v[l].w = c.e->make_weight(t.type, t.data + (size_t)a * rb, (size_t)(b - a) * rb, b - a, K);
+          held += c.e->gpu_bytes - g0;
+          a = b;
+        }
+      }
+    }
     in = (char*)zrt::host_alloc(o_end);
     out = (float*)zrt::host_alloc((size_t)8 * W * 4);
     for (auto& c : cards) {
@@ -321,6 +378,24 @@ inline void Engine::hyb_shexp_get(uint64_t s, int T) {
   h.us_shw += Hybrid::us(t0, Hybrid::Clock::now()), ++h.n_shw;
   Hybrid::copy(h.cards[hyb_stage_]->out_m, hco_, 0, 0, (size_t)T * h.E * 4);
 }
+// a dense FFN layer (input quantized in aq_, output into hco_) with both products' rows over all the GPUs; false: the
+// caller's own
+inline bool Engine::hyb_ffn(Layer& L, int T, int Mp) {
+  if (!hyb_takes(T, Mp) || !hyb_layer(L) || !hyb_->F || hp.ffn_kind[L.il] != 1) return false;
+  Hybrid& h = *hyb_;
+  const Hybrid::Card& me = *h.cards[hyb_stage_];
+  for (int dn = 0; dn < 2; ++dn) {
+    if (dn) relu2_quant(h.F, T, Mp);
+    h.put_input(*this, me, T, Mp, dn ? h.F : h.E);
+    const uint64_t s = h.post(dn ? Hybrid::FfDn : Hybrid::FfUp, L.il, T, Mp, hyb_stage_, true);
+    const cl_mem dst = dn ? hco_ : big_;
+    const int ld = dn ? h.E : h.F;
+    const auto rows = [&](int r) -> const Hybrid::Rows& { return dn ? h.cards[r]->ff_dn[L.il] : h.cards[r]->ff_up[L.il]; };
+    if (rows(hyb_stage_).w.N) linear(dn ? "hyb_down" : "hyb_up", rows(hyb_stage_).w, Mp, dst, ld, rows(hyb_stage_).off, 0, true);
+    h.each_done(s, hyb_stage_, [&](int r) { Hybrid::get_rows(me.out_m, 0, dst, ld, rows(r).off, rows(r).w.N, T); });
+  }
+  return true;
+}
 // the head of rows quantized in aq_ into logits_ over all the GPUs; false: the caller's own
 inline bool Engine::hyb_head(int T, int Mp) {
   if (!hyb_takes(T, Mp) || !hyb_->NV) return false;
@@ -329,13 +404,10 @@ inline bool Engine::hyb_head(int T, int Mp) {
   const auto t0 = Hybrid::Clock::now();
   h.put_input(*this, me, T, Mp);
   const uint64_t s = h.post(Hybrid::Head, 0, T, Mp, hyb_stage_, true);
-  const size_t a = me.head0, b = a + me.head.N, N = h.NV;
   if (me.head.N) linear("hyb_head", me.head, Mp, logits_, h.NV, me.head0, 0, true);
-  h.wait(s);
-  for (size_t t = 0; t < (size_t)T; ++t) {  // (the other GPUs' rows, before and after its own)
-    if (a) Hybrid::copy(me.hout_m, logits_, t * N * 4, t * N * 4, a * 4);
-    if (b < N) Hybrid::copy(me.hout_m, logits_, (t * N + b) * 4, (t * N + b) * 4, (N - b) * 4);
-  }
+  h.each_done(s, hyb_stage_, [&](int r) {
+    Hybrid::get_rows(me.hout_m, 0, logits_, h.NV, h.cards[r]->head0, h.cards[r]->head.N, T);
+  });
   if (Hybrid::timed()) zrt::sync();
   ++logits_gen_;  // (new rows in logits_, as linear() counts)
   h.us_head += Hybrid::us(t0, Hybrid::Clock::now()), ++h.n_head;
@@ -354,13 +426,14 @@ inline bool Engine::hyb_qkvz(Layer& L, int T, int Mp, cl_mem bigc, cl_mem zc, bo
   h.put_input(*this, me, T, Mp);
   const auto t1 = Hybrid::Clock::now();
   const uint64_t s = h.post(Hybrid::Qkvz, L.il, T, Mp, hyb_stage_, a32);
-  h.slices(*h.cards[hyb_stage_]);
-  zrt::sync();
+  for (const Hybrid::Piece& p : me.layers[L.il])  // (its own rows straight into place)
+    linear(p.z ? "hyb_z" : "hyb_qkv", p.w, Mp, p.z ? zc : bigc, p.z ? h.Di : h.C, p.off, 0, a32);
   const auto t2 = Hybrid::Clock::now();
-  h.wait(s);
+  h.each_done(s, hyb_stage_, [&](int r) {
+    for (const Hybrid::Piece& p : h.cards[r]->layers[L.il])
+      Hybrid::get_rows(me.out_m, p.z ? (size_t)8 * h.C : 0, p.z ? zc : bigc, p.z ? h.Di : h.C, p.off, p.w.N, T);
+  });
   const auto t3 = Hybrid::Clock::now();
-  Hybrid::copy(me.out_m, bigc, 0, 0, (size_t)T * h.C * 4);
-  Hybrid::copy(me.out_m, zc, (size_t)8 * h.C * 4, 0, (size_t)T * h.Di * 4);
   if (tm) {
     zrt::sync();
     h.us_back[hyb_stage_] += Hybrid::us(t3, Hybrid::Clock::now()), ++h.n_back[hyb_stage_];

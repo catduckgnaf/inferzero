@@ -13,6 +13,7 @@
   uint64_t hyb_shexp(Layer& L, int T, int Mp);
   void hyb_shexp_get(uint64_t s, int T);
   bool hyb_head(int T, int Mp);
+  bool hyb_ffn(Layer& L, int T, int Mp);
   std::array<float, 3> out_hcl_ = {};  // (the head's read)
   cl_mem hcm_ = nullptr;  // (the experts' input rows, f32: read before the layer's first part writes, used after it)
   std::vector<float> small_f32(const std::string& name, size_t n) {
@@ -114,7 +115,7 @@
     if (L.ffn) {
       stream_read(L.hcl_read[1], L.post_norm, 0, T, Mp, 1, hco_);
       if (L.ffn == 2) layer_moe_latent(L, T, Mp);
-      else ffn_relu2(L.up, L.down, T, Mp, "gemm_up", "gemm_down");
+      else if (!hyb_ffn(L, T, Mp)) ffn_relu2(L.up, L.down, T, Mp, "gemm_up", "gemm_down");
       stream_write(L.hcl_write[1], T);
     }
     if (dbg_rows) dbg_row(T - 1);
@@ -127,6 +128,11 @@
   }
   // ...its second half: big_'s F columns squared where positive, quantized into aq_, and the down product
   void relu2_down(const GpuWeight& down, int F, int T, int Mp, const char* nd) {
+    relu2_quant(F, T, Mp);
+    if (hp.one_mixer) tp_out(nd, down, Mp, 1);  // (into the residual)
+    else tp_out_hc(nd, down, Mp, 1);
+  }
+  void relu2_quant(int F, int T, int Mp) {
     if (!k_relu2_) k_relu2_ = kernel("ops", hp.relu2_plain ? "-DSWI_RELU2=2" : "-DSWI_RELU2", "swiglu_quant");
     int fused = 1, a32 = 1;
     set_args(k_relu2_, 0, big_, F, Mp, T, aq_, asc_, absum_, a32, fused);
@@ -134,8 +140,6 @@
     if (wide_rows(T)) run_rows_wide("swiglu_quant", k_relu2_, F, T);
     else run("swiglu_quant", k_relu2_, 2, gws, lws);
     h8_last_K_ = -1;
-    if (hp.one_mixer) tp_out(nd, down, Mp, 1);  // (into the residual)
-    else tp_out_hc(nd, down, Mp, 1);
   }
   cl_kernel k_relu2_ = nullptr;
   // their weights: the router's f32 rows (fast mode: BF16) and its bias, the shared expert, the latent matrices
