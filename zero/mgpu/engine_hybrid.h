@@ -65,7 +65,7 @@ struct Engine::Hybrid {
   // ARC_HYBRID=2: each part timed, with a wait more before and after a group (so the replies are slower): a line every
   // 1,024 groups, us a group: the layer's GPU's input copied out, its own slice, the wait for the others, the outputs
   // copied in by the layer's GPU; each GPU as a helper from the job seen to its outputs written
-  uint64_t groups = 0;
+  uint64_t groups = 0, rows_in = 0;
   double us_in = 0, us_own = 0, us_wait = 0;
   std::vector<double> us_back, us_help;
   std::vector<uint64_t> n_back, n_help;
@@ -85,8 +85,8 @@ struct Engine::Hybrid {
     zlog::eprintf("inferzero: ARC_HYBRID=2: %llu groups, us each: input out %.0f, own slice %.0f, then waiting %.0f; by "
                   "stage: outputs in%s, as a helper%s\n", (unsigned long long)groups, us_in / groups, us_own / groups,
                   us_wait / groups, b.c_str(), h.c_str());
-    zlog::eprintf("inferzero: ARC_HYBRID=2: a shared expert waited for %.0f us, the head %.0f us\n",
-                  n_shw ? us_shw / n_shw : 0.0, n_head ? us_head / n_head : 0.0);
+    zlog::eprintf("inferzero: ARC_HYBRID=2: a shared expert waited for %.0f us, the head %.0f us, %.2f rows a group\n",
+                  n_shw ? us_shw / n_shw : 0.0, n_head ? us_head / n_head : 0.0, (double)rows_in / groups);
   }
 
   static bool on() {
@@ -130,10 +130,16 @@ struct Engine::Hybrid {
     copy(e.asc_, me.in_m, 0, o_sc, (size_t)Mp_ * (K / 32) * 4);
     zrt::sync();  // (no activation sums: Q8_0 rows have no mins)
   }
+  // a helper's product into its own memory, then in one copy a row to the host buffer (written there by the kernel, the
+  // outputs crossed a slow link as single floats: a B50 on x2 took 108 us for a slice, one on x8 82)
+  void put_rows(Engine& e, const char* name, const GpuWeight& w, cl_mem h, size_t base, size_t ld, size_t off) {
+    e.linear(name, w, Mp, e.big_, w.N, 0, 0, a32);
+    for (size_t t = 0; t < (size_t)T; ++t) copy(e.big_, h, t * w.N * 4, (base + t * ld + off) * 4, (size_t)w.N * 4);
+  }
   void slices(Card& c) {
     Engine& e = *c.e;
     for (Piece& p : c.layers[il]) {
-      e.linear(p.z ? "hyb_z" : "hyb_qkv", p.w, Mp, c.out_m, p.z ? Di : C, (p.z ? 8 * C : 0) + p.off, 0, a32);
+      put_rows(e, p.z ? "hyb_z" : "hyb_qkv", p.w, c.out_m, p.z ? (size_t)8 * C : 0, p.z ? Di : C, p.off);
     }
   }
   void work(int r) {
@@ -165,10 +171,10 @@ struct Engine::Hybrid {
             e.ffn_relu2(c.up_sh[il], c.down_sh[il], T, Mp, "hyb_up_sh", "hyb_down_sh");  // (into its hco_)
             copy(e.hco_, c.out_m, 0, 0, (size_t)T * E * 4);
           } else if (kind == Head) {
-            if (c.head.N) e.linear("hyb_head", c.head, Mp, c.hout_m, NV, c.head0, 0, a32);
+            if (c.head.N) put_rows(e, "hyb_head", c.head, c.hout_m, 0, NV, c.head0);
           } else if (kind == FfUp || kind == FfDn) {
             const Rows& w = kind == FfUp ? c.ff_up[il] : c.ff_dn[il];
-            if (w.w.N) e.linear(kind == FfUp ? "hyb_up" : "hyb_down", w.w, Mp, c.out_m, kind == FfUp ? F : E, w.off, 0, a32);
+            if (w.w.N) put_rows(e, kind == FfUp ? "hyb_up" : "hyb_down", w.w, c.out_m, 0, kind == FfUp ? F : E, w.off);
           } else {
             slices(c);
           }
@@ -438,6 +444,7 @@ inline bool Engine::hyb_qkvz(Layer& L, int T, int Mp, cl_mem bigc, cl_mem zc, bo
     zrt::sync();
     h.us_back[hyb_stage_] += Hybrid::us(t3, Hybrid::Clock::now()), ++h.n_back[hyb_stage_];
     h.us_in += Hybrid::us(t0, t1), h.us_own += Hybrid::us(t1, t2), h.us_wait += Hybrid::us(t2, t3);
+    h.rows_in += T;
     if (++h.groups % 1024 == 0) h.say();
   }
   return true;
