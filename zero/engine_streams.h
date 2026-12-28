@@ -9,6 +9,7 @@
   int hyb_stage_ = 0;
   bool hyb_qkvz(Layer& L, int T, int Mp, cl_mem bigc, cl_mem zc, bool a32);
   bool hyb_takes(int T, int Mp) const;
+  bool hyb_layer(const Layer& L) const;
   uint64_t hyb_shexp(Layer& L, int T, int Mp);
   void hyb_shexp_get(uint64_t s, int T);
   bool hyb_head(int T, int Mp);

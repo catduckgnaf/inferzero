@@ -300,10 +300,16 @@ struct Engine::Hybrid {
 inline bool Engine::hyb_takes(int T, int Mp) const {
   return hyb_ && T <= 8 && Mp <= Hybrid::kPad && T == cur_T_ && !hyb_->pipe.load(std::memory_order_relaxed);
 }
+// (one of the model's own layers on this GPU: not a drafter's, which has other weights and may carry any number)
+inline bool Engine::hyb_layer(const Layer& L) const {
+  for (const Layer& x : layers_)
+    if (&x == &L) return L.il >= 0 && L.il < hp.n_layer;
+  return false;
+}
 // the shared expert of a latent MoE layer (its input quantized in aq_) started on another GPU; 0: the caller's own.
 // hyb_shexp_get: its output into hco_
 inline uint64_t Engine::hyb_shexp(Layer& L, int T, int Mp) {
-  if (!hyb_takes(T, Mp) || hyb_->sh_who[L.il] < 0) return 0;
+  if (!hyb_takes(T, Mp) || !hyb_layer(L) || hyb_->sh_who[L.il] < 0) return 0;
   Hybrid& h = *hyb_;
   h.put_input(*this, *h.cards[hyb_stage_], T, Mp);
   return h.post(Hybrid::Shexp, L.il, T, Mp, hyb_stage_, true, h.sh_who[L.il]);
@@ -337,7 +343,7 @@ inline bool Engine::hyb_head(int T, int Mp) {
 }
 // q / k / v into bigc and the gate's rows into zc over all the GPUs; false: not this pass, the caller's own products
 inline bool Engine::hyb_qkvz(Layer& L, int T, int Mp, cl_mem bigc, cl_mem zc, bool a32) {
-  if (!hyb_takes(T, Mp) || !(Hybrid::parts() & 1)) return false;
+  if (!hyb_takes(T, Mp) || !(Hybrid::parts() & 1) || !hyb_layer(L)) return false;
   static std::atomic<bool> said{false};
   if (!said.exchange(true)) zlog::eprintf("inferzero: ARC_HYBRID: the first group of a reply runs on all the GPUs\n");
   Hybrid& h = *hyb_;
