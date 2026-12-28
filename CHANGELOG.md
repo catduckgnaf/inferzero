@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Two or more chats at once generate faster**, on models with DeltaNet layers (Qwen3.5, Qwen3.6). A step runs those
+  layers' own work once for all chats, not once a chat. Qwen3.5 4B, all chats together: an A770 with four chats 197 ->
+  214 tokens/s, with eight 246 -> 271; a B580 with eight 336 -> 359; a 245K's iGPU with eight 52.6 -> 53.7. One chat is
+  as fast as before, and the answers are the same. The iGPUs with XMX use it too, without a timing there yet.
+- **Qwen4 prompts in Balanced and Precise are a little faster on the A-series.** Expert groups with few tokens skip the
+  empty half of their work. An A770, a 4K prompt in Balanced: UD-IQ4_XS +0.8 %, UD-IQ2_XXS +1.4 %. The answers are the
+  same. Precise and the Arc 140T and 130T use it too, without a timing there yet.
+- **The first start after an update is shorter**, by up to 15 seconds on a Core Ultra 125H laptop. The small kernels that
+  pick the next token no longer compile the engine's whole set of general kernels with them. The answers do not change.
+
+## 2026-12-28: released as 2026.12.28.01
+
 - **A tool call cut off by the token limit is no longer reported as finished.** An answer that ran out of tokens
   (`max_tokens`, a full context) inside a tool call said `finish_reason: "tool_calls"`, and a client ran the tool with
   arguments missing. It says `length` now (`max_tokens` in the Anthropic format), on every model.

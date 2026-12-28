@@ -232,6 +232,9 @@ $overrides["GDN_AHEAD"] = ("on by default on the B-series for Qwen3.5 / 3.6 / 3.
   "opt-in elsewhere (XMX of 16 or 8 lanes) and for NemoChonk; not bit for bit")
 # (phase2/gdn-conv: the DeltaNet conv in the qkvz GEMV's epilogue, opt-in until measured per GPU kind)
 $overrides["GDN_CONV_EPI"] = "opt-in everywhere: slower on Xe-LPG (2026-12-05); the B-series to measure (bit for bit)"
+$overrides["GDN_SLOTS"] = "several chats' DeltaNet conv and recurrence in one launch each, bit for bit: " +
+  "the default on Alchemist, the B-series, Xe-LPG and the iGPUs with XMX since " +
+  "2026-12-28 (an A770 with 8 chats -9 % a step)"
 # (phase2/gdn-norm: gated_norm_quant in one token's gdn_recur, opt-in until measured per GPU kind)
 $overrides["GDN_NORM_EPI"] = "opt-in everywhere: flat on Xe-LPG (2026-12-07); the B-series to measure (bit for bit)"
 # (feat/moe-rg-kq: Q4_K / Q5_K experts through moe_rg, with their mins; KL-checked, opt-in until measured)
@@ -390,6 +393,8 @@ $overrides["MOE_ONE"] = "on in Qwen4's fast mode on a B580 and a B60, in its pre
   "as on the cards of the same lanes, else opt-in (KL-checked): the speed and KL on " +
   "each GPU kind decide"
 $overrides["MOE_ONE_RES"] = "with ARC_MOE_ONE: the experts' matrices that keep their weights' residual"
+$overrides["MOE_ONE_T8"] = "on on Alchemist and the iGPUs with 8-lane XMX since 2026-12-28 (bit for bit; an A770, " +
+  "Qwen4 balanced pp4096 +0.8 to +1.4 %); the 16-lane kinds and Xe-LPG to time"
 $overrides["OUTCH"] = "opt-in (accuracy only, at a cost; the 27B's KL): the owners' coding task tests decide"
 $overrides["GV_DEEP"] = "opt-in everywhere (bit for bit): the B60 to measure (gemv_probe's gvdeep rows), then the default where it wins"
 $overrides["GEMV_WIDE"] = "opt-in everywhere (bit for bit): the B60 to measure (gemv_probe's wide rows), then the default where it wins"

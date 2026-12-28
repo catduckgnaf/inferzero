@@ -575,8 +575,11 @@
   // (ARC_GDN_NORM_EPI=1, opt-in: gated_norm_quant in one token's gdn_recur, -DGNORM_EPI, built at its first use;
   //  gnorm_cnt_ a count per 256 values of the output, back at 0 after every launch)
   cl_kernel k_gdn_recur_n_ = nullptr;
+  // (-DGDN_SLOTS: a batched pass's chats in one launch each, gdn_slots_run)
+  cl_kernel k_gdn_recur_s_ = nullptr, k_gdn_conv_s_ = nullptr;
+  static constexpr int kGdnSlots = 8;     // (its state arguments)
   cl_mem gnorm_cnt_ = nullptr;
-  std::string gdn_recur_defs_;
+  std::string gdn_recur_defs_, gdn_conv1_defs_;
   std::string gdn_defs_;  // (the DeltaNet's shape where it is not Qwen's: Hparams::gdn_steps, gdn_vd, gdn_decay_min)
   // (ARC_MOE_ROUTE_EPI=1 / 0, else the kind's, gemm::KindMoe::route: one token's expert routing in the router's launch,
   //  gemm/strategies/gemv.h MRouteEpi)

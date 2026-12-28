@@ -2244,7 +2244,6 @@ static int run_main(int argc, char** argv) {
        // slot alone, logits compared bit for bit; where they differ, the largest difference and the top tokens
       const int K = 8;
       std::vector<std::vector<std::vector<float>>> alone(NS);
-      std::vector<int> sl(NS), tk(NS);
       auto argmax = [](const std::vector<float>& l, size_t off, size_t V) {
         return (int)(std::max_element(l.begin() + off, l.begin() + off + V) - (l.begin() + off));
       };
@@ -2265,29 +2264,69 @@ static int run_main(int argc, char** argv) {
           t = argmax(l, 0, V);
         }
       }
-      for (int s = 0; s < NS; ++s) {
-        sl[s] = s;
-        tk[s] = argmax(feed(s), 0, V);
+      // the slots of a pass: all of them, then from three slots on sets as a server's chats leave them: every other one
+      // (a chat between two has ended), and three out of order
+      std::vector<std::vector<int>> sets(1);
+      for (int s = 0; s < NS; ++s) sets[0].push_back(s);
+      if (NS >= 3) {
+        sets.emplace_back();
+        for (int s = 0; s < NS; s += 2) sets.back().push_back(s);
+        sets.push_back({2, 0, 1});
       }
-      int diff_rows = 0, top_same = 0;
-      double max_d = 0;
-      for (int k = 0; k < K; ++k) {
-        const std::vector<float>& l = eng.forward_batch(sl, tk);
-        for (int s = 0; s < NS; ++s) {
-          const float* b = l.data() + (size_t)s * V;
-          const std::vector<float>& a = alone[s][k];
-          if (memcmp(a.data(), b, V * 4)) ++diff_rows;
-          for (size_t i = 0; i < V; ++i) max_d = std::max(max_d, (double)std::fabs(a[i] - b[i]));
-          tk[s] = argmax(l, (size_t)s * V, V);
-          top_same += tk[s] == argmax(a, 0, V);
+      for (const std::vector<int>& sl : sets) {
+        const int B = (int)sl.size();
+        std::vector<int> tk(B);
+        for (int b = 0; b < B; ++b) tk[b] = argmax(feed(sl[b]), 0, V);
+        int diff_rows = 0, top_same = 0;
+        double max_d = 0;
+        for (int k = 0; k < K; ++k) {
+          const std::vector<float>& l = eng.forward_batch(sl, tk);
+          for (int b = 0; b < B; ++b) {
+            const float* r = l.data() + (size_t)b * V;
+            const std::vector<float>& a = alone[sl[b]][k];
+            if (memcmp(a.data(), r, V * 4)) ++diff_rows;
+            for (size_t i = 0; i < V; ++i) max_d = std::max(max_d, (double)std::fabs(a[i] - r[i]));
+            tk[b] = argmax(l, (size_t)b * V, V);
+            top_same += tk[b] == argmax(a, 0, V);
+          }
         }
+        tops_same = tops_same && top_same == B * K;
+        std::string which;
+        if (&sl != &sets[0]) {
+          which = " (slots";
+          for (int x : sl) which += " " + std::to_string(x);
+          which += ")";
+        }
+        if (!diff_rows)
+          printf("batched vs each slot alone, %d slots x %d steps%s: logits bit-identical\n", B, K, which.c_str());
+        else
+          printf("batched vs each slot alone, %d slots x %d steps%s: logits DIFFER in %d of %d rows (largest "
+                 "difference %.4f), top token the same in %d / %d\n",
+                 B, K, which.c_str(), diff_rows, B * K, max_d, top_same, B * K);
       }
-      tops_same = top_same == NS * K;
-      if (!diff_rows)
-        printf("batched vs each slot alone, %d slots x %d steps: logits bit-identical\n", NS, K);
-      else
-        printf("batched vs each slot alone, %d slots x %d steps: logits DIFFER in %d of %d rows (largest difference "
-               "%.4f), top token the same in %d / %d\n", NS, K, diff_rows, NS * K, max_d, top_same, NS * K);
+      if (NS >= 3) {  // (slots that join and leave between steps: every third step without each, one alone after four)
+        std::vector<int> tk(NS), at(NS, 0);
+        for (int s = 0; s < NS; ++s) tk[s] = argmax(feed(s), 0, V);
+        int diff_rows = 0, rows = 0, passes = 0;
+        for (int k = 0; *std::min_element(at.begin(), at.end()) < K; ++k) {
+          std::vector<int> sl, in;
+          for (int s = 0; s < NS; ++s)
+            if ((k + s) % 3 != 0 && at[s] < K && (k % 5 != 4 || sl.empty())) sl.push_back(s), in.push_back(tk[s]);
+          if (sl.empty()) continue;
+          const bool alone1 = sl.size() == 1;
+          if (alone1) eng.bind(sl[0]);
+          const std::vector<float>& l = alone1 ? eng.forward(in.data(), 1) : eng.forward_batch(sl, in);
+          ++passes;
+          for (size_t b = 0; b < sl.size(); ++b, ++rows) {
+            const int s = sl[b];
+            if (memcmp(alone[s][at[s]++].data(), l.data() + b * V, V * 4)) ++diff_rows;
+            tk[s] = argmax(l, b * V, V);
+          }
+        }
+        tops_same = tops_same && !diff_rows;
+        printf("batched vs each slot alone, slots joining and leaving, %d passes: logits %s (%d of %d rows differ)\n",
+               passes, diff_rows ? "DIFFER" : "bit-identical", diff_rows, rows);
+      }
     }
     for (int s = 0; s < NS; ++s) {
       eng.bind(s);

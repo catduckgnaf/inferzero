@@ -88,9 +88,9 @@ QTYPE 7 of `gemm.cl` (`kGemmQ8M`).
 | `ops.cl` | `conv_state_update` | Phase 2 | the DeltaNet chain (its own kernels, prologue / epilogue around them) | golden | old default |
 | `ops.cl` | `gated_norm_h8r` | Phase 2 | GEMM prologue / epilogue (norm, quantization, rotation) | golden, gemm_check fused forms | old default |
 | `ops.cl` | `gated_norm_quant` | Phase 2 | GEMM prologue / epilogue (norm, quantization, rotation) | golden, gemm_check fused forms | old default |
-| `ops.cl` | `gdn_conv` | Phase 2 | the DeltaNet chain (its own kernels, prologue / epilogue around them) | golden | old default |
+| `ops.cl` | `gdn_conv` | Phase 2 | the DeltaNet chain (its own kernels, prologue / epilogue around them); several chats in one launch: `-DGDN_SLOTS` | golden, `runz --bench-batch` | old default |
 | `ops.cl` | `gdn_gates` | Phase 2 | the DeltaNet chain (its own kernels, prologue / epilogue around them) | golden | old default |
-| `ops.cl` | `gdn_recur` | Phase 2 | the DeltaNet chain (its own kernels, prologue / epilogue around them) | golden | old default |
+| `ops.cl` | `gdn_recur` | Phase 2 | the DeltaNet chain (its own kernels, prologue / epilogue around them); several chats in one launch, as `gdn_conv`: `-DGDN_SLOTS` | golden, `runz --bench-batch` | old default |
 | `ops.cl` | `lg_compact` | Phase 2 | stays: a sampled token's logits compacted on the GPU (`engine_compact.h`) | `runz --sample-check` | old default |
 | `ops.cl` | `lg_hist` | Phase 2 | stays: a sampled token's logits compacted on the GPU (`engine_compact.h`) | `runz --sample-check` | old default |
 | `ops.cl` | `lg_max` | Phase 2 | stays: a sampled token's logits compacted on the GPU (`engine_compact.h`) | `runz --sample-check` | old default |

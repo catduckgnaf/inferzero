@@ -816,10 +816,25 @@ inline void gdn_conv_head1(__global const float* qkv, __global float* cstate, __
   vstore8(x, 0, cstate + (size_t)2 * C + c0);
 }
 // ---- gdn_conv_tok end
+#ifdef GDN_SLOTS  // (chat row sl's state among the kernel's arguments: s, S1 .. S7)
+#define GDN_SLOT_STATE(s, sl) \
+  if (sl) s = sl < 4 ? (sl == 1 ? S1 : sl == 2 ? S2 : S3) : sl < 6 ? (sl == 4 ? S4 : S5) : sl == 6 ? S6 : S7
+#endif
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void gdn_conv(__global const float* qkv, CSTATE_T cstate, __global const float* cw, int C,
-                       int nqk, int M_valid, float eps, __global float* out) {
+                       int nqk, int M_valid, float eps, __global float* out
+#ifdef GDN_SLOTS
+                       , CSTATE_T S1, CSTATE_T S2, CSTATE_T S3, CSTATE_T S4, CSTATE_T S5, CSTATE_T S6, CSTATE_T S7
+#endif
+                       ) {
+#ifdef GDN_SLOTS  // (a batched pass of one row a chat in one launch, dimension 1 the chat's row, as gdn_recur's below)
+  const int m0 = 0, sl = get_group_id(1), hg = get_global_id(0) / SG, lane = get_sub_group_local_id();
+  qkv += (size_t)sl * C;
+  out += (size_t)sl * C;
+  GDN_SLOT_STATE(cstate, sl);
+#else
   const int m0 = get_global_id(1) * CT, hg = get_global_id(0) / SG, lane = get_sub_group_local_id();
+#endif
   const int c0 = hg * 128 + lane * 8;
   if (m0 >= M_valid) return;
   // taps: cw [c][4], the 4 taps of channel c0 + i read where channel i's sum takes them (GDN_TAP below). (Before,
@@ -953,7 +968,24 @@ __kernel void gdn_recur(__global const float* x, int C, __global const float* ab
                         , __global const float* gz, __global const float* gw, float geps, int gM, __global char* aq,
                         __global float* asc, __global ushort* absum, int act32, __global volatile int* gcnt
 #endif
+#ifdef GDN_SLOTS
+                        , __global float* S1, __global float* S2, __global float* S3, __global float* S4,
+                        __global float* S5, __global float* S6, __global float* S7
+#endif
                         ) {
+#ifdef GDN_SLOTS
+  // (-DGDN_SLOTS, ARC_GDN_SLOTS: a batched pass of one row a chat in one launch, dimension 1 the chat's row: its rows
+  //  of x, ab and o, its own state, in place. The same arithmetic: bit for bit a launch a chat. The row is the
+  //  group's number, one value a sub-group: from the global id every lane kept its own addresses, which spilled 608
+  //  bytes a thread. One token, so no next one is loaded)
+  const int sl = get_group_id(1);
+  M_valid = 1;
+  x += (size_t)sl * C;
+  ab += (size_t)sl * (1 + GDN_STEPS) * nv;
+  o += (size_t)sl * nv * GDN_VD;
+  GDN_SLOT_STATE(Sout, sl);
+  S = Sout;
+#endif
 #ifdef GNORM_EPI
   __local int gn_last;
   __local float gn_t[3][16];

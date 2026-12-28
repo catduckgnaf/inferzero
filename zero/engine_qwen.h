@@ -47,6 +47,44 @@
     a.C = out ? out : gb_, a.ldc = a.N, a.T = cur_T_, a.Mp = Mp, a.tiles_from = INT_MAX;
     linear_f32("gemm_ab", a);
   }
+  // ARC_GDN_SLOTS=1 / 0, else the kind's (gemm::GpuDefaults::gdn_slots): a batched pass of one row a chat runs the
+  // short conv of all its chats in one launch and their recurrence in another (ops.cl -DGDN_SLOTS), not two a chat, one
+  // after the other. Not a verification pass, whose chats have several rows and write S_next. Bit for bit
+  bool gdn_slots_ok(bool fused) const {
+    static const int env = getenv("ARC_GDN_SLOTS") ? (atoi(getenv("ARC_GDN_SLOTS")) != 0 ? 1 : 0) : -1;
+    if (!fused || spec_ || !(env >= 0 ? env == 1 : gemm_defaults().gdn_slots)) return false;
+    const int B = (int)batch_.size();
+    if (B < 2 || B > kGdnSlots) return false;
+    for (int b = 0; b < B; ++b)
+      if (batch_[b].n != 1 || batch_[b].row != b) return false;
+    return true;
+  }
+  void gdn_slots_run(Layer& L, cl_mem qkv, cl_mem ab, float eps_l2) {
+    if (!k_gdn_recur_s_) {
+      k_gdn_recur_s_ = kernel("ops", gdn_recur_defs_ + " -DFUSE_GATES -DGDN_SLOTS", "gdn_recur");
+      k_gdn_conv_s_ = kernel("ops", gdn_conv1_defs_ + " -DGDN_SLOTS", "gdn_conv");
+    }
+    const int C = hp.conv_dim(), nv = hp.ssm_nv, nk = hp.ssm_nk, B = (int)batch_.size(), one = 1;
+    cl_kernel kc = k_gdn_conv_s_, k = k_gdn_recur_s_;
+    // (each chat's states, set while point_to has them in L; the arguments past the last chat, never read, hold its)
+    for (int b = 0; b < kGdnSlots; ++b) {
+      if (b < B) point_to(batch_[b].slot);
+      if (b == 0) {
+        set_args(kc, 0, qkv, L.conv_state, L.conv_w, C, nk, one, eps_l2, conv_out_);
+        set_args(k, 0, conv_out_, C, ab, nk, nv, L.S, one, o_, L.S, L.dt_bias, L.ssm_a);
+      } else {
+        set_args(kc, 7 + b, L.conv_state);
+        set_args(k, 10 + b, L.S);
+      }
+    }
+    size_t gc[2] = {(size_t)C / 128 * 16, (size_t)B}, lc[2] = {64, 1};
+    tp_conv_lws(C, lc[0]);  // (as the conv of one chat, below)
+    while (gc[0] % lc[0]) lc[0] /= 2;
+    run("gdn_conv", kc, 2, gc, lc);
+    const size_t g[2] = {(size_t)nv * hp.gdn_vd(), (size_t)B}, l[2] = {64, 1};
+    launch_bytes(gdn_bytes(L.S, 1, C, nv, hp.ssm_d_inner) * B);
+    run("gdn_recur", k, 2, g, l);
+  }
   void layer_gdn(Layer& L, int T, int Mp) {
     const int E = hp.n_embd, C = hp.conv_dim(), nv = hp.ssm_nv, nk = hp.ssm_nk, Di = hp.ssm_d_inner, nab = hp.gdn_nab();
     const bool one = hp.gdn_steps == 1;  // (one update a token, Qwen's: the fused and chunked forms below are its)
@@ -245,6 +283,7 @@
       }
     };
     if (batch_.empty()) seq(0, T);
+    else if (gdn_slots_ok(fuse && fuse_gates)) gdn_slots_run(L, bigc, gbc, eps_l2);
     else
       for (const BatchSeq& q : batch_) {
         point_to(q.slot);

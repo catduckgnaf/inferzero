@@ -95,7 +95,8 @@
       const std::string co = (big ? std::string("-cl-intel-256-GRF-per-thread ") : std::string()) + "-DCT=" +
                              std::to_string(conv_ct_) + gdn_defs_;
       k_gdn_conv_ = kernel("ops", co, "gdn_conv");
-      k_gdn_conv1_ = kernel("ops", co + " -DCONV_UPD", "gdn_conv");
+      gdn_conv1_defs_ = co + " -DCONV_UPD";
+      k_gdn_conv1_ = kernel("ops", gdn_conv1_defs_, "gdn_conv");
     }
     k_conv_upd_ = p("conv_state_update");
     const std::string gn = hp.hc ? "-DGATE_SIGMOID"

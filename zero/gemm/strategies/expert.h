@@ -1140,9 +1140,13 @@ void moe_one(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
     const int wg_sg = (moe_one_8() && (two || res) && (ncg % ((size_t)sg * 16)) == 0 && (K / 64) % 8 == 0) ? 16 : 1;
     // (the register file: 64 columns spill at 128, a B580's kit 0.61 against 1.28 ms; 16 and 32 are faster there)
     const std::string grf = sg == 8 || cols == 64 || ((two || res) && (cols == 32 || !cl_.xmx)) ? kGrf256 : "";
+    // (tiles of 8 slots or fewer skip their second 8 rows' products: the same bits)
+    static const int t8_e = getenv("ARC_MOE_ONE_T8") ? atoi(getenv("ARC_MOE_ONE_T8")) : -1;
+    const bool t8 = t8_e >= 0 ? t8_e != 0 : gemm_defaults().moe_one_t8;
     const std::string wgd = wg_sg > 1 ? " -DWG_SG=" + std::to_string(wg_sg) : "";
     cl_kernel k = kernel("one", grf + "-DKMAX=" + std::to_string(K) + " -DNC=" + std::to_string(nc) +
-                                    (two ? " -DQ2" : "") + (res ? " -DWRES" : "") + wgd + moe_one_form(), "moe_one");
+                                    (two ? " -DQ2" : "") + (res ? " -DWRES" : "") + wgd + (t8 ? " -DONE_T8" : "") +
+                                    moe_one_form(), "moe_one");
     const size_t ny = std::max<size_t>(64, (size_t)cur_T_ * hp.n_expert_used / 16 / (NE / G) + G);
     cl_ulong or2 = moe1_r2_;
     for (int e0 = 0; e0 < NE; e0 += G) {

@@ -132,6 +132,11 @@ __kernel void moe_one(__global const uint* restrict wq, __global const uint* res
     }
     const size_t g = (size_t)(e - e0) * (N / SG) + gc;
     int8 acc[PA][NC][TM / 8];
+#ifdef ONE_T8
+    const int nv = nr > 8 ? TM / 8 : 1;  // (-DONE_T8: a tile of 8 slots or fewer runs the first 8 rows' products only)
+#else
+    const int nv = TM / 8;
+#endif
 #pragma unroll
     for (int q = 0; q < PA; ++q)
 #pragma unroll
@@ -142,6 +147,7 @@ __kernel void moe_one(__global const uint* restrict wq, __global const uint* res
     for (int c0 = 0; c0 < K / 64; c0 += 8) {
       for (int idx = sg_id; idx < PS * TM; idx += WG_SG) {
         const int q = idx / TM, m = idx % TM;
+        if (m >= 8 * nv) continue;
         const int tok = SLOT(tokl, m);
         __global const uint* ap = (__global const uint*)(aq + (q ? or2 : 0) + (size_t)tok * K + c0 * 64);
         const uint8 va = intel_sub_group_block_read8(ap);
@@ -185,6 +191,7 @@ __kernel void moe_one(__global const uint* restrict wq, __global const uint* res
         for (int q = 0; q < PS; ++q)
 #pragma unroll
           for (int v = 0; v < TM / 8; ++v) {
+            if (v >= nv) break;
             AV a[8], b[8];
 #pragma unroll
             for (int p = 0; p < 8; ++p) {
@@ -228,6 +235,7 @@ __kernel void moe_one(__global const uint* restrict wq, __global const uint* res
       for (int q = 0; q < PS; ++q)
 #pragma unroll
         for (int v = 0; v < TM / 8; ++v) {
+          if (v >= nv) break;
 #ifdef DP4A
           int s[8];
           int8 x = acc[q][0][v];

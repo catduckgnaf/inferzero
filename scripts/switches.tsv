@@ -107,6 +107,7 @@ ARC_GDN_L1PF	DeltaNet	yes	sweep,kind	catalog + tuner
 ARC_GDN_NORM_EPI	DeltaNet	yes	sweep,kind,test	opt-in everywhere: flat on Xe-LPG (2026-12-07); the B-series to measure (bit for bit)
 ARC_GDN_PF	DeltaNet	yes	sweep,kind	catalog + tuner
 ARC_GDN_ROWS	DeltaNet	yes	docs	opt-in everywhere (bit for bit, 4 rows a sub-group): the B70 / B60 to measure at 4K / 16K, then the default where it wins
+ARC_GDN_SLOTS	DeltaNet	yes	kind	several chats' DeltaNet conv and recurrence in one launch each, bit for bit: the default on Alchemist, the B-series, Xe-LPG and the iGPUs with XMX since 2026-12-28 (an A770 with 8 chats -9 % a step)
 ARC_GDN_SPEC_FUSE	DeltaNet	yes	kind	the default on Alchemist and the 140T since 2026-12-20 (bit for bit: A770s +15-31 % generation with MTP, #223; a 140T +6.3 %, #127); other kinds to measure before default
 ARC_GDN_XEMU	tests	no	kind,test	stays hidden: test / log / profile
 ARC_GEMM_2D	the prompt GEMMs	yes	sweep,kind	catalog + tuner
@@ -323,6 +324,7 @@ ARC_MOE_GU2	the experts	yes	docs	decide in item 7: an opt-in form, kept or delet
 ARC_MOE_LEAN	the experts	yes	kind	catalog + tuner
 ARC_MOE_ONE	the experts	yes	kind	on in Qwen4's fast mode on a B580 and a B60, in its precise modes there and on every Alchemist card with DPAS, on the iGPUs with XMX as on the cards of the same lanes, else opt-in (KL-checked): the speed and KL on each GPU kind decide
 ARC_MOE_ONE_RES	the experts	yes	kind	with ARC_MOE_ONE: the experts' matrices that keep their weights' residual
+ARC_MOE_ONE_T8	the experts	yes	kind	on on Alchemist and the iGPUs with 8-lane XMX since 2026-12-28 (bit for bit; an A770, Qwen4 balanced pp4096 +0.8 to +1.4 %); the 16-lane kinds and Xe-LPG to time
 ARC_MOE_PLAN	the experts	yes	sweep,kind	catalog + tuner
 ARC_MOE_Q2_DOWN	the experts	yes	kind	opt-in (KL-checked: 0.0057 / 0.0033 prose / code against moe_rg's 0.0035 / 0.0018; the laptop +1.7 % pp4096 inside its drift): the Xe-LPG / 140T owners to measure, then the default where it wins; =2 (2026-12-22) the down types without mins (IQ2_XS, IQ2_S, ...) on the plain tile, XMX where on, =3 both: the default on the B-series and Alchemist since 2026-12-23 (B580 +7.6 %, A770 +11.4 % precise pp4096; KL 0.0080 / 0.0062 prose / code against 0.0070 / 0.0066)
 ARC_MOE_Q2_GEMM	the experts	yes	kind	on for Xe-LPG and the 140T, Alchemist since 2026-12-10 (an A770 +12.6 %, #125), the B-series since 2026-12-16 (a B580 +2.8 %, #123), Lunar Lake since 2026-12-20 (a 140V +14.7 %, #128), precise pp4096: Qwen4 precise mode's long chunks' gate / up through decode + GEMM, two passes on one decode; K-quant gate / up and every down stay on moe_rg; =0 off, =1 on other kinds

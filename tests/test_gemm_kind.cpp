@@ -143,6 +143,10 @@ int main() {
       d(K::XeLPG, 896).gdn_gates_apart && d(K::XeHPG, 4096).gdn_gates_apart && !d(K::Xe2HPG, 1280).gdn_gates_apart &&
           d(K::XeLPGPlus, 1024).gdn_gates_apart && d(K::Xe2LPG, 0).gdn_gates_apart &&
           d(K::Xe3LPG, 0).gdn_gates_apart && !d(K::XeLP, 0).gdn_gates_apart && !d(K::XeHPC, 0).gdn_gates_apart);
+  def("several chats' DeltaNet launches in one on Xe-LPG and every kind with XMX but a Data Center Max",
+      d(K::XeLPG, 896).gdn_slots && d(K::XeLPG, 0).gdn_slots && !d(K::XeLP, 0).gdn_slots &&
+          d(K::XeLPGPlus, 1024).gdn_slots && d(K::Xe2LPG, 0).gdn_slots && d(K::Xe3LPG, 0).gdn_slots &&
+          d(K::XeHPG, 4096).gdn_slots && d(K::Xe2HPG, 1280).gdn_slots && !d(K::XeHPC, 0).gdn_slots);
   def("the outputs rotated where they are made on every GPU with XMX but a Data Center Max",
       d(K::XeHPG, 4096).h8_out && d(K::Xe2HPG, 1280).h8_out && d(K::Xe2HPG, 2048).h8_out && !d(K::XeLPG, 896).h8_out &&
           d(K::XeLPGPlus, 1024).h8_out && d(K::Xe2LPG, 0).h8_out && d(K::Xe3LPG, 0).h8_out &&
@@ -169,6 +173,10 @@ int main() {
     for (int th : {0, 1024, 1280, 2048, 4096})
       if ((K)k != K::XeLPG) one_same = one_same && d((K)k, th).moe_one_precise == d((K)k, th).precise_one;
   def("the experts' part of the precise mode's defaults goes with the whole on every other kind", one_same);
+  bool t8_x8 = true;
+  for (int k = 0; k < (int)K::Count; ++k)
+    t8_x8 = t8_x8 && d((K)k, 1280).moe_one_t8 == ((K)k == K::XeHPG || (K)k == K::XeLPGPlus);
+  def("tiles of 8 slots or fewer without their empty half's products on Alchemist and the 140T / 130T", t8_x8);
   def("Qwen4's fast mode: the experts with one scale a column and a token on a B50, B580, B60, Lunar and Panther Lake",
       d(K::Xe2LPG, 0).moe_one_fast && d(K::Xe3LPG, 0).moe_one_fast && d(K::Xe2HPG, 1024).moe_one_fast &&
           d(K::Xe2HPG, 1280).moe_one_fast && !one_rest);
