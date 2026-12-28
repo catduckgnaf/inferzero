@@ -4,6 +4,9 @@
 // z, of every such layer. The layer's GPU puts the quantized input rows into host memory and waits for its list; each
 // GPU (a thread each) copies them in, runs its slice, writes its outputs to host memory; the layer's GPU copies the
 // outputs in. The same GEMV per row on the same input. The weights are held a second time in slices.
+// Also (ARC_HYBRID_PARTS, a sum: 1 the input products, 2 the shared expert, 4 the head; default all): a MoE layer's whole
+// shared expert on one other GPU while the layer's GPU runs its experts, its output fetched before the experts' is added
+// to it, as before; and the head's rows over all the GPUs.
 // ARC_HYBRID_SHARES=a,b,...: GPU g's share of the rows (default: by the cards' threads).
 #pragma once
 #include <atomic>
@@ -25,10 +28,13 @@ struct Engine::Hybrid {
     Engine* e = nullptr;
     zrt::Dev* dev = nullptr;
     std::vector<std::vector<Piece>> layers;  // [layer]
+    std::vector<GpuWeight> up_sh, down_sh;  // [layer] (of the layers this GPU helps with)
+    GpuWeight head;
+    int head0 = 0;  // (its first row)
     std::thread th;
     std::atomic<uint64_t> done{0};
     // (the host buffers as this GPU's: the runtime takes a kernel argument for a buffer only if its own GPU knows it)
-    cl_mem in_m = nullptr, out_m = nullptr;
+    cl_mem in_m = nullptr, out_m = nullptr, hout_m = nullptr;
   };
   std::vector<std::unique_ptr<Card>> cards;  // [stage]
   int E = 0, C = 0, Di = 0;
@@ -37,7 +43,15 @@ struct Engine::Hybrid {
   float* out = nullptr;  // [8 x C][8 x Di]
   size_t o_sc = 0, o_end = 0;
   // the job: written by the layer's GPU's thread before seq
+  enum Kind { Qkvz, Shexp, Head };
+  Kind kind = Qkvz;
   int il = 0, T = 0, Mp = 0, owner = 0;
+  int who = -1;  // (Shexp: the GPU that runs it)
+  std::vector<int> sh_who;  // [layer]: that GPU, -1 none
+  int NV = 0;               // (the head's rows, 0: not split)
+  float* hout = nullptr;    // [8 x NV]
+  double us_shw = 0, us_head = 0;
+  uint64_t n_shw = 0, n_head = 0;
   bool a32 = false;
   std::atomic<uint64_t> seq{0};
   std::atomic<bool> quit{false}, failed{false}, pipe{false};  // (pipe: a prompt runs over the stages at once)
@@ -65,11 +79,31 @@ struct Engine::Hybrid {
     zlog::eprintf("inferzero: ARC_HYBRID=2: %llu groups, us each: input out %.0f, own slice %.0f, then waiting %.0f; by "
                   "stage: outputs in%s, as a helper%s\n", (unsigned long long)groups, us_in / groups, us_own / groups,
                   us_wait / groups, b.c_str(), h.c_str());
+    zlog::eprintf("inferzero: ARC_HYBRID=2: a shared expert waited for %.0f us, the head %.0f us\n",
+                  n_shw ? us_shw / n_shw : 0.0, n_head ? us_head / n_head : 0.0);
   }
 
   static bool on() {
     static const bool v = getenv("ARC_HYBRID") && atoi(getenv("ARC_HYBRID")) != 0;
     return v;
+  }
+  static int parts() {
+    static const int v = getenv("ARC_HYBRID_PARTS") ? atoi(getenv("ARC_HYBRID_PARTS")) : 7;
+    return v;
+  }
+  uint64_t post(Kind k, int il_, int T_, int Mp_, int owner_, bool a32_, int who_ = -1) {
+    kind = k, il = il_, T = T_, Mp = Mp_, owner = owner_, a32 = a32_, who = who_;
+    return seq.fetch_add(1, std::memory_order_acq_rel) + 1;
+  }
+  void wait(uint64_t s) {
+    for (auto& c : cards)
+      while (c->done.load(std::memory_order_acquire) < s) _mm_pause();
+    if (failed) throw std::runtime_error("ARC_HYBRID: a GPU's part failed: " + why);
+  }
+  void put_input(Engine& e, const Card& me, int T_, int Mp_) {
+    copy(e.aq_, me.in_m, 0, 0, (size_t)T_ * E);
+    copy(e.asc_, me.in_m, 0, o_sc, (size_t)Mp_ * (E / 32) * 4);
+    zrt::sync();  // (no activation sums: Q8_0 rows have no mins)
   }
   void slices(Card& c) {
     Engine& e = *c.e;
@@ -92,7 +126,7 @@ struct Engine::Hybrid {
         continue;
       }
       seen = s;
-      if (r != owner && !failed.load()) {
+      if (r != owner && (kind != Shexp || r == who) && !failed.load()) {
         try {
           const auto t0 = Clock::now();
           Engine& e = *c.e;
@@ -101,10 +135,17 @@ struct Engine::Hybrid {
           copy(c.in_m, e.aq_, 0, 0, (size_t)T * E);
           copy(c.in_m, e.asc_, o_sc, 0, (size_t)Mp * (E / 32) * 4);
           e.h8_last_K_ = -1;
-          slices(c);
+          if (kind == Shexp) {
+            e.ffn_relu2(c.up_sh[il], c.down_sh[il], T, Mp, "hyb_up_sh", "hyb_down_sh");  // (into its hco_)
+            copy(e.hco_, c.out_m, 0, 0, (size_t)T * E * 4);
+          } else if (kind == Head) {
+            if (c.head.N) e.linear("hyb_head", c.head, Mp, c.hout_m, NV, c.head0, 0, a32);
+          } else {
+            slices(c);
+          }
           zrt::sync();
           e.cur_T_ = T0;
-          us_help[r] += us(t0, Clock::now()), ++n_help[r];
+          if (kind == Qkvz) us_help[r] += us(t0, Clock::now()), ++n_help[r];
         } catch (const std::exception& x) {
           why = x.what();
           failed = true;
@@ -193,15 +234,59 @@ struct Engine::Hybrid {
       cards.push_back(std::move(c));
     }
     us_back.assign(S, 0), us_help.assign(S, 0), n_back.assign(S, 0), n_help.assign(S, 0);
+    // the shared experts: a layer's on the GPU with the largest share besides its own (the first of equal ones)
+    sh_who.assign(hp.n_layer, -1);
+    if (parts() & 2)
+      for (int l = 0; l < hp.n_layer; ++l) {
+        if (!hp.moe_layer(l) || hp.n_ff_shexp <= 0) continue;
+        int own = 0, best = -1;
+        for (int r = 0; r < S; ++r)
+          if (l >= es[r]->pp_lo() && l < es[r]->pp_hi()) own = r;
+        for (int r = 0; r < S; ++r)
+          if (r != own && sh[r] > 0 && (best < 0 || sh[r] > sh[best])) best = r;
+        if (best < 0) continue;
+        Card& c = *cards[best];
+        zrt::cur = c.dev;
+        c.up_sh.resize(hp.n_layer), c.down_sh.resize(hp.n_layer);
+        const size_t g0 = c.e->gpu_bytes;
+        const std::string p = "blk." + std::to_string(l) + ".";
+        c.up_sh[l] = c.e->load_w(p + "ffn_up_shexp.weight");
+        c.down_sh[l] = c.e->load_w(p + "ffn_down_shexp.weight");
+        sh_who[l] = best;
+        held += c.e->gpu_bytes - g0;
+      }
+    // the head's rows
+    if (parts() & 4) {
+      const GgufTensor& t = Engine::mat(es[S - 1]->T("output.weight"));
+      const int N = (int)t.dims[1];
+      if (t.type == GGML_Q8_0 && (int)t.dims[0] == E && N == es[S - 1]->n_logits()) {
+        const size_t rb = t.nbytes / (size_t)N;
+        acc = 0;
+        for (int r = 0, a = 0; r < S; ++r) {
+          acc += sh[r];
+          const int b = r + 1 == S ? N : std::min(N, (int)(N * acc / sum / 256 + 0.5) * 256);
+          Card& c = *cards[r];
+          zrt::cur = c.dev;
+          const size_t g0 = c.e->gpu_bytes;
+          c.head0 = a;
+          if (b > a) c.head = c.e->make_weight(t.type, t.data + (size_t)a * rb, (size_t)(b - a) * rb, b - a, E);
+          held += c.e->gpu_bytes - g0;
+          a = b;
+        }
+        NV = N;
+        hout = (float*)zrt::host_alloc((size_t)8 * NV * 4);
+      }
+    }
     in = (char*)zrt::host_alloc(o_end);
     out = (float*)zrt::host_alloc((size_t)8 * W * 4);
     for (auto& c : cards) {
       zrt::cur = c->dev;
       c->in_m = zrt::wrap(in, o_end);
       c->out_m = zrt::wrap(out, (size_t)8 * W * 4);
+      if (hout) c->hout_m = zrt::wrap(hout, (size_t)8 * NV * 4);
     }
     for (int r = 0; r < S; ++r) cards[r]->th = std::thread([this, r] { work(r); });
-    zlog::eprintf("inferzero: ARC_HYBRID=1: a reply's DeltaNet input products on all %d GPUs (%.2f GiB held twice)\n", S,
+    zlog::eprintf("inferzero: ARC_HYBRID=1: a reply's DeltaNet input products on all %d GPUs, parts %d (%.2f GiB held twice)\n", S, parts(),
                   held / 1073741824.0);
   }
   ~Hybrid() {
@@ -211,30 +296,63 @@ struct Engine::Hybrid {
   }
 };
 
+// (a pass of up to 8 rows, and no prompt running over the stages at once)
+inline bool Engine::hyb_takes(int T, int Mp) const {
+  return hyb_ && T <= 8 && Mp <= Hybrid::kPad && T == cur_T_ && !hyb_->pipe.load(std::memory_order_relaxed);
+}
+// the shared expert of a latent MoE layer (its input quantized in aq_) started on another GPU; 0: the caller's own.
+// hyb_shexp_get: its output into hco_
+inline uint64_t Engine::hyb_shexp(Layer& L, int T, int Mp) {
+  if (!hyb_takes(T, Mp) || hyb_->sh_who[L.il] < 0) return 0;
+  Hybrid& h = *hyb_;
+  h.put_input(*this, *h.cards[hyb_stage_], T, Mp);
+  return h.post(Hybrid::Shexp, L.il, T, Mp, hyb_stage_, true, h.sh_who[L.il]);
+}
+inline void Engine::hyb_shexp_get(uint64_t s, int T) {
+  Hybrid& h = *hyb_;
+  const auto t0 = Hybrid::Clock::now();
+  h.wait(s);
+  h.us_shw += Hybrid::us(t0, Hybrid::Clock::now()), ++h.n_shw;
+  Hybrid::copy(h.cards[hyb_stage_]->out_m, hco_, 0, 0, (size_t)T * h.E * 4);
+}
+// the head of rows quantized in aq_ into logits_ over all the GPUs; false: the caller's own
+inline bool Engine::hyb_head(int T, int Mp) {
+  if (!hyb_takes(T, Mp) || !hyb_->NV) return false;
+  Hybrid& h = *hyb_;
+  Hybrid::Card& me = *h.cards[hyb_stage_];
+  const auto t0 = Hybrid::Clock::now();
+  h.put_input(*this, me, T, Mp);
+  const uint64_t s = h.post(Hybrid::Head, 0, T, Mp, hyb_stage_, true);
+  const size_t a = me.head0, b = a + me.head.N, N = h.NV;
+  if (me.head.N) linear("hyb_head", me.head, Mp, logits_, h.NV, me.head0, 0, true);
+  h.wait(s);
+  for (size_t t = 0; t < (size_t)T; ++t) {  // (the other GPUs' rows, before and after its own)
+    if (a) Hybrid::copy(me.hout_m, logits_, t * N * 4, t * N * 4, a * 4);
+    if (b < N) Hybrid::copy(me.hout_m, logits_, (t * N + b) * 4, (t * N + b) * 4, (N - b) * 4);
+  }
+  if (Hybrid::timed()) zrt::sync();
+  ++logits_gen_;  // (new rows in logits_, as linear() counts)
+  h.us_head += Hybrid::us(t0, Hybrid::Clock::now()), ++h.n_head;
+  return true;
+}
 // q / k / v into bigc and the gate's rows into zc over all the GPUs; false: not this pass, the caller's own products
 inline bool Engine::hyb_qkvz(Layer& L, int T, int Mp, cl_mem bigc, cl_mem zc, bool a32) {
-  if (!hyb_ || T > 8 || Mp > Hybrid::kPad || T != cur_T_ || hyb_->pipe.load(std::memory_order_relaxed)) return false;
+  if (!hyb_takes(T, Mp) || !(Hybrid::parts() & 1)) return false;
   static std::atomic<bool> said{false};
   if (!said.exchange(true)) zlog::eprintf("inferzero: ARC_HYBRID: the first group of a reply runs on all the GPUs\n");
   Hybrid& h = *hyb_;
-  const size_t E = h.E;
   const Hybrid::Card& me = *h.cards[hyb_stage_];
   const bool tm = Hybrid::timed();
   if (tm) zrt::sync();
   const auto t0 = Hybrid::Clock::now();
-  Hybrid::copy(aq_, me.in_m, 0, 0, (size_t)T * E);
-  Hybrid::copy(asc_, me.in_m, 0, h.o_sc, (size_t)Mp * (E / 32) * 4);
-  zrt::sync();  // (no activation sums: Q8_0 rows have no mins)
+  h.put_input(*this, me, T, Mp);
   const auto t1 = Hybrid::Clock::now();
-  h.il = L.il, h.T = T, h.Mp = Mp, h.owner = hyb_stage_, h.a32 = a32;
-  const uint64_t s = h.seq.fetch_add(1, std::memory_order_acq_rel) + 1;
+  const uint64_t s = h.post(Hybrid::Qkvz, L.il, T, Mp, hyb_stage_, a32);
   h.slices(*h.cards[hyb_stage_]);
   zrt::sync();
   const auto t2 = Hybrid::Clock::now();
-  for (int r = 0; r < (int)h.cards.size(); ++r)
-    while (h.cards[r]->done.load(std::memory_order_acquire) < s) _mm_pause();
+  h.wait(s);
   const auto t3 = Hybrid::Clock::now();
-  if (h.failed) throw std::runtime_error("ARC_HYBRID: a GPU's slice failed: " + h.why);
   Hybrid::copy(me.out_m, bigc, 0, 0, (size_t)T * h.C * 4);
   Hybrid::copy(me.out_m, zc, (size_t)8 * h.C * 4, 0, (size_t)T * h.Di * 4);
   if (tm) {

@@ -8,6 +8,10 @@
   Hybrid* hyb_ = nullptr;
   int hyb_stage_ = 0;
   bool hyb_qkvz(Layer& L, int T, int Mp, cl_mem bigc, cl_mem zc, bool a32);
+  bool hyb_takes(int T, int Mp) const;
+  uint64_t hyb_shexp(Layer& L, int T, int Mp);
+  void hyb_shexp_get(uint64_t s, int T);
+  bool hyb_head(int T, int Mp);
   std::array<float, 3> out_hcl_ = {};  // (the head's read)
   cl_mem hcm_ = nullptr;  // (the experts' input rows, f32: read before the layer's first part writes, used after it)
   std::vector<float> small_f32(const std::string& name, size_t n) {
@@ -214,7 +218,8 @@
   // input in aq_, the router's logits in rl_, the sum into lat_
   void layer_moe_latent(Layer& L, int T, int Mp) {
     const int E = hp.n_embd, EL = hp.n_embd_exp;
-    ffn_relu2(L.up_sh, L.down_sh, T, Mp, "gemm_up_sh", "gemm_down_sh");
+    const uint64_t hs = hyb_shexp(L, T, Mp);  // (ARC_HYBRID: on another GPU meanwhile)
+    if (!hs) ffn_relu2(L.up_sh, L.down_sh, T, Mp, "gemm_up_sh", "gemm_down_sh");
     router_f32(L, T, Mp);
     quant_rows(hcm_, E, Mp, T, 1);  // (not shexp_beside: hcm_ is a read of the streams of its own, not the shared
                                     //  expert's input)
@@ -222,5 +227,6 @@
     quant_rows(lat_, EL, Mp, T, 1);
     layer_moe(L, T, Mp);
     rmsnorm_quant(lat_, 0, L.routed_norm, EL, Mp, T, 1);
+    if (hs) hyb_shexp_get(hs, T);
     tp_out_to("gemm_lat_up", L.lat_up, Mp, 1, hco_, true);
   }

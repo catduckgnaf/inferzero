@@ -2885,7 +2885,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       if (hp.hc_lin) stream_read(out_hcl_, normw, r0, n, 16, 1, hco_);
       else  // (after the last FFN combine)
         hc_mix(out_hc_norm_, out_hc_down_, out_hc_up_, n, 16, 1, r0, 2 * hp.n_layer - 1);
-      linear(hw ? "lm_head_draft" : "lm_head", H, 16, logits_, nl, 0, 0, true);
+      if (hw || !hyb_head(n, 16)) linear(hw ? "lm_head_draft" : "lm_head", H, 16, logits_, nl, 0, 0, true);
       cur_T_ = saved;
       return;
     }
