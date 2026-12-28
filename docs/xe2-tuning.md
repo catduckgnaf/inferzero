@@ -98,6 +98,7 @@ on the card. A slower one on your iGPU: set its switch to the value in the last 
 | `ARC_QSA_PAR` (the sparse attention's key selection, a long chat's 1-8 token passes) | – | from 32,768 blocks | from 32,768 blocks | 0 |
 | `ARC_MOE_T1_AHEAD` (Q4_K experts only) | – | 1 | 1 | 0 |
 | `ARC_MOE_RL_GU_S`, `ARC_MOE_RL_DN_S` (a check's 2-8 rows) | 2, 2 | 2, 2 | 2, 2 | 1, 1 |
+| `ARC_MOE_ROWS_AHEAD` (a check's 2-4 rows; MXFP4 experts only) | – | 1 | 1 | 0 |
 | `ARC_MOE_GR_GU` 8, `ARC_MOE_RL_DN` 2 precise; `ARC_MOE_RL_GU` 4 fast (one token of Qwen4, a B50's) | – | on | on | 1, 1, 1 |
 | `ARC_MOE_PLAN=qin` | 1 | – | – | `qin=0` |
 | `ARC_MT_STACK` | 1 | 1 | 1 | 0 |
@@ -259,6 +260,7 @@ All the switches (environment variables; each is read once per process):
 | `ARC_MOE_ROUTE_ROWS=0` | on, every kind | the expert routing of a check's 2-8 rows (drafting, batched slots) in one launch, `moe_route_rows`, instead of `moe_route`, `moe_scan` and `moe_scatter`; bit for bit; =0 the three launches |
 | `ARC_ATTN_DS_ROWS=0` | on, every kind | the decode attention of a check's rows that split their keys alike in one launch, a work-group a row, instead of a launch a row (`attn_dsplit`, `attn_decode`, `attn_combine`); bit for bit; =0 a launch a row |
 | `ARC_MOE_RL_GU_S=N` / `ARC_MOE_RL_DN_S=N` | 2 on Alchemist and the B-series since 2026-12-25 (Qwen4 UD-IQ2_XXS with DFlash2, with 4-slot tiles: an A770 +3.9 % on code, +4.6 % on a long prompt; a B580 +3.8 % on a long prompt, +4.4 % on prose); 1 on every other kind until measured | a check's 2-8 rows: the expert gate / up's and down's work-groups take N row groups in turn (1-8), so each stages its decode tables once for all of them; bit for bit. Those kinds' two-pass tiles of 5-8 rows also hold 4 slots instead of 8 (`ARC_MOE_TM_SMALL=8`: as before) |
+| `ARC_MOE_ROWS_AHEAD=0/1/2` | 1 on the B-series (and 16-lane iGPUs) for MXFP4 experts since 2026-12-28 (NemoChonk UD-Q4_K_XL on a Pro B60 and four Pro B50s: a drafted pass 31.8-31.9 -> 30.8-30.9 ms); 0 on every other kind and type until measured | a check's 2-4 rows: the expert gate / up and down run a loop by the slots a tile holds (one, two, or up to 4), with a step's activations loaded once for its rows; bit for bit. 1 / 2: any type with a vector decoder, the down's steps unrolled that many at once. 5-8 rows keep their loop (their tiles of 8 slots would spill) |
 | `ARC_DFL_ONE=0` | on, every kind | DFlash2's own products in one int8 pass where the model runs two (Qwen4's precise modes); only the drafts can change, the model checks each one in its own passes; =0 the model's passes |
 | `ARC_DFL_P=P` | 0.5 for Qwen4 on Alchemist and the B-series since 2026-12-25; 0.3 otherwise | DFlash2 stops drafting where the probability of its path falls below P: higher drafts fewer tokens and checks fewer rows; the text is the same at any value |
 | `ARC_DFL_TOPK=0` | on, every kind but a tensor split | DFlash2's candidates found on the GPU instead of whole logits rows read back and searched on the CPU; =0 the whole rows |

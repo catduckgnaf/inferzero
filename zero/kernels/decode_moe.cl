@@ -784,7 +784,7 @@ __kernel void moe_down_q(__global const uchar* rd, int N, int K, __global const 
 #define DN_NRS_U 1
 #endif
 #define DN_NRS(NR, TEST)                                                                                               \
-  __attribute__((opencl_unroll_hint(DN_NRS_U))) for (int sp = 0; sp < MOE_NSB; sp += 2) {                               \
+  __attribute__((opencl_unroll_hint(DN_NRS_U))) for (int sp = 0; sp < MOE_NSB; sp += 2) {                              \
     const int b = sp * 8 + lane;                                                                                       \
     const bool has = MOE_NSB % 2 == 0 || sp + lane / 8 < MOE_NSB;                                                      \
     const int sbi = has ? sp + lane / 8 : sp;                                                                          \

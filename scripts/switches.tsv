@@ -346,6 +346,7 @@ ARC_MOE_RL_GU	the experts	yes	kind	catalog + tuner
 ARC_MOE_RL_GU_S	the experts	yes	kind	catalog + tuner
 ARC_MOE_ROUTE_EPI	the experts	yes	kind	the experts' routing in the router's own launch (bit for bit): the default on Alchemist since 2026-12-24; =1 on, =0 off
 ARC_MOE_ROUTE_ROWS	the experts	yes	kind	catalog + tuner
+ARC_MOE_ROWS_AHEAD	the experts	yes	kind	catalog + tuner
 ARC_MOE_SEG	the experts	yes	docs	opt-in everywhere (bit for bit: a layer-major segment's experts' gate / up decoded once for its chunks, Qwen4 with every expert on the GPU, ~90 MiB a kept 4K chunk): the B70 to measure at 8K / 16K, then the default where it wins and the room allows (not taken with a partial expert cache)
 ARC_MOE_SMALL_GRF	the experts	yes	kind	the default (256) on Alchemist since 2026-12-08 and on the 140T's prompt-chunk tiles (its 1-8 token forms at 128 since 2026-12-09: tof06 tg16 +26 %) (bit for bit; removes the per-tile expert forms' spills with driver 26.40), =128 off; =256 elsewhere to try (the laptop's 125H 4 % slower at 128-token chunks)
 ARC_MOE_T1_AHEAD	the experts	yes	kind	the default on Xe-LPG since 2026-12-19 (bit for bit: one token's expert gate / up loop unrolled, Q4_K / Q5_K experts on the vector decoders; the laptop +1.0 % tg); on the B-series for the Q4_K matrices alone (a B70's Q4_K gate / up -20 %, its Q5_K down +5 %, #122); =0 off, =1 every type; the A770 to measure
