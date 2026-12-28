@@ -1538,7 +1538,8 @@ static int run_main(int argc, char** argv) {
             "  --dspark FILE         Inkling 2: drafting with its DSpark drafter (dspark-*.gguf; 3 drafts a step)\n"
             "  --draft auto|mtp|dflash  with --dflash: both drafters picked per step (auto), the MTP block only, or\n"
             "                        DFlash2 only (the MTP block is not loaded)\n"
-            "  --mtp-min-p P         draft a second token only above this MTP probability (default 0.5)\n"
+            "  --mtp-min-p P         draft a second token only above this MTP probability (default 0.5,\n"
+            "                        NemoChonk 0.9)\n"
             "  --copy-draft          where the last tokens appeared earlier in the context, draft what followed them\n"
             "                        there (copy drafting; the same output, verified as any drafts); with --mtp the MTP\n"
             "                        block drafts where nothing repeats\n"
@@ -1732,7 +1733,7 @@ static int run_main(int argc, char** argv) {
     }
     else if (a == "--mtp-drafts") eo.mtp_drafts = atoi(next());
     else if (a == "--mtp-model") { eo.mtp_model = next(); eo.mtp = true; }  // (an MTP head / drafter file of its own)
-    else if (a == "--mtp-min-p") eo.mtp_min_p = (float)atof(next());
+    else if (a == "--mtp-min-p") eo.mtp_min_p = std::max(0.0f, (float)atof(next()));
     else if (a == "--copy-draft") eo.copy_draft = true;  // (R1: drafts copied from the context where it repeats)
     else if (a == "--kl-ref") kl_ref = next();
     else if (a == "--ckpt-check") ckpt_check = true;

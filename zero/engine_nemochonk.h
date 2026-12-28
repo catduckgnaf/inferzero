@@ -31,6 +31,9 @@
     hp.hc_lin = true;
     hp.draft_chats = 1;  // (#283: B60 + 4x B50, one conversation 43 tok/s drafted, 29 plain; two to six 36-41, 47-51)
     hp.hc_n = I("hyper_connection.count");
+    // (its drafter's unsure drafts cost more than they give: 0.9 against 0.5, a B60 and four B50s, 3 drafts a step,
+    //  code 62.7 -> 65.6 tok/s and prose 50.6 -> 51.9, 2026-12-28)
+    hp.mtp_min_p = 0.9f;
     // the layers
     hp.rec_layers.assign(blocks, 0);
     hp.ffn_kind.assign(blocks, 0);

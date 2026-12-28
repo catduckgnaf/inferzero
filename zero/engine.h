@@ -166,6 +166,9 @@ struct Hparams {
   // Residual streams with small matrices (NemoChonk; zero/engine_streams.h): hc_n streams, a layer part reads one row
   // from them (a weight a stream, then an RMS norm) and writes its result back (streams = mix x streams + write x r)
   bool hc_lin = false;
+  // A further MTP draft is made while the block gives the last one at least this probability (--mtp-min-p sets it by
+  // hand). 0.5: Qwen 27B's best of 0.3 - 0.85
+  float mtp_min_p = 0.5f;
   // (a model of several streams: a layer part finds its input made, in hco_ and aq_, and leaves its output in hco_)
   bool streams() const { return hc || hc_lin; }
   // The DeltaNet's updates a token, each with its own k, v and beta (Qwen 1, NemoChonk 3); its lower bound on the
@@ -222,7 +225,8 @@ struct EngineOptions {
   bool mtp = false;           // load the MTP (nextn) block for speculative decoding (mtp_draft / verify)
   int mtp_drafts = 0;         // drafts per step (1..7; later ones chained on the MTP block's own output); 0 = auto:
                               // 3 for wide dense Qwen models (27B: code 7.8 -> 9.5 tok/s, text +2.5 %), else 2
-  float mtp_min_p = 0.5f;     // draft a second token only if the MTP block gives the first this probability
+  float mtp_min_p = -1.0f;    // a further draft only if the MTP block gives the last one this probability; below 0:
+                              // not given, the model's own (Engine::mtp_min_p)
   // copy drafting (QUEUE R1, 2026-11-21, opt-in): with mtp, a step whose last tokens appeared earlier in the context
   // drafts the tokens that followed them there instead of asking the drafter (mtp_draft's hist); verified as any drafts,
   // so the output stays the same. ARC_COPY_DRAFT=1 sets it too
@@ -321,6 +325,7 @@ class Engine {
   bool mtp_stop_agree(float local_max, double local_den);  // (the same stop / continue on every shard)
   Hparams hp;
   EngineOptions opt;
+  double mtp_min_p() const { return opt.mtp_min_p >= 0 ? opt.mtp_min_p : hp.mtp_min_p; }
   int ctx = 0, max_chunk = 0, pos = 0;
   // rotary position = cache position + rope_shift for text (Qwen M-RoPE: an image of gw x gh merged tokens advances
   // the rotary position by max(gw, gh) instead of gw * gh); kept by the caller with the conversation

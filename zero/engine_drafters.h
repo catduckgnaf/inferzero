@@ -1334,7 +1334,7 @@
   // 248,320 rows: half of a Windows A770's drafting time (hansong80, #45), 23.7 % of the laptop's MTP GPU time.
   // Verification keeps the whole vocabulary: a draft is kept only when the model's own pass picks the same token, so
   // the text is plain's; a token outside the N is just never drafted (fewer drafts accepted, never a different text).
-  // The confidence test for a further draft (opt.mtp_min_p) then reads the probability within the N. Qwen's MTP block
+  // The confidence test for a further draft (mtp_min_p()) then reads the probability within the N. Qwen's MTP block
   // and Flash Next's, DFlash2's head too since 2026-12-22 (dflash_head; Muse Glimmer's list vocab-202048.txt); not
   // a split model's shards
   GpuWeight draft_head_;        // (empty when off)
@@ -1463,7 +1463,7 @@
   // Drafts per verification pass: Qwen's DeltaNet keeps one state copy per draft, allocated for --mtp-drafts;
   // on a model without recurrent state a rejected draft only moves the position back.
   static constexpr int kMaxDrafts = 7;  // (Qwen3.8's MTP block is trained for 7)
-  // default MTP drafts per step (later ones chained while the block is confident, opt.mtp_min_p). With the
+  // default MTP drafts per step (later ones chained while the block is confident, mtp_min_p()). With the
   // token-outer verification GEMVs (16 Oct night), code answers: 27B 3 -> 7 drafts 12.6 -> 14.7 tok/s, 35B 3 -> 5
   // 34.2 -> 38.6; Indonesian prose equal (27B 7.0, 35B 23.4 / 23.1). 9B 2, 4B 3 (not re-measured).
   // (Qwen3.8 Flash Next's MTP head, QUEUE F34, laptop, 128 code tokens: plain 6.65, 1 / 2 / 3 / 5 drafts 7.02 / 7.57 /
@@ -1520,12 +1520,12 @@
   // Split draft step (--gpus N --mtp). GPU 0 alone holds the MTP layer: it runs it over the pending rows and `tok`,
   // then publishes the last output row (n_embd floats), head-mixed for hyper-connection models. Every shard runs its
   // own vocabulary slice over that row, and mtp_global_argmax picks one token, the same on every shard. The next draft
-  // repeats with that token. A second draft is made only above opt.mtp_min_p: each shard publishes its slice's max and
+  // repeats with that token. A second draft is made only above mtp_min_p(): each shard publishes its slice's max and
   // sum of exponentials, GPU 0 combines them (the global softmax of the chosen token) and publishes stop or continue,
   // so no shard decides alone.
   // `tok` is the next token (sampled, not yet processed; it goes to position pos). Returns up to `max_drafts` greedy
   // drafts of the MTP block for the tokens after it: the second one is chained on the block's own output and only
-  // made when the first has probability >= opt.mtp_min_p.
+  // made when the first has probability >= mtp_min_p().
   // hist: the tokens before `tok` (positions 0 .. pos - 1, the accepted drafts included). With opt.copy_draft, when the
   // last tokens up to `tok` appeared earlier in it, the tokens that followed there are the drafts (copy drafting, R1)
   std::vector<int> mtp_draft(int tok, int max_drafts, const std::vector<int>* hist = nullptr) {
@@ -1596,7 +1596,7 @@
       const double z = logit_scan::exp_sum(mtp_logits_host_.data(), nl, mx);
       // A vocab-sharded head has only a local softmax denominator; making this decision
       // per shard can desynchronize the next draft collective. Keep all TP ranks in lockstep.
-      if (!tp_on() && 1.0 / z < opt.mtp_min_p) break;  // not confident: verify one draft only
+      if (!tp_on() && 1.0 / z < mtp_min_p()) break;  // not confident: verify one draft only
       mtp_rows(&d, mtp_h_, 1, pos + 1 + k, true, mtp_h_);
     }
     collect_profile();

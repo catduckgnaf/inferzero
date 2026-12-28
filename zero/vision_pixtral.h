@@ -13,6 +13,7 @@
 // tools/pixtral_vit_ref.cpp.
 #pragma once
 #include "encoder.h"
+#include "pixtral_bytes.h"
 #include "../src/image.h"
 #include <chrono>
 #include <cmath>
@@ -21,7 +22,7 @@
 
 class VisionPixtral : public ImageGridEncoder {
  public:
-  static constexpr int kMerge = 2;
+  static constexpr int kMerge = pixtral::kMerge;
   int patch = 14, longest = 1540;
 
   VisionPixtral(const std::string& path, Engine& eng)
@@ -65,25 +66,8 @@ class VisionPixtral : public ImageGridEncoder {
     return g.get("mm.1.weight").dims.back() % 16 == 0 && g.get("mm.2.weight").dims.back() % 16 == 0;
   }
 
-  // GPU memory the encoder takes for pictures of up to max_tokens: the weights as int8() uploads them by default
-  // (Q8_0 blocks and the two passes' activations for 4,096-row chunks), the buffers of reserve()
-  static size_t gpu_bytes(const GgufFile& g, int max_tokens) {
-    const size_t E = g.get_int("clip.vision.embedding_length", 0), F = g.get_int("clip.vision.feed_forward_length", 0);
-    const size_t K = std::max(4 * E, F), act = (size_t)4096 * ((K + 255) / 256 * 256) * 5 / 2;
-    return weight_bytes(g) - enc_q8_saved(g, {"v.blk.", "mm."}) + act +
-           ((size_t)max_tokens * kMerge * kMerge + 127) / 128 * 128 * row_bytes(g);
-  }
-  // (the break's embedding stays on the host)
-  static size_t weight_bytes(const GgufFile& g) {
-    return enc_weight_bytes(g, {"v.", "mm."}, {"v.token_embd.img_break"});
-  }
-  // (the buffers of reserve() for one patch row)
-  static size_t row_bytes(const GgufFile& g) {
-    const size_t E = g.get_int("clip.vision.embedding_length", 0), F = g.get_int("clip.vision.feed_forward_length", 0);
-    const size_t P = g.get_int("clip.vision.patch_size", 0), mm1 = g.get("mm.1.weight").dims.back();
-    const size_t out = g.get("mm.2.weight").dims.back(), K0 = (3 * P * P + 15) / 16 * 16;
-    return K0 * 4 + 8 + 2 * E * 4 + std::max({3 * E, 2 * F, out}) * 4 + F * 4 + std::max(E, mm1) * 4 + 3 * E * 2;
-  }
+  // GPU memory the encoder takes for pictures of up to max_tokens: the plan's (zero/pixtral_bytes.h, as bytes_to_add)
+  static size_t gpu_bytes(const GgufFile& g, int max_tokens) { return pixtral::plan(g, max_tokens); }
 
   // the size a picture is drawn at and its tokens' grid, as llama.cpp (mtmd_image_preprocessor_longest_edge): the
   // longer side brought down to `longest`, both sides up to whole groups; past max_tokens (or under min_tokens) the
@@ -185,14 +169,8 @@ class VisionPixtral : public ImageGridEncoder {
 
   // what encode() still has to put on the GPU for Mp patch rows
   size_t bytes_to_add(int Mp) const {
-    size_t b = Mp > cap_ ? (size_t)(Mp - cap_) * row_bytes(f_) : 0;
-    if (loaded_) return b;
-    b += weight_bytes(f_);
-    if (int8()) {  // (Q8_0 matrices, and the two passes' activations and scales: 2.5 bytes a value)
-      const size_t rows = (e_.max_chunk + 127) / 128 * 128, K = std::max(4 * n_embd, n_ff);
-      b = b - enc_q8_saved(f_, {"v.blk.", "mm."}) + rows * ((K + 255) / 256 * 256) * 5 / 2;
-    }
-    return b;
+    const size_t b = Mp > cap_ ? (size_t)(Mp - cap_) * pixtral::row(f_) : 0;
+    return loaded_ ? b : b + pixtral::weights(f_, int8(), e_.max_chunk);
   }
   // (as Muse Glimmer's, zero/vision_glimmer.h: half the memory of f16. Opt-in: the answers checked on cards read f16
   //  rows, and the int8 ones' KL against the f32 reference is still to be measured on this model)

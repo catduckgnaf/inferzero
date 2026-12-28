@@ -910,7 +910,7 @@ inline bool Engine::mtp_stop_agree(float local_max, double local_den) {
     for (int j = 0; j < c.n; ++j) gmax = std::max(gmax, c.mtp_max[j]);
     double Z = 0;
     for (int j = 0; j < c.n; ++j) Z += c.mtp_den[j] * std::exp((double)c.mtp_max[j] - (double)gmax);
-    c.mtp_ctl = 1.0 / Z < opt.mtp_min_p ? 1 : 0;  // (the chosen token's probability: its logit is the global max)
+    c.mtp_ctl = 1.0 / Z < mtp_min_p() ? 1 : 0;  // (the chosen token's probability: its logit is the global max)
   }
   c.barrier(r);
   const bool stop = c.mtp_ctl != 0;

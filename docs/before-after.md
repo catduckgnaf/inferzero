@@ -81,94 +81,19 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
-- **2026-12-28, several chats in one step: a DeltaNet layer's short conv and its recurrence each in one launch for all
-  of them, not one a chat** (`ARC_GDN_SLOTS`, `gemm::GpuDefaults::gdn_slots`, `ops.cl -DGDN_SLOTS`; the default on
-  Alchemist, the B-series, Xe-LPG and the iGPUs with XMX). Each chat's launch waited for the one before. Qwen3.5 4B
-  UD-Q4_K_XL, Linux, `runz --bench-batch 8 --ctx 2048`, ms a step before -> after, three runs each in turns (off / on /
-  on / off / off / on after one not counted), which agree within 0.1 ms:
+- **2026-12-28, NemoChonk drafts further only from a probability of 0.9** (`Hparams::mtp_min_p`; 0.5 before, still the
+  other models' default; `--mtp-min-p` sets it by hand). A draft that is refused costs its row in the check, and a
+  pass here is long. Measured by catduckgnaf (#283) with the option, on a B60 and four B50s, UD-Q4_K_XL, a layer
+  split, the server with one chat, 3 drafts a step, two runs each, tok/s:
 
-  | Chats | A770 | B580 | Core Ultra 5 245K's iGPU | Launches a step |
-  |---|---|---|---|---|
-  | 1 | 11.9 -> 11.9 | 10.0 -> 10.0 | 49.4 -> 49.4 | |
-  | 2 | 15.2 -> 14.6 | 11.7 -> 11.5 | 66.9 -> 66.7 | 498 -> 450 |
-  | 3 | 17.7 -> 16.7 | 13.1 -> 12.7 | 79.7 -> 79.1 | |
-  | 4 | 20.3 -> 18.7 | 15.9 -> 15.3 | 92.8 -> 91.7 | 642 -> 498 |
-  | 5 | 23.2 -> 21.3 | 17.4 -> 16.5 | 108.7 -> 107.1 | |
-  | 6 | 26.1 -> 23.9 | 20.4 -> 19.3 | 123.7 -> 121.7 | |
-  | 7 | 29.4 -> 26.6 | 22.1 -> 20.8 | 135.5 -> 132.9 | |
-  | 8 | 32.5 -> 29.5 | 23.8 -> 22.3 | 152.1 -> 149.1 | 930 -> 594 |
+  | | 0.5 (before) | 0.9 (after) |
+  |---|---|---|
+  | Code | 62.7 / 62.8 | 65.6 / 65.9 |
+  | Prose | 50.6 / 51.0 | 51.9 / 52.2 |
+  | A file returned with changes | 80 | 81 |
 
-  Eight chats: 9 % less time a step on the A770, 6 % on the B580, 2 % on the 245K. Memory: none. The logits are the
-  same bit for bit as each chat alone on all three GPUs: 8 chats, a set with holes, one out of order, chats that join
-  and leave between steps (`--bench-batch` checks these since today). A Core Ultra 5 125H, Windows, an earlier form that
-  spilled 608 bytes a thread: 4 chats 69.6-69.7 -> 68.8-68.9 ms, 8 chats 104.8-105.0 -> 102.4-102.5; not timed there
-  since. A pass that checks drafts keeps a launch a chat. The two kernels compile in 1.3 and 1.2 s on the 125H, once
-  after an update, in the server's warm-up before it listens. Not timed: Qwen4, the iGPUs with XMX (on by
-  architecture).
-- **2026-12-28, tried and not kept: five forms of the one-token kernels on Alchemist.** None is on main. An Arc A770,
-  Linux, tok/s, off and on in turns, one run each. The 27B is Qwen3.8-27B-GSQ-RCO-IQ3_S (`--bench-pp 512 --n 128`),
-  Qwen4 the 35B-A3B UD-IQ4_XS (128 tokens), Inkling 2 Mini UD-IQ4_XS (256 tokens, `--prof-gen`):
+  The texts are equal. The B580 and the A770 are not measured.
 
-  | Form | Model | Off | On |
-  |---|---|---:|---:|
-  | `ARC_GEMV_SEQ`: a sub-group of `gemv` takes 2 groups of rows one after the other | 27B | 25.40, 25.44 | 24.77, 24.80 |
-  | the same, 3 / 4 groups | 27B | 25.40, 25.44 | 24.70, 24.74 / 24.64, 24.64 |
-  | `ARC_GEMV_GRID_G`: `gemv`'s codebook read from global memory, not staged in local memory | 27B | 25.41, 25.43 | 23.89, 23.91 |
-  | `ARC_GEMV_TALL`: 3 / 4 / 5 rows a sub-group, not 2, for matrices of 12,000 rows and more | 27B | 25.44, 25.45 | 25.35, 25.36 / 24.73, 24.71 / 25.29, 25.28 |
-  | `ARC_MOE_DN_WIN`: `moe_down`'s activations and next rows read before the decode (=3, with one barrier fewer) | Qwen4 Balanced | 47.44, 47.34 | 46.52, 47.32 |
-  | the same | Qwen4 Fast | 51.94, 52.18 | 53.55, 53.66 |
-  | `ARC_INK_NEXP`: `native_exp` in `ink_attn_dec` | Inkling | 34.61, 34.64, 34.66 | 34.42, 34.45 |
-
-  - **A faster profile line, the same token.** `ARC_MOE_DN_WIN=3` took `moe_down` in Balanced from 176.5 to 154.8 ms
-    over 128 tokens, and the token was not faster. `ARC_GEMV_SEQ=3` took the 27B's gate and up from 2,015 to 1,860 ms
-    and the token was slower: in a real token the two run side by side, while the profile runs each kernel alone. A
-    one-token form is judged by whole tokens.
-  - Fast's rows for `ARC_MOE_DN_WIN` are not a gain: other forms moved by up to 2.2 tok/s between two turns of that
-    set, and in the profile runs, whose plain generation came out at 63 tok/s, off gave 63.05 and the form 63.08.
-  - Bits: equal for `ARC_GEMV_SEQ` 4, `ARC_GEMV_GRID_G`, `ARC_GEMV_TALL` 3 and `ARC_MOE_DN_WIN` 3 (both modes).
-    `ARC_INK_NEXP` moves the logits: KL against the f32 reference at 480 tokens 0.00793 -> 0.00731 on code, 0.00436 ->
-    0.00395 on prose. It was dropped for its speed; `ink_attn_dec` alone went from 542 to 517 ms.
-  - Not measured on the B-series or on iGPUs.
-
-- **2026-12-28, the Arc 140T between two releases** (pengsolaris, #127; a Core Ultra 9 285H, driver 26.44.40734.8,
-  Ubuntu 24.04). Qwen4-35B-A3B in Fast, the published Linux builds with no switch set, 4,096 tokens of a real coding
-  prompt and 64 generated ones; the first run after the start left out, two starts of the new release:
-
-  | Release | Prompt (tok/s) | Generation (tok/s) |
-  |---|---:|---:|
-  | 2026.12.25.01 | ~654 | ~18.7 |
-  | 2026.12.28.01 | 847.0, 847.1 | 19.37, 19.41 |
-
-  +29 % and +4 %. The same sources built with another compiler (g++ 16.2) give 846.8 and 19.4. Most of what is new there
-  is the cards' XMX forms, on by architecture since 2026-12-26; which of them gave how much is not measured.
-
-- **2026-12-28, the one-scale expert tile skips its empty half on Alchemist** (`ARC_MOE_ONE_T8`,
-  `GpuDefaults::moe_one_t8`; `zero/kernels/moe_one.cl` -DONE_T8). Before: a tile of 16 slots read and multiplied both
-  halves of 8 rows, also when it held 8 tokens or fewer. After: such a tile runs the first half alone. An Arc A770,
-  Linux, Qwen4-35B-A3B in Balanced, `--bench-pp 4096`, off / on / on / off, tok/s, each the mean of the two warm runs:
-
-  | File | off | on | on | off | |
-  |---|---:|---:|---:|---:|---:|
-  | UD-IQ4_XS | 1,438.6 | 1,449.3 | 1,449.4 | 1,438.4 | +0.8 % |
-  | UD-IQ2_XXS | 2,235.4 | 2,266.5 | 2,265.5 | 2,233.8 | +1.4 % |
-
-  The logits of a 4,096-token code prompt and 8 tokens after it are equal on both files. ocloc 26.24, dg2-g10: 2,759 ->
-  2,362 instructions, no spill. No more memory. Precise takes it too, not timed. The 140T and 130T take it by
-  architecture, not timed there; the 16-lane kinds and Xe-LPG stay off until timed.
-
-- **2026-12-27, the logits' compaction builds from its own kernel file, not from the whole set**
-  (`src/kernel_names.h`, used by `KernelParts::load` in `zero/clrt.h`):
-  - Before: a kernel's part was found by the text `__kernel void NAME`. Four kernels have an attribute between the two
-    words (`lg_max`, `lg_hist`, `lg_compact`, `dfl_attn_t`), were not found and built from all 12 ops files. On the
-    125H such a build fell into the first token of a `runz --bench-pp` run, which took 19.0 s. The server builds them in
-    its warm-up, so there it made the first start after an update longer, not an answer.
-  - After: the names are found with their attributes. Compiled offline (ocloc 26.40, mtl-h, on the laptop's CPU, two runs
-    each): the compaction's program 16.3 / 16.7 -> 1.2 / 0.9 s, 4.33 -> 0.44 MB. `dfl_attn_t` (DFlash2's attention)
-    needs the files up to its own: 6.8 s, one run.
-  - Accuracy: the kernels' code is unchanged. On a B580 and an A770 (2026-12-28, Linux) DFlash2's logits are equal bit
-    for bit before and after (a 480-token code prompt and 64 tokens), and the sampler's own check passes with the
-    4B. Memory: a smaller program, nothing else.
-  - `tests/test_kernel_names.cpp` checks that every kernel of every file is found.
 - **2026-12-28, the key selection over many work-groups is the B-series' default from 32,768 blocks**
   (`GpuDefaults::qsa_par_from`, `ARC_QSA_PAR`; catduckgnaf, #339; opt-in from 16,384 before, the entry of #336 below).
   Four Pro B50s and a Pro B60, NemoChonk UD-Q4_K_XL (a block a token), `--split layer`, driver 26.44.40734.8, off / on /
