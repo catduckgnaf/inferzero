@@ -542,6 +542,17 @@ static bool gdn_conv_epi_on() {
   static const bool on = getenv("ARC_GDN_CONV_EPI") && atoi(getenv("ARC_GDN_CONV_EPI")) != 0;
   return on;
 }
+// One token's Q8_0 and IQ4_NL weights through gemv_v, straight into registers, not through gemv's local-memory window
+// and its two barriers a row (GpuDefaults::gv_regs; ARC_GV_REGS=0 / 1; 2 / 4: on, with these rows; 2026-12-28): gemv's sums in its order, bit for
+// bit. rows: gemv's choice; where that is 4, Q8_0 takes 2 and IQ4_NL the kind's gv_regs_nl, the fastest of 2 and 4 on
+// matrices of 10,304 and 12,352 rows. One token only: 2-8 rows stay on gemv_mt
+bool gv_regs(const GpuWeight& w, int& rows) const {
+  static const int env = getenv("ARC_GV_REGS") ? atoi(getenv("ARC_GV_REGS")) : -1;
+  static const bool rows_set = getenv("ARC_GEMV_ROWS") != nullptr;
+  if ((w.type != GGML_Q8_0 && w.type != GGML_IQ4_NL) || !(env < 0 ? gemm_defaults().gv_regs : env != 0)) return false;
+  if (rows == 4 && !rows_set) rows = env == 2 || env == 4 ? env : w.type == GGML_Q8_0 ? 2 : gemm_defaults().gv_regs_nl;
+  return true;
+}
 // One token's GEMV: the rows per sub-group by type and height (gemv1_rows), split-K where ARC_GEMV_SPLITK takes the
 // matrix, the reads ahead and the register file. Chosen at the weight's first use and kept on it (per form: plain and
 // the two-pass -DQ2F), as mm_gemv did
@@ -553,6 +564,7 @@ void plan_gemv(const GpuWeight& w, gemm::GemvParams& g) const {
   if (!w.g1k[fz]) {
     bool vk = false;
     w.g1rows = gemv1_rows(w, vk);
+    if (!vk) vk = gv_regs(w, w.g1rows);
     w.g1vk = vk;
     // (ARC_GEMV_SPLITK: S sub-groups share a row group of G rows; not the fused two-pass GEMV, tiled IQ3_S, the output
     //  head, the probes (ARC_GV_PROBE, mm_gemv) or ARC_GEMV_DEEP's ring, whose prefetch assumes the unsplit order)

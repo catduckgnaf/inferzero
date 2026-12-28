@@ -183,6 +183,7 @@ ARC_GV_DEEP	the generation GEMVs and the head	yes	kind	opt-in everywhere (bit fo
 ARC_GV_IQ3S	the generation GEMVs and the head	yes	sweep,kind	catalog + tuner
 ARC_GV_K4	the generation GEMVs and the head	yes	docs	catalog + tuner
 ARC_GV_PROBE	tests	no	kind	stays hidden: test / log / profile
+ARC_GV_REGS	the generation GEMVs and the head	yes	kind	the default on Alchemist, the B-series, Xe-LPG and the iGPUs with XMX since 2026-12-28 (bit for bit, one token's Q8_0 and IQ4_NL products through gemv_v; =0 gemv)
 ARC_GV_SGNMASK	the generation GEMVs and the head	yes	kind	opt-in everywhere (bit for bit): the A770 / B70 / B60 to measure, then the default where it wins
 ARC_GV_SGNPOP	the generation GEMVs and the head	yes	kind	catalog + tuner
 ARC_GV_SMALL	the generation GEMVs and the head	yes	docs	catalog + tuner

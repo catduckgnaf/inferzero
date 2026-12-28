@@ -376,6 +376,10 @@ struct GpuDefaults {
   int moe_hc_rl_gu_2p = 0, moe_hc_gr_dn_2p = 0;  // two passes: gate / up's row groups, the down's rows a sub-group
   bool moe_hc_rl_gu_any = false;  // moe_hc_rl_gu_1p for every expert type, not only the codebook ones (by threads)
   int gemv_v_rows = 0;      // dense models, one token: gemv_v's rows a sub-group, as ARC_GVROWS (0: by type)
+  // one token's Q8_0 and IQ4_NL products through gemv_v, as ARC_GV_REGS=1, and IQ4_NL's rows a sub-group there where
+  // gemv takes 4 (gemv.h gv_regs)
+  bool gv_regs = false;
+  int gv_regs_nl = 4;
   int gemv_rows = 0;        // dense models, one token: gemv's (not gemv_v's), as ARC_GEMV_ROWS (0: by the rows)
   bool gv_sgnpop = false;   // the codebook types' sign table computed, not read, as ARC_GV_SGNPOP=1
   bool xw_gu48 = false;     // the FFN's gate / up big tile at 4 x 8 sub-groups, as ARC_GEMM_XW_SLM_WG_GU=4,8
@@ -930,6 +934,12 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   //  On Alchemist with DPAS: Qwen4 UD-IQ4_XS pp4096 fast +1.09 % solo (+5.80 % with hc_down2), precise +0.28 % solo
   //  (+2.81 % with hc_down2), hc_upmix 122 -> 93 ms fast / 117 -> 104 ms precise)
   d.hc_upmix_x8 = x8 && dpas;
+  // (2026-12-28, bit for bit, an A770: Qwen3.6 35B 61.7 -> 63.8 tok/s, Nemotron i1-IQ4_XS 30.8 -> 32.3, both at gemv's
+  //  4 rows. The kernel alone, ms a matrix, gemv -> gemv_v at 4 / 2 rows: the 35B's qkv, Q8_0, an A770 0.056 -> 0.052 /
+  //  0.047, a B580 0.045 -> 0.045 / 0.044, a 245K 0.233 -> 0.210 / 0.202; Nemotron's ssm_in, IQ4_NL, 0.081 -> 0.050 /
+  //  0.052, 0.066 -> 0.055 / 0.049, 0.440 -> 0.268 / 0.275)
+  d.gv_regs = k == Kind::XeLPG || x8 || x16;
+  d.gv_regs_nl = x16 ? 2 : 4;
   // (2026-12-23, #284's approach on 16 lanes, bit for bit: a B580's Qwen4 pp4096, UD-IQ2_XXS / UD-IQ4_XS: hc_upmix fast
   //  127.7 -> 70.5 / 114.3 -> 67.0 ms, precise 101.7 -> 70.1 / 97.2 -> 67.8 ms. The B-series; Lunar Lake
   //  and Panther Lake by architecture)

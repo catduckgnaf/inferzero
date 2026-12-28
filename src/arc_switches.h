@@ -189,6 +189,7 @@ inline constexpr std::string_view kArcSwitches[] = {
     "ARC_GV_IQ3S",
     "ARC_GV_K4",
     "ARC_GV_PROBE",
+    "ARC_GV_REGS",
     "ARC_GV_SGNMASK",
     "ARC_GV_SGNPOP",
     "ARC_GV_SMALL",

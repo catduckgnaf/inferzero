@@ -76,6 +76,11 @@ int main() {
           only([](const D& g) { return g.hc_dec == 2; }, like_a770) &&
           only([](const D& g) { return g.moe_four_seq; }, like_a770) &&
           only([](const D& g) { return g.hc_upmix_tm == 8; }, like_a770));
+  const auto measured_or_xmx = [&](K k) { return k != K::XeLP && k != K::XeHPC; };
+  def("one token's Q8_0 and IQ4_NL through gemv_v on the same kinds, IQ4_NL at 2 rows on 16 lanes, else 4",
+      only([](const D& g) { return g.gv_regs; }, measured_or_xmx) &&
+          only([](const D& g) { return g.gv_regs_nl == 2; },
+               [](K k) { return k == K::Xe2LPG || k == K::Xe3LPG || k == K::Xe2HPG; }));
   def("the B-series' forms on Lunar and Panther Lake too, no other kind (2026-12-26)",
       only([](const D& g) { return g.hc_upmix_2d; }, like_b) && only([](const D& g) { return g.f32_xmx; }, like_b) &&
           only([](const D& g) { return g.ink_q16_xmx; }, like_b) &&
