@@ -410,11 +410,12 @@ __kernel void moe_gateup_q(__global const uchar* rg, __global const uchar* ru, i
       }                                                                                                                \
     }                                                                                                                  \
   }
+  // (by 4, not the whole row: at 16 superblocks a row that spilled 37 messages on bmg-g21, by 4 none; #342)
   if (nr == 1) {  // (uniform over the work-group)
-    GU_NRS(1, 0, MOE_NSB)
+    GU_NRS(1, 0, 4)
 #if TM > 2
   } else if (nr == 2) {
-    GU_NRS(2, 0, MOE_NSB)
+    GU_NRS(2, 0, 4)
 #endif
   } else {
     GU_NRS(TM, 1, 1)
