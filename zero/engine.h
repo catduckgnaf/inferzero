@@ -2973,7 +2973,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
         }
       } else  // (after the last FFN combine)
         hc_mix(out_hc_norm_, out_hc_down_, out_hc_up_, n, 16, 1, r0, 2 * hp.n_layer - 1);
-      linear(hw ? "lm_head_draft" : "lm_head", H, 16, logits_, nl, 0, 0, true);
+      if (hw || !hyb_head(n, 16)) linear(hw ? "lm_head_draft" : "lm_head", H, 16, logits_, nl, 0, 0, true);
       cur_T_ = saved;
       return;
     }
@@ -3002,4 +3002,5 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
 };
 
 #include "mgpu/engine_tp.h"  // (multi-GPU: TpEngine)
+#include "mgpu/engine_hybrid.h"  // (ARC_HYBRID=1: a layer split whose replies share the DeltaNet input products)
 #include "mgpu/engine_pp.h"  // (multi-GPU by layers: PpEngine, --split layer)

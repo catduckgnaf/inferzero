@@ -2281,7 +2281,30 @@ static inline __global float* mt_dst(__global float* C, int ldc, int c_off, int 
 // memory): IQ4_XS matrices of a 4B 44-65 -> 67-70 GB/s, Q6_K output heads 66-67 -> 72 GB/s; Q4_K / Q5_K matrices were
 // as fast or faster with gemv (their decoding is cheap and every lane would reload the shared header), so they
 // stay there. Q4_0 in its regrouped GPU form: one 16-byte vector load per block.
-#if QT == IQ4_XS || QT == IQ4_NL || QT == MXFP4 || (QT == NVFP4 && NV16_ON)
+#if QT == MXFP4 && defined(FP4_U) && FP4_U == 2
+// (-DFP4_U=2, ARC_MOE_FP4_U: a table of 256 bytes' two values, the low code's in bits 0-7, the high code's in 16-23:
+//  16 look-ups a block instead of 32. The same words)
+#define VB_TABLES 256
+inline void vb_tables(__local uint* kt, __global const uint* tabs) {
+  const uint t[4] = {tabs[TAB_KFP4], tabs[TAB_KFP4 + 1], tabs[TAB_KFP4 + 2], tabs[TAB_KFP4 + 3]};
+  for (uint i = get_local_id(0); i < 256; i += get_local_size(0)) {
+    const uint l = i & 15u, h = i >> 4;
+    kt[i] = ((t[l / 4] >> (8 * (l % 4))) & 0xFFu) | (((t[h / 4] >> (8 * (h % 4))) & 0xFFu) << 16);
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+}
+#elif QT == MXFP4 && defined(FP4_U) && FP4_U == 1
+// (-DFP4_U=1: no table, the values from the codes' bits, four a word: the magnitude m = 0..7 is m below 4, else
+//  m + (m & 3), and 2 more for 7: 0 1 2 3 4 6 8 12; then the sign, -0 as 0 without a carry. The same words)
+#define VB_TABLES 1
+inline void vb_tables(__local uint* kt, __global const uint* tabs) {}
+inline uint fp4_word(uint x) {
+  const uint lo = x & 0x03030303u, h = (x >> 2) & 0x01010101u, s = (x >> 3) & 0x01010101u;
+  const uint v = (x & 0x07070707u) + (lo & (h | (h << 1))) + ((lo & (lo >> 1) & h) << 1);
+  const uint y = v ^ ((s << 8) - s);
+  return ((y & 0x7F7F7F7Fu) + s) ^ (y & 0x80808080u);
+}
+#elif QT == IQ4_XS || QT == IQ4_NL || QT == MXFP4 || (QT == NVFP4 && NV16_ON)
 #define VB_TABLES 64
 #if QT == MXFP4 || QT == NVFP4  // (NVFP4: the same E2M1 values, kvalues_mxfp4)
 #define VB_TAB TAB_KFP4
@@ -2453,6 +2476,16 @@ inline void vblock(__global const uchar* p, int ib, __local const uint* kt, uint
 #pragma unroll
   for (int k = 0; k < 4; ++k) {
     const uint bk = k == 0 ? q.x : k == 1 ? q.y : k == 2 ? q.z : q.w;
+#if defined(FP4_U) && FP4_U == 2
+    const uint a = kt[bk & 255u] | (kt[(bk >> 8) & 255u] << 8), b = kt[(bk >> 16) & 255u] | (kt[bk >> 24] << 8);
+    w[k] = (a & 0xFFFFu) | (b << 16);
+    w[4 + k] = (a >> 16) | (b & 0xFFFF0000u);
+    continue;
+#elif defined(FP4_U) && FP4_U == 1
+    w[k] = fp4_word(bk);
+    w[4 + k] = fp4_word(bk >> 4);
+    continue;
+#endif
     w[k] = kt[bk & 15u] | kt[16 + ((bk >> 8) & 15u)] | kt[32 + ((bk >> 16) & 15u)] | kt[48 + ((bk >> 24) & 15u)];
     w[4 + k] = kt[(bk >> 4) & 15u] | kt[16 + ((bk >> 12) & 15u)] | kt[32 + ((bk >> 20) & 15u)] | kt[48 + (bk >> 28)];
   }

@@ -4,6 +4,16 @@
 // Next's blocks leave theirs, goes back as streams = mix x streams + write x r. The parts themselves are the shared
 // layers (layer_gdn, layer_attn, the experts), which take a prepared input wherever Hparams::streams() holds.
 
+  struct Hybrid;  // (zero/mgpu/engine_hybrid.h, ARC_HYBRID=1: owned by PpEngine)
+  Hybrid* hyb_ = nullptr;
+  int hyb_stage_ = 0;
+  bool hyb_qkvz(Layer& L, int T, int Mp, cl_mem bigc, cl_mem zc, bool a32);
+  bool hyb_takes(int T, int Mp) const;
+  bool hyb_layer(const Layer& L) const;
+  uint64_t hyb_shexp(Layer& L, int T, int Mp);
+  void hyb_shexp_get(uint64_t s, int T);
+  bool hyb_head(int T, int Mp);
+  bool hyb_ffn(Layer& L, int T, int Mp);
   std::array<float, 3> out_hcl_ = {};  // (the head's read)
   cl_mem hcm_ = nullptr;  // (the experts' input rows, f32: read before the layer's first part writes, used after it)
   std::vector<float> small_f32(const std::string& name, size_t n) {
@@ -126,7 +136,7 @@
     if (L.ffn) {
       stream_read(L.hcl_read[1], L.post_norm, 0, T, Mp, 1, hco_);
       if (L.ffn == 2) layer_moe_latent(L, T, Mp);
-      else ffn_relu2(L.up, L.down, T, Mp, "gemm_up", "gemm_down");
+      else if (!hyb_ffn(L, T, Mp)) ffn_relu2(L.up, L.down, T, Mp, "gemm_up", "gemm_down");
       stream_write(L.hcl_write[1], T);
     }
     if (dbg_rows) dbg_row(T - 1);
@@ -139,6 +149,11 @@
   }
   // ...its second half: big_'s F columns squared where positive, quantized into aq_, and the down product
   void relu2_down(const GpuWeight& down, int F, int T, int Mp, const char* nd) {
+    relu2_quant(F, T, Mp);
+    if (hp.one_mixer) tp_out(nd, down, Mp, 1);  // (into the residual)
+    else tp_out_hc(nd, down, Mp, 1);
+  }
+  void relu2_quant(int F, int T, int Mp) {
     if (!k_relu2_) k_relu2_ = kernel("ops", hp.relu2_plain ? "-DSWI_RELU2=2" : "-DSWI_RELU2", "swiglu_quant");
     int fused = 1, a32 = 1;
     set_args(k_relu2_, 0, big_, F, Mp, T, aq_, asc_, absum_, a32, fused);
@@ -146,8 +161,6 @@
     if (wide_rows(T)) run_rows_wide("swiglu_quant", k_relu2_, F, T);
     else run("swiglu_quant", k_relu2_, 2, gws, lws);
     h8_last_K_ = -1;
-    if (hp.one_mixer) tp_out(nd, down, Mp, 1);  // (into the residual)
-    else tp_out_hc(nd, down, Mp, 1);
   }
   cl_kernel k_relu2_ = nullptr;
   // their weights: the router's f32 rows (fast mode: BF16) and its bias, the shared expert, the latent matrices
@@ -231,7 +244,8 @@
   // input in aq_, the router's logits in rl_, the sum into lat_
   void layer_moe_latent(Layer& L, int T, int Mp) {
     const int E = hp.n_embd, EL = hp.n_embd_exp;
-    ffn_relu2(L.up_sh, L.down_sh, T, Mp, "gemm_up_sh", "gemm_down_sh");
+    const uint64_t hs = hyb_shexp(L, T, Mp);  // (ARC_HYBRID: on another GPU meanwhile)
+    if (!hs) ffn_relu2(L.up_sh, L.down_sh, T, Mp, "gemm_up_sh", "gemm_down_sh");
     router_f32(L, T, Mp);
     quant_rows(hcm_, E, Mp, T, 1);  // (not shexp_beside: hcm_ is a read of the streams of its own, not the shared
                                     //  expert's input)
@@ -239,5 +253,6 @@
     quant_rows(lat_, EL, Mp, T, 1);
     layer_moe(L, T, Mp);
     rmsnorm_quant(lat_, 0, L.routed_norm, EL, Mp, T, 1);
+    if (hs) hyb_shexp_get(hs, T);
     tp_out_to("gemm_lat_up", L.lat_up, Mp, 1, hco_, true);
   }
