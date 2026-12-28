@@ -366,6 +366,7 @@ struct GpuDefaults {
   // 2-8 rows' (a verification pass's) row groups a sub-group (ARC_MOE_RL_GU_S / _DN_S), and the slots of a two-pass
   // tile of 5-8 rows (ARC_MOE_TM_SMALL); set in defaults_for
   int moe_rl_gu_rows = 1, moe_rl_dn_rows = 1, moe_tm_rows = 8;
+  bool moe_rows_ahead = false;  // ... and their loops by the slots a tile holds, MXFP4 experts (ARC_MOE_ROWS_AHEAD)
   double dfl_min_p = 0.3;  // Qwen4: the path probability below which DFlash2 stops drafting (ARC_DFL_P)
   // 2-8 rows' (a verification pass's) down rows a sub-group, one pass and two (-DQ2F), as ARC_MOE_GR_DN_S
   int moe_gr_dn_rows = 4, moe_gr_dn_rows_q2f = 4;
@@ -975,6 +976,10 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   //  on code, 44.9 -> 43.2 on a long prompt, prose level. A B580: 34.2 -> 32.7 ms on a long prompt, 21.5 -> 20.5 on
   //  prose; the other kinds until measured)
   if (x8 || x16) d.moe_rl_gu_rows = d.moe_rl_dn_rows = 2, d.moe_tm_rows = 4;
+  // (2026-12-28, bit for bit: NemoChonk's MXFP4 experts at 2-4 rows. 3 rows share few of their 30 experts, so most
+  //  tiles of 4 slots hold one: a loop for one, one for two, one up to TM. A Pro B60 and four Pro B50s, UD-Q4_K_XL, a
+  //  drafted pass 31.8 / 31.9 -> 30.8 / 30.9 / 30.9 ms; the other kinds and types until measured)
+  d.moe_rows_ahead = x16;
   // (2026-12-25, the text the same: DFlash2 on Qwen4 stops at a path probability of 0.5, not 0.3, so fewer rows that
   //  the check rejects. UD-IQ2_XXS precise, tok/s on code / prose / a long prompt: an A770 98.4 -> 101.8 / 61.2 ->
   //  62.0 / 111.4 -> 109.7, a B580 109.0 -> 117.3 / 79.6 -> 81.8 / 115.1 -> 118.5; the other kinds until measured)

@@ -86,6 +86,7 @@ int main() {
           only([](const D& g) { return g.ink_q16_xmx; }, like_b) &&
           only([](const D& g) { return g.hc_dec == 3; }, like_b) &&
           only([](const D& g) { return g.moe_t1_ahead_q4k; }, like_b) &&
+          only([](const D& g) { return g.moe_rows_ahead; }, like_b) &&
           only([](const D& g) { return g.moe_lean; }, like_b) &&
           only([](const D& g) { return g.stream_row_wg; }, like_b) &&
           only([](const D& g) { return g.qsa_par_from == 32768; }, like_b) &&
