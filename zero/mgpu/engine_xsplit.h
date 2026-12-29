@@ -322,6 +322,10 @@ struct Engine::ExpertSplit {
       workers[r]->in_th = std::thread([this, r] { mover(r, true); });
       workers[r]->out_th = std::thread([this, r] { mover(r, false); });
     }
+    if (async_on())
+      for (int r = 0; r < S; ++r)
+        for (cl_mem t : workers[r]->tab)
+          if (t) devs[r]->mems.insert(t);  // (xs_moe: the stage's own slice)
     for (int r = 0; r < S; ++r) workers[r]->th = std::thread([this, r] { work(r); });
     for (int r = 0; r < S; ++r)
       zlog::eprintf("inferzero: ARC_EXPERT_SPLIT: GPU %d hidden rows %d-%d of %d of every expert, %.2f GiB with its worker\n",
@@ -617,19 +621,10 @@ inline bool Engine::xs_moe(Layer& L, int T, int Mp) {
     j.left.store(W - 1, std::memory_order_relaxed);
     j.open = op;
     s.seq.store(q, std::memory_order_release);
-    // (its own slice, by its worker's kernels on this queue, from the rows and lists where they are)
-    ExpertSplit::Worker& w = *x.workers[xs_stage_];
-    Engine& e = *w.e;
-    struct Views {
-      cl_mem* p[7];
-      cl_mem was[7];
-      ~Views() { for (int i = 0; i < 7; ++i) *p[i] = was[i]; }
-    } v{{&e.aq_, &e.asc_, &e.mtiles_, &e.stok_, &e.swt_, &e.minv_, &e.sgate_}, {}};
-    const cl_mem mine[7] = {aq_, asc_, mtiles_, stok_, swt_, minv_, sgate_};
-    for (int i = 0; i < 7; ++i) v.was[i] = *v.p[i], *v.p[i] = mine[i];
-    e.cur_T_ = T;
-    e.h8_last_K_ = -1;
-    e.xs_run(L.il, w.tab[L.il], w.sb * 256, w.up, T, Mp, e.from(s.out_m, (size_t)xs_stage_ * x.M * x.EL * 4));
+    // (its own slice by this engine's kernels, from the rows and lists where they are; its own small buffers hold 8 rows of
+    //  any slice. Of the worker only the table, known to this list too: a buffer another list made is no argument here)
+    const ExpertSplit::Worker& w = *x.workers[xs_stage_];
+    xs_run(L.il, w.tab[L.il], w.sb * 256, w.up, T, Mp, from(s.out_m, (size_t)xs_stage_ * x.M * x.EL * 4));
     ZE_CHECK(zeCommandListAppendBarrier(zrt::imm(), nullptr, 1, &op));
     cl_kernel k = kernel("ops", "", "expert_sum");
     int WW = W, stride = x.M * x.EL, EE = x.EL;
