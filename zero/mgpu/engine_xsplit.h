@@ -634,6 +634,30 @@ inline bool Engine::xs_moe(Layer& L, int T, int Mp) {
                     (unsigned long long)w0, (unsigned long long)c.w[L.il]->size, (void*)(tabs_ ? tabs_->ptr : nullptr),
                     (int)zrt::D().mems.count(tabs_), (void*)c.e->tabs_->ptr, (void*)aq_->ptr, (void*)mh_->ptr, (void*)my_->ptr,
                     (void*)mhq_->ptr, (void*)mtiles_->ptr, (void*)lat_->ptr, (void*)s.out_m->ptr);
+      const uint64_t seek[] = {0xe9078d8db000, 0xe922d6c6f000, 0xe9224604e000, 0xe907ccb68000, 0xe902be5fa000};
+      const auto look = [&](const char* what, size_t r, size_t l, const ZMem* m) {
+        if (!m || !m->ptr) return;
+        const uint64_t p0 = (uint64_t)(uintptr_t)m->ptr & 0xffffffffffffull;
+        for (uint64_t f : seek)
+          if (f >= p0 && f < p0 + m->size)
+            zlog::eprintf("ARC_SPLIT_CHECK: %llx is in %s of worker %zu, layer %zu: %llx + %zx\n", (unsigned long long)f, what, r, l,
+                          (unsigned long long)p0, m->size);
+      };
+      for (size_t r = 0; r < x.workers.size(); ++r) {
+        uint64_t lo = ~0ull, hi = 0;
+        for (size_t l = 0; l < x.workers[r]->w.size(); ++l) {
+          const ZMem* m = x.workers[r]->w[l];
+          look("the slices", r, l, m);
+          if (m) lo = std::min(lo, (uint64_t)(uintptr_t)m->ptr), hi = std::max(hi, (uint64_t)(uintptr_t)m->ptr + m->size);
+        }
+        zlog::eprintf("ARC_SPLIT_CHECK: worker %zu slices %llx .. %llx\n", r, (unsigned long long)lo, (unsigned long long)hi);
+        size_t k = 0;
+        for (const ZMem* m : x.workers[r]->dev->mems) look("a buffer (worker's list)", r, k++, m);
+      }
+      for (int g = 0; g < (int)x.workers.size(); ++g) {
+        size_t k = 0;
+        for (const ZMem* m : zrt::devs[g]->mems) look("a buffer (GPU's list)", (size_t)g, k++, m);
+      }
       throw std::runtime_error("ARC_SPLIT_CHECK: stopped before the experts");
     }
     ze_event_handle_t op = s.opens[q % s.opens.size()];
