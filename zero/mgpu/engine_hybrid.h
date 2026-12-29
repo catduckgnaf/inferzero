@@ -56,7 +56,6 @@ struct Engine::Hybrid {
   int who = -1;  // (Shexp: the GPU that runs it)
   std::vector<int> sh_who;  // [layer]: that GPU, -1 none
   int F = 0;                // (the dense FFN's width, 0: not split)
-  std::vector<int> cut;     // [S + 1]: each stage's slice in [q|k|v|z]
   int NV = 0, ND = 0;       // (the head's and draft head's rows, 0: not split)
   float* hout = nullptr;    // [8 x NV]
   double us_shw = 0, us_head = 0;
@@ -302,7 +301,7 @@ struct Engine::Hybrid {
     double sum = 0, acc = 0;
     for (double x : sh) sum += x;
     if (!(sum > 0)) throw std::runtime_error("ARC_HYBRID_SHARES: a share above 0");
-    cut.assign(S + 1, 0);
+    std::vector<int> cut(S + 1, 0);
     for (int r = 0; r < S; ++r) {
       acc += sh[r];
       cut[r + 1] = r + 1 == S ? W : std::min(W, (int)(W * acc / sum / 128 + 0.5) * 128);
@@ -561,20 +560,10 @@ inline bool Engine::hyb_qkvz(Layer& L, int T, int Mp, cl_mem bigc, cl_mem zc, bo
   for (const Hybrid::Piece& p : me.layers[L.il])  // (its own rows straight into place)
     linear(p.z ? "hyb_z" : "hyb_qkv", p.w, Mp, p.z ? zc : bigc, p.z ? h.Di : h.C, p.off, 0, a32);
   const auto t2 = Hybrid::Clock::now();
-  const int lo = h.cut[hyb_stage_], hi = h.cut[hyb_stage_ + 1];
-  if ((Hybrid::parts() & 32) && !(h.C & 3) && !(h.Di & 3) && !(lo & 3) && !(hi & 3)) {
-    h.wait(s);
-    cl_kernel k = kernel("ops", "", "hyb_gather");
-    int C4 = h.C / 4, Di4 = h.Di / 4, lo4 = lo / 4, hi4 = hi / 4;
-    set_args(k, 0, me.out_m, bigc, zc, C4, Di4, lo4, hi4);
-    size_t gws[2] = {((size_t)(C4 + Di4) + 63) / 64 * 64, (size_t)T}, lws[2] = {64, 1};
-    run("hyb_gather", k, 2, gws, lws);
-  } else {
-    h.each_done(s, hyb_stage_, [&](int r) {
-      for (const Hybrid::Piece& p : h.cards[r]->layers[L.il])
-        Hybrid::get_rows(me.out_m, p.z ? (size_t)8 * h.C : 0, p.z ? zc : bigc, p.z ? h.Di : h.C, p.off, p.w.N, T);
-    });
-  }
+  h.each_done(s, hyb_stage_, [&](int r) {
+    for (const Hybrid::Piece& p : h.cards[r]->layers[L.il])
+      Hybrid::get_rows(me.out_m, p.z ? (size_t)8 * h.C : 0, p.z ? zc : bigc, p.z ? h.Di : h.C, p.off, p.w.N, T);
+  });
   const auto t3 = Hybrid::Clock::now();
   if (tm) {
     zrt::sync();

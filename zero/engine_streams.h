@@ -26,6 +26,7 @@
     return v;
   }
   bool xs_moe(Layer& L, int T, int Mp);
+  void xs_yield();
   void xs_run(int il, cl_mem xt, int F, int up_bytes, int T, int Mp, cl_mem dst);
   cl_mem xtab_of(const Layer& L) const { return xs_tab_ ? xs_tab_ : xc_->xtab[L.il]; }
   std::array<float, 3> out_hcl_ = {};  // (the head's read)
@@ -141,11 +142,13 @@
     run(name, k, 2, gws, lws);
   }
   void layer_streams(Layer& L, int T, int Mp) {
+    if (xs_ && T > 8) xs_yield();
     if (L.ffn == 2) stream_read(L.hcl_read[2], L.moe_norm, 0, T, Mp, -1, hcm_);  // (before the first part writes)
     stream_read(L.hcl_read[0], L.attn_norm, 0, T, Mp, act32_for(false), hco_);
     if (hp.recurrent(L.il)) layer_gdn(L, T, Mp);
     else layer_attn(L, T, Mp);
     stream_write(L.hcl_write[0], T);
+    if (xs_ && T > 8) xs_yield();
     if (dbg_rows) dbg_row(T - 1);
     if (L.ffn) {
       stream_read(L.hcl_read[1], L.post_norm, 0, T, Mp, 1, hco_);

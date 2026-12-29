@@ -181,11 +181,3 @@ __kernel void dfl_add(__global float* x, __global const float* y, int E) {
   const size_t j = (size_t)get_global_id(1) * E + get_global_id(0);
   x[j] += y[j];
 }
-// ARC_HYBRID (parts & 32): all helpers' [q|k|v] and z rows gathered from host memory in one launch (owner's [lo4, hi4) kept)
-__kernel void hyb_gather(__global const float4* src, __global float4* bigc, __global float4* zc,
-                         int C4, int Di4, int lo4, int hi4) {
-  const int i = (int)get_global_id(0), t = (int)get_global_id(1);
-  if (i >= C4 + Di4 || (i >= lo4 && i < hi4)) return;
-  if (i < C4) bigc[(size_t)t * C4 + i] = src[(size_t)t * C4 + i];
-  else zc[(size_t)t * Di4 + (i - C4)] = src[(size_t)8 * C4 + (size_t)t * Di4 + (i - C4)];
-}

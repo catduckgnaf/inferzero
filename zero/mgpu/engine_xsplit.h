@@ -21,6 +21,29 @@ struct Engine::ExpertSplit {
     static const bool v = getenv("ARC_SPLIT_ASYNC") && atoi(getenv("ARC_SPLIT_ASYNC")) != 0;
     return v;
   }
+  static bool yield_on() {
+    static const bool v = getenv("ARC_SPLIT_YIELD") && atoi(getenv("ARC_SPLIT_YIELD")) != 0;
+    return v;
+  }
+  void yield_stage(int r) {
+    if (!yield_on()) return;
+    const Worker& w = *workers[r];
+    const bool cp = copies();
+    auto has_other = [&]() {
+      for (size_t s = 0; s < slots.size(); ++s) {
+        if ((int)s == r) continue;
+        const uint64_t q = slots[s]->seq.load(std::memory_order_acquire);
+        const uint64_t d = std::max(w.done[s].load(std::memory_order_acquire),
+                                    cp ? w.ran[s].load(std::memory_order_acquire) : uint64_t(0));
+        if (q > d) return true;
+      }
+      return false;
+    };
+    if (!has_other()) return;
+    zrt::sync();
+    while (has_other() && !failed.load(std::memory_order_relaxed) && !quit.load(std::memory_order_relaxed))
+      _mm_pause();
+  }
   struct Job {
     int il = 0, T = 0, Mp = 0, sh = -1;
     ze_event_handle_t ready = nullptr, open = nullptr;  // (open: the stage's queue goes on, nullptr: its thread waits)
@@ -574,6 +597,7 @@ inline void Engine::xs_run(int il, cl_mem xt, int F, int up_bytes, int T, int Mp
   run("moe_combine", k, 2, gws, lws);
 }
 // a latent layer's experts over all the GPUs (routed, its rows quantized in aq_), their sum into lat_; false: not split
+inline void Engine::xs_yield() { if (xs_) xs_->yield_stage(xs_stage_); }
 inline bool Engine::xs_moe(Layer& L, int T, int Mp) {
   if (xs_ && xs_->failed) {
     std::lock_guard<std::mutex> lk(xs_->why_mu);
