@@ -326,6 +326,11 @@ struct Engine::ExpertSplit {
       for (int r = 0; r < S; ++r)
         for (cl_mem t : workers[r]->tab)
           if (t) devs[r]->mems.insert(t);  // (xs_moe: the stage's own slice)
+    // (the slices are found through the table, not kernel arguments: another engine's queue faulted on them, 2026-12-29)
+    if (async_on())
+      for (int r = 0; r < S; ++r)
+        for (cl_mem m : workers[r]->w)
+          if (m) ZE_CHECK(zeContextMakeMemoryResident(zrt::ctx_of(*devs[r]), devs[r]->dev, m->ptr, m->size));
     for (int r = 0; r < S; ++r) workers[r]->th = std::thread([this, r] { work(r); });
     for (int r = 0; r < S; ++r)
       zlog::eprintf("inferzero: ARC_EXPERT_SPLIT: GPU %d hidden rows %d-%d of %d of every expert, %.2f GiB with its worker\n",
