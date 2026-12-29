@@ -1690,14 +1690,14 @@
   }
   size_t pin_bytes(int il) const {  // (a dry load counts them too: --ctx auto)
     ExpertStore::Src m[3];
-    return (size_t)hp.n_expert * pin_layout(il, m).rec + 65536;
+    return (size_t)(xs_on() ? 1 : hp.n_expert) * pin_layout(il, m).rec + 65536;
   }
   void pin_mtp_experts(Layer& L) {
     ExpertStore::Src m[3];
     const ExpertStore::LayerInfo li = pin_layout(L.il, m);
     if ((int)xc_->st.layers.size() <= L.il) xc_->st.layers.resize(L.il + 1);
     xc_->st.layers[L.il] = li;  // (xoff reads the parts' offsets from here; lrec stays 0: the layer is in no pool)
-    const int NE = hp.n_expert;
+    const int NE = xs_on() ? 1 : hp.n_expert;  // (ARC_EXPERT_SPLIT: cut over the GPUs, zero/mgpu/engine_xsplit.h)
     const size_t bytes = (size_t)NE * li.rec + 65536;  // (+64 KB: the kernels' block reads past a record's end)
     char* base = (char*)zrt::device_alloc(bytes);
     mtp_xbuf_ = base;
@@ -1725,7 +1725,7 @@
                                              nullptr));
       zrt::sync();
     }
-    xc_->pin(L.il, base, li.rec);
+    xc_->pin(L.il, base, xs_on() ? 0 : li.rec);
     zlog::eprintf("inferzero: MTP head experts on the GPU: %.2f GiB (%s)\n", bytes / 1073741824.0,
             ggml_type_name(li.type[1]));
   }

@@ -170,7 +170,7 @@ class PpEngine {
     // (DFlash2, 2026-12-21: every stage keeps so.dflash; the drafter on the last stage, the earlier ones capture their
     //  target layers' features and pass them on, Engine::dfl_hand_out)
     if (Engine::xs_on()) so.expert_cache_gb = 0.25, so.expert_cache_pct = 0, so.expert_ram_gb = 0;  // (engine_xsplit.h)
-    if (Engine::xs_on() && r + 1 < so.pp_size) so.xs_ff = 256;  // (the last stage may hold the MTP block's experts)
+    if (Engine::xs_on()) so.xs_ff = 256;  // (no stage runs experts of its own, the drafter's neither)
     so.npu = 0;
     // (the image encoder and speech to text run on GPU 0, the last stage's: --ctx auto's probes count them there only)
     if (r + 2 < (int)c.size()) so.stream_reserve = 0;

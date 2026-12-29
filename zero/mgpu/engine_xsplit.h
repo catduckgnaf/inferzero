@@ -28,7 +28,7 @@ struct Engine::ExpertSplit {
     zrt::Dev* dev = nullptr;
     std::unique_ptr<Engine> e;
     int sb = 0, f0 = 0, up = 0;             // (its superblocks of hidden rows, the first of them, an expert's up bytes)
-    std::vector<cl_mem> w, tab;             // [layer]
+    std::vector<cl_mem> w, tab;             // [layer] (the last one the drafter's, a file of its own)
     std::vector<cl_mem> in_m, out_m;        // [stage]
     cl_mem block = nullptr, view[kParts] = {};  // (a small job's input in one copy)
     std::vector<std::atomic<uint64_t>> done;    // [stage]
@@ -38,6 +38,7 @@ struct Engine::ExpertSplit {
   std::vector<std::unique_ptr<Slot>> slots;
   std::vector<std::unique_ptr<Worker>> workers;  // [stage's GPU]
   int EL = 0, NU = 0, NE = 0, M = 0;
+  bool mtp = false;  // (the drafter's experts too)
   size_t at_s[kParts] = {}, at_b[kParts] = {};  // (the parts' places: up to 8 rows, a chunk)
   ze_event_pool_handle_t pool = nullptr;
   std::vector<ze_event_handle_t> evs;  // [stage x kEv]
@@ -178,7 +179,7 @@ struct Engine::ExpertSplit {
       auto w = std::make_unique<Worker>();
       w->dev = twin(*devs[r]);
       w->sb = sb[r], w->f0 = f0;
-      w->w.assign(hp.n_layer, nullptr), w->tab.assign(hp.n_layer, nullptr);
+      w->w.assign(hp.n_layer + 1, nullptr), w->tab.assign(hp.n_layer + 1, nullptr);
       w->done = std::vector<std::atomic<uint64_t>>(S);
       zrt::cur = w->dev;
       // (an engine of one MoE layer for its kernels and scratch buffers: no context to speak of, a token cache)
@@ -196,7 +197,8 @@ struct Engine::ExpertSplit {
       for (int i = 0; i + 1 < kParts; ++i) w->view[i] = w->e->from(w->block, at_s[i]);
       workers.push_back(std::move(w));
     }
-    load(es[0], hp, Fx);
+    mtp = es[S - 1]->mtp_ext_ && !es[S - 1]->mtp_own_;
+    load(es[0], es[S - 1], hp, Fx);
     std::vector<ze_device_handle_t> ds;
     for (zrt::Dev* d : devs) ds.push_back(d->dev);
     ze_event_pool_desc_t pd{ZE_STYPE_EVENT_POOL_DESC, nullptr, 0x1 /* host visible */, (uint32_t)(S * kEv)};
@@ -215,7 +217,7 @@ struct Engine::ExpertSplit {
                     workers[r]->e->gpu_bytes / 1073741824.0);
   }
   // the slices, a layer at a time for all the GPUs: the file is read once
-  void load(Engine* e0, const Hparams& hp, int Fx) {
+  void load(Engine* ef, Engine* el, const Hparams& hp, int Fx) {
     const int S = (int)workers.size(), fs = Fx / 256, ks = EL / 256;
     std::vector<std::vector<uint8_t>> h(S);
     // (ARC_EXPERT_SPLIT_CACHE=file: the cut slices kept there, for these superblocks a GPU, made at the first load. For tests)
@@ -230,8 +232,12 @@ struct Engine::ExpertSplit {
     FILE* wr = cf.empty() || rd ? nullptr : fopen((cf + ".part").c_str(), "wb");
     struct Close { FILE *&r, *&w; ~Close() { if (r) fclose(r); if (w) fclose(w); } } close_files{rd, wr};
     if (rd) zlog::eprintf("inferzero: ARC_EXPERT_SPLIT: slices from %s\n", cf.c_str());
-    for (int l = 0; l < hp.n_layer; ++l) {
-      if (!hp.moe_layer(l)) continue;
+    FILE *const rd0 = rd, *const wr0 = wr;
+    for (int l = 0; l < hp.n_layer + (mtp ? 1 : 0); ++l) {
+      const bool dr = l == hp.n_layer;
+      if (!dr && !hp.moe_layer(l)) continue;
+      Engine* const e0 = dr ? el : ef;
+      FILE *const rd = dr ? nullptr : rd0, *const wr = dr ? nullptr : wr0;  // (the drafter's: cut at every load)
       const std::string p = "blk." + std::to_string(l) + ".";
       const GgufTensor &u = e0->T(p + "ffn_up_exps.weight"), &d = e0->T(p + "ffn_down_exps.weight");
       const size_t bb = gguf_sb_bytes(u.type), bp = raw_padded_sb_bytes(u.type);
@@ -437,7 +443,7 @@ inline void Engine::xs_run(int il, cl_mem xt, int F, int up_bytes, int T, int Mp
 }
 // a latent layer's experts over all the GPUs (routed, its rows quantized in aq_), their sum into lat_; false: not split
 inline bool Engine::xs_moe(Layer& L, int T, int Mp) {
-  if (!xs_ || L.il < 0 || L.il >= hp.n_layer) return false;
+  if (!xs_ || L.il < 0 || L.il >= hp.n_layer + (xs_->mtp ? 1 : 0)) return false;
   ExpertSplit& x = *xs_;
   ExpertSplit::Slot& s = *x.slots[xs_stage_];
   const bool lg = ExpertSplit::log_on() && T > 8;
@@ -465,7 +471,7 @@ inline bool Engine::xs_moe(Layer& L, int T, int Mp) {
   ZE_CHECK(zeCommandListAppendBarrier(zrt::imm(), s.ready, 0, nullptr));
   if (lg) zrt::sync(), tm.a += ExpertSplit::lap(t0), ++tm.n;
   if (ls) ta.a += ExpertSplit::lap(t0), ++ta.n;
-  s.il = L.il, s.T = T, s.Mp = Mp, s.sh = hyb_ ? hyb_->sh_who[L.il] : -1;
+  s.il = L.il, s.T = T, s.Mp = Mp, s.sh = hyb_ && L.il < hp.n_layer ? hyb_->sh_who[L.il] : -1;
   const uint64_t q = s.seq.load(std::memory_order_relaxed) + 1;
   s.seq.store(q, std::memory_order_release);
   for (auto& w : x.workers)
