@@ -169,7 +169,10 @@
         my_ = buf(S * hp.exp_embd() * 4);
       }
       mhq_ = buf(S * F * (q2_ ? 2 : 1));
-      mhsc_ = buf(S * (F / 32) * 4 * (q2_ ? 2 : 1));
+      // (a block of 32 values' scales S floats apart, whatever the rows: a stage that runs its own slice of the split experts
+      //  needs the slice's whole width here, not xs_ff's; too small, moe_quant wrote past it, 2026-12-29)
+      const size_t Fs = opt.xs_ff > 0 && !opt.xs_worker ? (size_t)few_rows.p : F;
+      mhsc_ = buf(S * (Fs / 32) * 4 * (q2_ ? 2 : 1));
       if (q2_) {  // (two-pass mode: the down input's residual at these offsets; the up projection apart from the gate)
         q2m_hq_ = S * F;
         q2m_sc_ = S * (F / 32) * 4;

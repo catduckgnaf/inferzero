@@ -326,11 +326,6 @@ struct Engine::ExpertSplit {
       for (int r = 0; r < S; ++r)
         for (cl_mem t : workers[r]->tab)
           if (t) devs[r]->mems.insert(t);  // (xs_moe: the stage's own slice)
-    // (the slices are found through the table, not kernel arguments: another engine's queue faulted on them, 2026-12-29)
-    if (async_on())
-      for (int r = 0; r < S; ++r)
-        for (cl_mem m : workers[r]->w)
-          if (m) ZE_CHECK(zeContextMakeMemoryResident(zrt::ctx_of(*devs[r]), devs[r]->dev, m->ptr, m->size));
     for (int r = 0; r < S; ++r) workers[r]->th = std::thread([this, r] { work(r); });
     for (int r = 0; r < S; ++r)
       zlog::eprintf("inferzero: ARC_EXPERT_SPLIT: GPU %d hidden rows %d-%d of %d of every expert, %.2f GiB with its worker\n",
@@ -534,6 +529,11 @@ inline void Engine::xs_run(int il, cl_mem xt, int F, int up_bytes, int T, int Mp
   } slice{*this, hp.n_ff_exp, hp.n_ff_exp_pad};
   hp.n_ff_exp = hp.n_ff_exp_pad = F;
   xs_tab_ = xt, xs_dn_ = up_bytes;
+  // (its scratch buffers hold this many rows of this width: a launch past one of them overwrites what lies behind it)
+  const size_t n = (size_t)T * hp.n_expert_used, S = (size_t)slots_;
+  if (n > S || mh_->size < n * F * 4 || mhq_->size < n * F || mhsc_->size < S * (F / 32) * 4 ||
+      my_->size < n * hp.n_embd_exp * 4 || dst->size < (size_t)T * hp.n_embd_exp * 4)
+    throw std::runtime_error("ARC_EXPERT_SPLIT: scratch too small for " + std::to_string(T) + " rows of " + std::to_string(F));
   Layer L;
   L.il = il;
   L.ex_type[0] = L.ex_type[1] = L.ex_type[2] = GGML_MXFP4;
