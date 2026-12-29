@@ -17,7 +17,7 @@ struct Engine::ExpertSplit {
   // a stage's hand-off: one job at a time, its input and the workers' sums in host memory
   struct Slot {
     std::atomic<uint64_t> seq{0};
-    int il = 0, T = 0, Mp = 0;
+    int il = 0, T = 0, Mp = 0, sh = -1;  // (sh: the stage whose GPU runs this layer's shared expert beside, ARC_HYBRID)
     ze_event_handle_t ready = nullptr;
     char* in = nullptr;
     float* out = nullptr;  // [worker][chunk x EL]
@@ -33,6 +33,7 @@ struct Engine::ExpertSplit {
     cl_mem block = nullptr, view[kParts] = {};  // (a small job's input in one copy)
     std::vector<std::atomic<uint64_t>> done;    // [stage]
     std::thread th;
+    Hybrid::Gate gate;
   };
   std::vector<std::unique_ptr<Slot>> slots;
   std::vector<std::unique_ptr<Worker>> workers;  // [stage's GPU]
@@ -320,17 +321,22 @@ struct Engine::ExpertSplit {
   void job(Worker& w, Slot& s, int stage, int r) {
     const int T = s.T, Mp = s.Mp;
     const auto t0 = Clock::now();
-    // (ARC_SPLIT_WAIT=1, a reply: queued behind the event; not on the stage's own GPU, whose queue runs first)
-    const bool gw = T <= 8 && r != stage && Hybrid::gpu_wait();
-    if (gw) ZE_CHECK(zeCommandListAppendBarrier(zrt::imm(), nullptr, 1, &s.ready));
-    for (long n = 1; !gw; ++n) {
+    // (ARC_SPLIT_WAIT=1, a reply: queued behind the gate at once. Not on the stage's own GPU nor on the one that runs this
+    //  layer's shared expert, whose other queue must go first)
+    struct Open { Hybrid::Gate& g; ~Open() { g.open(); } } opened{w.gate};
+    const bool gw = T <= 8 && r != stage && r != s.sh && Hybrid::Gate::on() && ++w.gate.jobs > 256;
+    if (gw) w.gate.shut();
+    const auto arrive = [&] {
+    for (long n = 1;; ++n) {
       const ze_result_t x = zeEventHostSynchronize(s.ready, 0);
       if (x == ZE_RESULT_SUCCESS) break;
       if (x != ZE_RESULT_NOT_READY) ZE_CHECK(x);
-      if (quit || failed) return;
+      if (quit || failed) throw std::runtime_error("stopped");
       if (n % 4096 == 0 && Clock::now() - t0 > std::chrono::seconds(120)) throw std::runtime_error("the input did not come within 120 s");
       _mm_pause();
     }
+    };
+    if (!gw) arrive();
     const bool lg = log_on() && T > 8, ls = log_on() && T <= 8;
     auto t1 = Clock::now();
     if (ls) rw[r].a += std::chrono::duration<double, std::milli>(t1 - t0).count(), ++rw[r].n;
@@ -358,6 +364,11 @@ struct Engine::ExpertSplit {
       copy(e.lat_, w.out_m[stage], 0, out, (size_t)T * EL * 4);
     }
     if (ls) rw[r].b += lap(t1);
+    if (gw) {
+      arrive();
+      w.gate.open();
+      if (ls) rw[r].a += lap(t1);
+    }
     zrt::sync();
     if (ls) rw[r].c += lap(t1);
     if (lg) tw[r].d += lap(t1);
@@ -454,7 +465,7 @@ inline bool Engine::xs_moe(Layer& L, int T, int Mp) {
   ZE_CHECK(zeCommandListAppendBarrier(zrt::imm(), s.ready, 0, nullptr));
   if (lg) zrt::sync(), tm.a += ExpertSplit::lap(t0), ++tm.n;
   if (ls) ta.a += ExpertSplit::lap(t0), ++ta.n;
-  s.il = L.il, s.T = T, s.Mp = Mp;
+  s.il = L.il, s.T = T, s.Mp = Mp, s.sh = hyb_ ? hyb_->sh_who[L.il] : -1;
   const uint64_t q = s.seq.load(std::memory_order_relaxed) + 1;
   s.seq.store(q, std::memory_order_release);
   for (auto& w : x.workers)

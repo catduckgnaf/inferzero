@@ -71,6 +71,7 @@ struct Engine::Hybrid {
   uint64_t ev_n = 0;
   ze_event_handle_t ready = nullptr;
   void make_events() {
+    gates.resize(cards.size());
     std::vector<ze_device_handle_t> ds;
     for (auto& c : cards) ds.push_back(c->dev->dev);
     ze_event_pool_desc_t pd{ZE_STYPE_EVENT_POOL_DESC, nullptr, 0x1 /* host visible */, (uint32_t)kEv};
@@ -82,16 +83,41 @@ struct Engine::Hybrid {
       evs.push_back(e);
     }
   }
-  // (ARC_SPLIT_WAIT=1: a helper queues its part behind the input's event at once: its GPU waits, not its thread)
-  static bool gpu_wait() {
-    static const bool v = getenv("ARC_SPLIT_WAIT") && atoi(getenv("ARC_SPLIT_WAIT")) != 0;
-    return v;
-  }
-  void await_input() {
-    if (gpu_wait()) {
-      ZE_CHECK(zeCommandListAppendBarrier(zrt::imm(), nullptr, 1, &ready));
-      return;
+  // (ARC_SPLIT_WAIT=1: a helper queues its part behind a gate, an event of its own GPU that its thread opens when the input
+  //  has come: the queueing runs beside the input's wait. The first jobs without: a kernel's first use may wait inside)
+  struct Gate {
+    ze_event_pool_handle_t pool = nullptr;
+    std::vector<ze_event_handle_t> ev;
+    uint64_t n = 0, jobs = 0;
+    ze_event_handle_t shut_ = nullptr;
+    static bool on() {
+      static const bool v = getenv("ARC_SPLIT_WAIT") && atoi(getenv("ARC_SPLIT_WAIT")) != 0;
+      return v;
     }
+    // (the calling thread's GPU: what it queues from here on waits)
+    void shut() {
+      if (!pool) {
+        ze_event_pool_desc_t pd{ZE_STYPE_EVENT_POOL_DESC, nullptr, 0x1 /* host visible */, 8};
+        ZE_CHECK(zeEventPoolCreate(zrt::ctx_of(*zrt::cur), &pd, 1, &zrt::cur->dev, &pool));
+        for (uint32_t i = 0; i < 8; ++i) {
+          ze_event_desc_t ed{ZE_STYPE_EVENT_DESC, nullptr, i, 0x4 /* host scope */, 0x4};
+          ze_event_handle_t e = nullptr;
+          ZE_CHECK(zeEventCreate(pool, &ed, &e));
+          ev.push_back(e);
+        }
+      }
+      ze_event_handle_t e = ev[n++ % 8];
+      ZE_CHECK(zeEventHostReset(e));
+      ZE_CHECK(zeCommandListAppendBarrier(zrt::imm(), nullptr, 1, &e));
+      shut_ = e;
+    }
+    void open() {
+      if (shut_) zeEventHostSignal(shut_);
+      shut_ = nullptr;
+    }
+  };
+  std::vector<Gate> gates;  // [GPU]
+  void await_input() {
     const auto t0 = Clock::now();
     for (long n = 1;; ++n) {
       const ze_result_t x = zeEventHostSynchronize(ready, 0);
@@ -203,7 +229,11 @@ struct Engine::Hybrid {
       seen = s;
       if (r != owner && (kind != Shexp || r == who) && !failed.load()) {
         try {
-          await_input();
+          Gate& g = gates[r];
+          struct Open { Gate& g; ~Open() { g.open(); } } opened{g};  // (never left shut)
+          const bool ahead = Gate::on() && ++g.jobs > 256;
+          if (ahead) g.shut();
+          else await_input();
           const auto t0 = Clock::now();
           Engine& e = *c.e;
           const int T0 = e.cur_T_;
@@ -223,6 +253,7 @@ struct Engine::Hybrid {
           } else {
             slices(c);
           }
+          if (ahead) await_input(), g.open();
           zrt::sync();
           e.cur_T_ = T0;
           if (kind == Qkvz) us_help[r] += us(t0, Clock::now()), ++n_help[r];
