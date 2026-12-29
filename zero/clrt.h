@@ -178,6 +178,11 @@ struct cl_buffer_region { size_t origin, size; };
 // server's threads, Whisper / Qwen3-ASR, the expert prefetch); a multi-GPU shard's thread sets its own (engine_tp.h).
 namespace zrt {
 struct Mapping;
+// (ARC_SPLIT_PRIO, zero/mgpu/engine_xsplit.h: bit 1 the GPUs' own lists at low priority, so the workers' short jobs go first)
+inline uint32_t list_prio() {
+  static const uint32_t v = getenv("ARC_SPLIT_PRIO") && (atoi(getenv("ARC_SPLIT_PRIO")) & 1) ? 1u /* low */ : 0u;
+  return v;
+}
 struct Dev {
   ze_device_handle_t dev = nullptr;
   ze_command_list_handle_t cl = nullptr;
@@ -3073,7 +3078,7 @@ struct ClRt {
     ze_context_desc_t cd{ZE_STYPE_CONTEXT_DESC, nullptr, 0};
     ZE_CHECK(zeContextCreate(drvh, &cd, &zrt::ctx));  // (every GPU of the driver: host memory they all reach)
     zrt::driver = drvh;
-    ze_command_queue_desc_t qd{ZE_STYPE_COMMAND_QUEUE_DESC, nullptr, 0, 0, 2 /* in order */, 2 /* asynchronous */, 0};
+    ze_command_queue_desc_t qd{ZE_STYPE_COMMAND_QUEUE_DESC, nullptr, 0, 0, 2 /* in order */, 2 /* asynchronous */, zrt::list_prio()};
     ZE_CHECK(zeCommandListCreateImmediate(zrt::ctx, zrt::dev0.dev, &qd, &zrt::dev0.cl));
     // (its lists' order by its kind; sync_cl_order makes cl so at the first engine)
     zrt::unord_for(zrt::dev0, zrt::kind_for(zrt::dev0.dev));
@@ -3336,7 +3341,7 @@ struct ClRt {
       if (sim && i < (int)qs.size()) d->q_ord = qs[i].first, d->q_idx = qs[i].second;
       d->cl_unordered = zrt::want_cl_unordered(*d);
       ze_command_queue_desc_t qd{ZE_STYPE_COMMAND_QUEUE_DESC, nullptr, (uint32_t)d->q_ord, (uint32_t)d->q_idx,
-                                 d->cl_unordered ? 0u : 2u /* in order */, 2 /* asynchronous */, 0};
+                                 d->cl_unordered ? 0u : 2u /* in order */, 2 /* asynchronous */, zrt::list_prio()};
       ZE_CHECK(zeCommandListCreateImmediate(zrt::ctx_of(*d), d->dev, &qd, &d->cl));
       if (sim) zlog::eprintf("inferzero: ARC_TP_SIM: shard %d on queue group %d, queue %d\n", i, d->q_ord, d->q_idx);
       zrt::devs.push_back(d);
@@ -3382,7 +3387,7 @@ struct ClRt {
       d->zctx_iso = true;
       d->cl_unordered = zrt::want_cl_unordered(*d);
       ze_command_queue_desc_t qd{ZE_STYPE_COMMAND_QUEUE_DESC, nullptr, (uint32_t)d->q_ord, (uint32_t)d->q_idx,
-                                 d->cl_unordered ? 0u : 2u /* in order */, 2 /* asynchronous */, 0};
+                                 d->cl_unordered ? 0u : 2u /* in order */, 2 /* asynchronous */, zrt::list_prio()};
       ZE_CHECK(zeCommandListCreateImmediate(zrt::ctx_of(*d), d->dev, &qd, &d->cl));
     }
     return true;

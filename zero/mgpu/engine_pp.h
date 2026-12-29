@@ -1068,6 +1068,8 @@ inline size_t pp_pipe_seg_for(const Engine& last) {
   if (!last.pp_front_ || !last.pp_front_->pipe_ok()) return 0;
   const size_t step = (size_t)std::max(1, last.pp_front_->pipe_step());
   // (several slots: a request that arrives waits for the call's end, so not the whole prompt)
-  if (last.opt.slots > 1) return 8 * step;
+  // (ARC_PP_PIPE_SEG=n: calls of n steps, 8 unset; more keep more GPUs busy between two calls, and a newcomer waits longer)
+  static const int seg = getenv("ARC_PP_PIPE_SEG") ? std::clamp(atoi(getenv("ARC_PP_PIPE_SEG")), 1, 64) : 8;
+  if (last.opt.slots > 1) return (size_t)seg * step;
   return std::max<size_t>(4 * step, ((size_t)std::max(0, last.ctx) + step - 1) / step * step);
 }

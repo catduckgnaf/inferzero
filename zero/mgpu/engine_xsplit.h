@@ -123,7 +123,8 @@ struct Engine::ExpertSplit {
     d->cl_unordered = a.cl_unordered;
     memcpy(d->pci, a.pci, sizeof d->pci);
     ze_command_queue_desc_t qd{ZE_STYPE_COMMAND_QUEUE_DESC, nullptr, (uint32_t)a.q_ord, (uint32_t)a.q_idx,
-                               d->cl_unordered ? 0u : 2u /* in order */, 2 /* asynchronous */, 0};
+                               d->cl_unordered ? 0u : 2u /* in order */, 2 /* asynchronous */,
+                               getenv("ARC_SPLIT_PRIO") && (atoi(getenv("ARC_SPLIT_PRIO")) & 2) ? 2u /* high */ : 0u};
     ZE_CHECK(zeCommandListCreateImmediate(zrt::ctx_of(*d), d->dev, &qd, &d->cl));
     return d;
   }
