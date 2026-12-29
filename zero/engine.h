@@ -256,6 +256,7 @@ struct EngineOptions {
   // an engine beside the chat model (the server's Qwen3-ASR): leaves the GPU's ARC_BATCH default alone
   bool side = false;
   double expert_cache_gb = 0, expert_cache_pct = 0;
+  int xs_ff = 0;  // (ARC_EXPERT_SPLIT: the experts' scratch buffers for this many hidden rows; 0: the model's)
   // RAM tier between the expert cache and the SSD (zero/expert_store.h set_ram), GiB: < 0 automatic (a GPU with
   // memory of its own: the free RAM less 16 GiB, shared by a split model's GPUs; an iGPU: none), 0 none
   double expert_ram_gb = -1;

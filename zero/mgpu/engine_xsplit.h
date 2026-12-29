@@ -126,6 +126,7 @@ struct Engine::ExpertSplit {
       wo.mtp = wo.mtp_block = false, wo.mtp_model.clear(), wo.mtp_vocab = 0, wo.dflash.clear();
       wo.ctx = 512, wo.slots = 1, wo.npu = 0, wo.stream_reserve = 0;
       wo.expert_cache_gb = 0.25, wo.expert_cache_pct = 0, wo.expert_ram_gb = 0;
+      wo.xs_ff = std::max(1, sb[r]) * 256;
       w->e = std::make_unique<Engine>(path, wo);
       if (w->e->max_chunk != M) throw std::runtime_error("the workers' chunk differs");
       for (int s = 0; s < S; ++s)

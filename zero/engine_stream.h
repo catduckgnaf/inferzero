@@ -776,6 +776,7 @@
   void size_expert_cache() {
     const double GiB = 1073741824.0;
     const uint64_t all = xc_->all_bytes();
+    xc_->few = xs_on() && hp.n_embd_exp > 0;
     uint64_t want = expert_cache_want(true, *xc_);
     // at least one layer's worth of slots per pool (the experts of a few verification tokens must fit)
     want = std::max<uint64_t>(want, xc_->min_bytes());

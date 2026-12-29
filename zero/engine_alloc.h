@@ -2,6 +2,12 @@
 // class is the same text), not a header of its own: the activation buffers and the memory plan (alloc_buffers).
 
   void alloc_buffers() {
+    struct FewRows {  // (EngineOptions::xs_ff, as long as the buffers are made)
+      Hparams& h;
+      int f, p;
+      ~FewRows() { h.n_ff_exp = f, h.n_ff_exp_pad = p; }
+    } few_rows{hp, hp.n_ff_exp, hp.n_ff_exp_pad};
+    if (opt.xs_ff > 0) hp.n_ff_exp = hp.n_ff_exp_pad = opt.xs_ff;
     const size_t M = max_chunk;
     // (GPU 0 of a split with --mtp: the MTP layer runs on the model's whole head / FFN counts, so its scratch is that large)
     const int nh_a = std::max(hp.n_head, mtp_g_nh_), nkv_a = std::max(hp.n_head_kv, mtp_g_nkv_), ff_a = std::max(hp.n_ff, mtp_g_ff_);
