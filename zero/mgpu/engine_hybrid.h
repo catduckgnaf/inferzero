@@ -98,7 +98,7 @@ struct Engine::Hybrid {
     void shut() {
       if (!pool) {
         ze_event_pool_desc_t pd{ZE_STYPE_EVENT_POOL_DESC, nullptr, 0x1 /* host visible */, 8};
-        ZE_CHECK(zeEventPoolCreate(zrt::ctx_of(*zrt::cur), &pd, 1, &zrt::cur->dev, &pool));
+        ZE_CHECK(zeEventPoolCreate(zrt::C(), &pd, 1, &zrt::D().dev, &pool));
         for (uint32_t i = 0; i < 8; ++i) {
           ze_event_desc_t ed{ZE_STYPE_EVENT_DESC, nullptr, i, 0x4 /* host scope */, 0x4};
           ze_event_handle_t e = nullptr;

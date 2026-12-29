@@ -510,6 +510,10 @@ struct Engine::ExpertSplit {
     zrt::Dev* const cur = zrt::cur;
     for (auto& w : workers) zrt::cur = w->dev, w->e.reset();
     zrt::cur = cur;
+    for (auto& s : slots) {
+      for (ze_event_handle_t e : s->opens) zeEventDestroy(e);
+      if (s->open_pool) zeEventPoolDestroy(s->open_pool);
+    }
     for (ze_event_handle_t e : evs) zeEventDestroy(e);
     if (pool) zeEventPoolDestroy(pool);
   }
@@ -613,7 +617,7 @@ inline bool Engine::xs_moe(Layer& L, int T, int Mp) {
   if (T <= 8 && ExpertSplit::async_on() && W > 1 && !profile) {
     if (!s.open_pool) {
       ze_event_pool_desc_t pd{ZE_STYPE_EVENT_POOL_DESC, nullptr, 0x1 /* host visible */, 2 * (uint32_t)ExpertSplit::kRing};
-      ZE_CHECK(zeEventPoolCreate(zrt::ctx_of(*zrt::cur), &pd, 1, &zrt::cur->dev, &s.open_pool));
+      ZE_CHECK(zeEventPoolCreate(zrt::C(), &pd, 1, &zrt::D().dev, &s.open_pool));
       for (uint32_t i = 0; i < 2 * (uint32_t)ExpertSplit::kRing; ++i) {
         ze_event_desc_t ed{ZE_STYPE_EVENT_DESC, nullptr, i, 0x4 /* host scope */, 0x4};
         ze_event_handle_t e = nullptr;
