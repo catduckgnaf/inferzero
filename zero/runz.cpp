@@ -543,12 +543,15 @@ static int run_pp(const std::string& model, const EngineOptions& eo, int gpus, c
   for (int r = 0; r < runs; ++r) {
     if (bench_pp > 0) el.reset();
     for (int s = 0; s < pp.stages(); ++s) pp.stage(s).profile = prof && !prof_gen && r == runs - 1;
+    for (int s = 0; s < pp.stages(); ++s)
+      if (Engine* w = pp.xs_worker(s)) w->profile = pp.stage(s).profile;
     const auto t0 = std::chrono::steady_clock::now();
     lg = el.forward(prompt.data(), (int)prompt.size());
     const double ms = ms_since(t0);
     printf("pp%zu run %d: %.1f ms  ->  %.1f tokens/s%s%s\n", prompt.size(), r, ms, prompt.size() / ms * 1000.0,
            bench_note(bench_pp, toks), prof && !prof_gen && r == runs - 1 ? " (profiled)" : "");
   }
+  pp.xs_log();
   // (each stage's table on its own GPU: the bandwidth and int8 probes run there and are kept under its id, as the
   //  tensor split's shard_tables; audit 2026-11-30 #1)
   auto stage_tables = [&](const char* what, const char* note) {
@@ -558,10 +561,13 @@ static int run_pp(const std::string& model, const EngineOptions& eo, int gpus, c
       pp.stage(s).profile = false;
       if (note) printf("%s", note);
       print_split_prof(pp.stage(s), what, s);
+      if (Engine* w = pp.xs_worker(s)) w->profile = false, print_split_prof(*w, "expert split, worker", s);
     }
     zrt::cur = saved;
   };
   if (prof && !prof_gen) stage_tables("prompt, stage", nullptr);
+  for (int s = 0; s < pp.stages(); ++s)
+    if (Engine* w = pp.xs_worker(s)) w->profile = prof_gen;
   for (int s = 0; s < pp.stages(); ++s) pp.stage(s).profile = prof_gen;  // (--prof-gen: the generation steps below)
   if (bench_pp <= 0) {
     std::vector<std::pair<int, float>> tk;
