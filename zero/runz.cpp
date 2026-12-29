@@ -532,6 +532,46 @@ static int run_pp(const std::string& model, const EngineOptions& eo, int gpus, c
                    "@" + pp.stage(r).gpu_id();
     el.warm_up_once(prompt[0], false, split_key);
   }
+  // (ARC_LAYERS_KL=REF: the first half of the tokens as a prompt, the rest in passes of ARC_LAYERS_KL_T rows with the
+  //  text's own tokens as accepted drafts, against a reference of every position (--kl-ref's file); needs --mtp)
+  if (const char* kr = getenv("ARC_LAYERS_KL"); kr && *kr) {
+    const size_t V = (size_t)el.hp.n_vocab, n = prompt.size(), half = n / 2;
+    const std::vector<float> ref = read_kl_ref(kr, V);
+    const int T = getenv("ARC_LAYERS_KL_T") ? std::max(1, atoi(getenv("ARC_LAYERS_KL_T"))) : 4;
+    if (ref.size() != V * n || !el.has_mtp || T > 1 + el.opt.mtp_drafts || half < 1) {
+      zlog::eprintf("ARC_LAYERS_KL: needs a reference of every position, --mtp and --mtp-drafts %d\n", T - 1);
+      return 1;
+    }
+    std::vector<double> k;
+    size_t agree = 0;
+    const auto row = [&](const float* l, size_t r) {
+      const float* rr = ref.data() + r * V;
+      const double mx = *std::max_element(l, l + V);
+      double z = 0, kl = 0;
+      for (size_t i = 0; i < V; ++i) z += std::exp((double)l[i] - mx);
+      for (size_t i = 0; i < V; ++i)
+        if (rr[i] > -1e30f) kl += std::exp((double)rr[i]) * (rr[i] - (l[i] - mx - std::log(z)));
+      k.push_back(kl + kl_tail(l, rr));
+      agree += (std::max_element(l, l + V) - l) == (std::max_element(rr, rr + V) - rr);
+      kl_flip(r, l, rr, V);
+    };
+    row(el.forward(prompt.data(), (int)half).data(), half - 1);
+    for (size_t r = half; r < n;) {
+      const int t = (int)std::min((size_t)T, n - r);
+      const std::vector<int> d(prompt.begin() + r + 1, prompt.begin() + r + t);
+      const std::vector<float>& l = el.verify(prompt[r], d);
+      for (int i = 0; i < t; ++i) row(l.data() + (size_t)i * V, r + i);
+      el.verify_done(t - 1);
+      r += t;
+    }
+    double sum = 0;
+    for (double v : k) sum += v;
+    std::sort(k.begin(), k.end());
+    printf("KL layers, %d rows a pass (ref || inferzero) = %.5f (mean over %zu positions, median %.5f, max %.5f), "
+           "top-1 agreement %zu/%zu%s\n", T, sum / k.size(), k.size(), k[k.size() / 2], k.back(), agree, k.size(),
+           kl_ties().c_str());
+    return 0;
+  }
   if (bench_pp > 0) el.forward(prompt.data(), std::min((int)prompt.size(), 64));  // warm-up (kernels, page-in)
   if (bench_pp > 0) {  // (the PLE table's warm-up done before timing: Engine::ple_warm_wait)
     double w = 0;
