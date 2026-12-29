@@ -36,8 +36,8 @@ struct Engine::Hybrid {
     std::vector<std::vector<Piece>> layers;  // [layer]
     std::vector<GpuWeight> up_sh, down_sh;  // [layer] (of the layers this GPU helps with)
     std::vector<Rows> ff_up, ff_dn;  // [layer] (the dense FFN layers' slices)
-    GpuWeight head;
-    int head0 = 0;  // (its first row)
+    GpuWeight head, dhead;
+    int head0 = 0, dhead0 = 0;  // (their first rows)
     std::thread th;
     std::atomic<uint64_t> done{0};
     // (the host buffers as this GPU's: the runtime takes a kernel argument for a buffer only if its own GPU knows it)
@@ -50,13 +50,14 @@ struct Engine::Hybrid {
   float* out = nullptr;  // [8 x C][8 x Di]
   size_t o_sc = 0, o_end = 0;
   // the job: written by the layer's GPU's thread before seq
-  enum Kind { Qkvz, Shexp, Head, FfUp, FfDn };
+  enum Kind { Qkvz, Shexp, Head, DHead, FfUp, FfDn };
   Kind kind = Qkvz;
   int il = 0, T = 0, Mp = 0, owner = 0;
   int who = -1;  // (Shexp: the GPU that runs it)
   std::vector<int> sh_who;  // [layer]: that GPU, -1 none
   int F = 0;                // (the dense FFN's width, 0: not split)
-  int NV = 0;               // (the head's rows, 0: not split)
+  std::vector<int> cut;     // [S + 1]: each stage's slice in [q|k|v|z]
+  int NV = 0, ND = 0;       // (the head's and draft head's rows, 0: not split)
   float* hout = nullptr;    // [8 x NV]
   double us_shw = 0, us_head = 0;
   uint64_t n_shw = 0, n_head = 0;
@@ -249,6 +250,8 @@ struct Engine::Hybrid {
             copy(e.hco_, c.out_m, 0, 0, (size_t)T * E * 4);
           } else if (kind == Head) {
             if (c.head.N) put_rows(e, "hyb_head", c.head, c.hout_m, 0, NV, c.head0);
+          } else if (kind == DHead) {
+            if (c.dhead.N) put_rows(e, "hyb_dhead", c.dhead, c.hout_m, 0, ND, c.dhead0);
           } else if (kind == FfUp || kind == FfDn) {
             const Rows& w = kind == FfUp ? c.ff_up[il] : c.ff_dn[il];
             if (w.w.N) put_rows(e, kind == FfUp ? "hyb_up" : "hyb_down", w.w, c.out_m, 0, kind == FfUp ? F : E, w.off);
@@ -299,7 +302,7 @@ struct Engine::Hybrid {
     double sum = 0, acc = 0;
     for (double x : sh) sum += x;
     if (!(sum > 0)) throw std::runtime_error("ARC_HYBRID_SHARES: a share above 0");
-    std::vector<int> cut(S + 1, 0);
+    cut.assign(S + 1, 0);
     for (int r = 0; r < S; ++r) {
       acc += sh[r];
       cut[r + 1] = r + 1 == S ? W : std::min(W, (int)(W * acc / sum / 128 + 0.5) * 128);
@@ -394,6 +397,34 @@ struct Engine::Hybrid {
         hout = (float*)zrt::host_alloc((size_t)8 * NV * 4);
       }
     }
+    // the draft head's rows (ARC_MTP_VOCAB, parts & 16): gathered from output.weight via draft_ids_, bit for bit
+    if ((parts() & 16) && es[S - 1]->draft_head_on()) {
+      const GgufTensor& t = Engine::mat(es[S - 1]->T("output.weight"));
+      const std::vector<int>& ids = es[S - 1]->draft_ids_;
+      const int N = (int)ids.size();
+      if (t.type == GGML_Q8_0 && (int)t.dims[0] == E && N > 0 && (NV == 0 || N <= NV)) {
+        const size_t rb = t.nbytes / (size_t)t.dims[1];
+        acc = 0;
+        for (int r = 0, a = 0; r < S; ++r) {
+          acc += sh[r];
+          const int b = r + 1 == S ? N : std::min(N, (int)(N * acc / sum / 256 + 0.5) * 256);
+          Card& c = *cards[r];
+          zrt::cur = c.dev;
+          const size_t g0 = c.e->gpu_bytes;
+          c.dhead0 = a;
+          if (b > a) {
+            std::vector<uint8_t> rows((size_t)(b - a) * rb);
+            for (int i = a; i < b; ++i)
+              memcpy(rows.data() + (size_t)(i - a) * rb, t.data + (size_t)ids[i] * rb, rb);
+            c.dhead = c.e->make_weight(t.type, rows.data(), rows.size(), b - a, E);
+          }
+          held += c.e->gpu_bytes - g0;
+          a = b;
+        }
+        ND = N;
+        if (!hout) hout = (float*)zrt::host_alloc((size_t)8 * std::max(NV, ND) * 4);
+      }
+    }
     // the dense FFN layers' rows
     for (int l = 0; l < hp.n_layer && F; ++l) {
       if (hp.ffn_kind[l] != 1) continue;
@@ -424,7 +455,7 @@ struct Engine::Hybrid {
       zrt::cur = c->dev;
       c->in_m = zrt::wrap(in, o_end);
       c->out_m = zrt::wrap(out, (size_t)8 * W * 4);
-      if (hout) c->hout_m = zrt::wrap(hout, (size_t)8 * NV * 4);
+      if (hout) c->hout_m = zrt::wrap(hout, (size_t)8 * std::max(NV, ND) * 4);
     }
     make_events();
     for (int r = 0; r < S; ++r) cards[r]->th = std::thread([this, r] { work(r); });
@@ -500,6 +531,20 @@ inline bool Engine::hyb_head(int T, int Mp) {
   h.us_head += Hybrid::us(t0, Hybrid::Clock::now()), ++h.n_head;
   return true;
 }
+// the draft head (ARC_MTP_VOCAB, parts & 16) over all the GPUs into logits_; false: the caller's own
+inline bool Engine::hyb_draft_head(int T, int Mp) {
+  if (!hyb_takes(T, Mp) || !hyb_->ND || draft_head_.N != hyb_->ND) return false;
+  Hybrid& h = *hyb_;
+  Hybrid::Card& me = *h.cards[hyb_stage_];
+  h.put_input(*this, me, T, Mp);
+  const uint64_t s = h.post(Hybrid::DHead, 0, T, Mp, hyb_stage_, true);
+  if (me.dhead.N) linear("hyb_dhead", me.dhead, Mp, logits_, h.ND, me.dhead0, 0, true);
+  h.each_done(s, hyb_stage_, [&](int r) {
+    Hybrid::get_rows(me.hout_m, 0, logits_, h.ND, h.cards[r]->dhead0, h.cards[r]->dhead.N, T);
+  });
+  ++logits_gen_;
+  return true;
+}
 // q / k / v into bigc and the gate's rows into zc over all the GPUs; false: not this pass, the caller's own products
 inline bool Engine::hyb_qkvz(Layer& L, int T, int Mp, cl_mem bigc, cl_mem zc, bool a32) {
   if (!hyb_takes(T, Mp) || !(Hybrid::parts() & 1) || !hyb_layer(L)) return false;
@@ -516,10 +561,20 @@ inline bool Engine::hyb_qkvz(Layer& L, int T, int Mp, cl_mem bigc, cl_mem zc, bo
   for (const Hybrid::Piece& p : me.layers[L.il])  // (its own rows straight into place)
     linear(p.z ? "hyb_z" : "hyb_qkv", p.w, Mp, p.z ? zc : bigc, p.z ? h.Di : h.C, p.off, 0, a32);
   const auto t2 = Hybrid::Clock::now();
-  h.each_done(s, hyb_stage_, [&](int r) {
-    for (const Hybrid::Piece& p : h.cards[r]->layers[L.il])
-      Hybrid::get_rows(me.out_m, p.z ? (size_t)8 * h.C : 0, p.z ? zc : bigc, p.z ? h.Di : h.C, p.off, p.w.N, T);
-  });
+  const int lo = h.cut[hyb_stage_], hi = h.cut[hyb_stage_ + 1];
+  if ((Hybrid::parts() & 32) && !(h.C & 3) && !(h.Di & 3) && !(lo & 3) && !(hi & 3)) {
+    h.wait(s);
+    cl_kernel k = kernel("ops", "", "hyb_gather");
+    int C4 = h.C / 4, Di4 = h.Di / 4, lo4 = lo / 4, hi4 = hi / 4;
+    set_args(k, 0, me.out_m, bigc, zc, C4, Di4, lo4, hi4);
+    size_t gws[2] = {((size_t)(C4 + Di4) + 63) / 64 * 64, (size_t)T}, lws[2] = {64, 1};
+    run("hyb_gather", k, 2, gws, lws);
+  } else {
+    h.each_done(s, hyb_stage_, [&](int r) {
+      for (const Hybrid::Piece& p : h.cards[r]->layers[L.il])
+        Hybrid::get_rows(me.out_m, p.z ? (size_t)8 * h.C : 0, p.z ? zc : bigc, p.z ? h.Di : h.C, p.off, p.w.N, T);
+    });
+  }
   const auto t3 = Hybrid::Clock::now();
   if (tm) {
     zrt::sync();

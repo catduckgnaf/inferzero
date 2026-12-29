@@ -700,12 +700,15 @@ class PpEngine {
   };
   // waits until stage r may run chunk c; false: it runs no more (all done, cancelled or a stage failed)
   bool pipe_claim(int r, int c) {
+    static const int win = getenv("ARC_PP_PIPE_WIN") ? std::max(1, atoi(getenv("ARC_PP_PIPE_WIN"))) : 0;
     std::unique_lock<std::mutex> lk(pipe_mu_);
     pipe_cv_.wait(lk, [&] {
       return pipe_failed_ || c >= pipe_limit_ ||
-             ((r == 0 || pipe_cuts_[r - 1].filled > c) && (r + 1 == stages() || c < pipe_cuts_[r].freed + 2));
+             ((!win || pipe_active_ < win) &&
+              (r == 0 || pipe_cuts_[r - 1].filled > c) && (r + 1 == stages() || c < pipe_cuts_[r].freed + 2));
     });
     if (pipe_failed_ || c >= pipe_limit_) return false;
+    ++pipe_active_;
     if (r == 0) pipe_begun_ = c + 1;
     return true;
   }
@@ -741,6 +744,7 @@ class PpEngine {
       std::lock_guard<std::mutex> lk(pipe_mu_);
       if (r > 0) pipe_cuts_[r - 1].freed = c + 1;
       if (r + 1 < stages()) pipe_cuts_[r].filled = c + 1;
+      --pipe_active_;
     }
     pipe_cv_.notify_all();
   }
@@ -877,7 +881,7 @@ class PpEngine {
       std::lock_guard<std::mutex> lk(pipe_mu_);
       pipe_run_ = {tokens, n, step, outer_more, nch, std::move(ck_want)};
       for (PipeCut& k : pipe_cuts_) k.filled = k.freed = 0;
-      pipe_limit_ = nch, pipe_begun_ = 0, pipe_busy_ = S - 1;
+      pipe_limit_ = nch, pipe_begun_ = 0, pipe_busy_ = S - 1, pipe_active_ = 0;
       pipe_failed_ = false, pipe_err_ = nullptr, pipe_err_r_ = -1;
       ++pipe_gen_;
     }
@@ -929,7 +933,7 @@ class PpEngine {
   std::exception_ptr pipe_err_;
   int pipe_err_r_ = -1;
   uint64_t pipe_gen_ = 0;                            // (a new call)
-  int pipe_limit_ = 0, pipe_begun_ = 0, pipe_busy_ = 0;  // (chunks to run, begun by stage 0; workers still in the call)
+  int pipe_limit_ = 0, pipe_begun_ = 0, pipe_busy_ = 0, pipe_active_ = 0;  // (chunks to run, begun by stage 0; workers still in the call)
   bool pipe_failed_ = false, pipe_stop_ = false, pipe_enabled_ = false, pipe_jit_ = false;
   mutable std::atomic<bool> pipe_said_{false};  // (pipe_experts_ok's line)
   // segment k's stage, its visits and rows set for the call

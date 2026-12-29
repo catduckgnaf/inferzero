@@ -13,6 +13,7 @@
   uint64_t hyb_shexp(Layer& L, int T, int Mp);
   void hyb_shexp_get(uint64_t s, int T);
   bool hyb_head(int T, int Mp);
+  bool hyb_draft_head(int T, int Mp);
   bool hyb_ffn(Layer& L, int T, int Mp);
   // (ARC_EXPERT_SPLIT=1, zero/mgpu/engine_xsplit.h: the experts cut over a layer split's GPUs)
   struct ExpertSplit;
