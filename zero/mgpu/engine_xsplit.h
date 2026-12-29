@@ -34,7 +34,86 @@ struct Engine::ExpertSplit {
     std::vector<std::atomic<uint64_t>> done;    // [stage]
     std::thread th;
     Hybrid::Gate gate;
+    // (copies(): a chunk's input and sums moved by threads of their own on the copy engine, in buffers a stage, while the
+    //  kernels of another stage's chunk run)
+    std::vector<std::array<cl_mem, kParts>> bin;  // [stage]
+    std::vector<cl_mem> bout;
+    std::vector<std::atomic<uint64_t>> fed, ran;
+    std::thread in_th, out_th;
   };
+  // (ARC_SPLIT_COPY=1)
+  static bool copies() {
+    static const bool v = getenv("ARC_SPLIT_COPY") && atoi(getenv("ARC_SPLIT_COPY")) != 0;
+    return v;
+  }
+  static ze_command_list_handle_t copy_list(const zrt::Dev& d) {
+    uint32_t ng = 0;
+    ZE_CHECK(zeDeviceGetCommandQueueGroupProperties(d.dev, &ng, nullptr));
+    std::vector<ze_command_queue_group_properties_t> gp(ng);
+    for (auto& g : gp) g.stype = ZE_STYPE_COMMAND_QUEUE_GROUP_PROPERTIES;
+    ZE_CHECK(zeDeviceGetCommandQueueGroupProperties(d.dev, &ng, gp.data()));
+    int ord = -1;
+    for (uint32_t i = 0; i < ng && ord < 0; ++i)
+      if ((gp[i].flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COPY) &&
+          !(gp[i].flags & ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE))
+        ord = (int)i;
+    if (ord < 0) throw std::runtime_error("ARC_SPLIT_COPY: no copy engine");
+    ze_command_queue_desc_t qd{ZE_STYPE_COMMAND_QUEUE_DESC, nullptr, (uint32_t)ord, 0, 2 /* in order */, 2 /* asynchronous */, 0};
+    ze_command_list_handle_t l = nullptr;
+    ZE_CHECK(zeCommandListCreateImmediate(zrt::ctx_of(d), d.dev, &qd, &l));
+    return l;
+  }
+  // a mover's thread: in (the input, once it has come) or out (the sums, once the kernels are done)
+  void mover(int r, bool in) {
+    Worker& w = *workers[r];
+    ze_command_list_handle_t l = nullptr;
+    std::vector<uint64_t> seen(slots.size(), 0);
+    auto idle = Clock::now();
+    for (long spins = 0;; ++spins) {
+      if (quit.load(std::memory_order_relaxed)) break;
+      for (size_t g = 0; g < slots.size(); ++g) {
+        const uint64_t q = in ? slots[g]->seq.load(std::memory_order_acquire) : w.ran[g].load(std::memory_order_acquire);
+        if (q == seen[g]) continue;
+        seen[g] = q;
+        const Slot& s = *slots[g];
+        const int T = s.T, Mp = s.Mp;
+        if (T <= 8) continue;
+        try {
+          if (!failed && !l) l = copy_list(*w.dev);
+          if (!failed && in) {
+            await(s);
+            for (int i = 0; i < kParts; ++i)
+              ZE_CHECK(zeCommandListAppendMemoryCopy(l, w.bin[g][i]->ptr, w.in_m[g]->ptr + at_b[i], bytes(i, T, Mp), nullptr, 0,
+                                                     nullptr));
+          } else if (!failed) {
+            ZE_CHECK(zeCommandListAppendMemoryCopy(l, w.out_m[g]->ptr + (size_t)r * M * EL * 4, w.bout[g]->ptr,
+                                                   (size_t)T * EL * 4, nullptr, 0, nullptr));
+          }
+          if (l) ZE_CHECK(zeCommandListHostSynchronize(l, UINT64_MAX));
+        } catch (const std::exception& x) {
+          fail(x.what());
+        }
+        (in ? w.fed[g] : w.done[g]).store(q, std::memory_order_release);
+        idle = Clock::now();
+      }
+      _mm_pause();
+      if (spins % 256 == 0 && Clock::now() - idle > std::chrono::milliseconds(20))
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+    if (l) zeCommandListDestroy(l);
+  }
+  void await(const Slot& s) {
+    const auto t0 = Clock::now();
+    for (long n = 1;; ++n) {
+      const ze_result_t x = zeEventHostSynchronize(s.ready, 0);
+      if (x == ZE_RESULT_SUCCESS) return;
+      if (x != ZE_RESULT_NOT_READY) ZE_CHECK(x);
+      if (quit || failed) throw std::runtime_error("stopped");
+      if (n % 4096 == 0 && Clock::now() - t0 > std::chrono::seconds(120))
+        throw std::runtime_error("the input did not come within 120 s");
+      _mm_pause();
+    }
+  }
   std::vector<std::unique_ptr<Slot>> slots;
   std::vector<std::unique_ptr<Worker>> workers;  // [stage's GPU]
   int EL = 0, NU = 0, NE = 0, M = 0;
@@ -211,6 +290,21 @@ struct Engine::ExpertSplit {
       evs.push_back(e);
     }
     tw.resize(S), ts.resize(S), rw.resize(S), rs.resize(S);
+    if (copies())
+      for (auto& w : workers) {
+        zrt::cur = w->dev;
+        w->bin.resize(S), w->bout.resize(S);
+        for (int s = 0; s < S; ++s) {
+          for (int i = 0; i < kParts; ++i) w->bin[s][i] = w->e->buf(bytes(i, M, M) + 64);
+          w->bout[s] = w->e->buf((size_t)M * EL * 4);
+        }
+      }
+    for (int r = 0; r < S; ++r) {
+      workers[r]->fed = std::vector<std::atomic<uint64_t>>(S), workers[r]->ran = std::vector<std::atomic<uint64_t>>(S);
+      if (!copies()) continue;
+      workers[r]->in_th = std::thread([this, r] { mover(r, true); });
+      workers[r]->out_th = std::thread([this, r] { mover(r, false); });
+    }
     for (int r = 0; r < S; ++r) workers[r]->th = std::thread([this, r] { work(r); });
     for (int r = 0; r < S; ++r)
       zlog::eprintf("inferzero: ARC_EXPERT_SPLIT: GPU %d hidden rows %d-%d of %d of every expert, %.2f GiB with its worker\n",
@@ -305,6 +399,8 @@ struct Engine::ExpertSplit {
       for (size_t s = 0; s < slots.size(); ++s) {
         const uint64_t q = slots[s]->seq.load(std::memory_order_acquire);
         if (q == seen[s]) continue;
+        const bool ce = slots[s]->T > 8 && copies();
+        if (ce && w.fed[s].load(std::memory_order_acquire) != q) continue;
         any = true;
         seen[s] = q;
         if (!failed.load()) {
@@ -316,7 +412,7 @@ struct Engine::ExpertSplit {
             fail("unknown error");
           }
         }
-        w.done[s].store(q, std::memory_order_release);
+        (ce ? w.ran[s] : w.done[s]).store(q, std::memory_order_release);
         idle = Clock::now();
       }
       if (any) continue;
@@ -333,17 +429,9 @@ struct Engine::ExpertSplit {
     struct Open { Hybrid::Gate& g; ~Open() { g.open(); } } opened{w.gate};
     const bool gw = T <= 8 && r != stage && r != s.sh && Hybrid::Gate::on() && ++w.gate.jobs > 256;
     if (gw) w.gate.shut();
-    const auto arrive = [&] {
-    for (long n = 1;; ++n) {
-      const ze_result_t x = zeEventHostSynchronize(s.ready, 0);
-      if (x == ZE_RESULT_SUCCESS) break;
-      if (x != ZE_RESULT_NOT_READY) ZE_CHECK(x);
-      if (quit || failed) throw std::runtime_error("stopped");
-      if (n % 4096 == 0 && Clock::now() - t0 > std::chrono::seconds(120)) throw std::runtime_error("the input did not come within 120 s");
-      _mm_pause();
-    }
-    };
-    if (!gw) arrive();
+    const bool ce = T > 8 && copies();  // (its input is on the GPU already, mover)
+    const auto arrive = [&] { await(s); };
+    if (!gw && !ce) arrive();
     const bool lg = log_on() && T > 8, ls = log_on() && T <= 8;
     auto t1 = Clock::now();
     if (ls) rw[r].a += std::chrono::duration<double, std::milli>(t1 - t0).count(), ++rw[r].n;
@@ -362,6 +450,14 @@ struct Engine::ExpertSplit {
       } v{{&e.aq_, &e.asc_, &e.mtiles_, &e.stok_, &e.swt_, &e.minv_, &e.sgate_}, {}};
       for (int i = 0; i < 7; ++i) v.was[i] = *v.p[i], *v.p[i] = w.view[i];
       e.xs_run(s.il, w.tab[s.il], w.sb * 256, w.up, T, Mp, e.from(w.out_m[stage], out));
+    } else if (ce) {
+      struct Views {
+        cl_mem* p[kParts];
+        cl_mem was[kParts];
+        ~Views() { for (int i = 0; i < kParts; ++i) *p[i] = was[i]; }
+      } v{{&e.aq_, &e.asc_, &e.mtiles_, &e.stok_, &e.swt_, &e.minv_, &e.sgate_, &e.mtstart_}, {}};
+      for (int i = 0; i < kParts; ++i) v.was[i] = *v.p[i], *v.p[i] = w.bin[stage][i];
+      e.xs_run(s.il, w.tab[s.il], w.sb * 256, w.up, T, Mp, w.bout[stage]);
     } else {
       const cl_mem to[kParts] = {e.aq_, e.asc_, e.mtiles_, e.stok_, e.swt_, e.minv_, e.sgate_, e.mtstart_};
       for (int i = 0; i < kParts; ++i) copy(w.in_m[stage], to[i], at_b[i], 0, bytes(i, T, Mp));
@@ -384,7 +480,8 @@ struct Engine::ExpertSplit {
   ~ExpertSplit() {
     quit = true;
     for (auto& w : workers)
-      if (w->th.joinable()) w->th.join();
+      for (std::thread* t : {&w->th, &w->in_th, &w->out_th})
+        if (t->joinable()) t->join();
     zrt::Dev* const cur = zrt::cur;
     for (auto& w : workers) zrt::cur = w->dev, w->e.reset();
     zrt::cur = cur;
