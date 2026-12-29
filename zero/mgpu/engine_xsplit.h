@@ -616,6 +616,21 @@ inline bool Engine::xs_moe(Layer& L, int T, int Mp) {
         s.opens.push_back(e);
       }
     }
+    if (getenv("ARC_SPLIT_CHECK")) {  // (a debug stop: what its own slice would read, looked at by the CPU; no expert kernel)
+      const ExpertSplit::Worker& c = *x.workers[xs_stage_];
+      std::vector<int> tl(1 + 3 * 8);
+      std::vector<uint64_t> tb(hp.n_expert);
+      CL_CHECK(clEnqueueReadBuffer(cl_.queue, mtiles_, CL_TRUE, 0, tl.size() * 4, tl.data(), 0, nullptr, nullptr));
+      CL_CHECK(clEnqueueReadBuffer(cl_.queue, c.tab[L.il], CL_TRUE, 0, tb.size() * 8, tb.data(), 0, nullptr, nullptr));
+      const uint64_t w0 = (uint64_t)(uintptr_t)c.w[L.il]->ptr;
+      zlog::eprintf("ARC_SPLIT_CHECK: layer %d, %d rows: %d tiles, experts %d %d %d; table %llx .. %llx, slices %llx + %llx; "
+                    "stage tables %p in mems %d, worker's %p; aq %p mh %p my %p mhq %p mtiles %p lat %p out %p; kernels indirect\n",
+                    L.il, T, tl[0], tl[1], tl[4], tl[7], (unsigned long long)tb[0], (unsigned long long)tb.back(),
+                    (unsigned long long)w0, (unsigned long long)c.w[L.il]->size, (void*)(tabs_ ? tabs_->ptr : nullptr),
+                    (int)zrt::D().mems.count(tabs_), (void*)c.e->tabs_->ptr, (void*)aq_->ptr, (void*)mh_->ptr, (void*)my_->ptr,
+                    (void*)mhq_->ptr, (void*)mtiles_->ptr, (void*)lat_->ptr, (void*)s.out_m->ptr);
+      throw std::runtime_error("ARC_SPLIT_CHECK: stopped before the experts");
+    }
     ze_event_handle_t op = s.opens[q % s.opens.size()];
     ZE_CHECK(zeEventHostReset(op));
     j.left.store(W - 1, std::memory_order_relaxed);
