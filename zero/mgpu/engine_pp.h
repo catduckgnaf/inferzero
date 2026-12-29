@@ -542,7 +542,7 @@ class PpEngine {
   int stages() const { return (int)stages_.size(); }
   Engine& stage(int r) { return *stages_[r]; }
   Engine* xs_worker(int r) { return xs_ ? xs_->workers[r]->e.get() : nullptr; }  // (its GPU's, ARC_EXPERT_SPLIT)
-  void xs_log() { if (xs_) xs_->log_times(); }
+  void xs_log(bool small = false) { if (xs_) small ? xs_->log_small() : xs_->log_times(); }
   Engine& last() { return *stages_.back(); }
   // ARC_PP_PIPE=1 (opt-in, bit for bit; 0 / unset: off): a prompt's chunks go through the stages at once, stage r on
   // chunk c + 1 while stage r + 1 runs chunk c

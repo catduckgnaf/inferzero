@@ -82,7 +82,16 @@ struct Engine::Hybrid {
       evs.push_back(e);
     }
   }
+  // (ARC_SPLIT_WAIT=1: a helper queues its part behind the input's event at once: its GPU waits, not its thread)
+  static bool gpu_wait() {
+    static const bool v = getenv("ARC_SPLIT_WAIT") && atoi(getenv("ARC_SPLIT_WAIT")) != 0;
+    return v;
+  }
   void await_input() {
+    if (gpu_wait()) {
+      ZE_CHECK(zeCommandListAppendWaitOnEvents(zrt::imm(), 1, &ready));
+      return;
+    }
     const auto t0 = Clock::now();
     for (long n = 1;; ++n) {
       const ze_result_t x = zeEventHostSynchronize(ready, 0);

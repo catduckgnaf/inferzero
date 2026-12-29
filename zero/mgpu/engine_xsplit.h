@@ -50,6 +50,7 @@ struct Engine::ExpertSplit {
     return v;
   }
   struct Times { double a = 0, b = 0, c = 0, d = 0; long n = 0; };
+  std::vector<Times> rw, rs;  // (the same of a reply, no waits added)
   std::vector<Times> tw, ts;  // [worker]: input's wait, copies in, kernels, copy out; [stage]: hand-over, workers, sum
   static double lap(Clock::time_point& t) {
     const auto n = Clock::now();
@@ -80,6 +81,21 @@ struct Engine::ExpertSplit {
     for (std::thread& t : th) t.join();
   }
 
+  void log_small() {
+    if (!log_on() || !rs.size()) return;
+    double n = 0, a = 0, b = 0, c = 0;
+    for (Times& t : rs) n += t.n, a += t.a, b += t.b, c += t.c, t = Times();
+    if (n < 1) return;
+    std::string w;
+    for (Times& t : rw) {
+      char s[80];
+      snprintf(s, sizeof s, " | %.0f %.0f %.0f", 1e3 * t.a / std::max(1L, t.n), 1e3 * t.b / std::max(1L, t.n),
+               1e3 * t.c / std::max(1L, t.n));
+      w += s, t = Times();
+    }
+    zlog::eprintf("inferzero: ARC_EXPERT_SPLIT, a reply's layers: %.0f, us each: hand-over %.0f, waiting %.0f, sum "
+                  "%.0f; a worker's input wait, queueing, kernels:%s\n", n, 1e3 * a / n, 1e3 * b / n, 1e3 * c / n, w.c_str());
+  }
   void log_times() {
     if (!log_on()) return;
     for (size_t r = 0; r < workers.size(); ++r)
@@ -190,7 +206,7 @@ struct Engine::ExpertSplit {
       ZE_CHECK(zeEventCreate(pool, &ed, &e));
       evs.push_back(e);
     }
-    tw.resize(S), ts.resize(S);
+    tw.resize(S), ts.resize(S), rw.resize(S), rs.resize(S);
     for (int r = 0; r < S; ++r) workers[r]->th = std::thread([this, r] { work(r); });
     for (int r = 0; r < S; ++r)
       zlog::eprintf("inferzero: ARC_EXPERT_SPLIT: GPU %d hidden rows %d-%d of %d of every expert, %.2f GiB with its worker\n",
@@ -304,7 +320,10 @@ struct Engine::ExpertSplit {
   void job(Worker& w, Slot& s, int stage, int r) {
     const int T = s.T, Mp = s.Mp;
     const auto t0 = Clock::now();
-    for (long n = 1;; ++n) {
+    // (ARC_SPLIT_WAIT=1, a reply: queued behind the event; not on the stage's own GPU, whose queue runs first)
+    const bool gw = T <= 8 && r != stage && Hybrid::gpu_wait();
+    if (gw) ZE_CHECK(zeCommandListAppendWaitOnEvents(zrt::imm(), 1, &s.ready));
+    for (long n = 1; !gw; ++n) {
       const ze_result_t x = zeEventHostSynchronize(s.ready, 0);
       if (x == ZE_RESULT_SUCCESS) break;
       if (x != ZE_RESULT_NOT_READY) ZE_CHECK(x);
@@ -312,8 +331,9 @@ struct Engine::ExpertSplit {
       if (n % 4096 == 0 && Clock::now() - t0 > std::chrono::seconds(120)) throw std::runtime_error("the input did not come within 120 s");
       _mm_pause();
     }
-    const bool lg = log_on() && T > 8;
+    const bool lg = log_on() && T > 8, ls = log_on() && T <= 8;
     auto t1 = Clock::now();
+    if (ls) rw[r].a += std::chrono::duration<double, std::milli>(t1 - t0).count(), ++rw[r].n;
     if (lg) tw[r].a += std::chrono::duration<double, std::milli>(t1 - t0).count(), ++tw[r].n;
     Engine& e = *w.e;
     const size_t out = (size_t)r * M * EL * 4;
@@ -337,7 +357,9 @@ struct Engine::ExpertSplit {
       if (lg) zrt::sync(), tw[r].c += lap(t1);
       copy(e.lat_, w.out_m[stage], 0, out, (size_t)T * EL * 4);
     }
+    if (ls) rw[r].b += lap(t1);
     zrt::sync();
+    if (ls) rw[r].c += lap(t1);
     if (lg) tw[r].d += lap(t1);
     if (e.profile) e.collect_profile_pub();
   }
@@ -409,6 +431,8 @@ inline bool Engine::xs_moe(Layer& L, int T, int Mp) {
   ExpertSplit::Slot& s = *x.slots[xs_stage_];
   const bool lg = ExpertSplit::log_on() && T > 8;
   ExpertSplit::Times& tm = x.ts[xs_stage_];
+  const bool ls = ExpertSplit::log_on() && T <= 8;
+  ExpertSplit::Times& ta = x.rs[xs_stage_];
   if (lg) zrt::sync();
   auto t0 = ExpertSplit::Clock::now();
   s.ready = x.evs[(size_t)xs_stage_ * ExpertSplit::kEv + s.ev_n++ % ExpertSplit::kEv];
@@ -429,6 +453,7 @@ inline bool Engine::xs_moe(Layer& L, int T, int Mp) {
   ZE_CHECK(zeEventHostReset(s.ready));
   ZE_CHECK(zeCommandListAppendBarrier(zrt::imm(), s.ready, 0, nullptr));
   if (lg) zrt::sync(), tm.a += ExpertSplit::lap(t0), ++tm.n;
+  if (ls) ta.a += ExpertSplit::lap(t0), ++ta.n;
   s.il = L.il, s.T = T, s.Mp = Mp;
   const uint64_t q = s.seq.load(std::memory_order_relaxed) + 1;
   s.seq.store(q, std::memory_order_release);
@@ -442,6 +467,7 @@ inline bool Engine::xs_moe(Layer& L, int T, int Mp) {
     throw std::runtime_error("ARC_EXPERT_SPLIT: a GPU's part failed: " + x.why);
   }
   if (lg) tm.b += ExpertSplit::lap(t0);
+  if (ls) ta.b += ExpertSplit::lap(t0);
   if (T > 8 && ExpertSplit::hsum() > 0) {
     x.host_sum(s, T);
     ExpertSplit::copy(s.out_m, lat_, 0, 0, (size_t)T * x.EL * 4);
@@ -455,5 +481,6 @@ inline bool Engine::xs_moe(Layer& L, int T, int Mp) {
   size_t gws[2] = {(size_t)EE, (size_t)T};
   run("moe_combine", k, 2, gws, nullptr);
   if (lg) zrt::sync(), tm.c += ExpertSplit::lap(t0);
+  if (ls) ta.c += ExpertSplit::lap(t0);
   return true;
 }

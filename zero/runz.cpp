@@ -661,6 +661,7 @@ static int run_pp(const std::string& model, const EngineOptions& eo, int gpus, c
   }
   close_out(dl, dump_logits);
   const double gms = ms_since(t1);
+  pp.xs_log(true);
   if (bench_pp <= 0) {
     printf("greedy:");
     for (int id : gen) printf(" %d", id);
