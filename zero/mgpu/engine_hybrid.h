@@ -231,7 +231,9 @@ struct Engine::Hybrid {
         try {
           Gate& g = gates[r];
           struct Open { Gate& g; ~Open() { g.open(); } } opened{g};  // (never left shut)
-          const bool ahead = Gate::on() && ++g.jobs > 256;
+          // (ARC_SPLIT_ASYNC=1: the previous layer's split experts may still run on this GPU behind the same input wait)
+          static const bool async_xs = getenv("ARC_SPLIT_ASYNC") && atoi(getenv("ARC_SPLIT_ASYNC")) != 0;
+          const bool ahead = !async_xs && Gate::on() && ++g.jobs > 256;
           if (ahead) g.shut();
           else await_input();
           const auto t0 = Clock::now();
