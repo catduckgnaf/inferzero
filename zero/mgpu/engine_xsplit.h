@@ -1,0 +1,370 @@
+// ARC_EXPERT_SPLIT=1 (opt-in): a layer split's experts cut over all its GPUs. Every GPU holds the same slice of every expert
+// of every layer: some of its hidden rows, whole superblocks of 256, the up projection's rows and the down projection's columns
+// of them. No expert is held twice, so the memory is the same in all. A layer's GPU routes, hands the quantized latent rows and
+// the routing's lists to a worker a GPU, and adds the workers' sums up in the GPUs' order (not bit for bit: another order of
+// sums than a whole expert's). A worker is a small engine of its own with its own command list, so it serves the stages of a
+// prompt that run at once (ARC_PP_PIPE=1) beside its GPU's own stage. For latent experts without a gate in MXFP4 (NemoChonk).
+#pragma once
+
+struct Engine::ExpertSplit {
+  using Clock = std::chrono::steady_clock;
+  static bool on() {
+    static const bool v = getenv("ARC_EXPERT_SPLIT") && atoi(getenv("ARC_EXPERT_SPLIT")) != 0;
+    return v;
+  }
+  static constexpr int kParts = 8;  // [aq][asc][tiles][stok][swt][inv][sgate][tstart]
+  static constexpr int kEv = 64;
+  // a stage's hand-off: one job at a time, its input and the workers' sums in host memory
+  struct Slot {
+    std::atomic<uint64_t> seq{0};
+    int il = 0, T = 0, Mp = 0;
+    ze_event_handle_t ready = nullptr;
+    char* in = nullptr;
+    float* out = nullptr;  // [worker][chunk x EL]
+    cl_mem in_m = nullptr, out_m = nullptr;  // (as the stage's GPU's)
+    uint64_t ev_n = 0;
+  };
+  struct Worker {
+    zrt::Dev* dev = nullptr;
+    std::unique_ptr<Engine> e;
+    int sb = 0, f0 = 0, up = 0;             // (its superblocks of hidden rows, the first of them, an expert's up bytes)
+    std::vector<cl_mem> w, tab;             // [layer]
+    std::vector<cl_mem> in_m, out_m;        // [stage]
+    cl_mem block = nullptr, view[kParts] = {};  // (a small job's input in one copy)
+    std::vector<std::atomic<uint64_t>> done;    // [stage]
+    std::thread th;
+  };
+  std::vector<std::unique_ptr<Slot>> slots;
+  std::vector<std::unique_ptr<Worker>> workers;  // [stage's GPU]
+  int EL = 0, NU = 0, NE = 0, M = 0;
+  size_t at_s[kParts] = {}, at_b[kParts] = {};  // (the parts' places: up to 8 rows, a chunk)
+  ze_event_pool_handle_t pool = nullptr;
+  std::vector<ze_event_handle_t> evs;  // [stage x kEv]
+  std::atomic<bool> quit{false}, failed{false};
+  std::string why;
+  std::mutex why_mu;
+
+  size_t bytes(int i, int T, int Mp) const {
+    const size_t n = (size_t)T * NU, tl = T <= 8 ? n : n / 16 + NE + 1;
+    const size_t b[kParts] = {(size_t)T * EL, (size_t)Mp * (EL / 32) * 4, (1 + 3 * tl) * 4, n * 4, n * 4, n * 4, (size_t)T * 4,
+                              T <= 8 ? 0 : (size_t)(NE + 1) * 4};
+    return b[i];
+  }
+  static void copy(cl_mem s, cl_mem d, size_t so, size_t dof, size_t n) {
+    CL_CHECK(clEnqueueCopyBuffer(nullptr, s, d, so, dof, n, 0, nullptr, nullptr));  // (the list is the thread's device's: clrt.h)
+  }
+  // a second Dev of a stage's GPU, with a command list of its own
+  static zrt::Dev* twin(zrt::Dev& a) {
+    zrt::Dev* d = new zrt::Dev{};  // (kept until the process ends, as the GPUs' own)
+    d->dev = a.dev, d->index = a.index, d->global_mem = a.global_mem, d->integ = a.integ, d->batch_def = a.batch_def;
+    d->batch_gpu = a.batch_gpu, d->unord = a.unord, d->zctx = a.zctx, d->zdrv = a.zdrv, d->zctx_iso = a.zctx_iso;
+    d->cl_unordered = a.cl_unordered;
+    memcpy(d->pci, a.pci, sizeof d->pci);
+    ze_command_queue_desc_t qd{ZE_STYPE_COMMAND_QUEUE_DESC, nullptr, (uint32_t)a.q_ord, (uint32_t)a.q_idx,
+                               d->cl_unordered ? 0u : 2u /* in order */, 2 /* asynchronous */, 0};
+    ZE_CHECK(zeCommandListCreateImmediate(zrt::ctx_of(*d), d->dev, &qd, &d->cl));
+    return d;
+  }
+
+  ExpertSplit(const std::string& path, const EngineOptions& o, const std::vector<Engine*>& es, const std::vector<zrt::Dev*>& devs) {
+    const Hparams& hp = es[0]->hp;
+    const int S = (int)es.size(), Fx = hp.n_ff_exp, fs = Fx / 256;
+    EL = hp.n_embd_exp, NU = hp.n_expert_used, NE = hp.n_expert, M = es[0]->max_chunk;
+    if (EL <= 0 || hp.expert_gate() || hp.n_ff_exp_pad != Fx || Fx % 256 || EL % 256)
+      throw std::runtime_error("latent experts without a gate only");
+    int l0 = -1;
+    for (int l = 0; l < hp.n_layer; ++l) {
+      if (!hp.moe_layer(l)) continue;
+      if (l0 < 0) l0 = l;
+      for (const char* n : {"ffn_up_exps.weight", "ffn_down_exps.weight"}) {
+        const GgufTensor& t = es[0]->T("blk." + std::to_string(l) + "." + n);
+        if (t.type != GGML_MXFP4 || !t.data) throw std::runtime_error("MXFP4 experts only");
+      }
+    }
+    if (l0 < 0) throw std::runtime_error("no experts");
+    // the superblocks a GPU: ARC_EXPERT_SPLIT_SB in the order of the GPUs (GPU 0 the last stage), else even, the rest to the
+    // last stages
+    std::vector<int> sb(S, 0);
+    int left = fs;
+    if (const char* v = getenv("ARC_EXPERT_SPLIT_SB")) {
+      std::vector<int> g;
+      for (const char* p = v; *p;) {
+        char* q = nullptr;
+        g.push_back((int)strtol(p, &q, 10));
+        if (q == p) break;
+        p = *q ? q + 1 : q;
+      }
+      if ((int)g.size() != S) throw std::runtime_error("ARC_EXPERT_SPLIT_SB: one number a GPU");
+      for (int r = 0; r < S; ++r) sb[r] = std::max(0, g[(r + 1) % S]), left -= sb[r];
+      if (left != 0) throw std::runtime_error("ARC_EXPERT_SPLIT_SB: they must add up to " + std::to_string(fs));
+    } else {
+      for (int r = S - 1; left > 0; r = (r + S - 1) % S) ++sb[r], --left;
+    }
+    struct Back { zrt::Dev* s; ~Back() { zrt::cur = s; } } back{zrt::cur};
+    for (int i = 0; i < kParts; ++i) {
+      at_s[i] = i ? at_s[i - 1] + (bytes(i - 1, 8, 16) + 255) / 256 * 256 : 0;
+      at_b[i] = i ? at_b[i - 1] + (bytes(i - 1, M, M) + 4095) / 4096 * 4096 : 0;
+    }
+    const size_t in_b = at_b[kParts - 1] + bytes(kParts - 1, M, M), out_b = (size_t)S * M * EL * 4;
+    for (int s = 0; s < S; ++s) {
+      auto sl = std::make_unique<Slot>();
+      zrt::cur = devs[s];
+      sl->in = (char*)zrt::host_alloc(in_b), sl->out = (float*)zrt::host_alloc(out_b);
+      sl->in_m = zrt::wrap(sl->in, in_b), sl->out_m = zrt::wrap(sl->out, out_b);
+      slots.push_back(std::move(sl));
+    }
+    for (int r = 0, f0 = 0; r < S; f0 += sb[r], ++r) {
+      auto w = std::make_unique<Worker>();
+      w->dev = twin(*devs[r]);
+      w->sb = sb[r], w->f0 = f0;
+      w->w.assign(hp.n_layer, nullptr), w->tab.assign(hp.n_layer, nullptr);
+      w->done = std::vector<std::atomic<uint64_t>>(S);
+      zrt::cur = w->dev;
+      // (an engine of one MoE layer for its kernels and scratch buffers: no context to speak of, a token cache)
+      EngineOptions wo = o;
+      wo.pp_begin = l0, wo.pp_end = l0 + 1, wo.pp_size = 2;
+      wo.mtp = wo.mtp_block = false, wo.mtp_model.clear(), wo.mtp_vocab = 0, wo.dflash.clear();
+      wo.ctx = 512, wo.slots = 1, wo.npu = 0, wo.stream_reserve = 0;
+      wo.expert_cache_gb = 0.25, wo.expert_cache_pct = 0, wo.expert_ram_gb = 0;
+      w->e = std::make_unique<Engine>(path, wo);
+      if (w->e->max_chunk != M) throw std::runtime_error("the workers' chunk differs");
+      for (int s = 0; s < S; ++s)
+        w->in_m.push_back(zrt::wrap(slots[s]->in, in_b)), w->out_m.push_back(zrt::wrap(slots[s]->out, out_b));
+      w->block = w->e->buf(at_s[kParts - 1] + 256);
+      for (int i = 0; i + 1 < kParts; ++i) w->view[i] = w->e->from(w->block, at_s[i]);
+      workers.push_back(std::move(w));
+    }
+    load(es[0], hp, Fx);
+    std::vector<ze_device_handle_t> ds;
+    for (zrt::Dev* d : devs) ds.push_back(d->dev);
+    ze_event_pool_desc_t pd{ZE_STYPE_EVENT_POOL_DESC, nullptr, 0x1 /* host visible */, (uint32_t)(S * kEv)};
+    ZE_CHECK(zeEventPoolCreate(zrt::ctx, &pd, (uint32_t)ds.size(), ds.data(), &pool));
+    for (uint32_t i = 0; i < (uint32_t)(S * kEv); ++i) {
+      ze_event_desc_t ed{ZE_STYPE_EVENT_DESC, nullptr, i, 0x4 /* signal: host scope */, 0x4 /* wait: host scope */};
+      ze_event_handle_t e = nullptr;
+      ZE_CHECK(zeEventCreate(pool, &ed, &e));
+      evs.push_back(e);
+    }
+    for (int r = 0; r < S; ++r) workers[r]->th = std::thread([this, r] { work(r); });
+    for (int r = 0; r < S; ++r)
+      zlog::eprintf("inferzero: ARC_EXPERT_SPLIT: GPU %d hidden rows %d-%d of %d of every expert, %.2f GiB with its worker\n",
+                    (r + 1) % S, workers[r]->f0 * 256, (workers[r]->f0 + workers[r]->sb) * 256, Fx,
+                    workers[r]->e->gpu_bytes / 1073741824.0);
+  }
+  // the slices, a layer at a time for all the GPUs: the file is read once
+  void load(Engine* e0, const Hparams& hp, int Fx) {
+    const int S = (int)workers.size(), fs = Fx / 256, ks = EL / 256;
+    std::vector<std::vector<uint8_t>> h(S);
+    for (int l = 0; l < hp.n_layer; ++l) {
+      if (!hp.moe_layer(l)) continue;
+      const std::string p = "blk." + std::to_string(l) + ".";
+      const GgufTensor &u = e0->T(p + "ffn_up_exps.weight"), &d = e0->T(p + "ffn_down_exps.weight");
+      const size_t bb = gguf_sb_bytes(u.type), bp = raw_padded_sb_bytes(u.type);
+      std::vector<size_t> xb(S);
+      for (int r = 0; r < S; ++r) {
+        Worker& w = *workers[r];
+        w.up = (int)((size_t)w.sb * 256 * ks * bp);
+        xb[r] = (w.up + (size_t)EL * w.sb * bp + 4095) / 4096 * 4096;
+        h[r].resize(xb[r] * NE);
+      }
+      std::vector<std::thread> th;
+      std::atomic<int> next{0};
+      for (int t = 0; t < 16; ++t)
+        th.emplace_back([&] {
+          for (int x; (x = next++) < NE;) {
+            const uint8_t* us = u.data + (size_t)x * Fx * ks * bb;
+            const uint8_t* ds = d.data + (size_t)x * EL * fs * bb;
+            for (int r = 0; r < S; ++r) {
+              const Worker& w = *workers[r];
+              uint8_t* o = h[r].data() + xb[r] * x;
+              const uint8_t* q = us + (size_t)w.f0 * 256 * ks * bb;
+              for (size_t i = 0; i < (size_t)w.sb * 256 * ks; ++i) gpu_raw_sb(u.type, q + i * bb, o + i * bp);
+              for (int m = 0; m < EL; ++m)
+                for (int i = 0; i < w.sb; ++i)
+                  gpu_raw_sb(d.type, ds + ((size_t)m * fs + w.f0 + i) * bb, o + w.up + ((size_t)m * w.sb + i) * bp);
+            }
+          }
+        });
+      for (std::thread& t : th) t.join();
+      for (int r = 0; r < S; ++r) {
+        Worker& w = *workers[r];
+        if (!w.sb) continue;
+        zrt::cur = w.dev;
+        w.w[l] = w.e->buf(h[r].size(), h[r].data());
+        std::vector<uint64_t> a(NE);
+        for (int x = 0; x < NE; ++x) a[x] = (uint64_t)(uintptr_t)w.w[l]->ptr + xb[r] * x;
+        w.tab[l] = w.e->buf(a.size() * 8, a.data());
+      }
+    }
+  }
+  void fail(const char* w) {
+    std::lock_guard<std::mutex> lk(why_mu);
+    if (!failed.load()) why = w;
+    failed = true;
+  }
+  void work(int r) {
+    Worker& w = *workers[r];
+    zrt::cur = w.dev;
+    std::vector<uint64_t> seen(slots.size(), 0);
+    auto idle = Clock::now();
+    for (long spins = 0;; ++spins) {
+      if (quit.load(std::memory_order_relaxed)) return;
+      bool any = false;
+      for (size_t s = 0; s < slots.size(); ++s) {
+        const uint64_t q = slots[s]->seq.load(std::memory_order_acquire);
+        if (q == seen[s]) continue;
+        any = true;
+        seen[s] = q;
+        if (!failed.load()) {
+          try {
+            job(w, *slots[s], (int)s, r);
+          } catch (const std::exception& x) {
+            fail(x.what());
+          } catch (...) {
+            fail("unknown error");
+          }
+        }
+        w.done[s].store(q, std::memory_order_release);
+        idle = Clock::now();
+      }
+      if (any) continue;
+      _mm_pause();  // (a token's layers come every half ms: spin; nothing for 20 ms: sleep)
+      if (spins % 256 == 0 && Clock::now() - idle > std::chrono::milliseconds(20))
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+  }
+  void job(Worker& w, Slot& s, int stage, int r) {
+    const int T = s.T, Mp = s.Mp;
+    const auto t0 = Clock::now();
+    for (long n = 1;; ++n) {
+      const ze_result_t x = zeEventHostSynchronize(s.ready, 0);
+      if (x == ZE_RESULT_SUCCESS) break;
+      if (x != ZE_RESULT_NOT_READY) ZE_CHECK(x);
+      if (quit || failed) return;
+      if (n % 4096 == 0 && Clock::now() - t0 > std::chrono::seconds(120)) throw std::runtime_error("the input did not come within 120 s");
+      _mm_pause();
+    }
+    Engine& e = *w.e;
+    const size_t out = (size_t)r * M * EL * 4;
+    e.cur_T_ = T;
+    e.h8_last_K_ = -1;
+    if (T <= 8) {
+      // (one copy of the packed block; the kernels read its parts, the last one writes the sums to host memory)
+      copy(w.in_m[stage], w.block, 0, 0, at_s[6] + bytes(6, T, Mp));
+      struct Views {
+        cl_mem* p[7];
+        cl_mem was[7];
+        ~Views() { for (int i = 0; i < 7; ++i) *p[i] = was[i]; }
+      } v{{&e.aq_, &e.asc_, &e.mtiles_, &e.stok_, &e.swt_, &e.minv_, &e.sgate_}, {}};
+      for (int i = 0; i < 7; ++i) v.was[i] = *v.p[i], *v.p[i] = w.view[i];
+      e.xs_run(s.il, w.tab[s.il], w.sb * 256, w.up, T, Mp, e.from(w.out_m[stage], out));
+    } else {
+      const cl_mem to[kParts] = {e.aq_, e.asc_, e.mtiles_, e.stok_, e.swt_, e.minv_, e.sgate_, e.mtstart_};
+      for (int i = 0; i < kParts; ++i) copy(w.in_m[stage], to[i], at_b[i], 0, bytes(i, T, Mp));
+      e.xs_run(s.il, w.tab[s.il], w.sb * 256, w.up, T, Mp, e.lat_);
+      copy(e.lat_, w.out_m[stage], 0, out, (size_t)T * EL * 4);
+    }
+    zrt::sync();
+  }
+  ~ExpertSplit() {
+    quit = true;
+    for (auto& w : workers)
+      if (w->th.joinable()) w->th.join();
+    zrt::Dev* const cur = zrt::cur;
+    for (auto& w : workers) zrt::cur = w->dev, w->e.reset();
+    zrt::cur = cur;
+    for (ze_event_handle_t e : evs) zeEventDestroy(e);
+    if (pool) zeEventPoolDestroy(pool);
+  }
+};
+
+// a slice of a layer's experts, F hidden rows found through xt: the routing's lists and the quantized latent rows in place, the
+// weighted experts' sum into dst, on the routes the plan gives this many rows
+inline void Engine::xs_run(int il, cl_mem xt, int F, int up_bytes, int T, int Mp, cl_mem dst) {
+  if (F <= 0) {
+    fill(dst, (size_t)T * hp.n_embd_exp * 4);
+    return;
+  }
+  struct Slice {  // (the slice's widths, table and offsets, as long as this runs)
+    Engine& e;
+    int f, p;
+    ~Slice() { e.hp.n_ff_exp = f, e.hp.n_ff_exp_pad = p, e.xs_tab_ = nullptr; }
+  } slice{*this, hp.n_ff_exp, hp.n_ff_exp_pad};
+  hp.n_ff_exp = hp.n_ff_exp_pad = F;
+  xs_tab_ = xt, xs_dn_ = up_bytes;
+  Layer L;
+  L.il = il;
+  L.ex_type[0] = L.ex_type[1] = L.ex_type[2] = GGML_MXFP4;
+  zrt::note_layer = il;
+  zrt::note_T = T;
+  const gemm::Plan ep = plan_experts(L, T);
+  const gemm::ExpertParams& x = ep.ex;
+  if (x.rg_tm != 16) throw std::runtime_error("ARC_EXPERT_SPLIT: not with ARC_MOE_RG_TM");
+  const auto part = [&](gemm::Route rt, int i) {
+    if (rt == gemm::Route::ExpertRg) moe_rg(L, i, Mp, x);
+    else if (rt == gemm::Route::ExpertGemm) moe_gemm(L, i, Mp, x);
+    else if (rt != gemm::Route::ExpertSmall) throw std::runtime_error("ARC_EXPERT_SPLIT: an unexpected route");
+    else if (i == 0) mm_expert_small_gu(L, x, T, Mp, mtiles_, xt);
+    else mm_expert_small_dn(L, x, T, mtiles_, xt);
+  };
+  part(x.gu, 0);
+  if (!x.dn_qin) {
+    cl_kernel k = kernel("moe", "-cl-intel-256-GRF-per-thread -DNE=" + std::to_string(hp.n_expert) + " -DNU=" +
+                                    std::to_string(hp.n_expert_used) + " -DTM=" + std::to_string(x.tm) + lat_route_defs() +
+                                    (hp.ffn_relu2 ? hp.relu2_plain ? " -DMOE_RELU2=2" : " -DMOE_RELU2" : ""),
+                         "moe_quant");
+    int FF = F;
+    set_args(k, 0, mh_, FF, slots_, mhq_, mhsc_);
+    size_t gws[2] = {(size_t)16 * F / 256, (size_t)x.n}, lws[2] = {16, 1};
+    run("moe_quant", k, 2, gws, lws);
+  }
+  part(x.dn, 2);
+  const bool vec = T >= 8;
+  cl_kernel k = kernel("moe", "-DMOE_COMBINE_ONLY -DNU=" + std::to_string(hp.n_expert_used), vec ? "moe_combine_vec" : "moe_combine_vec1");
+  int Ex = hp.n_embd_exp, z = 3;
+  set_args(k, 0, dst, my_, sgate_, my_, minv_, Ex, z);
+  const size_t nx = vec ? Ex / 4 : Ex, lx = vec ? 256 : 64;
+  size_t gws[2] = {(nx + lx - 1) / lx * lx, (size_t)T}, lws[2] = {lx, 1};
+  run("moe_combine", k, 2, gws, lws);
+}
+// a latent layer's experts over all the GPUs (routed, its rows quantized in aq_), their sum into lat_; false: not split
+inline bool Engine::xs_moe(Layer& L, int T, int Mp) {
+  if (!xs_ || L.il < 0 || L.il >= hp.n_layer) return false;
+  ExpertSplit& x = *xs_;
+  ExpertSplit::Slot& s = *x.slots[xs_stage_];
+  s.ready = x.evs[(size_t)xs_stage_ * ExpertSplit::kEv + s.ev_n++ % ExpertSplit::kEv];
+  if (T <= 8) {  // (packed into host memory in one launch)
+    cl_kernel k = kernel("ops", "", "expert_pack");
+    int at[7], n[4];
+    for (int i = 0; i < 7; ++i) at[i] = (int)(x.at_s[i] / 4);
+    for (int i = 0; i < 4; ++i) n[i] = (int)(x.bytes(i, T, Mp) / 4);
+    int TT = T;
+    set_args(k, 0, s.in_m, aq_, asc_, mtiles_, stok_, swt_, minv_, sgate_, n[0], at[1], n[1], at[2], n[2], at[3], at[4], at[5],
+             n[3], at[6], TT);
+    size_t gws = ((size_t)n[0] + n[1] + n[2] + 3 * n[3] + T + 63) / 64 * 64, lws = 64;
+    run("moe_route", k, 1, &gws, &lws);
+  } else {
+    const cl_mem f[ExpertSplit::kParts] = {aq_, asc_, mtiles_, stok_, swt_, minv_, sgate_, mtstart_};
+    for (int i = 0; i < ExpertSplit::kParts; ++i) ExpertSplit::copy(f[i], s.in_m, 0, x.at_b[i], x.bytes(i, T, Mp));
+  }
+  ZE_CHECK(zeEventHostReset(s.ready));
+  ZE_CHECK(zeCommandListAppendBarrier(zrt::imm(), s.ready, 0, nullptr));
+  s.il = L.il, s.T = T, s.Mp = Mp;
+  const uint64_t q = s.seq.load(std::memory_order_relaxed) + 1;
+  s.seq.store(q, std::memory_order_release);
+  for (auto& w : x.workers)
+    for (long n = 1; w->done[xs_stage_].load(std::memory_order_acquire) < q; ++n) {
+      _mm_pause();
+      if (T > 8 && n % 1024 == 0) std::this_thread::yield();
+    }
+  if (x.failed) {
+    std::lock_guard<std::mutex> lk(x.why_mu);
+    throw std::runtime_error("ARC_EXPERT_SPLIT: a GPU's part failed: " + x.why);
+  }
+  cl_kernel k = kernel("ops", "", "expert_sum");
+  int W = (int)x.workers.size(), stride = x.M * x.EL, EE = x.EL;
+  set_args(k, 0, lat_, s.out_m, W, stride, EE);
+  size_t gws[2] = {(size_t)EE, (size_t)T};
+  run("moe_combine", k, 2, gws, nullptr);
+  return true;
+}

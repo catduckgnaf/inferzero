@@ -3011,4 +3011,5 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
 
 #include "mgpu/engine_tp.h"  // (multi-GPU: TpEngine)
 #include "mgpu/engine_hybrid.h"  // (ARC_HYBRID=1: a layer split whose replies share the DeltaNet input products)
+#include "mgpu/engine_xsplit.h"  // (ARC_EXPERT_SPLIT=1: the experts of a layer split cut over its GPUs)
 #include "mgpu/engine_pp.h"  // (multi-GPU by layers: PpEngine, --split layer)

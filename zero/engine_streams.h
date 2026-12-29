@@ -14,6 +14,19 @@
   void hyb_shexp_get(uint64_t s, int T);
   bool hyb_head(int T, int Mp);
   bool hyb_ffn(Layer& L, int T, int Mp);
+  // (ARC_EXPERT_SPLIT=1, zero/mgpu/engine_xsplit.h: the experts cut over a layer split's GPUs)
+  struct ExpertSplit;
+  ExpertSplit* xs_ = nullptr;
+  int xs_stage_ = 0;
+  cl_mem xs_tab_ = nullptr;  // (a worker's: the slice's table and an expert's down offset, while one runs)
+  int xs_dn_ = 0;
+  static bool xs_on() {
+    static const bool v = getenv("ARC_EXPERT_SPLIT") && atoi(getenv("ARC_EXPERT_SPLIT")) != 0;
+    return v;
+  }
+  bool xs_moe(Layer& L, int T, int Mp);
+  void xs_run(int il, cl_mem xt, int F, int up_bytes, int T, int Mp, cl_mem dst);
+  cl_mem xtab_of(const Layer& L) const { return xs_tab_ ? xs_tab_ : xc_->xtab[L.il]; }
   std::array<float, 3> out_hcl_ = {};  // (the head's read)
   cl_mem hcm_ = nullptr;  // (the experts' input rows, f32: read before the layer's first part writes, used after it)
   std::vector<float> small_f32(const std::string& name, size_t n) {

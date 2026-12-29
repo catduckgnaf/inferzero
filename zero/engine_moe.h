@@ -243,6 +243,7 @@
         rd_bytes += (uint64_t)(share * NU * (i == 2 ? Ex : F) * ((i == 2 ? F : Ex) / 256) *
                                gguf_sb_bytes(L.ex_type[i]));
     }
+    if (lat && pre && xs_moe(L, T, Mp)) return;  // (ARC_EXPERT_SPLIT: over all the GPUs)
     // the per-tile kernels' expert table: the layer's row in host memory, or its copy on the GPU for the missed experts
     // of a split token (ARC_XSPLIT_TAB below)
     cl_mem xtab_l = xc_ ? xc_->xtab[L.il] : nullptr;

@@ -169,6 +169,7 @@ class PpEngine {
     }
     // (DFlash2, 2026-12-21: every stage keeps so.dflash; the drafter on the last stage, the earlier ones capture their
     //  target layers' features and pass them on, Engine::dfl_hand_out)
+    if (Engine::xs_on()) so.expert_cache_gb = 0.25, so.expert_cache_pct = 0, so.expert_ram_gb = 0;  // (engine_xsplit.h)
     so.npu = 0;
     // (the image encoder and speech to text run on GPU 0, the last stage's: --ctx auto's probes count them there only)
     if (r + 2 < (int)c.size()) so.stream_reserve = 0;
@@ -489,6 +490,17 @@ class PpEngine {
                                          : "chunk size mismatch";
         LOG_INF("inferzero: ARC_PP_PIPE=1 left out (%s)\n", why);
       }
+    }
+    if (!o.dry && !sim() && stages() > 1 && Engine::xs_on()) {
+      std::vector<Engine*> es;
+      std::vector<zrt::Dev*> ds;
+      for (int r = 0; r < stages(); ++r) es.push_back(stages_[r].get()), ds.push_back(zrt::devs[gpu_of(r, stages())]);
+      try {
+        xs_ = std::make_unique<Engine::ExpertSplit>(path, o, es, ds);
+      } catch (const std::exception& e) {  // (the stages hold no experts of their own then: no way on without it)
+        throw std::runtime_error(std::string("ARC_EXPERT_SPLIT=1: ") + e.what());
+      }
+      for (int r = 0; r < stages(); ++r) es[r]->xs_ = xs_.get(), es[r]->xs_stage_ = r;
     }
     if (!o.dry && !sim() && Engine::Hybrid::on()) {
       std::vector<Engine*> es;
@@ -926,6 +938,7 @@ class PpEngine {
     e.pp_out_ = k + 1 < (int)sched_.size() ? &rows_[k] : nullptr;
     return e;
   }
+  std::unique_ptr<Engine::ExpertSplit> xs_;  // (ARC_EXPERT_SPLIT=1, zero/mgpu/engine_xsplit.h)
   std::unique_ptr<Engine::Hybrid> hyb_;  // (ARC_HYBRID=1, zero/mgpu/engine_hybrid.h)
   bool broken_ = false;
   bool mtp_on_ = false;

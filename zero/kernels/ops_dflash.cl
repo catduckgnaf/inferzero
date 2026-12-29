@@ -156,6 +156,27 @@ void dfl_attn_t(__global const float* q, __global const float* kb, __global cons
     }
 }
 // x += y over rows [rows][E]. grid (E, rows).
+// ARC_EXPERT_SPLIT: a pass's int8 latent rows, their scales and the routing's lists into one block of host memory
+__kernel void expert_pack(__global uint* o, __global const uint* aq, __global const uint* asc, __global const uint* tiles,
+                          __global const uint* stok, __global const uint* swt, __global const uint* inv,
+                          __global const uint* sgate, int n0, int a1, int n1, int a2, int n2, int a3, int a4, int a5, int n3,
+                          int a6, int T) {
+  int i = get_global_id(0);
+  if (i < n0) { o[i] = aq[i]; return; }
+  if ((i -= n0) < n1) { o[a1 + i] = asc[i]; return; }
+  if ((i -= n1) < n2) { o[a2 + i] = tiles[i]; return; }
+  if ((i -= n2) < n3) { o[a3 + i] = stok[i]; return; }
+  if ((i -= n3) < n3) { o[a4 + i] = swt[i]; return; }
+  if ((i -= n3) < n3) { o[a5 + i] = inv[i]; return; }
+  if ((i -= n3) < T) o[a6 + i] = sgate[i];
+}
+// ARC_EXPERT_SPLIT: the GPUs' parts of the experts' sum, [W][stride] floats in host memory, added in their order
+__kernel void expert_sum(__global float* x, __global const float* h, int W, int stride, int E) {
+  const size_t j = (size_t)get_global_id(1) * E + get_global_id(0);
+  float v = h[j];
+  for (int r = 1; r < W; ++r) v += h[(size_t)r * stride + j];
+  x[j] = v;
+}
 __kernel void dfl_add(__global float* x, __global const float* y, int E) {
   const size_t j = (size_t)get_global_id(1) * E + get_global_id(0);
   x[j] += y[j];

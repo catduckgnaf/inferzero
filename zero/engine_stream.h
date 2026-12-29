@@ -357,6 +357,7 @@
   }
   bool all_experts_cached() const {
     if (!xc_) return false;
+    if (xs_on() && hp.n_embd_exp > 0) return true;  // (ARC_EXPERT_SPLIT: every slice is on its GPU, outside this cache)
     const XCache& x = *xc_;
     for (size_t p = 0; p < x.pools.size(); ++p) {
       int64_t want = 0;
@@ -1469,6 +1470,7 @@
  private:
   // part offsets of an expert record (gate, up, down)
   int xoff(const Layer& L, int i) const {
+    if (xs_tab_) return i == 2 ? xs_dn_ : 0;
     const auto& li = xc_->st.layers[L.il];
     return i == 0 ? 0 : i == 1 ? (int)li.part[0] : (int)(li.part[0] + li.part[1]);
   }
@@ -1490,7 +1492,7 @@
     const bool sl = (!w8_requant(type) && nsb <= 16 && N % 16 == 0 && 16 * nsb * sb_b <= 32768 &&
                      type != GGML_IQ1_M && type != GGML_IQ1_S) || sl_rq;
     if (wf > 0) w8_fast_log(wf);
-    cl_mem tab = xc_->xtab[L.il];
+    cl_mem tab = xtab_of(L);
     if (!wq) wq = moe_wq_, wh = moe_wh_;
     int NN = G * N, xo = xoff(L, i);
     if (sl) {

@@ -1029,8 +1029,8 @@ void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
           cl_mem ts = e0 ? from(tst, (size_t)e0 * sizeof(int)) : tst;
           int ng = std::min(eg, ne - e0);
           if (xc_)
-            set_args(kk, 0, xc_->xtab[L.il], N, K, tabs_, a, as, cc, M, ldc, ac, tl, ts, ng, stok_, um, swt_, us,
-                     kv, xc_->xtab[L.il], xoff(L, i));
+            set_args(kk, 0, xtab_of(L), N, K, tabs_, a, as, cc, M, ldc, ac, tl, ts, ng, stok_, um, swt_, us,
+                     kv, xtab_of(L), xoff(L, i));
           else
             set_args(kk, 0, L.ex_q[i], N, K, tabs_, a, as, cc, M, ldc, ac, tl, ts, ng, stok_, um, swt_, us, kv);
           if (ink_up) set_last_arg(kk, ink_esc_gu(L.il));  // (-DMOE_SITU: the last argument, 18 / 20)
@@ -1125,7 +1125,7 @@ void decode_w8_one(Layer& L, int i, int e0, int G, int N, int K, cl_mem wq, cl_m
                                      (xc_ ? " -DXCACHE" : "") + (skip_e ? " -DW8_TSTART" : "") +
                                      (res ? cl_.xmx ? " -DWRES" : " -DWRES -DWRES_DP4A" : ""), "decode_w8_one");
   if (xc_) {
-    cl_mem tab = xc_->xtab[L.il];
+    cl_mem tab = xtab_of(L);
     set_args(k, 0, tab, NN, KK, tabs_, wq, wh, wr, tab, e0, N, xoff(L, i));
     if (skip_e) set_args(k, 11, mtstart_);
   } else {
@@ -1498,10 +1498,10 @@ void moe_gemm(Layer& L, int part, int Mp, const gemm::ExpertParams& x, int only_
           cl_kernel k = wi ? kw : kp;
           if (wi) {
             // (the experts' GGUF rows: the whole matrix (expert e at e x N rows), or the expert cache's records)
-            cl_mem raw = xc_ ? xc_->xtab[L.il] : L.ex_q[i];
+            cl_mem raw = xc_ ? xtab_of(L) : L.ex_q[i];
             set_args(k, 0, raw, tabs_, a, as, ab, cc, M, NN, KK, ldc, acc, mtiles_, mtstart_, e0, e1, stok_, um, swt_,
                      us);
-            if (xc_) set_args(k, 19, xc_->xtab[L.il], xoff(L, i));
+            if (xc_) set_args(k, 19, xtab_of(L), xoff(L, i));
           } else {
             set_args(k, 0, dwq, dwh, a, as, ab, cc, M, NN, KK, ldc, acc, mtiles_, mtstart_, e0, e1, stok_, um,
                      swt_, us);
