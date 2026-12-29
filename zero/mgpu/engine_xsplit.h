@@ -14,8 +14,24 @@ struct Engine::ExpertSplit {
   }
   static constexpr int kParts = 8;  // [aq][asc][tiles][stok][swt][inv][sgate][tstart]
   static constexpr int kEv = 64;
+  // (ARC_SPLIT_ASYNC=1, a reply: the stage's GPU runs its own slice on its own queue, and what follows is queued behind
+  //  an event that the last worker signals: the stage's thread goes on at once. Jobs in a ring: the next layer's may be
+  //  posted while this one runs; its input is written behind this one's sum, so the host buffers are free by then)
+  static bool async_on() {
+    static const bool v = getenv("ARC_SPLIT_ASYNC") && atoi(getenv("ARC_SPLIT_ASYNC")) != 0;
+    return v;
+  }
+  struct Job {
+    int il = 0, T = 0, Mp = 0, sh = -1;
+    ze_event_handle_t ready = nullptr, open = nullptr;  // (open: the stage's queue goes on, nullptr: its thread waits)
+    std::atomic<int> left{0};
+  };
+  static constexpr uint64_t kRing = 8;
   // a stage's hand-off: one job at a time, its input and the workers' sums in host memory
   struct Slot {
+    Job ring[kRing];
+    ze_event_pool_handle_t open_pool = nullptr;
+    std::vector<ze_event_handle_t> opens;
     std::atomic<uint64_t> seq{0};
     int il = 0, T = 0, Mp = 0, sh = -1;  // (sh: the stage whose GPU runs this layer's shared expert beside, ARC_HYBRID)
     ze_event_handle_t ready = nullptr;
@@ -102,7 +118,8 @@ struct Engine::ExpertSplit {
     }
     if (l) zeCommandListDestroy(l);
   }
-  void await(const Slot& s) {
+  template <class J>
+  void await(const J& s) {
     const auto t0 = Clock::now();
     for (long n = 1;; ++n) {
       const ze_result_t x = zeEventHostSynchronize(s.ready, 0);
@@ -397,22 +414,26 @@ struct Engine::ExpertSplit {
       if (quit.load(std::memory_order_relaxed)) return;
       bool any = false;
       for (size_t s = 0; s < slots.size(); ++s) {
-        const uint64_t q = slots[s]->seq.load(std::memory_order_acquire);
-        if (q == seen[s]) continue;
-        const bool ce = slots[s]->T > 8 && copies();
+        if (slots[s]->seq.load(std::memory_order_acquire) == seen[s]) continue;
+        const uint64_t q = seen[s] + 1;
+        Job& j = slots[s]->ring[q % kRing];
+        const bool ce = j.T > 8 && copies();
         if (ce && w.fed[s].load(std::memory_order_acquire) != q) continue;
         any = true;
         seen[s] = q;
-        if (!failed.load()) {
+        if (!failed.load() && !(j.open && r == (int)s)) {
           try {
-            job(w, *slots[s], (int)s, r);
+            job(w, j, (int)s, r);
           } catch (const std::exception& x) {
             fail(x.what());
           } catch (...) {
             fail("unknown error");
           }
         }
+        ze_event_handle_t const op = j.open;
+        const bool last = op && r != (int)s && j.left.fetch_sub(1, std::memory_order_acq_rel) == 1;
         (ce ? w.ran[s] : w.done[s]).store(q, std::memory_order_release);
+        if (last) zeEventHostSignal(op);  // (after a failure too: the stage's queue must not wait for ever)
         idle = Clock::now();
       }
       if (any) continue;
@@ -421,7 +442,7 @@ struct Engine::ExpertSplit {
         std::this_thread::sleep_for(std::chrono::microseconds(200));
     }
   }
-  void job(Worker& w, Slot& s, int stage, int r) {
+  void job(Worker& w, const Job& s, int stage, int r) {
     const int T = s.T, Mp = s.Mp;
     const auto t0 = Clock::now();
     // (ARC_SPLIT_WAIT=1, a reply: queued behind the gate at once. Not on the stage's own GPU nor on the one that runs this
@@ -541,6 +562,10 @@ inline void Engine::xs_run(int il, cl_mem xt, int F, int up_bytes, int T, int Mp
 }
 // a latent layer's experts over all the GPUs (routed, its rows quantized in aq_), their sum into lat_; false: not split
 inline bool Engine::xs_moe(Layer& L, int T, int Mp) {
+  if (xs_ && xs_->failed) {
+    std::lock_guard<std::mutex> lk(xs_->why_mu);
+    throw std::runtime_error("ARC_EXPERT_SPLIT: a GPU's part failed: " + xs_->why);
+  }
   if (!xs_ || L.il < 0 || L.il >= hp.n_layer + (xs_->mtp ? 1 : 0)) return false;
   ExpertSplit& x = *xs_;
   ExpertSplit::Slot& s = *x.slots[xs_stage_];
@@ -571,6 +596,48 @@ inline bool Engine::xs_moe(Layer& L, int T, int Mp) {
   if (ls) ta.a += ExpertSplit::lap(t0), ++ta.n;
   s.il = L.il, s.T = T, s.Mp = Mp, s.sh = hyb_ && L.il < hp.n_layer ? hyb_->sh_who[L.il] : -1;
   const uint64_t q = s.seq.load(std::memory_order_relaxed) + 1;
+  for (auto& w : x.workers)  // (its place in the ring is free)
+    while (q > ExpertSplit::kRing && w->done[xs_stage_].load(std::memory_order_acquire) < q - ExpertSplit::kRing + 1) _mm_pause();
+  ExpertSplit::Job& j = s.ring[q % ExpertSplit::kRing];
+  j.il = s.il, j.T = T, j.Mp = Mp, j.sh = s.sh, j.ready = s.ready, j.open = nullptr;
+  const int W = (int)x.workers.size();
+  if (T <= 8 && ExpertSplit::async_on() && W > 1 && !profile) {
+    if (!s.open_pool) {
+      ze_event_pool_desc_t pd{ZE_STYPE_EVENT_POOL_DESC, nullptr, 0x1 /* host visible */, 2 * (uint32_t)ExpertSplit::kRing};
+      ZE_CHECK(zeEventPoolCreate(zrt::ctx_of(*zrt::cur), &pd, 1, &zrt::cur->dev, &s.open_pool));
+      for (uint32_t i = 0; i < 2 * (uint32_t)ExpertSplit::kRing; ++i) {
+        ze_event_desc_t ed{ZE_STYPE_EVENT_DESC, nullptr, i, 0x4 /* host scope */, 0x4};
+        ze_event_handle_t e = nullptr;
+        ZE_CHECK(zeEventCreate(s.open_pool, &ed, &e));
+        s.opens.push_back(e);
+      }
+    }
+    ze_event_handle_t op = s.opens[q % s.opens.size()];
+    ZE_CHECK(zeEventHostReset(op));
+    j.left.store(W - 1, std::memory_order_relaxed);
+    j.open = op;
+    s.seq.store(q, std::memory_order_release);
+    // (its own slice, by its worker's kernels on this queue, from the rows and lists where they are)
+    ExpertSplit::Worker& w = *x.workers[xs_stage_];
+    Engine& e = *w.e;
+    struct Views {
+      cl_mem* p[7];
+      cl_mem was[7];
+      ~Views() { for (int i = 0; i < 7; ++i) *p[i] = was[i]; }
+    } v{{&e.aq_, &e.asc_, &e.mtiles_, &e.stok_, &e.swt_, &e.minv_, &e.sgate_}, {}};
+    const cl_mem mine[7] = {aq_, asc_, mtiles_, stok_, swt_, minv_, sgate_};
+    for (int i = 0; i < 7; ++i) v.was[i] = *v.p[i], *v.p[i] = mine[i];
+    e.cur_T_ = T;
+    e.h8_last_K_ = -1;
+    e.xs_run(L.il, w.tab[L.il], w.sb * 256, w.up, T, Mp, e.from(s.out_m, (size_t)xs_stage_ * x.M * x.EL * 4));
+    ZE_CHECK(zeCommandListAppendBarrier(zrt::imm(), nullptr, 1, &op));
+    cl_kernel k = kernel("ops", "", "expert_sum");
+    int WW = W, stride = x.M * x.EL, EE = x.EL;
+    set_args(k, 0, lat_, s.out_m, WW, stride, EE);
+    size_t gws[2] = {(size_t)EE, (size_t)T};
+    run("moe_combine", k, 2, gws, nullptr);
+    return true;
+  }
   s.seq.store(q, std::memory_order_release);
   for (auto& w : x.workers)
     for (long n = 1; w->done[xs_stage_].load(std::memory_order_acquire) < q; ++n) {
@@ -591,8 +658,8 @@ inline bool Engine::xs_moe(Layer& L, int T, int Mp) {
     return true;
   }
   cl_kernel k = kernel("ops", "", "expert_sum");
-  int W = (int)x.workers.size(), stride = x.M * x.EL, EE = x.EL;
-  set_args(k, 0, lat_, s.out_m, W, stride, EE);
+  int WW = W, stride = x.M * x.EL, EE = x.EL;
+  set_args(k, 0, lat_, s.out_m, WW, stride, EE);
   size_t gws[2] = {(size_t)EE, (size_t)T};
   run("moe_combine", k, 2, gws, nullptr);
   if (lg) zrt::sync(), tm.c += ExpertSplit::lap(t0);

@@ -459,6 +459,7 @@ inline constexpr std::string_view kArcSwitches[] = {
     "ARC_SLOT_BYTES",
     "ARC_SPEECH_OOM",
     "ARC_SPILL_REBUILD",
+    "ARC_SPLIT_ASYNC",
     "ARC_SPLIT_COPY",
     "ARC_SPLIT_PRIO",
     "ARC_SPLIT_WAIT",
