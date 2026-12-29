@@ -104,7 +104,7 @@
     //  -DCONV_UPD runs below (fused gates, not a verification or batched pass), one GPU, the one-pass activations.
     //  plan_gemv decides whether the GEMV's form takes it; run says whether it ran)
     auto qkv_gemv = [&](const char* name, const GpuWeight& w, cl_mem out, int ldc) {
-      const bool arm = outch_ < 0 && cur_T_ == 1 && gdn_conv_epi_on() && gdn_fuse_ && !spec_ && batch_.empty() &&
+      const bool arm = one && outch_ < 0 && cur_T_ == 1 && gdn_conv_epi_on() && gdn_fuse_ && !spec_ && batch_.empty() &&
                        !tp_on() && C % 128 == 0;
       if (arm) {
         if (!gdn_cnt_ || gdn_cnt_n_ < C / 128) {
@@ -129,22 +129,22 @@
         if (why) std::call_once(said, [&] { zlog::eprintf("inferzero: ARC_GDN_CONV_EPI: the separate gdn_conv kept: %s\n", why); });
       }
     };
-    if (L.wq.N) {
+    if (hp.streams() && hyb_qkvz(L, T, Mp, bigc, zc, a_in)) {
+      gdn_ab_input(L, Mp, a_in, gbc);
+    } else if (L.wq.N) {
       // (q, k, v and the gate matrices of their own, each with its type: the conv's row [q | k | v], see ops.cl
       //  GDN_STEPS; the input rows made by the caller, Hparams::streams)
       const int cq = nk * hp.ssm_d_state, ck = cq * hp.gdn_steps;
-      if (!hyb_qkvz(L, T, Mp, bigc, zc, a_in)) {
-        H8Share sh(this);
-        linear("gemm_q", L.wq, Mp, bigc, C, 0, false, a_in);
-        linear("gemm_k", L.wk, Mp, bigc, C, cq, false, a_in);
-        linear("gemm_v", L.wv, Mp, bigc, C, cq + ck, false, a_in);
-        linear("gemm_z", L.z, Mp, zc, Di, 0, false, a_in);
-      }
+      H8Share sh(this);
+      linear("gemm_q", L.wq, Mp, bigc, C, 0, false, a_in);
+      linear("gemm_k", L.wk, Mp, bigc, C, cq, false, a_in);
+      linear("gemm_v", L.wv, Mp, bigc, C, cq + ck, false, a_in);
+      linear("gemm_z", L.z, Mp, zc, Di, 0, false, a_in);
       gdn_ab_input(L, Mp, a_in, gbc);
     } else if (cur_T_ == 1 && L.qz.raw) {
-      if (!hp.hc) rmsnorm_quant(x_, 0, L.attn_norm, E, Mp, T, a_in);
+      if (!hp.streams()) rmsnorm_quant(x_, 0, L.attn_norm, E, Mp, T, a_in);
       std::optional<zrt::LaunchGroup> lg;  // (#135: the stacked qkvz and the ab gates, dense_group_ok)
-      if (!L.qz_ab && dense_group_ok(T, {&L.qz, &L.ab})) dense_group(lg);
+      if (!L.qz_ab && L.ab.N && dense_group_ok(T, {&L.qz, &L.ab})) dense_group(lg);
       qkv_gemv("gemm_qkvz", L.qz, qz_out_, 0);
       bigc = qz_out_;
       zc = qz_z_;
@@ -156,13 +156,13 @@
       bool qz_mt = false;  // (ARC_MT_STACK: the stacked qkvz launch ran, z (and ab with qz_ab) already written)
       {
         H8Share sh(this);  // (one rotation of the input for both, engine_h8.h; with ARC_H8_NORM made by the norm)
-        if (!hp.hc) rmsnorm_h8(x_, 0, L.attn_norm, E, Mp, T, a_in, L.qkv);
+        if (!hp.streams()) rmsnorm_h8(x_, 0, L.attn_norm, E, Mp, T, a_in, L.qkv);
         npu = npu_qkv_start(L, T, Mp);  // (ARC_NPU=1: the NPU's share of attn_qkv, zero/npu/engine_npu.h)
         if (!npu && !tp_on() && plan_mt_stack(L.qz, Mp)) {
           // (ARC_MT_STACK=1, opt-in: qkv + z (+ ab) in one gemv_mt launch, decode.cl -DMT_SPLIT, each product's
           //  rows into bigc / zc / gbc as the separate launches below wrote them; bit-identical; no launch group)
           {
-            const MtSplitScope ms(*this, {zc, Di, gbc, 2 * nv, C, C, C + Di});
+            const MtSplitScope ms(*this, {zc, Di, gbc, hp.gdn_nab(), C, C, C + Di});
             linear("gemm_qkvz", L.qz, Mp, bigc, C, 0, false, a_in);
           }
           qz_mt = true;

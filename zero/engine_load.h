@@ -714,10 +714,48 @@
       L.ab_f32 = buf((1 + R) * nv * sizeof(float), values.data());
     }
     if (!f_.find(p + "attn_qkv.weight")) {  // (q, k and v matrices of their own, NemoChonk: layer_gdn's rows)
-      const int E = hp.n_embd, cq = hp.ssm_nk * hp.ssm_d_state, R = hp.gdn_steps;
+      const int E = hp.n_embd, cq = hp.ssm_nk * hp.ssm_d_state, R = hp.gdn_steps, Di = hp.ssm_d_inner;
+      const int C = hp.conv_dim();
+      // (ARC_STREAMS_QZ=1, opt-in, bit for bit: stack [q | k | v | gate] into L.qz with L.qkv / L.z views)
+      static const bool streams_qz = getenv("ARC_STREAMS_QZ") && atoi(getenv("ARC_STREAMS_QZ")) != 0;
+      if (streams_qz) {
+        const GgufTensor &tq = T(p + "attn_q.weight"), &tk = T(p + "attn_k.weight"),
+                         &tv = T(p + "attn_v.weight"), &tz = T(p + "attn_gate.weight");
+        const uint32_t type = tq.type;
+        const bool same = tk.type == type && tv.type == type && tz.type == type && !float_type(type);
+        const bool shape = tq.dims[0] == E && tk.dims[0] == E && tv.dims[0] == E && tz.dims[0] == E &&
+                           tq.dims[1] == cq && tk.dims[1] == R * cq && tv.dims[1] == R * Di && tz.dims[1] == Di &&
+                           E % 256 == 0 && C % 64 == 0 && Di % 64 == 0 && C == cq + R * cq + R * Di;
+        if (same && shape) {
+          const size_t qkv_n = tq.nbytes + tk.nbytes + tv.nbytes, cat_n = qkv_n + tz.nbytes;
+          const HostRows cat = host_rows(cat_n, [&] {
+            std::vector<uint8_t> c(cat_n);
+            size_t off = 0;
+            for (const GgufTensor* t : {&tq, &tk, &tv, &tz}) {
+              memcpy(c.data() + off, t->data, t->nbytes);
+              off += t->nbytes;
+            }
+            return c;
+          });
+          L.qz_ab = false;
+          L.qz.type = type, L.qz.N = C + Di, L.qz.K = E, L.qz.role = kRoles - 1;
+          up_name_ = p + "attn_q.weight + attn_k.weight + attn_v.weight + attn_gate.weight";
+          L.qz.raw = upload_padded(type, cat.data(), cat.size(), E % 512 == 0, &L.qz.iq3t);
+          L.qz.host = up_host_;
+          has_qz_ = true;
+          auto view = [&](int row0, int N) { return stack_view(L.qz, row0, N); };
+          const cl_mem vq = view(0, C), vz = view(C, Di);
+          L.qkv = make_weight(type, cat.data(), qkv_n, C, E, weight_role(p + "attn_q.weight"), &vq, L.qz.iq3t);
+          L.z = make_weight(type, tz.data, tz.nbytes, Di, E, weight_role(p + "attn_gate.weight"), &vz, L.qz.iq3t);
+          L.qkv.host = L.z.host = L.qz.host;
+          L.qkv.stack_n = L.z.stack_n = L.qz.N;
+          if (!L.ab_f32) L.ab = load_q8_concat(p + "ssm_alpha.weight", p + "ssm_beta.weight");
+          return;
+        }
+      }
       const struct { GpuWeight& w; const char* name; int N; } in[] = {
-          {L.wq, "attn_q.weight", cq}, {L.wk, "attn_k.weight", R * cq}, {L.wv, "attn_v.weight", R * hp.ssm_d_inner},
-          {L.z, "attn_gate.weight", hp.ssm_d_inner}};
+          {L.wq, "attn_q.weight", cq}, {L.wk, "attn_k.weight", R * cq}, {L.wv, "attn_v.weight", R * Di},
+          {L.z, "attn_gate.weight", Di}};
       for (const auto& i : in) {
         i.w = load_w(p + i.name);
         expect(i.w, i.N, E, p + i.name);
@@ -1478,11 +1516,12 @@
         load_mamba(L, p);
       } else if (hp.recurrent(il)) {
         load_gdn_in(L, p);
-        const std::string so = p + (L.wq.N ? "attn_output.weight" : "ssm_out.weight");
+        const bool sep_out = L.wq.N || f_.find(p + "attn_output.weight");
+        const std::string so = p + (sep_out ? "attn_output.weight" : "ssm_out.weight");
         L.ssm_out = load_w(so);
         expect(L.ssm_out, hp.n_embd, -1, so);
         L.dt_bias = load_f32(p + "ssm_dt.bias");
-        L.ssm_a = load_f32(p + (L.wq.N ? "ssm_a.weight" : "ssm_a"));
+        L.ssm_a = load_f32(p + (L.wq.N || f_.find(p + "ssm_a.weight") ? "ssm_a.weight" : "ssm_a"));
         L.conv_w = load_f32(p + "ssm_conv1d.weight");
         L.ssm_norm = load_f32(p + "ssm_norm.weight");
         L.conv_state = buf(conv_bytes());

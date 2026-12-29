@@ -29,6 +29,7 @@ struct Engine::Hybrid {
     GpuWeight w;
     bool z = false;  // (of the gate's rows, else of [q | k | v])
     int off = 0;     // (its first row there)
+    int qkv_n = 0;   // (> 0: stacked [qkv_tail (qkv_n rows at off) | z (w.N - qkv_n rows at 0)], parts & 64)
   };
   struct Card {
     Engine* e = nullptr;
@@ -42,6 +43,8 @@ struct Engine::Hybrid {
     std::atomic<uint64_t> done{0};
     // (the host buffers as this GPU's: the runtime takes a kernel argument for a buffer only if its own GPU knows it)
     cl_mem in_m = nullptr, out_m = nullptr, hout_m = nullptr;
+    // (owner-side scratch for stacked hyb_qkvz so it never aliases Engine::big_)
+    cl_mem qkvz_tmp = nullptr;
   };
   std::vector<std::unique_ptr<Card>> cards;  // [stage]
   int E = 0, C = 0, Di = 0;
@@ -209,7 +212,16 @@ struct Engine::Hybrid {
   void slices(Card& c) {
     Engine& e = *c.e;
     for (Piece& p : c.layers[il]) {
-      put_rows(e, p.z ? "hyb_z" : "hyb_qkv", p.w, c.out_m, p.z ? (size_t)8 * C : 0, p.z ? Di : C, p.off);
+      if (p.qkv_n > 0) {
+        e.linear("hyb_qkvz", p.w, Mp, e.big_, p.w.N, 0, 0, a32);
+        const size_t n0 = (size_t)p.qkv_n, n1 = (size_t)(p.w.N - p.qkv_n);
+        for (size_t t = 0; t < (size_t)T; ++t) {
+          copy(e.big_, c.out_m, t * p.w.N * 4, (t * C + p.off) * 4, n0 * 4);
+          copy(e.big_, c.out_m, (t * p.w.N + n0) * 4, ((size_t)8 * C + t * Di) * 4, n1 * 4);
+        }
+      } else {
+        put_rows(e, p.z ? "hyb_z" : "hyb_qkv", p.w, c.out_m, p.z ? (size_t)8 * C : 0, p.z ? Di : C, p.off);
+      }
     }
   }
   void work(int r) {
@@ -318,9 +330,35 @@ struct Engine::Hybrid {
       c->layers.resize(hp.n_layer);
       zrt::cur = c->dev;
       const size_t g0 = c->e->gpu_bytes;
+      if ((parts() & 64) && cut[r] < C && cut[r + 1] > C)
+        c->qkvz_tmp = c->e->buf((size_t)8 * (cut[r + 1] - cut[r]) * 4);
       for (int l = 0; l < hp.n_layer; ++l) {
         if (!hp.recurrent(l)) continue;
         const std::string p = "blk." + std::to_string(l) + ".";
+        if ((parts() & 64) && cut[r] < C && cut[r + 1] > C) {
+          std::vector<uint8_t> rows;
+          uint32_t type = 0;
+          int at = 0;
+          for (const char* n : std::vector<const char*>{"attn_q.weight", "attn_k.weight", "attn_v.weight",
+                                                         "attn_gate.weight"}) {
+            const GgufTensor& t = Engine::mat(c->e->T(p + n));
+            const int N = (int)t.dims[1];
+            if ((int)t.dims[0] != E) throw std::runtime_error("unexpected tensor shape: " + p + n);
+            if (type && type != t.type) throw std::runtime_error("q, k, v and gate of different types");
+            type = t.type;
+            const int a = std::max(cut[r], at), b = std::min(cut[r + 1], at + N);
+            const size_t rb = t.nbytes / (size_t)N;
+            if (a < b) rows.insert(rows.end(), t.data + (size_t)(a - at) * rb, t.data + (size_t)(b - at) * rb);
+            at += N;
+          }
+          if (at != W) throw std::runtime_error("unexpected q / k / v / gate rows in layer " + std::to_string(l));
+          if (type != GGML_Q8_0) throw std::runtime_error("Q8_0 matrices only");
+          Piece pc;
+          pc.w = c->e->make_weight(type, rows.data(), rows.size(), cut[r + 1] - cut[r], E);
+          pc.z = false, pc.off = cut[r], pc.qkv_n = C - cut[r];
+          c->layers[l].push_back(pc);
+          continue;
+        }
         for (int z = 0; z < 2; ++z) {
           const int lo = std::max(cut[r], z ? C : 0), hi = std::min(cut[r + 1], z ? W : C);
           if (lo >= hi) continue;
@@ -557,12 +595,28 @@ inline bool Engine::hyb_qkvz(Layer& L, int T, int Mp, cl_mem bigc, cl_mem zc, bo
   h.put_input(*this, me, T, Mp);
   const auto t1 = Hybrid::Clock::now();
   const uint64_t s = h.post(Hybrid::Qkvz, L.il, T, Mp, hyb_stage_, a32);
-  for (const Hybrid::Piece& p : me.layers[L.il])  // (its own rows straight into place)
-    linear(p.z ? "hyb_z" : "hyb_qkv", p.w, Mp, p.z ? zc : bigc, p.z ? h.Di : h.C, p.off, 0, a32);
+  for (const Hybrid::Piece& p : me.layers[L.il]) {  // (its own rows straight into place)
+    if (p.qkv_n > 0) {
+      linear("hyb_qkvz", p.w, Mp, me.qkvz_tmp, p.w.N, 0, 0, a32);
+      const size_t n0 = (size_t)p.qkv_n, n1 = (size_t)(p.w.N - p.qkv_n);
+      for (size_t t = 0; t < (size_t)T; ++t) {
+        Hybrid::copy(me.qkvz_tmp, bigc, t * p.w.N * 4, (t * h.C + p.off) * 4, n0 * 4);
+        Hybrid::copy(me.qkvz_tmp, zc, (t * p.w.N + n0) * 4, t * h.Di * 4, n1 * 4);
+      }
+    } else {
+      linear(p.z ? "hyb_z" : "hyb_qkv", p.w, Mp, p.z ? zc : bigc, p.z ? h.Di : h.C, p.off, 0, a32);
+    }
+  }
   const auto t2 = Hybrid::Clock::now();
   h.each_done(s, hyb_stage_, [&](int r) {
-    for (const Hybrid::Piece& p : h.cards[r]->layers[L.il])
-      Hybrid::get_rows(me.out_m, p.z ? (size_t)8 * h.C : 0, p.z ? zc : bigc, p.z ? h.Di : h.C, p.off, p.w.N, T);
+    for (const Hybrid::Piece& p : h.cards[r]->layers[L.il]) {
+      if (p.qkv_n > 0) {
+        Hybrid::get_rows(me.out_m, 0, bigc, h.C, p.off, p.qkv_n, T);
+        Hybrid::get_rows(me.out_m, (size_t)8 * h.C, zc, h.Di, 0, p.w.N - p.qkv_n, T);
+      } else {
+        Hybrid::get_rows(me.out_m, p.z ? (size_t)8 * h.C : 0, p.z ? zc : bigc, p.z ? h.Di : h.C, p.off, p.w.N, T);
+      }
+    }
   });
   const auto t3 = Hybrid::Clock::now();
   if (tm) {
