@@ -5,9 +5,6 @@
 // sums than a whole expert's). A worker is a small engine of its own with its own command list, so it serves the stages of a
 // prompt that run at once (ARC_PP_PIPE=1) beside its GPU's own stage. For latent experts without a gate in MXFP4 (NemoChonk).
 #pragma once
-#ifndef _WIN32
-#include <sys/mman.h>
-#endif
 
 struct Engine::ExpertSplit {
   using Clock = std::chrono::steady_clock;
@@ -204,28 +201,20 @@ struct Engine::ExpertSplit {
   void load(Engine* e0, const Hparams& hp, int Fx) {
     const int S = (int)workers.size(), fs = Fx / 256, ks = EL / 256;
     std::vector<std::vector<uint8_t>> h(S);
-    // (a layer's bytes asked for whole, the next one's while this one is cut: page by page was 100 MB/s)
-    const auto want = [&](int l) {
-#ifndef _WIN32
-      for (; l < hp.n_layer && !hp.moe_layer(l);) ++l;
-      if (l >= hp.n_layer) return;
-      for (const char* n : {"ffn_up_exps.weight", "ffn_down_exps.weight"}) {
-        const GgufTensor& t = e0->T("blk." + std::to_string(l) + "." + n);
-        const uintptr_t a = (uintptr_t)t.data & ~(uintptr_t)4095;
-        const size_t nb = (size_t)NE * hp.n_ff_exp / 256 * EL * gguf_sb_bytes(t.type);
-        madvise((void*)a, (uintptr_t)t.data + nb - a, MADV_WILLNEED);
-      }
-#else
-      (void)l;
-#endif
-    };
-    std::thread ahead;
-    struct Join { std::thread& t; ~Join() { if (t.joinable()) t.join(); } } join{ahead};
-    want(0);
+    // (ARC_EXPERT_SPLIT_CACHE=file: the cut slices kept there, for these superblocks a GPU, made at the first load. For tests)
+    const char* const bad = "ARC_EXPERT_SPLIT_CACHE: the file is too short or cannot be written";
+    const char* cp = getenv("ARC_EXPERT_SPLIT_CACHE");
+    std::string cf;
+    if (cp && *cp) {
+      cf = cp;
+      for (const auto& w : workers) cf += "." + std::to_string(w->sb);
+    }
+    FILE* rd = cf.empty() ? nullptr : fopen(cf.c_str(), "rb");
+    FILE* wr = cf.empty() || rd ? nullptr : fopen((cf + ".part").c_str(), "wb");
+    struct Close { FILE *&r, *&w; ~Close() { if (r) fclose(r); if (w) fclose(w); } } close_files{rd, wr};
+    if (rd) zlog::eprintf("inferzero: ARC_EXPERT_SPLIT: slices from %s\n", cf.c_str());
     for (int l = 0; l < hp.n_layer; ++l) {
       if (!hp.moe_layer(l)) continue;
-      if (ahead.joinable()) ahead.join();
-      ahead = std::thread(want, l + 1);
       const std::string p = "blk." + std::to_string(l) + ".";
       const GgufTensor &u = e0->T(p + "ffn_up_exps.weight"), &d = e0->T(p + "ffn_down_exps.weight");
       const size_t bb = gguf_sb_bytes(u.type), bp = raw_padded_sb_bytes(u.type);
@@ -238,7 +227,10 @@ struct Engine::ExpertSplit {
       }
       std::vector<std::thread> th;
       std::atomic<int> next{0};
-      for (int t = 0; t < 16; ++t)
+      if (rd)
+        for (int r = 0; r < S; ++r)
+          if (fread(h[r].data(), 1, h[r].size(), rd) != h[r].size()) throw std::runtime_error(bad);
+      for (int t = 0; !rd && t < 16; ++t)
         th.emplace_back([&] {
           for (int x; (x = next++) < NE;) {
             const uint8_t* us = u.data + (size_t)x * Fx * ks * bb;
@@ -255,6 +247,8 @@ struct Engine::ExpertSplit {
           }
         });
       for (std::thread& t : th) t.join();
+      for (int r = 0; wr && r < S; ++r)
+        if (fwrite(h[r].data(), 1, h[r].size(), wr) != h[r].size()) throw std::runtime_error(bad);
       for (int r = 0; r < S; ++r) {
         Worker& w = *workers[r];
         if (!w.sb) continue;
@@ -264,6 +258,11 @@ struct Engine::ExpertSplit {
         for (int x = 0; x < NE; ++x) a[x] = (uint64_t)(uintptr_t)w.w[l]->ptr + xb[r] * x;
         w.tab[l] = w.e->buf(a.size() * 8, a.data());
       }
+    }
+    if (wr) {
+      const bool ok = fclose(wr) == 0;
+      wr = nullptr;
+      if (!ok || rename((cf + ".part").c_str(), cf.c_str()) != 0) throw std::runtime_error(bad);
     }
   }
   void fail(const char* w) {
