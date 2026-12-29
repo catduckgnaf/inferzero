@@ -322,7 +322,7 @@ struct Engine::ExpertSplit {
     const auto t0 = Clock::now();
     // (ARC_SPLIT_WAIT=1, a reply: queued behind the event; not on the stage's own GPU, whose queue runs first)
     const bool gw = T <= 8 && r != stage && Hybrid::gpu_wait();
-    if (gw) ZE_CHECK(zeCommandListAppendWaitOnEvents(zrt::imm(), 1, &s.ready));
+    if (gw) ZE_CHECK(zeCommandListAppendBarrier(zrt::imm(), nullptr, 1, &s.ready));
     for (long n = 1; !gw; ++n) {
       const ze_result_t x = zeEventHostSynchronize(s.ready, 0);
       if (x == ZE_RESULT_SUCCESS) break;

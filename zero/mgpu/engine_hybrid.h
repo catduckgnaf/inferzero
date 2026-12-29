@@ -89,7 +89,7 @@ struct Engine::Hybrid {
   }
   void await_input() {
     if (gpu_wait()) {
-      ZE_CHECK(zeCommandListAppendWaitOnEvents(zrt::imm(), 1, &ready));
+      ZE_CHECK(zeCommandListAppendBarrier(zrt::imm(), nullptr, 1, &ready));
       return;
     }
     const auto t0 = Clock::now();
