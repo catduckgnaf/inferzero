@@ -846,7 +846,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     k_tp_add_ = k_tp_pack_ = k_tp_moe_mask_ = k_tp_moe_scatter_ = k_tp_moe_tiles1_ = k_tp_moe_combine_ = nullptr;
     k_tp_moe_combine_vec_ = k_tp_half_ = k_tp_rs_sum_ = k_tp_rs_add_ = k_tp_rs_add_r_ = nullptr;
     for (cl_program p : progs_) clReleaseProgram(p);
-    if (xc_) xc_->gpu_row(-1, nullptr);  // (xt_tab_ goes with the buffers below)
+    if (xc_) xc_->gpu_row(-1, nullptr), xc_->gpu_table(nullptr);  // (xt_tab_, xtab_near_ go with the buffers below)
     for (auto it = mems_.rbegin(); it != mems_.rend(); ++it)  // sub-buffers (created later) before their parents
       if (*it) clReleaseMemObject(*it);
     // (weights in host memory, plan_tight; the expert lists' and the CPU experts' host buffers: in this GPU's context)

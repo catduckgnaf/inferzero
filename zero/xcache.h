@@ -492,6 +492,33 @@ struct XCache {
   void gpu_row(int l, void* p) { row_l_ = l, row_gpu_ = p; }
   int row_l_ = -1;
   void* row_gpu_ = nullptr;
+  // The GPU's own copy of the whole table (engine_stream.h xtab_near, ARC_MOE_ADDR bit 1) and what it holds. A piece
+  // given back changes the table under launches tried again, so free_piece writes the copy again itself
+  void* tab_gpu_ = nullptr;
+  std::vector<uint64_t> tab_was_;  // (empty: nothing written yet, or a write that failed)
+  void gpu_table(void* p) { tab_gpu_ = p, tab_was_.clear(); }
+  bool table_current(int l) const {
+    const size_t at = (size_t)l * NE;
+    return !tab_was_.empty() && memcmp(xaddr + at, tab_was_.data() + at, (size_t)NE * 8) == 0;
+  }
+  // (waited for: the copy reads xaddr itself)
+  void write_table() {
+    const size_t n = (size_t)(NL + 1) * NE;
+    tab_was_.clear();
+    ZE_CHECK(zeCommandListAppendMemoryCopy(zrt::imm(), tab_gpu_, xaddr, n * 8, nullptr, 0, nullptr));
+    zrt::sync();
+    tab_was_.assign(xaddr, xaddr + n);
+  }
+  // Sets a launch's address arguments again (ARC_MOE_ADDR bit 2): called at the end of a shrink() that the launch's
+  // own failure, or that of the kernels recorded before it, brought about. Held only around that launch
+  std::function<void()> retake_;
+  struct Retake {
+    XCache& x;
+    Retake(XCache& c, std::function<void()> f) : x(c) { x.retake_ = std::move(f); }
+    ~Retake() { x.retake_ = nullptr; }
+    Retake(const Retake&) = delete;
+    Retake& operator=(const Retake&) = delete;
+  };
   bool in_shrink_ = false;  // (shrink's own copies out of memory: imm() -> flush -> the hook -> not again)
   struct ShrinkGuard {
     bool& b;
@@ -527,6 +554,7 @@ struct XCache {
     const uint64_t lo = (uint64_t)base, hi = lo + bytes;
     for (size_t i = 0; i < (size_t)(NL + 1) * NE; ++i)
       if (xaddr[i] >= lo && xaddr[i] < hi) xaddr[i] = xaddr_def_;
+    if (tab_gpu_ && !tab_was_.empty()) write_table();
   }
   // Gives piece c of pool p back, wherever it lies in the pool (shrink takes the last one): the experts in it leave
   // the cache, the slots after it move down by its slots and keep their addresses and their order of use. Only between
@@ -618,6 +646,7 @@ struct XCache {
     P->next.resize(s0);
     P->chunks.pop_back();
     free_piece(base, bytes);
+    if (retake_) retake_();
     if (!budget)
       LOG_ERR("inferzero: the GPU ran out of memory (other programs use the shared GPU memory too): expert "
               "cache reduced by %.2f GiB to %.2f GiB\n", bytes / 1073741824.0, cache_bytes / 1073741824.0);

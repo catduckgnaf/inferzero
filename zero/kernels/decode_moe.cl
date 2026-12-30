@@ -113,6 +113,18 @@ inline float moe_term(uint8 a8, const uint* w, float d, float dmin, int sc0, int
 #endif
 }
 
+// (a tile's expert e, its first slot r0 and its slots nr: from the routing's list, or with -DMOE_XD the arguments)
+#ifdef MOE_XD
+#define MOE_TILES_N xd_n
+#define MOE_TILE(ti) const int xd_t = xd_int(xd_at, ti), e = xd_t >> 8, r0 = xd_t & 255, nr = 1;
+#define MOE_BASE(base, off, e, NR, ti) ((__global const uchar*)xd_ulong(xd_rec, ti) + (off))
+#else
+#define MOE_TILES_N tiles[0]
+#define MOE_TILE(ti)                          \
+  __global const int* tp = tiles + 1 + 3 * ti; \
+  const int e = tp[0], r0 = tp[1], nr = tp[2];
+#define MOE_BASE(base, off, e, NR, ti) XBASE(base, off, e, NR)
+#endif
 #ifndef HLD  // row stride of h (Flash Next: F = 640 rows, stored in rows of 768 for the padded down projection)
 #define HLD F
 #endif
@@ -182,18 +194,17 @@ __kernel void moe_gateup_q(__global const uchar* rg, __global const uchar* ru, i
   }
 #endif
   const int ti = get_group_id(1);
-  if (ti >= tiles[0]) return;  // (uniform over the work-group)
+  if (ti >= MOE_TILES_N) return;  // (uniform over the work-group)
 #ifdef MOE_VB
   __local uint kt[VB_TABLES];
   vb_tables(kt, tabs);
 #else
   moe_stage(lgrid, laux, tabs);
 #endif
-  __global const int* tp = tiles + 1 + 3 * ti;
-  const int e = tp[0], r0 = tp[1], nr = tp[2];
+  MOE_TILE(ti)
   const int lane = get_sub_group_local_id(), nsb = K / 256;
-  __global const uchar* eg = XBASE(rg, xog, e, F);
-  __global const uchar* eu = XBASE(ru, xou, e, F);
+  __global const uchar* eg = MOE_BASE(rg, xog, e, F, ti);
+  __global const uchar* eu = MOE_BASE(ru, xou, e, F, ti);
   // (-DGU_RL=R: a sub-group takes R groups of GROWS rows in turn, the grid R times smaller, so a work-group stages its
   //  decode tables (a work-group barrier) once for R times the rows. Each row's terms, order and store as before:
   //  bit-identical. The host sets it for one token only (TM 1); any path takes it, so the grid always matches)
@@ -525,17 +536,16 @@ __kernel void moe_down_q(__global const uchar* rd, int N, int K, __global const 
   MOE_LGRID
   MOE_LAUX
   const int ti = get_group_id(1);
-  if (ti >= tiles[0]) return;
+  if (ti >= MOE_TILES_N) return;
 #ifdef MOE_VB
   __local uint kt[VB_TABLES];
   vb_tables(kt, tabs);
 #else
   moe_stage(lgrid, laux, tabs);
 #endif
-  __global const int* tp = tiles + 1 + 3 * ti;
-  const int e = tp[0], r0 = tp[1], nr = tp[2];
+  MOE_TILE(ti)
   const int lane = get_sub_group_local_id(), nsb = K / 256;
-  __global const uchar* ed = XBASE(rd, xod, e, N);
+  __global const uchar* ed = MOE_BASE(rd, xod, e, N, ti);
   // (-DDN_RL=R, one token: as moe_gateup_q's GU_RL, R groups of GROWS rows a sub-group in turn, the decode tables
   //  staged once for them; each row's terms, order and store as before: bit-identical)
 #if defined(DN_RL) && DN_RL > 1

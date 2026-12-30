@@ -691,6 +691,16 @@ inline bool batching() { return batching(D()); }
 inline bool unordered();
 inline bool grouping();
 inline thread_local bool grp_first = false;
+// in scope: this thread's launches go to the immediate list, after what is recorded (one whose arguments may have to
+// be set again when it is tried again: gemm/strategies/expert.h with_expert_args)
+inline thread_local bool no_record = false;
+struct NoRecord {
+  const bool was = no_record;
+  NoRecord() { no_record = true; }
+  ~NoRecord() { no_record = was; }
+  NoRecord(const NoRecord&) = delete;
+  NoRecord& operator=(const NoRecord&) = delete;
+};
 // the list being recorded appended to d's immediate list (no-op when none)
 inline void flush(Dev& d) {
   if (!d.rec) return;
@@ -2619,7 +2629,7 @@ inline cl_int clEnqueueNDRangeKernel(cl_command_queue, cl_kernel k, cl_uint dim,
   if (ev) *ev = (cl_event)sig;
   // (ARC_BATCH: recorded, see zrt::batch_max; a kernel with an event, ARC_ZE_SYNC_EACH or ARC_FAKE_OOM: as before)
   // (the switches once; whether this GPU batches, per GPU: tiered placement P0)
-  if (zrt::batch_switches_ok() && !sig && zrt::batching(zrt::D())) {
+  if (zrt::batch_switches_ok() && !sig && !zrt::no_record && zrt::batching(zrt::D())) {
     zrt::Dev& d = zrt::D();
     const bool u = zrt::unordered(d);
     const bool par = u && zrt::grouping() && !zrt::grp_first;
@@ -2644,12 +2654,20 @@ inline cl_int clEnqueueNDRangeKernel(cl_command_queue, cl_kernel k, cl_uint dim,
     gpufail::stuck_test();
     return zeCommandListAppendLaunchKernel(zrt::imm_k(zrt::D()), k->k, &gc, sig, 0, nullptr);
   };
+  // (tests: ARC_FAKE_OOM=N: every N-th launch runs, then counts as failed. -N: it is refused first, as a real shortage
+  //  refuses it, and runs only after the hook, with what the hook changed; ARC_FAKE_OOM_KERNEL: only the kernels whose
+  //  name has this in it are counted)
+  static const long fake_oom = getenv("ARC_FAKE_OOM") ? atol(getenv("ARC_FAKE_OOM")) : 0;
+  static const char* const fake_name = getenv("ARC_FAKE_OOM_KERNEL");
+  static std::atomic<long> launches{0};  // (several threads launch: a split shard's main list and its sum thread)
+  const long nth = fake_oom && (!fake_name || k->name.find(fake_name) != std::string::npos) ? ++launches : 0;
+  if (fake_oom < 0 && nth > 0 && nth % fake_oom == 0) {
+    zlog::eprintf("(test: launch %ld of %s refused as out of device memory)\n", nth, k->name.c_str());
+    if (!zrt::oom_hook || !zrt::oom_hook()) zlog::eprintf("(test: nothing given back)\n");
+  }
   ze_result_t r = launch();
   zrt::idle_to_work();  // (ARC_LAUNCH_STATS: the first kernel after a wait)
-  static const long fake_oom = getenv("ARC_FAKE_OOM") ? atol(getenv("ARC_FAKE_OOM")) : 0;  // (test: launch N "fails")
-  static std::atomic<long> launches{0};  // (several threads launch: a split shard's main list and its sum thread)
-  const long nth = fake_oom ? ++launches : 0;
-  if (fake_oom && nth % fake_oom == 0 && r == ZE_RESULT_SUCCESS) {
+  if (fake_oom > 0 && nth > 0 && nth % fake_oom == 0 && r == ZE_RESULT_SUCCESS) {
     zrt::sync();  // (the kernel was appended: let it finish, then report the failure as if it had not been)
     zlog::eprintf("(test: launch %ld of %s reported as out of device memory)\n", nth, k->name.c_str());
     if (zrt::oom_hook && zrt::oom_hook()) return CL_SUCCESS;

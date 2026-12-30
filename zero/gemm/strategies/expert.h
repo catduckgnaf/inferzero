@@ -639,12 +639,62 @@ SwqOut swq_plan(const gemm::ExpertParams& x, gemm::Route gu, int T, int Mp, int 
          s.ob + (size_t)Mp * (Fs / 16) * 2 <= rb;
   return s;
 }
+// ARC_MOE_ADDR (2026-12-30, opt-in, bit for bit): where one token's expert kernels find their experts' records on a
+// discrete card. Bits: 1 the expert table in the GPU's memory once every expert is cached (engine_stream.h xtab_near);
+// 2 a token whose experts the CPU has read: their slots and addresses as kernel arguments (-DMOE_XD), no list copied
+static int moe_addr() {
+  static const int e = getenv("ARC_MOE_ADDR") ? atoi(getenv("ARC_MOE_ADDR")) : 0;
+  return e > 0 && !zrt::integrated() ? e & 3 : 0;
+}
+// (the arguments of -DMOE_XD: n tiles, each its slot | expert << 8, and its record's address)
+struct ExpertArgs {
+  int n = 0;
+  std::array<int, 8> at{};
+  std::array<uint64_t, 8> rec{};
+};
+// whether the tile list tl (count, then expert, slot, slots a tile) fits them
+bool expert_args_fit(const std::vector<int>& tl) const {
+  if (tl.empty() || tl[0] < 0 || tl[0] > 8 || tl.size() < 1 + 3 * (size_t)tl[0]) return false;
+  for (int t = 0; t < tl[0]; ++t) {
+    const int e = tl[1 + 3 * t], slot = tl[2 + 3 * t];
+    if (e < 0 || e > hp.n_expert || slot < 0 || slot > 255 || tl[3 + 3 * t] != 1) return false;
+  }
+  return true;
+}
+// tl of layer il (expert_args_fit) as arguments, its records where xaddr has them now
+ExpertArgs expert_args(int il, const std::vector<int>& tl) const {
+  ExpertArgs x;
+  for (x.n = 0; x.n < tl[0]; ++x.n) {
+    const int e = tl[1 + 3 * x.n];
+    x.at[x.n] = tl[2 + 3 * x.n] | e << 8;
+    x.rec[x.n] = xc_->xaddr[(size_t)il * hp.n_expert + e];
+  }
+  return x;
+}
+// Launches k with tl as its arguments from index `at` on. Out of memory, the cache gives a piece back and moves the
+// experts in use before the launch is tried again: the arguments are then taken anew (XCache::Retake). A kernel in a
+// recorded list keeps the arguments it was recorded with, so this one is never recorded (zrt::NoRecord)
+template <typename F> void with_expert_args(cl_kernel k, int at, int il, const std::vector<int>& tl, const F& launch) {
+  const auto set = [&] {
+    const ExpertArgs x = expert_args(il, tl);
+    set_args(k, at, x.n, x.at, x.rec);
+  };
+  const XCache::Retake again(*xc_, [&] {
+    set();
+    LOG_INF("inferzero: layer %d's expert addresses taken again for the launch tried again\n", il);
+  });
+  set();
+  const zrt::NoRecord direct;
+  launch();
+}
 // ExpertSmall, gate / up: standard expert types per tile (zero/kernels/decode.cl moe_gateup_q) over the tiles in
 // `tiles`, the expert table xtab (the layer's row in host memory, or its copy on the GPU for a split token's misses);
 // with swq (on) also the shared expert's swiglu_quant of gu (Fs columns, Mp rows, T valid), above. Returns whether it
 // ran that (a fused build that fails: one line, the tile alone, and the caller launches swiglu_quant)
 bool mm_expert_small_gu(const Layer& L, const gemm::ExpertParams& x, int T, int Mp, cl_mem tiles, cl_mem xtab,
-                        const SwqOut* sq = nullptr, cl_mem gu = nullptr, int Fs = 0) {
+                        const SwqOut* sq = nullptr, cl_mem gu = nullptr, int Fs = 0,
+                        const std::vector<int>* tl = nullptr) {  // (tl: the tiles as arguments, -DMOE_XD)
+  const bool xd = xc_ && tl && T == 1;
   SwqOut swq = sq ? *sq : SwqOut();
   const int E = hp.exp_embd(), F = hp.n_ff_exp, Fp = hp.n_ff_exp_pad, NU = hp.n_expert_used, tm = x.tm;
   const bool ink = hp.inkling;
@@ -658,7 +708,8 @@ bool mm_expert_small_gu(const Layer& L, const gemm::ExpertParams& x, int T, int 
                             (x.gu_rl > 1 ? " -DGU_RL=" + std::to_string(x.gu_rl) : std::string()) + expert_xdefs(x) + hld +
                             expert_q2f_defs(x) + (x.asct ? " -DASCT" : "") + ds_swi_defs() +
                             expert_nv_defs(x, L.ex_type[0]) +
-                            (x.t1_ahead ? " -DMOE_NSB=" + std::to_string(E / 256) + " -DMOE_VBK" : std::string());
+                            (x.t1_ahead ? " -DMOE_NSB=" + std::to_string(E / 256) + " -DMOE_VBK" : std::string()) +
+                            (xd ? " -DMOE_XD" : "");
   // (the first tile build's options with ARC_GEMM_PLAN=1 only: -DGU_TWO in them)
   static const bool plan_on = getenv("ARC_GEMM_PLAN") && atoi(getenv("ARC_GEMM_PLAN")) != 0;
   static bool gopts_said = false;
@@ -697,9 +748,9 @@ bool mm_expert_small_gu(const Layer& L, const gemm::ExpertParams& x, int T, int 
     set_args(k, 0, L.ex_q[0], L.ex_q[1], FF, K, tabs_, aq_, sc, M, tiles, stok_, mh_);
   }
   if (ink) set_last_arg(k, ink_esc_gu(L.il));  // (-DMOE_SITU's gate-up scales: the last argument, 11 / 14)
-  if (swq.on) {  // (-DGU_SWQ's arguments, after the tile's 11, or 14 with the expert cache's)
+  if (swq.on) {  // (-DGU_SWQ's arguments, after the tile's 11, or 14 with the expert cache's, or 17 with -DMOE_XD's)
     int sF = Fs, sM = Mp, sT = T;
-    set_args(k, xc_ ? 14 : 11, gu, sF, sM, sT, from(aq_, swq.oa), from(asc_, swq.os), from(absum_, swq.ob));
+    set_args(k, xd ? 17 : xc_ ? 14 : 11, gu, sF, sM, sT, from(aq_, swq.oa), from(asc_, swq.os), from(absum_, swq.ob));
   }
   const size_t sgs = ((size_t)(F + grows - 1) / grows + x.gu_rl - 1) / x.gu_rl;  // (sub-groups: GU_RL row groups each)
   size_t gws[2] = {(sgs * 16 + 255) / 256 * 256, x.max_tiles + (swq.on ? 1 : 0)}, lws[2] = {256, 1};
@@ -720,11 +771,15 @@ bool mm_expert_small_gu(const Layer& L, const gemm::ExpertParams& x, int T, int 
                    prof_x_ops(p, mats * F, E, gp));
   }
   launch_tag(L.ex_type[0], "gate + up");
-  run("moe_gateup", k, 2, gws, lws);
+  const auto go = [&] { run("moe_gateup", k, 2, gws, lws); };
+  if (xd) with_expert_args(k, 14, L.il, *tl, go);
+  else go();
   return swq.on;
 }
 // ExpertSmall, down: decode.cl moe_down_q over the tiles in `tiles`, routing-weighted into my_
-void mm_expert_small_dn(const Layer& L, const gemm::ExpertParams& x, int T, cl_mem tiles, cl_mem xtab) {
+void mm_expert_small_dn(const Layer& L, const gemm::ExpertParams& x, int T, cl_mem tiles, cl_mem xtab,
+                        const std::vector<int>* tl = nullptr) {
+  const bool xd = xc_ && tl && T == 1;
   const int E = hp.exp_embd(), F = hp.n_ff_exp, Fp = hp.n_ff_exp_pad, NU = hp.n_expert_used, tm = x.tm;
   const int grows = x.dn_rows;
   cl_kernel k = kernel("decode", std::string(x.dn_grf256 ? kGrf256 : "") + "-DMOE_Q -DQT=" + std::to_string(L.ex_type[2]) +
@@ -732,7 +787,8 @@ void mm_expert_small_dn(const Layer& L, const gemm::ExpertParams& x, int T, cl_m
                                      (x.dn_rl > 1 ? " -DDN_RL=" + std::to_string(x.dn_rl) : std::string()) + expert_xdefs(x) +
                                      (Fp != F ? " -DFV=" + std::to_string(F) : std::string()) + expert_q2f_defs(x) +
                                      expert_nv_defs(x, L.ex_type[2]) +
-                                     (x.dn_qin ? " -DDN_QIN" : "") + (x.t1_ahead_dn ? " -DMOE_VBK" : ""),
+                                     (x.dn_qin ? " -DDN_QIN" : "") + (x.t1_ahead_dn ? " -DMOE_VBK" : "") +
+                                     (xd ? " -DMOE_XD" : ""),
                        "moe_down_q");
   int NN = E, K = Fp, S = slots_;
   cl_mem hin = x.dn_qin ? mh_ : mhq_;  // (-DDN_QIN: the f32 h, quantized in the kernel; mhsc_ then unread)
@@ -754,7 +810,9 @@ void mm_expert_small_dn(const Layer& L, const gemm::ExpertParams& x, int T, cl_m
       launch_bytes(prof_x_bytes(p, E, Fp, (uint64_t)(Fp / 256) * gguf_sb_bytes(L.ex_type[2]), 0, dp), prof_x_ops(p, E, Fp, dp));
   }
   launch_tag(L.ex_type[2], "down");
-  run("moe_down", k, 2, gws, lws);
+  const auto go = [&] { run("moe_down", k, 2, gws, lws); };
+  if (xd) with_expert_args(k, 12, L.il, *tl, go);
+  else go();
 }
 // ExpertTile: the GSQ experts (not moe_std) per tile, moe.cl moe_gateup / moe_down, built with the routing's options
 // (defs: the experts, their count used and the tile)

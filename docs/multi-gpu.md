@@ -48,7 +48,7 @@ Environment variables, read once per process (the one-GPU switches: [tuning.md](
 | `ARC_PP_PIPE_SEG=n` | 8 | with `ARC_PP_PIPE=1` on a server with several slots: a prompt goes in calls of n pieces (2-64) while every expert is cached (a partial expert cache stays at 2). More pieces keep the GPUs busier between two calls, and a request that arrives meanwhile waits longer (16 vs 8 on a 60K prompt: ~17 % less prompt time, against up to 12.7 s in place of 7.2 s for a short request beside it; #341) |
 | `ARC_SYSMAN_VRAM=0` | on (Linux discrete GPUs) | disables the cross-process free-VRAM cap (`zesMemoryGetState`) on single-GPU and tensor-split memory plans so plans use the driver's reported card memory instead of the tightest card's free VRAM |
 | `ARC_TP_PARALLEL_LOAD=1`, `ARC_TP_LINKS_SIM=1` | off | the shards loaded together; the links timed under `ARC_TP_SIM` (tests) |
-| `ARC_TP_HANG`, `ARC_TP_OOM`, `ARC_TP_F16_LIMIT`, `ARC_FAKE_OOM` | off | failsafe tests ("When a GPU hangs") |
+| `ARC_TP_HANG`, `ARC_TP_OOM`, `ARC_TP_F16_LIMIT`, `ARC_FAKE_OOM` | off | failsafe tests ("When a GPU hangs"). `ARC_FAKE_OOM=-N` refuses every N-th launch before it runs, as a real shortage does; `ARC_FAKE_OOM_KERNEL=name` counts only the kernels with that in their name |
 
 ## Choosing the cards
 

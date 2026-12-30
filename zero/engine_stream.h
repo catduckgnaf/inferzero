@@ -1276,6 +1276,20 @@
     }
     return s;
   }
+  // Layer il's row of the expert table in the GPU's own memory (ARC_MOE_ADDR bit 1): in host memory every expert launch
+  // reads its addresses over PCIe before its weights. The whole table is written once every expert is cached
+  // (layer_moe's skip_x), and again only when a row has changed, after the kernels before it (XCache::write_table)
+  cl_mem xtab_near(int il) {
+    const size_t ne = hp.n_expert, n = (size_t)(xc_->NL + 1) * ne;  // (+ 1 row: an id of n_expert reads the next one)
+    if (!xtab_near_) {
+      xtab_near_ = buf(n * 8);
+      xc_->gpu_table(xtab_near_->ptr);
+      LOG_INF("inferzero: every expert is cached: the expert table in the GPU's memory (ARC_MOE_ADDR), %zu KiB\n",
+              n * 8 / 1024);
+    }
+    if (!xc_->table_current(il)) xc_->write_table();
+    return from(xtab_near_, il * ne * 8);
+  }
   void stream_layer(Layer& L, int T, bool gemm, const int* tl1 = nullptr) {
     const int NU = hp.n_expert_used;
     const auto h0 = hclk::now();
@@ -1290,6 +1304,7 @@
       // (NU tiles; fewer on a split model's GPU, its experts' only)
       ids.resize((size_t)std::clamp(tl[0], 0, NU));
       for (size_t k = 0; k < ids.size(); ++k) ids[k] = tl[1 + 3 * k];
+      stream_tl_.swap(tl);
     } else {
       CL_CHECK(clEnqueueReadBuffer(cl_.queue, mids_, CL_TRUE, 0, ids.size() * 4, ids.data(), 0, nullptr, nullptr));
     }
