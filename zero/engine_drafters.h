@@ -1480,6 +1480,13 @@
     static const double v = getenv("ARC_MTP_FIRST_P") ? std::clamp(atof(getenv("ARC_MTP_FIRST_P")), 0.0, 1.0) : 0.0;
     return v;
   }
+  // ARC_MTP_CUM_P=x (opt-in, in place of mtp_min_p() and ARC_MTP_FIRST_P): draft k is checked while the product of the
+  // drafts' probabilities up to k, the chance that all of them are accepted, is at least x; the first one below it is
+  // dropped (the pass's first draft only where first_gate)
+  static double mtp_cum_p() {
+    static const double v = getenv("ARC_MTP_CUM_P") ? std::clamp(atof(getenv("ARC_MTP_CUM_P")), 0.0, 1.0) : 0.0;
+    return v;
+  }
   bool first_gate = false;
   // ARC_MTP_PTRACE=1 (a test): a line a pass: ms since the last one, rows, drafts accepted, the block's probability of
   // each draft (none: copied drafts)
@@ -1611,6 +1618,8 @@
     mtp_rows(toks.data(), hfin_, np + 1, pos - np, true, max_drafts > 1 ? mtp_h_ : nullptr);
     // (ARC_MTP_VOCAB: the reduced head's N logits, row i the token draft_ids_[i])
     const size_t nl = dh ? (size_t)draft_head_.N : (size_t)hp.n_vocab;
+    const bool cum = mtp_cum_p() > 0 && !tp_on();
+    double path = 1.0;
     for (int k = 0;; ++k) {
       CL_CHECK(clEnqueueReadBuffer(cl_.queue, logits_, CL_TRUE, 0, nl * 4, mtp_logits_host_.data(), 0, nullptr, nullptr));
       // (the first of equal values is the lowest id: draft_ids_ is ascending too)
@@ -1621,10 +1630,15 @@
       drafts.push_back(d);
       const bool full = (int)drafts.size() >= max_drafts;
       const bool gate = k == 0 && first_gate && !tp_on() && mtp_first_p() > 0;
-      if (full && !gate && !mtp_ptrace()) break;
+      if (full && !gate && !cum && !mtp_ptrace()) break;
       const double z = logit_scan::exp_sum(mtp_logits_host_.data(), nl, mx);
       if (mtp_ptrace()) ptrace_.push_back((float)(1.0 / z));
-      if (gate && 1.0 / z < mtp_first_p()) {
+      if (cum && (path /= z) < mtp_cum_p()) {
+        if (k > 0 || first_gate) drafts.pop_back();
+        if (drafts.empty() && mtp_ptrace()) ptrace_line(1, 0);
+        break;
+      }
+      if (!cum && gate && 1.0 / z < mtp_first_p()) {
         drafts.clear();
         if (mtp_ptrace()) ptrace_line(1, 0);  // (its ms: up to here, the token's own pass is in the next line's)
         break;
@@ -1632,7 +1646,7 @@
       if (full) break;
       // A vocab-sharded head has only a local softmax denominator; making this decision
       // per shard can desynchronize the next draft collective. Keep all TP ranks in lockstep.
-      if (!tp_on() && 1.0 / z < mtp_min_p()) break;  // not confident: verify one draft only
+      if (!tp_on() && !cum && 1.0 / z < mtp_min_p()) break;  // not confident: verify one draft only
       mtp_rows(&d, mtp_h_, 1, pos + 1 + k, true, mtp_h_);
     }
     collect_profile();
