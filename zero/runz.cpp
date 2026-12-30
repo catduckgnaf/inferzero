@@ -630,6 +630,7 @@ static int run_pp(const std::string& model, const EngineOptions& eo, int gpus, c
   if (el.has_mtp && bench_pp <= 0) {
     // Speculative decoding over the stages: the last stage drafts alone, one pass of every stage verifies.
     std::vector<int> hist(prompt.begin(), prompt.end());
+    bool alone = false;
     mtp_stats = run_mtp_generation(
         gen, tok, n_gen, vocab.eos, (size_t)el.hp.n_vocab, dl,
         [&](int token, const std::vector<int>& generated) {
@@ -637,17 +638,19 @@ static int run_pp(const std::string& model, const EngineOptions& eo, int gpus, c
           hist.insert(hist.end(), generated.begin(), generated.end() - 1);
           MtpPass pass;
           const auto c0 = std::chrono::steady_clock::now();
+          el.first_gate = true;
           pass.drafts = el.mtp_draft(token, el.opt.mtp_drafts, &hist);
           pass.copied = el.last_draft_copy();
           const auto c1 = std::chrono::steady_clock::now();
-          const std::vector<float>& lv = el.verify(token, pass.drafts);
+          alone = pass.drafts.empty();  // (ARC_MTP_FIRST_P)
+          const std::vector<float>& lv = alone ? el.forward(&token, 1) : el.verify(token, pass.drafts);
           const auto c2 = std::chrono::steady_clock::now();
           pass.draft_ms = std::chrono::duration<double, std::milli>(c1 - c0).count();
           pass.verify_ms = std::chrono::duration<double, std::milli>(c2 - c1).count();
           pass.logits = &lv;
           return pass;
         },
-        [&](int accepted) { el.verify_done(accepted); });
+        [&](int accepted) { if (!alone) el.verify_done(accepted); });
   } else {
     for (int i = 0; i < n_gen; ++i) {
       gen.push_back(tok);

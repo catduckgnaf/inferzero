@@ -1004,6 +1004,7 @@ class Server {
       g.crows.clear();
       struct Undefer { Engine& e; ~Undefer() { e.defer_logits = false; } } undefer{eng_};
       if (g.max_drafts > 0) {
+        struct Gate { Engine& e; explicit Gate(Engine& x) : e(x) { e.first_gate = true; } ~Gate() { e.first_gate = false; } } gate(eng_);
         g.drafts = eng_.mtp_draft(g.tok, g.max_drafts, hist(g.slot));
       }
       if (!g.drafts.empty()) {
