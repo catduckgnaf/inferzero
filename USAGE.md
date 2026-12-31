@@ -44,6 +44,7 @@ Qwen models' are not downloaded.
 | `zero-pi flash` | Qwen3.8 Flash Next: large mixture of experts, slower (~6-7 tokens/s) |
 | `zero-pi qwen4` | Qwen4 35B-A3B (experimental): newer than the 35B, about as fast on a laptop, reads images |
 | `zero-pi inkling` | Inkling 2 Mini: a mixture of experts, ~13 tokens/s (the launchers' download is text only; with its `mmproj` next to it, it reads images) |
+| `zero-pi nemochonk` | NemoChonk Nano 95B-A7B (Mistral 5 Nano): a mixture of 512 experts, new (not yet run on every card); always reasons, drafts with its own drafter, reads images; under Mistral's own licence ([docs/models.md](docs/models.md)) |
 | `zero-pi glimmer` | Muse Glimmer 1.5 30B: a dense 28B, new (checked on the laptop, not yet on every card); drafts with its DFlash2 drafter, reads images |
 | `zero-pi nemotron` | Nemotron-Labs Cascade 3 30B-A3B: NVIDIA's mixture of experts for code and tools; text only |
 | `zero-pi 9b` | Qwen3.5 9B: faster, medium quality |
@@ -176,7 +177,7 @@ in the inferzero folder, which setup offers to put on your PATH.
 
 ```powershell
 zero-server list                # the models on this PC: id, shortcut, size, auto context, MTP, images
-zero-server pull 4b             # download a model of the catalog (pull alone lists them: 4b 9b 35b 27b qwen4 inkling glimmer nemotron flash asr whisper)
+zero-server pull 4b             # download a model of the catalog (pull alone lists them: 4b 9b 35b 27b qwen4 inkling glimmer nemochonk nemotron flash asr whisper)
 zero-server status              # whether the server is running, which model is loaded, size of the conversation cache
 zero-server status -Json        # the same as JSON, for scripts (also list, presets, doctor, version)
 zero-server logs -Follow        # the server's log, new lines as they come (Ctrl+C ends it)
@@ -366,14 +367,13 @@ reads images with its projector next to it (bartowski's `mmproj-Qwen3.8-Flash-Ne
 file in `%USERPROFILE%\.inferzero\zero\models` works too.
 
 **Modes: Fast, Balanced, Precise.** Qwen4 35B-A3B (experimental) and Flash Next can run in three ways, speed against
-accuracy (NemoChonk has two, Fast and Precise). Every other model has one. NemoChonk is text only so far, and the
-launchers do not download it: with its files in a models folder it is in the model lists.
+accuracy (Nanbeige4.3 has two, Balanced and Precise). Every other model has one.
 
 | Mode | What it is | Good for |
 |---|---|---|
 | **Fast** | one int8 pass; prompts 1.3 to 2 times as fast as in Balanced, by the GPU | summaries, chat; less exact on code and tables |
 | **Balanced** | two int8 passes, keys and values in int8 | most work: nearly as exact as Precise, faster, less memory |
-| **Precise** | two int8 passes, keys and values in f16 | the closest to full precision; saves no conversations or system prompts |
+| **Precise** | two int8 passes, keys and values in f16 | the closest to full precision; more memory, larger saved conversations |
 
 Where to choose it:
 - **The launchers** (Windows window, Linux menu) ask once for each such model; nothing is chosen for you, and Start

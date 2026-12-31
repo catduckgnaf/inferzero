@@ -211,7 +211,7 @@
     it;
   - a JSON schema (`response_format`) also goes into the prompt's settings, as the template does;
   - tool calls are held to the tools' schemas, and `tool_choice` `required` or a named function is forced;
-  - an image in a user message needs its encoder, which is not there yet.
+  - images in a user message go through its own encoder (the `mmproj-*` file next to the model); PDFs as pages.
 - Nemotron-H's chat format (`src/chat_nemotron.h`, its GGUF template written out in C++):
   - thinking on or off, as Qwen's; tool calls have Qwen's form and are held to the tools' schemas the same way;
   - earlier turns keep their reasoning, the template's default; `chat_template_kwargs.preserve_thinking` false (or its
@@ -320,7 +320,7 @@
   count). `--mtp-drafts N`: inferzero 1–7 (default 7 for the 27B on iGPUs, for it 4 on the A770 / B50 / B60 / B65 / B580, 3 on the
   B70 and 5 on the Data Center GPU Max; 7 whenever DFlash2 drafts, 5 for the 35B, 3 for the 4B and Flash Next, 2 for the 9B).
   `--mtp-min-p P` (as runz's): a further draft only while the MTP block gives the last one at least this probability
-  (default 0.5; lower drafts more, higher fewer). The output is the same at any value.
+  (default 0.5, NemoChonk 0.9; lower drafts more, higher fewer). The output is the same at any value.
   `--mtp-model FILE` (implies `--mtp`): an MTP head in a file of its own, such as Flash Next's
   `mtp-Qwen3.8-Flash-Next-Q4_0.gguf` or `-Q8_0.gguf`; without it the server takes an `mtp-*.gguf` next to the model.
   A dense Qwen3.5 / 3.8 fine-tune shipped without an MTP block can borrow its base model's: `--mtp-model` with the
@@ -376,7 +376,7 @@
   fast, less exact on markdown and code (KL up to ~0.05). Balanced, the default of both: KL under 0.015, an int8 KV cache
   (four 64-dim scale blocks a row, or one with the rows rotated, `ARC_KV_V8R`; the last 128 tokens also in f16 for
   generation with one slot), about 0.6 GiB less
-  at 64K than f16, saved conversations and system prompts kept. Precise: the f16 cache, a little closer to full precision, more memory, no saved conversations. `/v1/models` lists a
+  at 64K than f16, saved conversations and system prompts kept. Precise: the f16 cache, a little closer to full precision, more memory, larger saved conversations. `/v1/models` lists a
   model's modes with an id for each (`"modes"`) and the one it is in (`"mode"`); a request with such an id loads the
   model in that mode. Flash Next's MTP head comes as a file of its
   own (`--mtp-model`, above). Its KL: [models.md](models.md); running it:

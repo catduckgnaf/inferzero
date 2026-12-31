@@ -14,11 +14,6 @@ static std::vector<std::filesystem::directory_entry> model_dir_files(const std::
 }
 // the model's own projector next to it, or "" (and the log says when the folder has others: --mmproj takes one)
 static std::string own_mmproj(const std::string& model) {
-  if (model_facts(model).arch == "nemochonk") {  // (its encoder is not in the engine yet)
-    if (!model_mmprojs(std::filesystem::path(model)).empty())
-      zlog::eprintf("vision: NemoChonk is text only for now, the projector next to it is not used\n");
-    return "";
-  }
   const auto own = model_mmprojs(std::filesystem::path(model));
   if (!own.empty()) return own[0].string();
   int others = 0;
@@ -649,7 +644,7 @@ static std::unique_ptr<Loaded> load_model(const std::string& model, const std::s
   srv.split_ = L->tp ? "tensor" : L->pp ? "layer" : "";
   std::string mmproj = so.mmproj;
   if (mmproj != "-") {
-    // Qwen (dense and MoE), Inkling 2 and Muse Glimmer: --mmproj, or the model's own mmproj-*.gguf next to it
+    // Qwen (dense and MoE), Inkling 2, Muse Glimmer, NemoChonk: --mmproj, or the model's own mmproj-*.gguf next to it
     // (model_mmprojs) with a projector inferzero runs
     if (mmproj.empty()) mmproj = own_mmproj(model);
     if (!mmproj.empty()) {
@@ -657,6 +652,7 @@ static std::unique_ptr<Loaded> load_model(const std::string& model, const std::s
         std::unique_ptr<ImageGridEncoder> v;
         if (eng.hp.inkling) v = std::make_unique<VisionInkling2>(mmproj, eng);
         else if (eng.hp.arch == "muse-glimmer") v = std::make_unique<VisionGlimmer>(mmproj, eng);
+        else if (eng.hp.arch == "nemochonk") v = std::make_unique<VisionPixtral>(mmproj, eng);
         else v = std::make_unique<VisionQwen3VL>(mmproj, eng);
         if (v->n_out != eng.hp.n_embd)  // (a projector of another model size)
           throw std::runtime_error("the projector outputs " + std::to_string(v->n_out) + " values per token, the model takes " +
@@ -665,8 +661,8 @@ static std::unique_ptr<Loaded> load_model(const std::string& model, const std::s
         if (so.img_max > 0) v->max_tokens = so.img_max;
         v->min_tokens = std::min(v->min_tokens, v->max_tokens);
         zlog::eprintf("vision: %s (%s, %d layers, %d..%d tokens per image, encoded on the GPU)\n", mmproj.c_str(),
-                eng.hp.inkling ? "Inkling 2" : eng.hp.arch == "muse-glimmer" ? "Muse Glimmer" : "Qwen3-VL", v->n_layer,
-                v->min_tokens, v->max_tokens);
+                eng.hp.inkling ? "Inkling 2" : eng.hp.arch == "muse-glimmer" ? "Muse Glimmer"
+                : eng.hp.arch == "nemochonk" ? "NemoChonk" : "Qwen3-VL", v->n_layer, v->min_tokens, v->max_tokens);
         srv.set_qvision(std::move(v));
       } catch (const std::exception& e) {
         zlog::eprintf("vision disabled: %s\n", e.what());
@@ -687,26 +683,24 @@ static std::unique_ptr<Loaded> load_model(const std::string& model, const std::s
   if (!eo.mtp) layout += "-std";
   if (eo.mtp && !eo.dflash.empty() && !eo.mtp_block) layout += "-nomtp";
   layout += L->eng->state_mode();  // (each mode's states apart: gemm/modes.h, mode_states)
-  // (the engine's own attention mode, not eo's: precise Flash Next turns int8 attention off in the
-  //  engine, whose states then cannot be saved; with eo's the caches opened, saved nothing, and deleted the files the
-  //  same model had saved in its fast mode as unreadable. Audit 2026-11-14)
-  const bool saveable = eo.attn_int8 && L->eng->opt.attn_int8;
-  if (eo.attn_int8 && !saveable && (so.prefix_cache || so.sess_gb > 0))
-    zlog::eprintf("inferzero: the system-prompt cache and saved conversations are off for this model (precise mode: float attention)\n");
+  // (the engine's own attention mode, not eo's: the precise mode of Flash Next, and NemoChonk's ARC_FN_Q2=1, turn int8
+  //  attention off in the engine. Their f16 caches in a folder of their own: a state of the other mode there
+  //  would be deleted as unreadable, audit 2026-11-14)
+  layout += L->eng->f16_layout();
   // (kernel files that are not this program's: what they compute is not kept for later runs, nor a state of the
   //  program's own kernels gone on from. Saved conversations can still be read: losing them costs a long wait)
   const bool foreign = L->eng->kernels_foreign();
-  if (foreign && saveable && (so.prefix_cache || so.sess_gb > 0))
+  if (foreign && (so.prefix_cache || so.sess_gb > 0))
     LOG_WRN("inferzero: the kernel files are not this program's: the system-prompt cache is off and no conversation "
             "is saved in this run\n");
-  if (so.prefix_cache && saveable && !foreign) {  // %USERPROFILE%\.inferzero\prefix\<model>-<size>[<layout>]
+  if (so.prefix_cache && !foreign) {  // %USERPROFILE%\.inferzero\prefix\<model>-<size>[<layout>]
     std::error_code ec;
     const std::filesystem::path mp(model);
     srv.open_prefix_cache(plat::path_narrow(app_dir()) + ARC_DATA "prefix/" + mp.stem().string() + "-" +
                           std::to_string(std::filesystem::file_size(mp, ec)) + layout,
                           so.prefix_gb, L->eng->state_build());
   }
-  if (so.sess_gb > 0 && saveable) {
+  if (so.sess_gb > 0) {
     // saved conversations of this model file: %USERPROFILE%\.inferzero\sessions\<model>-<size>
     std::error_code ec;
     const std::filesystem::path mp(model);

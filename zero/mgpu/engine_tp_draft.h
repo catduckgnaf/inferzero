@@ -1,6 +1,6 @@
 // The tensor split's MTP draft step: GPU 0 runs the block and each shard applies its vocabulary slice.
   std::vector<float> mtp_row_scratch_;
-  static bool mtp_trace_on() {  // (ARC_MTP_TRACE=1: the split drafter's placement and draft-id lines)
+  static bool mtp_trace_on() {  // (ARC_MTP_TRACE=1: each step's draft ids, and on a split the drafter's placement)
     static const bool e = getenv("ARC_MTP_TRACE") && atoi(getenv("ARC_MTP_TRACE")) != 0;
     return e;
   }
@@ -27,14 +27,14 @@
       if (r == 0) {
         if (k == 0) mtp_rows(toks.data(), hfin_, np + 1, pos - np, true, mtp_h_);
         else mtp_rows(&drafts.back(), mtp_h_, 1, pos + 1 + (k - 1), true, mtp_h_);
-        const cl_mem row = hp.hc ? hco_ : mtp_x_;
-        const size_t at = hp.hc ? 0 : (size_t)(k == 0 ? np : 0) * W4;
+        const cl_mem row = hp.streams() ? hco_ : mtp_x_;
+        const size_t at = hp.streams() ? 0 : (size_t)(k == 0 ? np : 0) * W4;
         CL_CHECK(clEnqueueReadBuffer(cl_.queue, row, CL_TRUE, at, (size_t)E * 4, mtp_row_scratch_.data(), 0, nullptr,
                                      nullptr));
       }
       mtp_row_exchange(r == 0);  // (GPU 0's row to every shard, a barrier each side)
       if (r != 0) {
-        if (hp.hc) {
+        if (hp.streams()) {
           const int saved_T = cur_T_;
           cur_T_ = 1;
           CL_CHECK(clEnqueueWriteBuffer(cl_.queue, hco_, CL_TRUE, 0, (size_t)E * 4, mtp_row_scratch_.data(), 0, nullptr,

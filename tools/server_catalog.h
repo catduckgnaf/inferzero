@@ -20,7 +20,9 @@ struct ModelInfo {
   bool supported = false, vision = false, mtp = false, dflash_only = false;
   bool moe = false;  // routed experts (inferzero streams them from the SSD)
   bool audio = false;  // the image projector also holds an audio encoder the server runs (no model's now)
-  bool flashnext = false, qsa = false;  // (Qwen3.8 Flash Next; a trained QSA attention indexer: the catalog's applies words)
+  // (the catalog's applies words: a precise and a fast mode (Qwen4, Flash Next); a trained QSA attention
+  //  indexer)
+  bool flashnext = false, qsa = false;
   std::string projector;  // the file behind the vision variant, for comparison with --mmproj
   bool qwen4 = false;  // (Qwen4-35B-A3B)
   std::string vopt, vval;  // (an option variant, with_variant: the catalog option and its value; empty: none)
@@ -319,14 +321,13 @@ static const char* glimmer_note() {
          "cards)";
 }
 
+// NemoChonk's, in the same places
+static const char* nemochonk_note() {
+  return "NemoChonk Nano: new (not yet run on owners' cards); under Mistral's own licence, docs/models.md";
+}
 // Nemotron-H's, in the same places
 static const char* nemotron_note() {
   return "Nemotron-H (Nemotron-Labs Cascade 3): new, text only (its 30B checked on a B580 and an A770)";
-}
-
-// NemoChonk's, in the same places
-static const char* nemochonk_note() {
-  return "NemoChonk: new, text only (no images and no drafter yet)";
 }
 
 // DeepSeek-V4.1's, in the same places
@@ -469,6 +470,7 @@ static std::vector<ModelInfo> scan_models(const std::string& only = "") {
       {"Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", {"qwen4-35b-a3b", "qwen4"}},
       // (Unsloth's Muse Glimmer 1.5, the file the launchers download: its DFlash2 drafter and projector beside it)
       {"Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf", {"muse-glimmer-1.5-30b", "glimmer"}},
+      {"NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf", {"nemochonk-nano-95b", "nemochonk"}},
       {"Nanbeige4.3-3B-Q6_K.gguf", {"nanbeige4.3-3b", "nb3b"}},
       {"Nanbeige4.3-3B-Q4_K_M.gguf", {"nanbeige4.3-3b-q4", "nb3b-q4"}},
       {"Nemotron-Labs-Cascade-3-30B-A3B.i1-IQ4_XS.gguf", {"nemotron-cascade-3-30b-a3b", "nemotron"}},
@@ -534,6 +536,7 @@ static std::vector<ModelInfo> scan_models(const std::string& only = "") {
           const bool qwen = m.arch == "qwen35" || m.arch == "qwen35moe" || m.arch == "qwen4exp";
           mmproj = m.arch == "inkling2" || m.arch == "inkling2_loop" ? VisionInkling2::usable(g)
                    : m.arch == "muse-glimmer"                          ? VisionGlimmer::usable(g)
+                   : m.arch == "nemochonk"                             ? VisionPixtral::usable(g)
                                                                          : qwen && VisionQwen3VL::usable(g);
           if (mmproj) m.projector = mp.string();
         } catch (const std::exception&) {
@@ -573,7 +576,7 @@ static std::vector<ModelInfo> scan_models(const std::string& only = "") {
     m.supported = m.supported || m.arch == "nemotron_h_moe";
     if (m.arch == "nemotron_h_moe") m.note = nemotron_note();
     m.supported = m.supported || m.arch == "spark2_5";  // (Spark-X2.6, zero/engine_spark.h)
-    // (NemoChonk, #283: text; its image encoder and drafter are on feat/nemochonk-features)
+    // (NemoChonk, #283: its drafter and its projector in files of their own next to it)
     m.supported = m.supported || m.arch == "nemochonk";
     if (m.arch == "nemochonk") m.note = nemochonk_note();
     (void)gsq;
@@ -581,10 +584,10 @@ static std::vector<ModelInfo> scan_models(const std::string& only = "") {
     m.vision = mmproj;
     // (Qwen3.8 Flash Next: its MTP head in an mtp-*.gguf next to it, QUEUE F34; the engine checks the file)
     // (DeepSeek-V4.1: its drafter is not supported yet; models without an MTP block can still use a DFlash2 drafter)
-    // (Nemotron-H and NemoChonk: a block in the file is not run, Engine::has_nextn)
+    // (Nemotron-H: a block in the file is not run, Engine::has_nextn; NemoChonk's drafter is a file of its own)
     if (m.arch == "nemotron_h_moe" || m.arch == "nemochonk") nextn = 0;
-    const bool has_mtp_blk = (m.arch == "qwen4exp" && drafter) ||
-                             (nextn > 0 && m.arch != "deepseek41");
+    const bool drafts_ext = m.arch == "qwen4exp" || m.arch == "nemochonk";
+    const bool has_mtp_blk = (drafts_ext && drafter) || (nextn > 0 && m.arch != "deepseek41");
     m.dflash_only = !has_mtp_blk && m.arch != "deepseek41" && m.arch != "nemochonk" &&
                     m.arch != "inkling2" && m.arch != "inkling2_loop" && !find_dflash(c.path.string()).empty();
     m.mtp = has_mtp_blk || m.dflash_only;
@@ -980,15 +983,16 @@ static ModelFacts model_facts(const std::string& model) {
   }
   return x;
 }
-// (Flash Next's and NemoChonk's precise mode, whose f16 K/V rows take about twice the bytes of int8 ones, and
-//  their balanced mode, which kv8_model tells apart
+// (Flash Next's precise mode, and NemoChonk with ARC_FN_Q2=1, whose f16 K/V rows take about twice the bytes of int8
+//  ones, and the balanced mode, which kv8_model tells apart
 //  (ARC_FN_PRECISE=0 / --mode fast); in the context key, so a size
 //  worked out in one mode is not reused in the other. Audit 2026-11-14. Only these files: the mode is theirs, and
 //  the other models' keys stay as they were now that it is on by default)
 static bool precise_model(const std::string& model, int opt_precise = -1) {  // (opt_precise: EngineOptions::fn_precise)
   static const bool env = Engine::fn_mode_env() != 0;
   const std::string arch = model_facts(model).arch;  // ("": not readable)
-  if (arch != "qwen4exp" && arch != "nemochonk") return false;
+  if (arch == "nemochonk") return Engine::fn_q2();  // (its modes are one form: gemm::mode_form)
+  if (arch != "qwen4exp") return false;
   return opt_precise >= 0 ? opt_precise != 0 : env;
 }
 // (Flash Next's HC mixer rows, BF16 by default since 2026-11-19 (0.73 GiB more than the Q8_0 rows of before): in its
@@ -1190,7 +1194,7 @@ static size_t encoder_reserve(const std::string& model, const std::string& mmpro
     if (const auto own = model_mmprojs(fs::path(model)); !own.empty()) mp = own[0].string();
   if (mp.empty()) return 0;
   const ModelFacts m = model_facts(model);
-  if (!m.ok || m.arch == "nemochonk") return 0;  // (NemoChonk: text only so far, server_load.h own_mmproj)
+  if (!m.ok) return 0;
   try {
     const GgufFile g(mp);
     return encoder_gpu_bytes(m.arch, g, img_max);
@@ -1766,12 +1770,11 @@ static std::map<std::string, bool> model_words(const ModelInfo& m) {
           {"h8", !m.moe && m.arch == "qwen35"}, {"by_layers", m.supported && m.arch != "deepseek41"}};
 }
 // The modes a model really has, by Engine::mode_name's names (docs/design-three-modes.md): Qwen4 and Flash Next all
-// three; NemoChonk one int8 pass (fast) or two with its K/V cache in f16 (precise); Nanbeige4.3 balanced and precise
-// (zero/gemm/modes.h: its fast mode is the balanced one); the others one form, so none
+// three; Nanbeige4.3 balanced and precise (zero/gemm/modes.h: its fast mode is the balanced one); the others one
+// form, so none
 static std::vector<int> model_modes(const ModelInfo& m) {
   if (!m.supported) return {};
   if (m.flashnext) return {0, 2, 1};
-  if (m.arch == "nemochonk") return {0, 1};
   if (m.arch == "nanbeige") return {2, 1};
   return {};
 }
@@ -1816,7 +1819,8 @@ static std::vector<ModelVariant> variants_of(const ModelInfo& m, const srvstart:
       const size_t c = e.find(':');
       if (c == std::string::npos || c == 0) continue;
       ModelVariant v{e.substr(0, c), r.at("id"), e.substr(c + 1)};
-      if (v.option == "qsa" && v.value == (m.flashnext ? "1" : "0")) continue;  // (the model's own attention)
+      if (v.option == "qsa" && v.value == (m.flashnext || m.arch == "nemochonk" ? "1" : "0"))
+        continue;  // (the model's own attention)
       out.push_back(v);
     }
   }
@@ -1947,7 +1951,7 @@ static int list_models(size_t speech = 0, int gpus = 1, const std::filesystem::p
       if (m.vision) {
         std::error_code ec;
         for (const auto& p : model_mmprojs(std::filesystem::path(m.path))) {
-          try { pt = GgufFile(p.string()).get_str("clip.vision.projector_type", ""); } catch (const std::exception&) {}
+          try { pt = VisionPixtral::projector(GgufFile(p.string())); } catch (const std::exception&) {}
           break;
         }
       }
@@ -1965,20 +1969,20 @@ static int list_models(size_t speech = 0, int gpus = 1, const std::filesystem::p
       const int hc = prompt_plan::hc_chunk(qwen4, gpus > 1, igpu, gm, zrt::pci_device_id());
       int chunk = a.chunk > 0 ? a.chunk : m.arch == "deepseek41" ? 1024
                   : m.arch == "inkling2" || m.arch == "inkling2_loop" ? 512
-                  : m.arch == "qwen4exp" ? hc : moe ? 4096
+                  : m.arch == "qwen4exp" || m.arch == "nemochonk" ? hc : moe ? 4096
                   : a.host_gb > 0 ? 1024 : a.resident && !res_long ? 512 : 4096;
       d.set("chunk", chunk);
       // (the engine's: zero/engine_drafters.h mtp_block_drafts, Flash Next 3; zero/gemm/switches.h xe2_mtp_drafts, a
       //  7 on a discrete XMX card: 4 on Alchemist and cards of 1,280 threads or fewer (B60 / B65 / B580), 3 on the
       //  others (the B70); a DFlash2 drafter 7. The repair list A2, 2026-11-22: Flash Next was counted as MoE (5) and
       //  the 27B's 7 shown on every card)
-      int drafts = !m.mtp ? 0 : !eo.dflash.empty() ? 7 : m.flashnext ? 3 : moe ? 5
+      int drafts = !m.mtp ? 0 : !eo.dflash.empty() ? 7 : m.flashnext || m.arch == "nemochonk" ? 3 : moe ? 5
                    : n_embd >= 5120 ? 7 : n_embd <= 2560 ? 3 : 2;
       if (drafts == 7 && eo.dflash.empty() && !igpu && g_dev_xmx)
         drafts = g_dev_sg8 || (zrt::hw_threads() > 0 && zrt::hw_threads() <= 1280) ? 4 : 3;
       d.set("mtp_drafts", drafts);
       const bool glim_v = pt == "muse-glimmer-1.5" || pt == "muse-glimmer";
-      d.set("image_min", !m.vision || pt == "inkling2v" || glim_v ? 0 : 256);
+      d.set("image_min", !m.vision || pt == "inkling2v" || pt == "pixtral" || glim_v ? 0 : 256);
       d.set("image_max", !m.vision ? 0 : glim_v ? 1024 : 2048);
       d.set("think_budget", 8192);
       d.set("prefix_cache_gb", 8);

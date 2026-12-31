@@ -4,7 +4,7 @@
 #                                     (and %USERPROFILE%\.inferzero\models), listed by its full name; Enter keeps the
 #                                     running one. Waits until the server is ready.
 #   zero-server start -Model 27b       the same without asking: a shortcut (27b 35b 35b-s 35b-mtp qwen4 inkling
-#                                     glimmer nemotron nb3b spark flash 9b 4b, with -mtp / -vision / -std
+#                                     glimmer nemochonk nemotron nb3b spark flash 9b 4b, with -mtp / -vision / -std
 #                                     / -nodf / -df for a variant), a model id, part of a model's name (e.g. swift) or a
 #                                     path to a .gguf file
 #        [-SessionCacheGb N]          save conversations to disk when switching (N GB, all models together; default 8, 0 = off)
@@ -565,8 +565,8 @@ clients. Options take one dash or two, any case.
   zero-server logs [-Follow]        the server's log                    zero-server doctor    a check to paste into a bug report
   zero-server model-dirs [-Add D] [-Remove D]   the folders searched for models (with the Hugging Face cache)
   zero-server version [-Check]      this package, and whether a newer one is out
-  zero-server pull <keys>           download models: 4b 9b 35b 27b qwen4 inkling glimmer nemotron nb3b spark flash
-                                    asr whisper (pull alone lists them)
+  zero-server pull <keys>           download models: 4b 9b 35b 27b qwen4 inkling glimmer nemochonk nemotron nb3b spark
+                                    flash asr whisper (pull alone lists them)
   zero-server presets               the saved presets;  save-preset -Preset <name> [options] saves one
   zero-server clear-cache           delete saved conversations;  record / record-stop / record-status: meetings
 
@@ -582,8 +582,7 @@ Common options for start / restart:
   -Slots <N>         conversations at once          -Host 0.0.0.0   reachable from other computers
   -Gpus <N>          one model split over N GPUs (Qwen3.5 / 3.6 / 3.8, Qwen4, Flash Next, Inkling 2, DeepSeek-V4.1,
                      Muse Glimmer, NemoChonk, Nemotron-H)
-  -Mode fast|balanced|precise   speed against accuracy (Qwen4, Flash Next; NemoChonk: fast or precise;
-                     Nanbeige4.3: balanced or precise)
+  -Mode fast|balanced|precise   speed against accuracy (Qwen4, Flash Next; Nanbeige4.3: balanced or precise)
   -DryRun           check the options, print the server's command line and a GPU memory estimate; start nothing
 
 More: zero-server help options (every option) | help writing (values, paths) | help errors (what a message means)
@@ -623,7 +622,7 @@ values and paths, WHEN IT FAILS what an error means.
                                  port, other serverz / runz processes: a report to paste into a GitHub issue
   zero-server version [-Check]    this package's version and commit; -Check asks GitHub for the latest release
   zero-server pull <key,key>      download models of the catalog into the Hugging Face cache (no Python):
-                                 4b 9b 35b 27b qwen4 inkling glimmer nemotron nb3b spark flash asr whisper;
+                                 4b 9b 35b 27b qwen4 inkling glimmer nemochonk nemotron nb3b spark flash asr whisper;
                                  pull alone lists them (also get)
   zero-server pack -Model <m>     an inferzero package of a MoE model (its experts in a file of their own, in
                                  %USERPROFILE%\.inferzero\zero\models; inferzero reads it, other programs do not); its
@@ -635,7 +634,7 @@ values and paths, WHEN IT FAILS what an error means.
   zero-server help [options|writing|errors|all]   help (also --help, -h)
 
 Options for start / restart:
-  -Model <shortcut|text|path>    27b 35b 35b-s 35b-mtp qwen4 inkling glimmer nemotron nb3b spark flash 9b 4b;
+  -Model <shortcut|text|path>    27b 35b 35b-s 35b-mtp qwen4 inkling glimmer nemochonk nemotron nb3b spark flash 9b 4b;
                                  a variant with -mtp (MTP, no images),
                                  -vision (images, no MTP) or -std (neither), e.g. 9b-std, 27b-std; a model id
                                  (as in Pi's /model), part of a model's name (e.g. swift) or a .gguf path.
@@ -692,15 +691,15 @@ Options for start / restart:
   -Npu on|off                    the NPU (Intel AI Boost) computes part of each prompt chunk next to the GPU
                                  (Qwen3.8 27B +15 %, 0.4 GB of RAM; other models stay off). Kept when
                                  the model changes (zero-pi, Pi's /model) and on a restart; off again after stop
-  -Mode fast|balanced|precise    speed against accuracy, for the models with more than one mode: Qwen4 and Flash Next
-                                 (all three), NemoChonk (fast and precise; balanced is its precise). The others are
-                                 unchanged. Kept like -Npu; the web UI's model menu changes it too
+  -Mode fast|balanced|precise    speed against accuracy, for the models with more than one mode: Qwen4 and
+                                 Flash Next. The others are unchanged. Kept like -Npu; the web UI's model
+                                 menu changes it too
                                    fast      about 1.7x the prompt speed, less exact on code and tables (Flash Next's
                                              KL on markdown 0.0033 -> 0.0415, prose 0.0073 -> 0.0109)
                                    balanced  nearly as exact as precise, faster, with less memory (keys and values
                                              in int8). The default
-                                   precise   the closest to full precision (keys and values in f16); no saved
-                                             conversations
+                                   precise   the closest to full precision (keys and values in f16), more
+                                             memory
   -Whisper auto|on|off|<folder>  speech to text at /v1/audio/transcriptions (OpenAI's API) and the Transcripts tab:
                                  Qwen3-ASR (default) or Whisper large-v3 (turbo when large-v3 is not
                                  in the Hugging Face cache; <folder>: a faster-whisper folder); Whisper and Qwen3-ASR

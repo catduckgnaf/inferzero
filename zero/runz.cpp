@@ -1567,7 +1567,8 @@ static int run_main(int argc, char** argv) {
             "  --dspark FILE         Inkling 2: drafting with its DSpark drafter (dspark-*.gguf; 3 drafts a step)\n"
             "  --draft auto|mtp|dflash  with --dflash: both drafters picked per step (auto), the MTP block only, or\n"
             "                        DFlash2 only (the MTP block is not loaded)\n"
-            "  --mtp-min-p P         draft a second token only above this MTP probability (default 0.5)\n"
+            "  --mtp-min-p P         draft a second token only above this MTP probability (default 0.5,\n"
+            "                        NemoChonk 0.9)\n"
             "  --copy-draft          where the last tokens appeared earlier in the context, draft what followed them\n"
             "                        there (copy drafting; the same output, verified as any drafts); with --mtp the MTP\n"
             "                        block drafts where nothing repeats\n"
@@ -1594,8 +1595,8 @@ static int run_main(int argc, char** argv) {
             "                        cost little, but one request runs at about one card's speed. --tensor-split\n"
             "                        a,b,...: each GPU's share of the layers\n"
             "  --attn-f32           f32 attention (f16 K/V)      --act256    one activation scale per 256 values (not 32)\n"
-            "  --mode fast|balanced|precise   speed against accuracy (Qwen4, Flash Next; NemoChonk: fast or precise,\n"
-            "                        balanced is its precise). fast: the fastest, less exact on code and tables.\n"
+            "  --mode fast|balanced|precise   speed against accuracy (Qwen4, Flash Next).\n"
+            "                        fast: the fastest, less exact on code and tables.\n"
             "                        balanced: nearly as exact as precise, faster, with less memory; the default.\n"
             "                        precise: the closest to full precision. Nanbeige4.3: balanced or precise. Other\n"
             "                        models have one mode (ARC_FN_PRECISE=0, 2, 1)\n"
@@ -1650,9 +1651,10 @@ static int run_main(int argc, char** argv) {
             "environment (tests): ARC_NO_XMX=1 DP4a instead of XMX (Xe2 / Xe3), ARC_XMX_TRY=1 the XMX check on any GPU (=2 / =3: a\n"
             "  right / wrong DP4a variant in the XMX slot, the check must pass / fail),\n"
             "  ARC_NO_SG8=1 the 16-lane kernels, ARC_FN_Q2=1 Flash Next's dense\n"
-            "  matmuls on two passes, ARC_ZE_KPROPS=1 register spills per kernel (ARC_NO_KCACHE=1: build them again),\n"
+            "  matmuls, and all of NemoChonk (with its K/V cache in f16), on two passes,\n"
+            "  ARC_ZE_KPROPS=1 register spills per kernel (ARC_NO_KCACHE=1: build them again),\n"
             "  ARC_KLIST=1 each kernel's cache file and build options (for ocloc disasm),\n"
-            "  ARC_VIT_Q2=0 / 1 the Qwen vision encoder's int8 matmuls off / on, A/B switches of the 2026-10-27 kernel\n"
+            "  ARC_VIT_Q2=0 / 1 the vision encoders' int8 matmuls off / on, A/B switches of the 2026-10-27 kernel\n"
             "  changes: ARC_MOE_TM_SMALL=0 (MoE tiles of 16 for 2-8 rows), ARC_MOE_GR_DN_S=1, ARC_RG_IMUL=1; of the stacked\n"
             "  float matrices (BF16 models, 2026-10-31): ARC_NO_QZ_FLT=1, ARC_NO_GU_FLT=1, ARC_NO_QKV_FLT=1, ARC_NO_QZAB16=1;\n"
             "  the discrete cards' defaults of 2026-11-15 to 17 turned off (iGPUs do not use them, but for the first):\n"
@@ -1767,7 +1769,7 @@ static int run_main(int argc, char** argv) {
     }
     else if (a == "--mtp-drafts") eo.mtp_drafts = atoi(next());
     else if (a == "--mtp-model") { eo.mtp_model = next(); eo.mtp = true; }  // (an MTP head / drafter file of its own)
-    else if (a == "--mtp-min-p") eo.mtp_min_p = (float)atof(next());
+    else if (a == "--mtp-min-p") eo.mtp_min_p = std::max(0.0f, (float)atof(next()));
     else if (a == "--copy-draft") eo.copy_draft = true;  // (R1: drafts copied from the context where it repeats)
     else if (a == "--kl-ref") kl_ref = next();
     else if (a == "--ckpt-check") ckpt_check = true;
@@ -2109,10 +2111,10 @@ static int run_main(int argc, char** argv) {
     std::string w = moe ? "moe" : "dense";
     if (moe && ar == "qwen35moe") w += " moe_std";
     if (eng.hp.qsa_heads > 0) w += " qsa";
-    if (ar == "qwen4exp") w += " flashnext";
+    if (ar == "qwen4exp" || ar == "nemochonk") w += " flashnext";
     // (mtp: the file's nextn block, as the catalog's nextn, whether or not this run drafts: has_mtp is set only with --mtp)
     // (not a block this engine does not run: Engine::has_nextn)
-    const bool runs_nextn = !eng.hp.one_mixer && !eng.hp.hc_lin;
+    const bool runs_nextn = !eng.hp.one_mixer;
     if (eng.has_mtp || (runs_nextn && GgufFile(model).get_int(ar + ".nextn_predict_layers", 0) > 0)) w += " mtp";
     if (!moe && ar == "qwen35") w += " h8";
     printf("model words: %s\n", w.c_str());

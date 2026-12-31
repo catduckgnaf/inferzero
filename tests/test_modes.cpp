@@ -1,6 +1,7 @@
 // The table of the three modes (zero/gemm/modes.h) against the rules it replaced (Engine::fn_mode and its readers, main
 // 14142504, copied below as they were): for every kind of model, every value of ARC_FN_PRECISE and ARC_FN_QWEN4, the
-// same passes, K/V cache, exact rows and expert form. No GPU needed.
+// same passes, K/V cache, exact rows and expert form. NemoChonk's rows changed since (2026-12-26): one pass in every
+// mode, the fast mode's form of before; its precise one is ARC_FN_Q2=1's. No GPU needed.
 //   ./build.sh test_modes && bin/test_modes   (ALL OK)
 #include "../zero/gemm/accuracy.h"
 #include "../zero/gemm/modes.h"
@@ -27,9 +28,9 @@ static Out before(const ModeModel& m, int env, bool kv16) {
   const bool f16 = streams && ((precise && !kv8) || kv16);
   return {two_model && precise, f16, kv8, two_model && precise, two_model && precise, m.qwen4, m.hc && precise};
 }
-static Out now(const ModeModel& m, int env, bool kv16) {
+static Out now(const ModeModel& m, int env, bool kv16, bool q2 = false) {
   const ModeKind k = mode_kind(m);
-  const ModeForm f = mode_form(k, env >= 0 && env != kOwn ? env : kModeDefault);
+  const ModeForm f = mode_form(k, env >= 0 && env != kOwn ? env : kModeDefault, q2);
   const bool streams = m.hc || m.hc_lin, kv8 = f.kv == KvForm::Int8Blocks && !kv16;
   return {f.two_pass, streams && (f.kv != KvForm::Own || kv16) && !kv8, kv8, f.two_pass, f.two_pass, f.one_scale,
           m.hc && f.two_pass};
@@ -57,8 +58,8 @@ int main() {
     for (int env = -1; env <= kOwn; ++env)
       for (int s = 0; s < 2; ++s)
         if (t.k != ModeKind::Nanbeige || env != 1)  // (its two passes came with the table: checked below)
-          check(before(t.m, env, s != 0) == now(t.m, env, s != 0), t.name, "differs from before",
-                env, s);
+          check(before(t.m, t.k == ModeKind::NemoChonk ? 0 : env, s != 0) == now(t.m, env, s != 0), t.name,
+                "differs from before", env, s);
     for (int mode = 0; mode <= 2; ++mode) {
       // (the mode a row names has the same form: a substitute is never itself one)
       const ModeForm f = mode_form(t.k, mode), r = mode_form(t.k, f.runs);
@@ -79,6 +80,12 @@ int main() {
     const ModeForm f = mode_form(ModeKind::Nanbeige, mode);
     check(f.two_pass == (mode == 1) && f.kv == KvForm::Own, "Nanbeige4.3", "its passes, its cache", mode, 0);
   }
+  // (ARC_FN_Q2=1: NemoChonk's precise mode of before, in every mode; no other row moves by it)
+  for (const auto& t : models)
+    for (int env = -1; env <= 2; ++env)
+      check(now(t.m, env, false, true) == (t.k == ModeKind::NemoChonk ? before(t.m, 1, false)
+                                                                      : now(t.m, env, false)),
+            t.name, "ARC_FN_Q2=1", env, 0);
   // (Nemotron-H on one pass: KL 0.0405, so never in modes 1 and 2; its class is OnePass, the table asks for two)
   for (int mode = 1; mode <= 2; ++mode)
     check(mode_form(ModeKind::NemotronH, mode).two_pass, "Nemotron-H", "one pass outside mode 0", mode, 0);

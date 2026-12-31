@@ -24,17 +24,20 @@
 //        vision_testz model.gguf mmproj.gguf clip.(wav|mp3|...)
 // An Inkling 2 mmproj: the encoder, its files for tools/inkling2v_ref; ARC_VIS_LM with Inkling 2 itself: inkling_main.
 // A Muse Glimmer mmproj: the encoder, its files for tools/glimmer_vit_ref (glimmer_main).
+// NemoChonk's (pixtral): the same for tools/pixtral_vit_ref, whose <image>.g4v.rgb is the picture before its resize.
 #include "engine.h"
 #include "mgpu/engine_pp.h"
 #include "mgpu/engine_tp.h"
 #include "audio_qwen3a.h"
 #include "vision_glimmer.h"
 #include "vision_inkling2.h"
+#include "vision_pixtral.h"
 #include "vision_qwen3vl.h"
 #include "encoder_bytes.h"
 #include "../src/audio.h"
 #include "../src/chat_glimmer.h"
 #include "../src/chat_inkling.h"
+#include "../src/chat_nemochonk.h"
 #include "../src/tokenizer.h"
 #include <chrono>
 #include <cmath>
@@ -422,8 +425,13 @@ static int qwen_main(Engine& eng, const char* mmproj, const ImageRGB& im, const 
 // logits of every step appended (the KL over a whole answer). Without ARC_VIS_LOGITS and ARC_VIS_GEN: the answer's
 // steps as the other models', ARC_VIS_LM the log-probs' file (lm_steps: ARC_VIS_LM_FORCE / ARC_VIS_LM_REF, the forms
 // bench/vision_split.ps1 compares a split with one GPU by, 2026-12-21)
+// NemoChonk (pixtral) the same way: its model's prompt, thinking low, the picture as its rows, then [IMG_END]
 static int glimmer_main(Engine& eng, const char* mmproj, const ImageRGB& im, const std::string& image, int max_tokens) {
-  VisionGlimmer vis(mmproj, eng);
+  const bool chonk = VisionPixtral::usable(GgufFile(mmproj));
+  std::unique_ptr<ImageGridEncoder> enc;
+  if (chonk) enc = std::make_unique<VisionPixtral>(mmproj, eng);
+  else enc = std::make_unique<VisionGlimmer>(mmproj, eng);
+  ImageGridEncoder& vis = *enc;
   if (max_tokens > 0) vis.max_tokens = max_tokens;
   int n_tok, gw, gh, W, H;
   std::vector<float> rows = vis.encode(im, n_tok, gw, gh);
@@ -431,14 +439,15 @@ static int glimmer_main(Engine& eng, const char* mmproj, const ImageRGB& im, con
   const uint64_t ln0 = zrt::launch_n;
   rows = vis.encode(im, n_tok, gw, gh);  // (the second run: kernels built)
   print_encoder_launches("picture", ln0, n_tok);
-  vis.plan(im.w, im.h, W, H, gw, gh);
+  vis.plan(im.w, im.h, W, H);
   printf("image %dx%d -> %dx%d, %d x %d = %d tokens, GPU encoder %.1f ms\n", im.w, im.h, W, H, gw, gh, n_tok,
          vis.encode_ms);
   print_rows_hash(rows);
   if (eng.profile) print_profile(eng);
-  write_g4v(image, rows, n_tok, vis.n_out, W == im.w && H == im.h ? im : img::resize_lanczos(im, W, H));
+  // (NemoChonk's resize gives no bytes: its reference makes its own from the picture)
+  write_g4v(image, rows, n_tok, vis.n_out, chonk || (W == im.w && H == im.h) ? im : img::resize_lanczos(im, W, H));
   if (!getenv("ARC_VIS_LM") && !g_compare) return 0;
-  if (eng.hp.arch != "muse-glimmer" || vis.n_out != eng.hp.n_embd)
+  if (eng.hp.arch != (chonk ? "nemochonk" : "muse-glimmer") || vis.n_out != eng.hp.n_embd)
     throw std::runtime_error("ARC_VIS_LM: not this projector's model");
   eng.profile = false;
   if (const char* ef = getenv("ARC_VIS_EMB")) {
@@ -458,14 +467,19 @@ static int glimmer_main(Engine& eng, const char* mmproj, const ImageRGB& im, con
   if (tok.bos >= 0) o.bos = tok.piece(tok.bos);
   std::vector<int> ids;
   std::vector<const float*> media;
-  const int ph = tok.token(glimmer::kImageToken), beg = tok.token("<|image_start|>"), end = tok.token("<|image_end|>");
-  for (int t : tok.encode(glimmer::render(msgs, Json(), Json(), o), true)) {
+  nemochonk::Options co;
+  co.effort = "low";
+  const int ph = tok.token(chonk ? nemochonk::kImageToken : glimmer::kImageToken);
+  const int beg = chonk ? -1 : tok.token("<|image_start|>"), end = tok.token(chonk ? "[IMG_END]" : "<|image_end|>");
+  const std::string prompt = chonk ? nemochonk::render(msgs, Json(), Json(), co)
+                                   : glimmer::render(msgs, Json(), Json(), o);
+  for (int t : tok.encode(prompt, true)) {
     if (t != ph) {
       ids.push_back(t);
       media.push_back(nullptr);
       continue;
     }
-    ids.push_back(beg), media.push_back(nullptr);
+    if (beg >= 0) ids.push_back(beg), media.push_back(nullptr);
     for (int r = 0; r < n_tok; ++r) ids.push_back(t), media.push_back(&rows[(size_t)r * vis.n_out]);
     ids.push_back(end), media.push_back(nullptr);
   }
@@ -632,14 +646,15 @@ static void check_pair(const GgufFile& model, const GgufFile& proj, bool audio) 
   const bool qwen = arch.rfind("qwen", 0) == 0;
   if (audio ? qwen && sound == "qwen3a"
             : (qwen && VisionQwen3VL::usable(proj)) ||
-                  VisionInkling2::usable(proj) ||  // (Inkling's and Glimmer's encoders with any model that loads)
-                  VisionGlimmer::usable(proj))
+                  VisionInkling2::usable(proj) ||  // (these three's encoders with any model that loads)
+                  VisionGlimmer::usable(proj) || VisionPixtral::usable(proj))
     return;
   const std::string have = audio ? sound : image;
   throw std::runtime_error("vision_testz has no " + std::string(audio ? "audio" : "image") + " test for this model (" +
                            arch + ") with a projector of type \"" + (have.empty() ? "none" : have) +
                            "\". It takes, for images: Qwen3.5, 3.6, 3.8, Qwen4 and "
-                           "Flash Next with their qwen3vl_merger one; an inkling2v one with any model; for audio: "
+                           "Flash Next with their qwen3vl_merger one; an inkling2v, muse-glimmer or NemoChonk's "
+                           "pixtral one with any model; for audio: "
                            "Qwen3-ASR with qwen3a");
 }
 

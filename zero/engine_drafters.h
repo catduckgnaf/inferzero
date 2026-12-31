@@ -1208,15 +1208,20 @@
     }
     x_ = mtp_x_;
     pos = p0;
-    linear("mtp_eh_proj", eh_proj_, Mp, x_, E, 0, 0, true);
-    const bool kv = mtp_kv_only(logits, hout);
-    {
-      const KvOnly stop(kv_only_, kv);
-      layer_attn(mtp_, n, Mp);
-    }
-    if (!kv) {
-      if (hp.moe) layer_moe(mtp_, n, Mp);
-      else layer_ffn(mtp_, n, Mp);
+    linear("mtp_eh_proj", eh_proj_, Mp, x_, hp.hc_lin ? hp.hce() : E, 0, 0, true);
+    if (hp.hc_lin) {  // (NemoChonk: its residual in the first stream, load_streams_mtp)
+      const KvOnly stop(kv_only_, mtp_kv_only(logits, hout));
+      layer_streams(mtp_, n, Mp);
+    } else {
+      const bool kv = mtp_kv_only(logits, hout);
+      {
+        const KvOnly stop(kv_only_, kv);
+        layer_attn(mtp_, n, Mp);
+      }
+      if (!kv) {
+        if (hp.moe) layer_moe(mtp_, n, Mp);
+        else layer_ffn(mtp_, n, Mp);
+      }
     }
     if (logits) {  // (only the drafts ask for logits here: the reduced head when ARC_MTP_VOCAB is on)
       head_rows(n - 1, 1, shnorm_, hout, use_draft_head() ? &draft_head_ : nullptr);
@@ -1313,13 +1318,7 @@
     }
     const size_t E4 = (size_t)hp.n_embd * 4;
     CL_CHECK(clEnqueueCopyBuffer(cl_.queue, hlast_, hfin_, 0, 0, E4, 0, nullptr, nullptr));
-    {
-      float eps = hp.eps;
-      int E = hp.n_embd, M = Mp, TT = T, r0 = 0, wh = 1, a32 = 1;
-      set_args(k_rmsnorm_, 0, x_, r0, out_norm_, E, M, TT, eps, aq_, asc_, absum_, hfin1_, wh, a32);
-      size_t gws[2] = {256, (size_t)T}, lws[2] = {256, 1};
-      run("mtp_concat", k_rmsnorm_, 2, gws, lws);
-    }
+    out_norm_rows("mtp_concat", 0, T, Mp, hfin1_);
     CL_CHECK(clEnqueueCopyBuffer(cl_.queue, hfin_, hlast_, (size_t)T * E4, 0, E4, 0, nullptr, nullptr));
     mtp_rows(toks, hfin_, T, p0, false);
   }
@@ -1345,12 +1344,12 @@
   // ---------------------------------------------------------------- D1: drafting over a reduced vocabulary
   // ARC_MTP_VOCAB=N (2026-11-21, opt-in; QUEUE D1, the idea from FR-Spec, Zhao et al., ACL 2025; no code taken): the
   // MTP block's drafts read only N rows of the output head, the most frequent tokens of the model's vocabulary
-  // (scripts/draft-vocab/vocab-<vocabulary size>.txt, tools/make_draft_vocab.ps1) and every control token, gathered
+  // (scripts/draft-vocab, draft_vocab_name, tools/make_draft_vocab.ps1) and every control token, gathered
   // at load into a head of their own (draft_head_, N / V of lm_head's bytes). Every draft of the full head ran all
   // 248,320 rows: half of a Windows A770's drafting time (hansong80, #45), 23.7 % of the laptop's MTP GPU time.
   // Verification keeps the whole vocabulary: a draft is kept only when the model's own pass picks the same token, so
   // the text is plain's; a token outside the N is just never drafted (fewer drafts accepted, never a different text).
-  // The confidence test for a further draft (opt.mtp_min_p) then reads the probability within the N. Qwen's MTP block
+  // The confidence test for a further draft (mtp_min_p()) then reads the probability within the N. Qwen's MTP block
   // and Flash Next's, DFlash2's head too since 2026-12-22 (dflash_head; Muse Glimmer's list vocab-202048.txt); not
   // a split model's shards
   GpuWeight draft_head_;        // (empty when off)
@@ -1373,13 +1372,24 @@
   }
   // (this engine's: EngineOptions::mtp_vocab when a model-list variant set it, else the environment's, else the
   //  GPU kind's, gemm::GpuDefaults::mtp_vocab: 65536 on the B-series since 2026-12-19; 0 the full head)
+  // (NemoChonk: only when asked for, until it is measured there: its list has no answers of the model's own yet)
   int mtp_vocab_env() const {
-    return opt.mtp_vocab >= 0 ? opt.mtp_vocab : mtp_vocab_var() >= 0 ? mtp_vocab_var() : gemm_defaults().mtp_vocab;
+    return opt.mtp_vocab >= 0 ? opt.mtp_vocab : mtp_vocab_var() >= 0 ? mtp_vocab_var()
+           : hp.hc_lin ? 0 : gemm_defaults().mtp_vocab;
+  }
+  // the ranked list's file name: the vocabulary's size, and the tokenizer's name where another model of ours has the
+  // same size with other tokens (262,144: Gemma 4's, and NemoChonk's tekken-num3). A name of plain characters only: it
+  // comes from the model's file and becomes part of a path
+  std::string draft_vocab_name(int V) const {
+    std::string pre = V == 262144 ? f_.get_str("tokenizer.ggml.pre", "unknown") : std::string();
+    for (char& c : pre)
+      if (!isalnum((unsigned char)c) && c != '-' && c != '_') c = '_';
+    return "vocab-" + std::to_string(V) + (pre.empty() ? "" : "-" + pre) + ".txt";
   }
   // the ranked list next to the package (zero/kernels/../../scripts, kernels/../scripts) or in the folder run from
   std::vector<int> draft_vocab_file(int V) const {
     namespace fs = std::filesystem;
-    const std::string name = "vocab-" + std::to_string(V) + ".txt";
+    const std::string name = draft_vocab_name(V);
     const fs::path kd(opt.kernel_dir);
     std::vector<int> ids;
     for (const fs::path& p : {kd / ".." / ".." / "scripts" / "draft-vocab" / name, kd / ".." / "scripts" / "draft-vocab" / name,
@@ -1420,10 +1430,11 @@
     if (ranked.empty()) {
       // (a warning only when asked for: the GPU kind's default meets models of other vocabularies at every load)
       if (opt.mtp_vocab >= 0 || mtp_vocab_var() >= 0)
-        LOG_WRN("ARC_MTP_VOCAB=%d: no scripts/draft-vocab/vocab-%d.txt for this vocabulary: the full head drafts\n", want, V);
+        LOG_WRN("ARC_MTP_VOCAB=%d: no scripts/draft-vocab/%s for this vocabulary: the full head drafts\n", want,
+                draft_vocab_name(V).c_str());
       else
-        LOG_INF("MTP drafts from the full head: no scripts/draft-vocab/vocab-%d.txt for this vocabulary (the GPU "
-                "kind's default ARC_MTP_VOCAB=%d applies to Qwen's)\n", V, want);
+        LOG_INF("MTP drafts from the full head: no scripts/draft-vocab/%s for this vocabulary (the GPU "
+                "kind's default ARC_MTP_VOCAB=%d applies to Qwen's)\n", draft_vocab_name(V).c_str(), want);
       return;
     }
     for (int id : ranked) take(id);
@@ -1467,13 +1478,14 @@
   // Drafts per verification pass: Qwen's DeltaNet keeps one state copy per draft, allocated for --mtp-drafts;
   // on a model without recurrent state a rejected draft only moves the position back.
   static constexpr int kMaxDrafts = 7;  // (Qwen3.8's MTP block is trained for 7)
-  // default MTP drafts per step (later ones chained while the block is confident, opt.mtp_min_p). With the
+  // default MTP drafts per step (later ones chained while the block is confident, mtp_min_p()). With the
   // token-outer verification GEMVs (16 Oct night), code answers: 27B 3 -> 7 drafts 12.6 -> 14.7 tok/s, 35B 3 -> 5
   // 34.2 -> 38.6; Indonesian prose equal (27B 7.0, 35B 23.4 / 23.1). 9B 2, 4B 3 (not re-measured).
   // (Qwen3.8 Flash Next's MTP head, QUEUE F34, laptop, 128 code tokens: plain 6.65, 1 / 2 / 3 / 5 drafts 7.02 / 7.57 /
-  //  7.84 / 7.06 tok/s; a verification pass reads every row's experts, from the SSD here: 3)
+  //  7.84 / 7.06 tok/s; a verification pass reads every row's experts, from the SSD here: 3. NemoChonk's: 3, the
+  //  depth it was trained for)
   int mtp_block_drafts() const {
-    return hp.hc ? 3 : hp.moe ? 5 : hp.n_embd >= 5120 ? 7 : hp.n_embd <= 2560 ? 3 : 2;
+    return hp.streams() ? 3 : hp.moe ? 5 : hp.n_embd >= 5120 ? 7 : hp.n_embd <= 2560 ? 3 : 2;
   }
   int max_drafts() const { return std::clamp(opt.mtp_drafts, 2, kMaxDrafts); }
   // The MTP block's KV rows of the pending accepted drafts and of `tok`, as its own drafts would write them, when
@@ -1523,12 +1535,12 @@
   // Split draft step (--gpus N --mtp). GPU 0 alone holds the MTP layer: it runs it over the pending rows and `tok`,
   // then publishes the last output row (n_embd floats), head-mixed for hyper-connection models. Every shard runs its
   // own vocabulary slice over that row, and mtp_global_argmax picks one token, the same on every shard. The next draft
-  // repeats with that token. A second draft is made only above opt.mtp_min_p: each shard publishes its slice's max and
+  // repeats with that token. A second draft is made only above mtp_min_p(): each shard publishes its slice's max and
   // sum of exponentials, GPU 0 combines them (the global softmax of the chosen token) and publishes stop or continue,
   // so no shard decides alone.
   // `tok` is the next token (sampled, not yet processed; it goes to position pos). Returns up to `max_drafts` greedy
   // drafts of the MTP block for the tokens after it: the second one is chained on the block's own output and only
-  // made when the first has probability >= opt.mtp_min_p.
+  // made when the first has probability >= mtp_min_p().
   // hist: the tokens before `tok` (positions 0 .. pos - 1, the accepted drafts included). With opt.copy_draft, when the
   // last tokens up to `tok` appeared earlier in it, the tokens that followed there are the drafts (copy drafting, R1)
   std::vector<int> mtp_draft(int tok, int max_drafts, const std::vector<int>* hist = nullptr) {
@@ -1600,13 +1612,13 @@
       const double z = logit_scan::exp_sum(mtp_logits_host_.data(), nl, mx);
       // A vocab-sharded head has only a local softmax denominator; making this decision
       // per shard can desynchronize the next draft collective. Keep all TP ranks in lockstep.
-      if (!tp_on() && 1.0 / z < opt.mtp_min_p) break;  // not confident: verify one draft only
+      if (!tp_on() && 1.0 / z < mtp_min_p()) break;  // not confident: verify one draft only
       mtp_rows(&d, mtp_h_, 1, pos + 1 + k, true, mtp_h_);
     }
     collect_profile();
-    // Emit rank-local draft IDs for the first 300 MTP steps. The GPU test harness compares
-    // these logs across tensor shards; keep the drafter itself free of cross-shard traffic.
-    if ((tp_on() || opt.pp_size > 1) && mtp_trace_on()) {
+    // Emit rank-local draft IDs for the first 300 MTP steps. The GPU test harness compares these logs across tensor
+    // shards, and one GPU's with ref_forward's (REF_MTP); keep the drafter itself free of cross-shard traffic.
+    if (mtp_trace_on()) {
       static int mtp_debug_trace_steps = 0;
       if (mtp_debug_trace_steps < 300) {
         std::string ids;
@@ -1693,7 +1705,7 @@
           cl_kernel kr = sf && gdn_fuse_ ? k_gdn_recur_g_ : k_gdn_recur_;
           set_args(kr, 0, L.xin, C, L.abin, nk, nv, L.S, rows, o_, L.S_next);
           if (sf && gdn_fuse_) set_args(kr, 9, L.dt_bias, L.ssm_a);
-          size_t g1 = (size_t)nv * 128, l1 = 64;
+          size_t g1 = (size_t)nv * hp.gdn_vd(), l1 = 64;  // (as layer_gdn's: a work-item a value of a head)
           run("gdn_recur", kr, 1, &g1, &l1);
           if (sf) {
             if (!k_conv_upd_src_) k_conv_upd_src_ = kernel("ops", "-DCONV_SRC", "conv_state_update");
