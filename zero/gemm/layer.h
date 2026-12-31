@@ -279,7 +279,7 @@ static std::string plan_params_text(const gemm::Plan& p) {
       if (!p.why || !p.why[0] || strcmp(p.why, "the caller's branch") == 0) return "-";
       if (p.f32.form == 2) snprintf(b, sizeof b, "gemm_f32_x lanes %d tm %d", p.f32.lanes, p.f32.tm);
       else if (p.f32.form == 1) snprintf(b, sizeof b, "hc_gemm_f32 rows %d nb %d", p.f32.rows, p.f32.nb);
-      else snprintf(b, sizeof b, "gemv_bf16 rt %d tt %d", p.f32.rt, p.f32.tt);
+      else snprintf(b, sizeof b, "gemv_bf16 rt %d tt %d%s", p.f32.rt, p.f32.tt, p.f32.swap ? " swap" : "");
       return b;
     case gemm::Route::VitF16:
       if (p.f16.lanes) snprintf(b, sizeof b, "vit_gemm_x lanes %d rows %d", p.f16.lanes, p.f16.rows);

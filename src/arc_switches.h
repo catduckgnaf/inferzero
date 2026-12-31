@@ -75,6 +75,7 @@ inline constexpr std::string_view kArcSwitches[] = {
     "ARC_DUMP_ROWS",
     "ARC_ECOQOS",
     "ARC_EXPERTS_CHECK",
+    "ARC_F32_SWAP",
     "ARC_F32_XMX",
     "ARC_F32_XMX_TM",
     "ARC_FAIL_PASS",
