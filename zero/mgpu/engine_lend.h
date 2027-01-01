@@ -24,8 +24,66 @@
 
 #include "lend_rules.h"
 
-struct Engine::Lend {
+// What the shared dense products (Lend, below) and the experts in slices (ExpertSplit, engine_lend_experts.h) have in
+// common: the limit a GPU's part may take (ARC_TP_TIMEOUT, the tensor split's), the first failure and its reason, the
+// events all the GPUs know, and the wait for a job's input in host memory.
+struct Engine::Exchange {
   using Clock = std::chrono::steady_clock;
+  double limit_s = 120;
+  std::atomic<bool> quit{false}, failed{false};
+  std::string why;  // (written by the first thread that sets failed)
+  std::atomic<bool> why_set{false};
+  ze_event_pool_handle_t ev_pool = nullptr;
+  std::vector<ze_event_handle_t> evs;  // (host visible, signalled and waited for by any of the GPUs)
+
+  Exchange() {
+    if (const char* t = getenv("ARC_TP_TIMEOUT")) {  // (the tensor split's limit)
+      const double v = atof(t);
+      limit_s = std::isfinite(v) ? std::clamp(v, 5.0, 3600.0) : 120.0;
+    }
+  }
+  static double seconds(Clock::time_point a) { return std::chrono::duration<double>(Clock::now() - a).count(); }
+  static void copy(cl_mem s, cl_mem d, size_t so, size_t dof, size_t n) {
+    CL_CHECK(clEnqueueCopyBuffer(nullptr, s, d, so, dof, n, 0, nullptr, nullptr));  // (the thread's GPU's list, clrt.h)
+  }
+  void fail(const std::string& what) {
+    if (!why_set.exchange(true)) why = what;
+    failed = true;
+  }
+  // n events for the GPUs `devs`, in the context they share
+  void make_events(const std::vector<zrt::Dev*>& devs, uint32_t n) {
+    ze_event_pool_desc_t pd{ZE_STYPE_EVENT_POOL_DESC, nullptr, 0x1 /* host visible */, n};
+    std::vector<ze_device_handle_t> ds;
+    for (zrt::Dev* d : devs) ds.push_back(d->dev);
+    ZE_CHECK(zeEventPoolCreate(zrt::ctx, &pd, (uint32_t)ds.size(), ds.data(), &ev_pool));
+    for (uint32_t i = 0; i < n; ++i) {
+      ze_event_desc_t ed{ZE_STYPE_EVENT_DESC, nullptr, i, 0x4 /* signal: host scope */, 0x4 /* wait: host scope */};
+      ze_event_handle_t e = nullptr;
+      ZE_CHECK(zeEventCreate(ev_pool, &ed, &e));
+      evs.push_back(e);
+    }
+  }
+  // a job's input has come (its owner's last copy signals ev); throws when stopped, or after limit_s
+  void await_input(ze_event_handle_t ev) {
+    const auto t0 = Clock::now();
+    for (long n = 1;; ++n) {
+      const ze_result_t x = zeEventHostSynchronize(ev, 0);
+      if (x == ZE_RESULT_SUCCESS) return;
+      if (x != ZE_RESULT_NOT_READY) ZE_CHECK(x);
+      if (quit || failed) throw std::runtime_error("stopped");
+      if (n % 4096 == 0 && seconds(t0) > limit_s) throw std::runtime_error("its input did not come");
+      _mm_pause();
+    }
+  }
+  ~Exchange() {
+    for (ze_event_handle_t e : evs) zeEventDestroy(e);
+    if (ev_pool) zeEventPoolDestroy(ev_pool);
+  }
+  Exchange(const Exchange&) = delete;
+  Exchange& operator=(const Exchange&) = delete;
+};
+
+struct Engine::Lend : Engine::Exchange {
   static constexpr int kRows = 8, kPad = 16;  // (a pass's most rows, and forward's Mp for them: the scales' stride)
   static constexpr size_t kMinBytes = 16u << 20;  // (below it an exchange costs more than it saves: #341's note, 2)
   struct Home {  // one of the owner's own products, as its layer runs it
@@ -65,27 +123,18 @@ struct Engine::Lend {
   char* in = nullptr;    // [int8 rows][scales][sums]
   float* out = nullptr;  // [8 x ld 0][8 x ld 1]
   size_t o_sc = 0, o_sum = 0, in_n = 0, out_n = 0;
-  double limit_s = 120;
 
   // the job: written by the owner's thread before seq
   const Group* job = nullptr;
   int job_T = 0;
   std::atomic<uint64_t> seq{0};
   ze_event_handle_t ready = nullptr;  // (signalled by the owner's last copy of the input)
-  std::atomic<bool> quit{false}, failed{false}, off{false}, prompt{false};
-  std::string why;  // (written by the first thread that sets failed)
-  std::atomic<bool> why_set{false};
-  ze_event_pool_handle_t ev_pool = nullptr;
-  std::vector<ze_event_handle_t> evs;  // (a ring: one is reset 64 jobs after its use)
-  uint64_t ev_n = 0;
+  std::atomic<bool> off{false}, prompt{false};
+  uint64_t ev_n = 0;  // (the events as a ring: one is reset 64 jobs after its use)
 
   static bool on() {
     static const bool v = getenv("ARC_HYBRID") && atoi(getenv("ARC_HYBRID")) != 0;
     return v;
-  }
-  static double seconds(Clock::time_point a) { return std::chrono::duration<double>(Clock::now() - a).count(); }
-  static void copy(cl_mem s, cl_mem d, size_t so, size_t dof, size_t n) {
-    CL_CHECK(clEnqueueCopyBuffer(nullptr, s, d, so, dof, n, 0, nullptr, nullptr));  // (the thread's GPU's list, clrt.h)
   }
   // (tests: ARC_HYBRID_FAULT_TEST=throw / hang, one helper's part once, after the load's checks)
   std::atomic<bool> live{false};
@@ -94,23 +143,8 @@ struct Engine::Lend {
     static std::atomic<bool> fired{false};
     return m && live && !fired.exchange(true) ? m : nullptr;
   }
-  void fail(const std::string& what) {
-    if (!why_set.exchange(true)) why = what;
-    failed = true;
-  }
 
   // ---- the helpers
-  void await_input(ze_event_handle_t ev) {
-    const auto t0 = Clock::now();
-    for (long n = 1;; ++n) {
-      const ze_result_t x = zeEventHostSynchronize(ev, 0);
-      if (x == ZE_RESULT_SUCCESS) return;
-      if (x != ZE_RESULT_NOT_READY) ZE_CHECK(x);
-      if (quit || failed) throw std::runtime_error("stopped");
-      if (n % 4096 == 0 && seconds(t0) > limit_s) throw std::runtime_error("its input did not come");
-      _mm_pause();
-    }
-  }
   // the engine's buffers for a product replaced by this card's, and back
   struct Borrow {
     Engine& e;
@@ -437,10 +471,6 @@ struct Engine::Lend {
     const int S = (int)es.size();
     if (S < 2 || S > 32) throw std::runtime_error("it takes 2 to 32 GPUs");
     const std::vector<double> sh = shares(S, gpu);
-    if (const char* t = getenv("ARC_TP_TIMEOUT")) {  // (the tensor split's limit)
-      const double v = atof(t);
-      limit_s = std::isfinite(v) ? std::clamp(v, 5.0, 3600.0) : 120.0;
-    }
     for (int r = 0; r < S; ++r) {
       Engine& e = *es[r];
       zrt::Dev* const d = zrt::devs[gpu[r]];
@@ -470,16 +500,9 @@ struct Engine::Lend {
       add(cut_rows(-1, S - 1, {{{"output.weight"}, &last.lm_head_, "lm_head", 0, 0}}, last.lm_head_.N, 0, sh));
     if (groups.empty()) throw std::runtime_error("no product of this model is large enough, or of a kind it can cut");
     buffers();
-    ze_event_pool_desc_t pd{ZE_STYPE_EVENT_POOL_DESC, nullptr, 0x1 /* host visible */, 64};
-    std::vector<ze_device_handle_t> ds;
-    for (auto& c : cards) ds.push_back(c->dev->dev);
-    ZE_CHECK(zeEventPoolCreate(zrt::ctx, &pd, (uint32_t)ds.size(), ds.data(), &ev_pool));
-    for (uint32_t i = 0; i < 64; ++i) {
-      ze_event_desc_t ed{ZE_STYPE_EVENT_DESC, nullptr, i, 0x4 /* signal: host scope */, 0x4 /* wait: host scope */};
-      ze_event_handle_t e = nullptr;
-      ZE_CHECK(zeEventCreate(ev_pool, &ed, &e));
-      evs.push_back(e);
-    }
+    std::vector<zrt::Dev*> ds;
+    for (auto& c : cards) ds.push_back(c->dev);
+    make_events(ds, 64);
     try {
       for (int r = 0; r < S; ++r) cards[r]->th = std::thread([this, r] { work(r); });
       int kept = 0;
@@ -545,7 +568,8 @@ struct Engine::Lend {
     Engine& e0 = *es[0];
     const auto size = [&](const std::string& n) { return e0.f_.find(n) ? (double)e0.T(n).nbytes : 0.0; };
     for (int l = 0; l < e0.hp.n_layer; ++l)
-      for (const lend_rules::Rule& r : lend_rules::kRules) bytes += size("blk." + std::to_string(l) + "." + r.suffix);
+      for (const lend_rules::Rule& r : lend_rules::kRules)
+        if (r.how != lend_rules::How::Slices) bytes += size("blk." + std::to_string(l) + "." + r.suffix);
     bytes += size("output.weight");
     for (int r = 0; r < (int)es.size(); ++r) {
       uint64_t free = 0, total = 0;
@@ -598,8 +622,6 @@ struct Engine::Lend {
   }
   ~Lend() {
     join();
-    for (ze_event_handle_t e : evs) zeEventDestroy(e);
-    if (ev_pool) zeEventPoolDestroy(ev_pool);
     if (in) zrt::mem_free(zrt::ctx, in);
     if (out) zrt::mem_free(zrt::ctx, out);
   }

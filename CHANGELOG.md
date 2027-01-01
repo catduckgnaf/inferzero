@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **Several GPUs with `--split layer`: a mixture-of-experts model's routed experts computed by all the cards at once;
+  opt-in, `ARC_EXPERT_SPLIT=1`** (by catduckgnaf, issue #341). Every card holds the same part of every expert, and no
+  card holds a whole one. Faster answers, and prompts as fast or faster; with `ARC_PP_PIPE=1` a long prompt can get
+  slower (level at 16,384 tokens here, 13 to 24 % slower at 60,000 in the earlier trial). NemoChonk UD-Q4_K_XL on a
+  Pro B60 and four Pro B50s, Fast mode, without drafting: 27.2 -> 33.0 tokens/s; a 16,384-token prompt without the
+  prompt pipeline 861 -> 1,222 tokens/s, with it 2,178 -> 2,172. With `ARC_HYBRID=1` as well, an answer of one row
+  a pass gains nothing (48.1 -> 47.2). The results are not the same bit for bit, but the same in every run, and as
+  close to the f32 reference as before (KL 0.0027 against 0.0028 on code). The first version takes NemoChonk's experts
+  in MXFP4 in Fast mode: with any other model, weight type or mode the load says one line and runs as without the
+  switch. The load takes two to three minutes longer here, because the parts are cut from the model file each time. If a
+  card fails or does not answer within `ARC_TP_TIMEOUT`, the request fails and the model has to be loaded again.
 - **Qwen4 in Balanced, the default mode, writes faster once a chat is longer than 2,048 tokens.** The attention of one
   token read the newest keys, up to 128 kept in 16-bit floats, in a single piece for each group of heads. They are now
   shared out 32 at a time, and the older keys are shared over the ones the token really looks at (that part by lact-lab,

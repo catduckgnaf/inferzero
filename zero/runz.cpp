@@ -502,7 +502,8 @@ static const char* bench_note(int bench_pp, const std::vector<int>& toks) {
 // drafts with its MTP block, every stage verifies the drafts in one pass and rolls its own state back
 static int run_pp(const std::string& model, const EngineOptions& eo, int gpus, const std::vector<double>& shares,
                   const std::vector<int>& toks, int n_gen, int bench_pp, const std::string& dump_logits, bool show,
-                  bool prof = false, bool prof_gen = false, bool must_fit = false) {
+                  bool prof = false, bool prof_gen = false, bool must_fit = false,
+                  const std::string& kl_ref = "") {
   PpEngine pp(model, eo, gpus, shares);
   pp.serve();  // (el drives the split, as the server's engine: its calls run on the earlier stages first)
   Engine& el = pp.last();
@@ -532,6 +533,44 @@ static int run_pp(const std::string& model, const EngineOptions& eo, int gpus, c
                    "@" + pp.stage(r).gpu_id();
     el.warm_up_once(prompt[0], false, split_key);
   }
+  if (!kl_ref.empty()) {  // (--kl-ref on a layer split: every position's reference, the tokens fed one by one)
+    const size_t V = (size_t)el.hp.n_vocab;
+    const std::vector<float> ref = read_kl_ref(kl_ref, V);
+    if (ref.empty()) { zlog::eprintf("cannot read %s\n", kl_ref.c_str()); return 1; }
+    if (ref.size() != V * prompt.size()) { zlog::eprintf("reference must hold every position\n"); return 1; }
+    const size_t half = prompt.size() / 2;
+    double sum = 0, mxk = 0, sum_t = 0, mxk_t = 0;
+    int agree = 0, agree_t = 0;
+    g_kl_tail_from = half;
+    g_kl_tail = KlTies();
+    el.reset();
+    for (size_t r = 0; r < prompt.size(); ++r) {
+      const auto& l = el.forward(&prompt[r], 1);
+      const double mx = *std::max_element(l.begin(), l.end());
+      double z = 0;
+      for (size_t i = 0; i < V; ++i) z += std::exp((double)l[i] - mx);
+      const float* rr = ref.data() + r * V;
+      double kl = 0;
+      for (size_t i = 0; i < V; ++i)
+        if (rr[i] > -1e30f) kl += std::exp((double)rr[i]) * (rr[i] - (l[i] - mx - std::log(z)));
+      kl += kl_tail(l.data(), rr);  // (a compact reference's rest, read_kl_ref)
+      sum += kl;
+      kl_show(r, kl, rr, V, "decode path, ");
+      mxk = std::max(mxk, kl);
+      const bool same = (std::max_element(l.begin(), l.begin() + V) - l.begin()) == (std::max_element(rr, rr + V) - rr);
+      agree += same;
+      kl_flip(r, l.data(), rr, V);
+      if (r >= half) sum_t += kl, mxk_t = std::max(mxk_t, kl), agree_t += same;
+    }
+    printf("KL decode path (ref || inferzero) = %.5f (mean over %zu positions, max %.5f), top-1 agreement %d/%zu%s\n",
+           sum / prompt.size(), prompt.size(), mxk, agree, prompt.size(), kl_ties().c_str());
+    if (prompt.size() > half)
+      printf("KL decode tail, positions %zu-%zu = %.5f (max %.5f), top-1 agreement %d/%zu, without near-ties: %zu / %zu (%.1f %%)\n",
+             half, prompt.size() - 1, sum_t / (double)(prompt.size() - half), mxk_t, agree_t, prompt.size() - half,
+             g_kl_tail.ok, g_kl_tail.n, g_kl_tail.n ? 100.0 * (double)g_kl_tail.ok / (double)g_kl_tail.n : 0.0);
+    g_kl_tail_from = (size_t)-1;
+    return 0;
+  }
   if (bench_pp > 0) el.forward(prompt.data(), std::min((int)prompt.size(), 64));  // warm-up (kernels, page-in)
   if (bench_pp > 0) {  // (the PLE table's warm-up done before timing: Engine::ple_warm_wait)
     double w = 0;
@@ -543,12 +582,15 @@ static int run_pp(const std::string& model, const EngineOptions& eo, int gpus, c
   for (int r = 0; r < runs; ++r) {
     if (bench_pp > 0) el.reset();
     for (int s = 0; s < pp.stages(); ++s) pp.stage(s).profile = prof && !prof_gen && r == runs - 1;
+    for (int s = 0; s < pp.stages(); ++s)
+      if (Engine* w = pp.xs_worker(s)) w->profile = pp.stage(s).profile;
     const auto t0 = std::chrono::steady_clock::now();
     lg = el.forward(prompt.data(), (int)prompt.size());
     const double ms = ms_since(t0);
     printf("pp%zu run %d: %.1f ms  ->  %.1f tokens/s%s%s\n", prompt.size(), r, ms, prompt.size() / ms * 1000.0,
            bench_note(bench_pp, toks), prof && !prof_gen && r == runs - 1 ? " (profiled)" : "");
   }
+  pp.xs_log();
   // (each stage's table on its own GPU: the bandwidth and int8 probes run there and are kept under its id, as the
   //  tensor split's shard_tables; audit 2026-11-30 #1)
   auto stage_tables = [&](const char* what, const char* note) {
@@ -558,10 +600,13 @@ static int run_pp(const std::string& model, const EngineOptions& eo, int gpus, c
       pp.stage(s).profile = false;
       if (note) printf("%s", note);
       print_split_prof(pp.stage(s), what, s);
+      if (Engine* w = pp.xs_worker(s)) w->profile = false, print_split_prof(*w, "expert split, worker", s);
     }
     zrt::cur = saved;
   };
   if (prof && !prof_gen) stage_tables("prompt, stage", nullptr);
+  for (int s = 0; s < pp.stages(); ++s)
+    if (Engine* w = pp.xs_worker(s)) w->profile = prof_gen;
   for (int s = 0; s < pp.stages(); ++s) pp.stage(s).profile = prof_gen;  // (--prof-gen: the generation steps below)
   if (bench_pp <= 0) {
     std::vector<std::pair<int, float>> tk;
@@ -1615,6 +1660,7 @@ static int run_main(int argc, char** argv) {
             "accuracy:\n"
             "  --kl-ref F            KL of the next-token distributions against an f32 reference (tools\\ref_forward,\n"
             "                        its REF_COMPACT form too), with the position of the largest\n"
+            "                        (--split layer: the tokens fed one by one, every position's reference)\n"
             "  --kl-decode           with --kl-ref: through the token-by-token generation path\n"
             "  (ARC_KL_FLIPS=1 with --kl-ref: each position whose top token is not the reference's, with the reference's\n"
             "   top two and their margin)\n"
@@ -1813,7 +1859,7 @@ static int run_main(int argc, char** argv) {
       const std::pair<bool, const char*> one[] = {
           {!ppl_file.empty(), "--perplexity"}, {ckpt_check, "--ckpt-check"}, {sample_check, "--sample-check"},
           {feed_step > 0, "--feed-step"},
-          {layers && !kl_ref.empty(), "--kl-ref"}, {layers && kl_decode, "--kl-decode"},
+          {layers && kl_decode, "--kl-decode"},
           {layers && bench_batch > 1, "--bench-batch"}};
       for (const auto& [on, name] : one)
         if (on) {
@@ -2023,7 +2069,7 @@ static int run_main(int argc, char** argv) {
   }
   if (gpus > 1 && split_mode == "layer") {
     return run_pp(model, eo, gpus, split_shares, toks, n_gen, bench_pp, dump_logits, show, prof || prof_gen, prof_gen,
-                  must_fit);
+                  must_fit, kl_ref);
   }
   if (gpus > 1) {
     if (snap_test) {  // (run_snap_test on shard 0, as the server drives a split: its calls mirrored on every shard)

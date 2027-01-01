@@ -117,6 +117,10 @@ class PpEngine {
   static std::vector<int> cut(const std::string& path, int n, const std::vector<double>& shares) {
     return cut(path, n, shares, shares.empty());
   }
+  // the same for a load's options (after expert_split): automatic shares count what a GPU holds beside its layers
+  static std::vector<int> cut(const std::string& path, int n, const std::vector<double>& shares, const EngineOptions& o) {
+    return cut(path, n, shares.empty() ? auto_shares(n, o) : shares, shares.empty());
+  }
   // a call's visits on one stage: the segment [lo, hi) of the token's visits (hi INT_MAX: to the end); every model
   // but Inkling 2: one a stage, all of its layers
   struct Seg {
@@ -172,7 +176,50 @@ class PpEngine {
     so.npu = 0;
     // (the image encoder and speech to text run on GPU 0, the last stage's: --ctx auto's probes count them there only)
     if (r + 2 < (int)c.size()) so.stream_reserve = 0;
+    // (ARC_EXPERT_SPLIT=1: o.xs_stage says the model's experts go into slices, expert_split() below)
+    if (o.xs_stage) Engine::ExpertSplit::stage_options(so, xs_plan(o), r, so.pp_size);
     return so;
+  }
+  // ARC_EXPERT_SPLIT=1 (zero/mgpu/engine_lend_experts.h): whether this model's routed experts go into slices on the n
+  // GPUs, decided from the file's header before any stage is planned or loaded, and kept in the options for
+  // stage_options: the load, the server's --ctx auto and its plans call this first. say: the one line when not
+  static void expert_split(const std::string& path, EngineOptions& o, int n, bool say = false) {
+    o.xs_stage = false;
+    if (!Engine::ExpertSplit::on()) return;
+    Engine::ExpertSplit::Plan p;
+    std::vector<double> mem;  // (by stage: its GPU's memory, where the GPUs are open)
+    for (int r = 0; r < n && !zrt::plan_as.on && gpu_of(r, n) < (int)zrt::devs.size(); ++r)
+      mem.push_back((double)zrt::devs[gpu_of(r, n)]->global_mem);
+    if (sim()) p.why = "ARC_TP_SIM=1: one GPU";
+    else p = Engine::ExpertSplit::plan(path, n, mem);
+    if (p.on && !zrt::plan_as.on) {
+      std::vector<zrt::Dev*> ds;
+      for (int g = 0; g < n && g < (int)zrt::devs.size(); ++g) ds.push_back(zrt::devs[g]);
+      if (const char* w = Engine::ExpertSplit::devs_why(ds)) p = Engine::ExpertSplit::Plan(), p.why = w;
+    }
+    Engine::ExpertSplit::probe(path, o, p);
+    if (!p.on && say) zlog::eprintf("inferzero: ARC_EXPERT_SPLIT=1 left out: %s\n", p.why.c_str());
+    o.xs_stage = p.on;
+    o.xs_plan = std::make_shared<Engine::ExpertSplit::Plan>(std::move(p));
+  }
+  static const Engine::ExpertSplit::Plan& xs_plan(const EngineOptions& o) {
+    return *std::static_pointer_cast<Engine::ExpertSplit::Plan>(o.xs_plan);
+  }
+  // the auto VRAM shares of a load with ARC_EXPERT_SPLIT=1: each GPU's free memory less its slices and worker, and
+  // on GPU 0 less the encoders' reserve. Every card holds a part of every expert beside its stage, so the layers go
+  // by the room that is left: by the whole free memory the largest card got the most layers and no context. Without
+  // the split: auto_shares(n), unchanged
+  static std::vector<double> auto_shares(int n, const EngineOptions& o) {
+    std::vector<double> s = auto_shares(n);
+    if (s.empty() || !o.xs_stage || !o.xs_plan) return s;
+    const Engine::ExpertSplit::Plan& p = xs_plan(o);
+    if ((int)p.reserve.size() != n) return s;
+    for (int r = 0; r < n; ++r) {
+      const double took = (double)p.reserve[r] + (r + 1 == n ? (double)o.stream_reserve : 0.0);
+      double& x = s[gpu_of(r, n)];
+      x = std::max(0.1, x - took / 1073741824.0);
+    }
+    return s;
   }
   static bool sim() { return getenv("ARC_TP_SIM") && atoi(getenv("ARC_TP_SIM")) != 0; }
   // (ARC_PP_XRAM=1, issue #219 Part A, read once: every stage's GPU a context of its own, so Windows counts the RAM
@@ -246,13 +293,14 @@ class PpEngine {
            const std::vector<double>& host_gb = {}) {
     n_ = n;
     open(n);
-    const std::vector<double> auto_s = shares.empty() && !sim() ? auto_shares(n) : std::vector<double>{};
+    expert_split(path, o, n, !o.dry);
+    const std::vector<double> auto_s = shares.empty() && !sim() ? auto_shares(n, o) : std::vector<double>{};
     const bool is_auto = !auto_s.empty();
     const std::vector<int> c = cut(path, n, is_auto ? auto_s : shares, shares.empty());
     zlog::eprintf("inferzero: %d GPUs by layers%s:", n, sim() ? " (ARC_TP_SIM: all on GPU 0)" : "");
     for (int r = 0; r < n; ++r) zlog::eprintf(" GPU %d layers %d-%d", gpu_of(r, n), c[r], c[r + 1] - 1);
     if (is_auto) {
-      zlog::eprintf(" (auto VRAM");
+      zlog::eprintf(o.xs_stage ? " (auto VRAM beside the expert slices" : " (auto VRAM");
       for (int g = 0; g < n; ++g) zlog::eprintf("%s%.1f", g ? "/" : " ", auto_s[g]);
       zlog::eprintf(" GiB)");
     }
@@ -500,6 +548,20 @@ class PpEngine {
         zlog::eprintf("inferzero: ARC_HYBRID=1 left out: %s\n", e.what());
       }
     }
+    if (!o.dry && o.xs_stage) {
+      std::vector<Engine*> es;
+      std::vector<zrt::Dev*> ds;
+      for (int r = 0; r < stages(); ++r) es.push_back(stages_[r].get()), ds.push_back(zrt::devs[gpu_of(r, stages())]);
+      try {
+        xs_ = std::make_unique<Engine::ExpertSplit>(path, o, xs_plan(o), es, ds);
+      } catch (const std::exception& e) {  // (the stages hold no experts of their own: no way on without it)
+        pipe_join();
+        free_stages();
+        stages_.clear();
+        throw std::runtime_error(std::string("ARC_EXPERT_SPLIT=1: ") + e.what());
+      }
+      for (int r = 0; r < stages(); ++r) es[r]->xs_ = xs_.get(), es[r]->xs_stage_ = r;
+    }
     mtp_on_ = stages_.back()->mtp_placed();
     if (!o.dry && o.mtp) {
       zlog::eprintf("inferzero: MTP drafting on the split: %s\n",
@@ -515,6 +577,19 @@ class PpEngine {
   }
   ~PpEngine() {  // (the workers joined before the stages are freed; each stage freed on its own GPU)
     pipe_join();
+    if (xs_ && !xs_->join()) {  // (as below: a worker stuck in its GPU's driver)
+      (void)xs_.release();
+      (void)lend_.release();
+      for (auto& s : stages_) (void)s.release();
+      return;
+    }
+    for (auto& s : stages_)
+      if (s) s->xs_ = nullptr;
+    xs_.reset();
+    free_stages();
+  }
+  // the dense products' helpers joined, then each stage freed on its own GPU
+  void free_stages() {
     if (lend_ && !lend_->join()) {  // (a thread stuck in its GPU's driver still uses them)
       (void)lend_.release();
       for (auto& s : stages_) (void)s.release();
@@ -532,6 +607,8 @@ class PpEngine {
   }
   int stages() const { return (int)stages_.size(); }
   Engine& stage(int r) { return *stages_[r]; }
+  Engine* xs_worker(int r) { return xs_ ? xs_->workers[r]->e.get() : nullptr; }  // (its GPU's, ARC_EXPERT_SPLIT)
+  void xs_log(bool small = false) { if (xs_) small ? xs_->log_small() : xs_->log_times(); }
   Engine& last() { return *stages_.back(); }
   // ARC_PP_PIPE=1 (opt-in, bit for bit; 0 / unset: off): a prompt's chunks go through the stages at once, stage r on
   // chunk c + 1 while stage r + 1 runs chunk c
@@ -919,6 +996,7 @@ class PpEngine {
   std::vector<Seg> sched_;  // (a call's segments in order: one a stage, but Inkling 2's)
   std::vector<std::vector<float>> rows_;  // (segment k's output rows, segment k + 1's input)
   std::unique_ptr<Engine::Lend> lend_;  // (ARC_HYBRID=1, zero/mgpu/engine_lend.h)
+  std::unique_ptr<Engine::ExpertSplit> xs_;  // (ARC_EXPERT_SPLIT=1, zero/mgpu/engine_lend_experts.h)
   std::vector<PipeCut> pipe_cuts_;  // (stages() - 1 of them; all below but the rows under pipe_mu_)
   std::vector<std::thread> pipe_threads_;
   std::mutex pipe_mu_;

@@ -697,9 +697,12 @@ struct XCache {
   // Least bytes set_cache takes: every pool holds at least one layer's experts (a prompt chunk uses all of them).
   uint64_t min_bytes() const {
     uint64_t s = 0;
-    for (auto& P : pools) s += P.rec * nloc();
+    for (auto& P : pools) s += P.rec * (few ? kFew : nloc());
     return s;
   }
+  // (ARC_EXPERT_SPLIT: the experts run from their slices, never from here: some slots a pool, for the table's sake)
+  static constexpr int kFew = 16;
+  bool few = false;
   // The pools for `bytes` (xpools::choose: with one or two record sizes the pools of init split by their share of the
   // experts; with more the grouping with the most slots), allocated as device USM in pieces of <= 1 GiB.
   void set_cache(uint64_t bytes) {
@@ -716,7 +719,7 @@ struct XCache {
     cache_bytes = 0;
     for (size_t p = 0; p < pools.size(); ++p) {
       Pool& P = pools[p];
-      P.n = G.n[p];
+      P.n = few ? kFew : G.n[p];
       const int per = (int)std::max<uint64_t>(1, (1ull << 30) / P.rec);
       for (int s0 = 0; s0 < P.n; s0 += per) {
         const int k = std::min(per, P.n - s0);

@@ -16,10 +16,31 @@ int main() {
   CHECK(find("blk.31.attn_qkv.weight") && find("output.weight"));
   CHECK(find("blk.2.ffn_up_shexp.weight") && find("blk.2.ffn_up_shexp.weight")->how == How::Beside);
   // (not lent: states, output projections, routed experts, norms, and names that only look like a rule's)
-  for (const char* n : {"blk.3.ssm_out.weight", "blk.3.attn_output.weight", "blk.3.ffn_up_exps.weight",
+  for (const char* n : {"blk.3.ssm_out.weight", "blk.3.attn_output.weight", "blk.3.ffn_gate_exps.weight",
                         "output_norm.weight", "blk.3.attn_q_norm.weight", "blk.3.output.weight", "token_embd.weight",
                         "blk.3", "attn_q.weightx", ""})
     CHECK(!find(n));
+  // the routed experts: slices for good (ARC_EXPERT_SPLIT), never lent for a pass
+  for (const char* n : {"blk.3.ffn_up_exps.weight", "blk.3.ffn_down_exps.weight"})
+    CHECK(find(n) && find(n)->how == How::Slices && find(n)->unit == 256);
+  CHECK(!slices_why({1024, 4096, 128, false, true}));
+  CHECK(slices_why({0, 4096, 128, false, true}) && slices_why({1024, 4096, 128, true, true}));
+  CHECK(slices_why({1024, 4096, 128, false, false}) && slices_why({1024, 4000, 128, false, true}));
+  CHECK(slices_why({1024, 4096, 0, false, true}));
+  CHECK((slices(16, {1, 1, 1, 1, 1}) == V{3, 3, 4, 3, 3}) && (slices(16, {1, 0, 3}) == V{4, 0, 12}));
+  CHECK((slices(2, {1, 1, 1}) == V{1, 0, 1}) && slices(16, {0, 0}).empty());
+  for (int fs : {1, 7, 16, 64})
+    for (int g = 1; g <= 8; ++g) {
+      int sum = 0;
+      for (int x : slices(fs, std::vector<double>(g, 1.0))) {
+        sum += x;
+        CHECK(x >= 0);
+      }
+      CHECK(sum == fs);
+    }
+  // (3 superblocks of 16: 3 x 256 up rows of 4 blocks of 24 bytes, 1024 down rows of 3 blocks; a record in 4 KiB)
+  CHECK(slice_bytes({1024, 4096, 128, false, true}, 3, 24) == (size_t)(147456 + 8) * 128);
+  CHECK(slice_bytes({1024, 4096, 128, false, true}, 0, 24) == 0);
   // cuts: every row once, whole units, the last GPU with a share takes the rest
   CHECK((cut(18432, {1.15, 1.15, 0.9, 0.8, 2}, 128) == V{0, 3584, 7040, 9856, 12288, 18432}));
   CHECK((cut(1000, {1, 1}, 128) == V{0, 512, 1000}));

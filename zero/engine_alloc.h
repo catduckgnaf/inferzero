@@ -2,7 +2,14 @@
 // class is the same text), not a header of its own: the activation buffers and the memory plan (alloc_buffers).
 
   void alloc_buffers() {
-    const size_t M = max_chunk;
+    struct FewRows {  // (EngineOptions::xs_ff, as long as the buffers are made)
+      Hparams& h;
+      int f, p;
+      ~FewRows() { h.n_ff_exp = f, h.n_ff_exp_pad = p; }
+    } few_rows{hp, hp.n_ff_exp, hp.n_ff_exp_pad};
+    if (opt.xs_ff > 0) hp.n_ff_exp = hp.n_ff_exp_pad = opt.xs_ff;
+    gpu_bytes += opt.xs_reserve;  // (its GPU's slices and worker, made after the stages: in every plan of this stage)
+    const size_t Mx = max_chunk, M = opt.xs_worker ? std::min(64, max_chunk) : max_chunk;  // (Mx: the experts' rows)
     // (GPU 0 of a split with --mtp: the MTP layer runs on the model's whole head / FFN counts, so its scratch is that large)
     const int nh_a = std::max(hp.n_head, mtp_g_nh_), nkv_a = std::max(hp.n_head_kv, mtp_g_nkv_), ff_a = std::max(hp.n_ff, mtp_g_ff_);
     const int maxK = aq_max_k();
@@ -10,7 +17,8 @@
     const int big_w = std::max({hp.conv_dim(), 2 * ff_a, ldq,
                                 hp.mamba2 ? mamba_p() : 0, hp.one_mixer ? hp.n_ff_shexp : 0});
     x_ = buf(M * hp.hce() * 4);
-    aq_ = buf(M * maxK * (q2mm_ ? 2 : 1) + h8f_off_ * 4);  // (h8f_off_: H8R's float copy, zero/engine_h8.h)
+    const size_t aq_n = opt.xs_worker ? std::max(M * maxK, Mx * hp.exp_embd()) : M * maxK;  // (its values)
+    aq_ = buf(aq_n * (q2mm_ ? 2 : 1) + h8f_off_ * 4);  // (h8f_off_: H8R's float copy, zero/engine_h8.h)
     x16_reserve(M, maxK);  // (the f16 XMX GEMM's activations, when it is on: zero/gemm/switches.h)
     h8_reserve(M, maxK);   // (the H8 GEMM's rotated activations and staged scales, ARC_H8=1: zero/engine_h8.h)
     if (hp.hc_lin) hco_ = buf(M * hp.n_embd * 4);
@@ -59,7 +67,7 @@
         }
       }
     }
-    asc_ = buf(M * (maxK / 32) * 4 * (q2mm_ ? 2 : 1));
+    asc_ = buf(aq_n / 32 * 4 * (q2mm_ ? 2 : 1));
     if (hp.moe) asct_ = buf(M * (hp.n_embd / 32) * 4);
     absum_ = buf(M * (maxK / 16) * 2 * (q2mm_ ? 2 : 1));
     if (head2_) {  // (16 rows, the norm's row stride, of each pass)
@@ -87,7 +95,7 @@
       return m;
     };
     if (share) {
-      const size_t S = M * hp.n_expert_used, hb = S * hp.n_ff_exp_pad * 4, yb = S * hp.exp_embd() * 4;
+      const size_t S = Mx * hp.n_expert_used, hb = S * hp.n_ff_exp_pad * 4, yb = S * hp.exp_embd() * 4;
       cl_mem a = buf(std::max(z_bytes, hb));
       z_ = sub(a, 0, z_bytes);
       mh_ = sub(a, 0, hb);
@@ -134,7 +142,7 @@
     logits_ = buf(std::max<size_t>(64, (size_t)n_logits() * 4 * batch_rows_));  // (a layer split's earlier stage: no head)
     if (logits_) logits_->dry_read_ok = true;  // (runz --spill-dry reads them, not looking: no line, zero/clrt.h)
     if (hp.moe) {
-      const size_t S = M * hp.n_expert_used, F = hp.n_ff_exp_pad, NE = hp.n_expert;
+      const size_t M = Mx, S = M * hp.n_expert_used, F = hp.n_ff_exp_pad, NE = hp.n_expert;
       slots_ = (int)S;
       rl_ = buf(M * hp.router_rows() * 4);
       if (has_rgu_) {  // stacked router + shared gate / up output; the gate / up part as its own (aligned) buffer

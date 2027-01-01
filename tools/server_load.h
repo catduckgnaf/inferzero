@@ -223,7 +223,8 @@ static std::unique_ptr<Loaded> load_model(const std::string& model, const std::s
     auto probe_pp = [&](EngineOptions o) {
       const bool planned = zrt::plan_as.on;  // (--plan-gpus: each stage as its planned card, no GPU opened)
       if (!planned) PpEngine::open(so.gpus);
-      const std::vector<int> c = PpEngine::cut(model, so.gpus, so.shares);
+      PpEngine::expert_split(model, o, so.gpus);  // (ARC_EXPERT_SPLIT=1: the stages without experts, their GPUs' slices counted)
+      const std::vector<int> c = PpEngine::cut(model, so.gpus, so.shares, o);
       zrt::Dev* const saved = zrt::cur;
       struct Back {
         zrt::Dev* s;
