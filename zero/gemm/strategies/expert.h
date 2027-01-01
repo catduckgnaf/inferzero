@@ -694,7 +694,7 @@ template <typename F> void with_expert_args(cl_kernel k, int at, int il, const s
 bool mm_expert_small_gu(const Layer& L, const gemm::ExpertParams& x, int T, int Mp, cl_mem tiles, cl_mem xtab,
                         const SwqOut* sq = nullptr, cl_mem gu = nullptr, int Fs = 0,
                         const std::vector<int>* tl = nullptr) {  // (tl: the tiles as arguments, -DMOE_XD)
-  if (xm_turned(L)) return moe_xm_gu1(L, T, tiles, xtab), false;  // (expert_xm.h; no other kernel reads its records)
+  if (xm_turned(L)) return moe_xm_gu1(L, T, tiles, xtab, tl), false;  // (expert_xm.h: no other reads its records)
   const bool xd = xc_ && tl && T == 1;
   SwqOut swq = sq ? *sq : SwqOut();
   const int E = hp.exp_embd(), F = hp.n_ff_exp, Fp = hp.n_ff_exp_pad, NU = hp.n_expert_used, tm = x.tm;
@@ -780,7 +780,7 @@ bool mm_expert_small_gu(const Layer& L, const gemm::ExpertParams& x, int T, int 
 // ExpertSmall, down: decode.cl moe_down_q over the tiles in `tiles`, routing-weighted into my_
 void mm_expert_small_dn(const Layer& L, const gemm::ExpertParams& x, int T, cl_mem tiles, cl_mem xtab,
                         const std::vector<int>* tl = nullptr) {
-  if (xm_turned(L)) return moe_xm_dn1(L, T, tiles, xtab);
+  if (xm_turned(L)) return moe_xm_dn1(L, T, tiles, xtab, tl);
   const bool xd = xc_ && tl && T == 1;
   const int E = hp.exp_embd(), F = hp.n_ff_exp, Fp = hp.n_ff_exp_pad, NU = hp.n_expert_used, tm = x.tm;
   const int grows = x.dn_rows;

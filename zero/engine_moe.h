@@ -320,7 +320,7 @@
       xtab_l = xtab_near(L.il);
     // (pre: ARC_MOE_SEG's third step reads no list of its own, so stream_tl_ would be another layer's)
     bool xd_on = (moe_addr() & 2) && xc_ && !skip_x && pre && T == 1 && NU <= 8 && hp.moe_std && !ex.use_gemm &&
-                 !tp_moe() && !xm_turned(L);
+                 !tp_moe();
     std::vector<std::pair<int, int>> xmiss;  // (ARC_XCPU: the misses (expert, slot) the CPU computes, zero/cpu/engine_xcpu.h)
     bool hits_early = false;  // (the split's hits queued right after the routing read, below)
     gap_on_ = false;  // (set by the split path's read below; not left over from a layer that threw)
@@ -539,7 +539,7 @@
       if (xm) {
         moe_xm_gu(L, T, Mp);
       } else if (xm1) {
-        moe_xm_gu1(L, T, tiles, xtab_l);
+        moe_xm_gu1(L, T, tiles, xtab_l, xd);
       } else if (ex.gu == gemm::Route::ExpertRg) {
         moe_rg(L, 0, Mp, ex);
       } else if (ex.gu == gemm::Route::ExpertGemm) {
@@ -590,7 +590,7 @@
       if (xm) {
         moe_xm_dn(L);
       } else if (xm1) {
-        moe_xm_dn1(L, T, tiles, xtab_l);
+        moe_xm_dn1(L, T, tiles, xtab_l, xd);
       } else if (ex.dn == gemm::Route::ExpertRg) {
         moe_rg(L, 2, Mp, ex);
       } else if (ex.dn == gemm::Route::ExpertGemm) {

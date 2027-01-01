@@ -403,6 +403,40 @@ typedef int8 acc_t; typedef ushort8 act_t;
 // became infinite and the pass NaN. Some texts' first tokens give 8,000 to 33,000 ("# How inferzero works",
 // 2026-12-29); the int8 values after it need far less than what 1/16 leaves of small ones
 #define XM_HS 0.0625f
+// a tile's expert, its first slot, its slots and its record: from the routing's list and the address table, or with
+// -DXM_XD (one token whose experts the CPU has read, ARC_MOE_ADDR bit 2) from the arguments: xd_n tiles, each its
+// slot | expert << 8 and its record's address. As decode.cl's -DMOE_XD
+#ifdef XM_XD
+#define XM_XARG , int xd_n, int8 xd_at, ulong8 xd_rec
+inline int xd_int(int8 v, int i) {
+  const int4 a = i & 4 ? v.hi : v.lo;
+  const int2 b = i & 2 ? a.hi : a.lo;
+  return i & 1 ? b.y : b.x;
+}
+inline ulong xd_ulong(ulong8 v, int i) {
+  const ulong4 a = i & 4 ? v.hi : v.lo;
+  const ulong2 b = i & 2 ? a.hi : a.lo;
+  return i & 1 ? b.y : b.x;
+}
+#define XM_NT xd_n
+#define XM_TE(ti) (xd_int(xd_at, ti) >> 8)
+#define XM_TR(ti) (xd_int(xd_at, ti) & 255)
+#define XM_TN(ti) 1
+#define XM_TILE(ti) const int xd_t = xd_int(xd_at, ti), e = xd_t >> 8, r0 = xd_t & 255, nr = 1;
+#define XM_REC(e, ti) ((__global const uchar*)xd_ulong(xd_rec, ti))
+#define XM_REC0(on, ti) XM_REC(0, on ? ti : 0)  // (the first tile's where there is no tile ti)
+#else
+#define XM_XARG
+#define XM_NT tiles[0]
+#define XM_TE(ti) tiles[1 + 3 * (ti)]
+#define XM_TR(ti) tiles[2 + 3 * (ti)]
+#define XM_TN(ti) tiles[3 + 3 * (ti)]
+#define XM_TILE(ti)                            \
+  __global const int* tl = tiles + 1 + 3 * ti; \
+  const int e = tl[0], r0 = tl[1], nr = tl[2];
+#define XM_REC(e, ti) ((__global const uchar*)xaddr[e])
+#define XM_REC0(on, ti) ((__global const uchar*)xaddr[on ? tiles[1 + 3 * ti] : tiles[1]])
+#endif
 #ifdef XM_SIDE4
 #elif defined(XM_GU)
 // gate and up: g, u [slot][2][NN] floats, the sums alone (xm_dn1 makes the activation). act [token][KK] int8, fa its
@@ -412,23 +446,22 @@ typedef int8 acc_t; typedef ushort8 act_t;
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void xm_gu1(__global const ulong* xaddr, int xo0, int xo1, __global const int* tiles,
     __global const uchar* act, __global float* out,
-                     __global const float* fa, __global const int* stok, __global const ushort* xs) {
+                     __global const float* fa, __global const int* stok, __global const ushort* xs XM_XARG) {
 #ifdef XM_HALF
   __local uint hs[32 * TMX * 16];
   const int pr = get_sub_group_id() / 2, hf = get_sub_group_id() % 2, t0 = hf * (KK / 128), t1 = t0 + KK / 128;
   const int vi = get_group_id(0) + pr * get_num_groups(0);
-  const bool on = vi < tiles[0] * 2 * (NN / 16);
+  const bool on = vi < XM_NT * 2 * (NN / 16);
   acc_t s = 0;
   float fx[TMX];
   if (on) {
 #else
   const int step = get_num_sub_groups() * get_num_groups(0), t0 = 0, t1 = KK / 64;
-  for (int vi = get_group_id(0) + get_sub_group_id() * get_num_groups(0); vi < tiles[0] * 2 * (NN / 16); vi += step) {
+  for (int vi = get_group_id(0) + get_sub_group_id() * get_num_groups(0); vi < XM_NT * 2 * (NN / 16); vi += step) {
 #endif
     const int ti = vi / (2 * (NN / 16)), b = vi % (2 * (NN / 16)), pt = b / (NN / 16), r = b % (NN / 16);
-    __global const int* tl = tiles + 1 + 3 * ti;
-    const int e = tl[0], r0 = tl[1], nr = tl[2];
-    __global const uchar* p = (__global const uchar*)xaddr[e] + (pt ? xo1 : xo0) + (size_t)r * 16 * RB;
+    XM_TILE(ti)
+    __global const uchar* p = XM_REC(e, ti) + (pt ? xo1 : xo0) + (size_t)r * 16 * RB;
     const float xa = convert_float(as_half(intel_sub_group_block_read_us(xs + ((size_t)e * 2 + pt) * NN + r * 16)))
         * (1.0f / 4096.0f), ia = 1.0f / xa;
     __global const ushort* ar[TMX];
@@ -468,7 +501,7 @@ __kernel void xm_gu1(__global const ulong* xaddr, int xo0, int xo1, __global con
   }
   barrier(CLK_LOCAL_MEM_FENCE);
   if (on && !hf) {
-    const int ti = vi / (2 * (NN / 16)), b = vi % (2 * (NN / 16)), r0 = tiles[2 + 3 * ti], nr = tiles[3 + 3 * ti];
+    const int ti = vi / (2 * (NN / 16)), b = vi % (2 * (NN / 16)), r0 = XM_TR(ti), nr = XM_TN(ti);
     _Pragma("unroll") for (int i = 0; i < min(TMX, nr); ++i) {
       const int v = ((int*)&s)[i] + as_int(intel_sub_group_block_read(hs + (pr * TMX + i) * 16));
       intel_sub_group_block_write((__global uint*)out + (size_t)(r0 + i) * 2 * NN + b * 16,
@@ -499,7 +532,7 @@ __kernel void xm_gu1(__global const ulong* xaddr, int xo0, int xo1, __global con
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void xm_dn1(__global const ulong* xaddr, int xo0, __global const int* tiles, __global const float* gu,
     __global float* out,
-                     __global const float* fb, __global const ushort* xs XM_CARG) {
+                     __global const float* fb, __global const ushort* xs XM_CARG XM_XARG) {
 #ifdef XM_COMB
   __local float ys[8 * 256];
   const int sg = get_sub_group_id();
@@ -507,12 +540,11 @@ __kernel void xm_dn1(__global const ulong* xaddr, int xo0, __global const int* t
     const int ti = sg / 8, x0 = (get_group_id(0) * 8 + sg % 8) * 32;
 #else
   const int step = get_num_sub_groups() * get_num_groups(0);
-  for (int vi = get_group_id(0) + get_sub_group_id() * get_num_groups(0); vi < tiles[0] * (NN / 32); vi += step) {
+  for (int vi = get_group_id(0) + get_sub_group_id() * get_num_groups(0); vi < XM_NT * (NN / 32); vi += step) {
     const int ti = vi / (NN / 32), x0 = vi % (NN / 32) * 32;
 #endif
-    __global const int* tl = tiles + 1 + 3 * ti;
-    const int e = tl[0], r0 = tl[1], nr = tl[2];
-    __global const uchar *pa = (__global const uchar*)xaddr[e] + xo0 + (size_t)x0 * RB, *pb = pa + 16 * RB;
+    XM_TILE(ti)
+    __global const uchar *pa = XM_REC(e, ti) + xo0 + (size_t)x0 * RB, *pb = pa + 16 * RB;
     const ushort2 xv = intel_sub_group_block_read_us2(xs + (size_t)e * NN + x0);
     const float xa = convert_float(as_half(xv.x)) * (1.0f / 4096.0f), xb = convert_float(as_half(xv.y))
         * (1.0f / 4096.0f), ia = 1.0f / xa, ib = 1.0f / xb;
@@ -614,21 +646,21 @@ inline float xm_slot_in(__global const float* gu, __local ushort* in) {
 // threads, each half of its inputs, whose sums, whole numbers, are added in local memory. grid (16 * 1024), local 1024
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void xm_dn1c(__global const ulong* xaddr, int xo0, __global const int* tiles, __global const float* gu,
-                      __global float* out, __global const float* fb, __global const ushort* xs) {
+                      __global float* out, __global const float* fb, __global const ushort* xs XM_XARG) {
   __local ushort in[8 * KK / 2];
   __local float fs[8];
   __local uint hs[32 * 32];
   const int sg = get_sub_group_id(), ti = sg / 8, it = sg / 2, hf = sg % 2, t0 = hf * (KK / 128), t1 = t0 + KK / 128;
-  const int x0 = get_group_id(0) * 128 + sg % 8 / 2 * 32, nt = tiles[0];
+  const int x0 = get_group_id(0) * 128 + sg % 8 / 2 * 32, nt = XM_NT;
   const bool on = ti < nt;
-  const int r0 = on ? tiles[2 + 3 * ti] : 0;
-  __global const uchar *pa = (__global const uchar*)xaddr[on ? tiles[1 + 3 * ti] : tiles[1]] + xo0 + (size_t)x0 * RB,
+  const int r0 = on ? XM_TR(ti) : 0;
+  __global const uchar *pa = XM_REC0(on, ti) + xo0 + (size_t)x0 * RB,
                        *pb = pa + 16 * RB;
   int x = t0 / 4 * SBD, xq = x + SBQ;
   // (this thread's first weights on their way while the inputs are made)
   if (on) { XM_PF(pa, xq) XM_PF(pb, xq) }
   if (sg < nt) {
-    const int s = tiles[2 + 3 * sg];
+    const int s = XM_TR(sg);
     const float am = xm_slot_in(gu + (size_t)s * 2 * KK, in + sg * (KK / 2));
     if (get_sub_group_local_id() == 0) fs[sg] = am * fb[s];
   }
@@ -636,7 +668,7 @@ __kernel void xm_dn1c(__global const ulong* xaddr, int xo0, __global const int* 
   acc_t sa = 0, sb = 0;
   float xa = 0, xb = 0;
   if (on) {
-    const ushort2 xv = intel_sub_group_block_read_us2(xs + (size_t)tiles[1 + 3 * ti] * NN + x0);
+    const ushort2 xv = intel_sub_group_block_read_us2(xs + (size_t)XM_TE(ti) * NN + x0);
     xa = convert_float(as_half(xv.x)) * (1.0f / 4096.0f), xb = convert_float(as_half(xv.y)) * (1.0f / 4096.0f);
     const float ia = 1.0f / xa, ib = 1.0f / xb;
     int8 wa, wb;

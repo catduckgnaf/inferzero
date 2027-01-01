@@ -137,6 +137,10 @@
         xm_kernel("xm_gu1", xm_gu1_defs(T), false);
         xm_kernel(xm_dn1_name(T), xm_tmx(T), T > 2);
       }
+      if (moe_addr() & 2) {
+        xm_kernel("xm_gu1", xm_gu1_defs(1) + " -DXM_XD", false);
+        xm_kernel(xm_dn1_name(1), xm_tmx(1) + " -DXM_XD", false);
+      }
       for (const char* k : {"moe_row_quant", "moe_route1"}) xm_row_kernel(k);
       xm_kernel("xm_scale", "-DXM_SMALL");
       for (const char* d : {"-DXM_SMALL", "-DXM_SMALL -DXM_SHH"}) xm_kernel("xm_combine", d);
@@ -278,7 +282,8 @@
     run("moe_route", k, 1, &g1, &l1);
     xm_in_ = true;
   }
-  void moe_xm_gu1(const Layer& L, int T, cl_mem tiles, cl_mem xtab) {
+  // (tl: one token's tiles as the kernels' arguments, -DXM_XD: ARC_MOE_ADDR bit 2, expert.h with_expert_args)
+  void moe_xm_gu1(const Layer& L, int T, cl_mem tiles, cl_mem xtab, const std::vector<int>* tl = nullptr) {
     xm_rows(L);
     cl_mem fs = xm_a1_scale();
     if (!std::exchange(xm_in_, true)) {
@@ -287,27 +292,31 @@
       size_t gws[2] = {64, (size_t)T}, lws[2] = {64, 1};
       run("moe_quant", k, 2, gws, lws);
     }
-    cl_kernel k = xm_kernel("xm_gu1", xm_gu1_defs(T), false);
+    cl_kernel k = xm_kernel("xm_gu1", xm_gu1_defs(T) + (tl ? " -DXM_XD" : ""), false);
     const int o0 = xoff(L, 0), o1 = xoff(L, 1);
     set_args(k, 0, xtab, o0, o1, tiles, xm_a1_, mh_, fs, stok_, xm_rows_[L.il]);
     size_t gws[1] = {xm_groups() * 1024}, lws[1] = {1024};
     xm_bytes1(T, tiles, 2ull * 512 * 1088);
-    run("moe_gateup", k, 1, gws, lws);
+    const auto go = [&] { run("moe_gateup", k, 1, gws, lws); };
+    if (tl) with_expert_args(k, 9, L.il, *tl, go);
+    else go();
   }
   // (one row where there is a core for every 128 outputs, Qwen4's 16: a core makes each expert's input once, the same
   //  bits)
   size_t xm_dn1_cores() const { return (size_t)hp.n_embd / 128; }
   const char* xm_dn1_name(int T) const { return T == 1 && xm_groups() >= xm_dn1_cores() ? "xm_dn1c" : "xm_dn1"; }
-  void moe_xm_dn1(const Layer& L, int T, cl_mem tiles, cl_mem xtab) {
+  void moe_xm_dn1(const Layer& L, int T, cl_mem tiles, cl_mem xtab, const std::vector<int>* tl = nullptr) {
     const bool big = T > 2;  // (more rows' inputs than 128 registers hold)
     const std::string name = xm_dn1_name(T);
-    cl_kernel k = xm_kernel(name.c_str(), xm_tmx(T), big);
+    cl_kernel k = xm_kernel(name.c_str(), xm_tmx(T) + (tl ? " -DXM_XD" : ""), big);
     const int o0 = xoff(L, 2);
     set_args(k, 0, xtab, o0, tiles, mh_, my_, swt_, from(xm_rows_[L.il], xm_rows_dn()));
     const size_t l = big ? 512 : 1024;
     size_t gws[1] = {(name == "xm_dn1c" ? xm_dn1_cores() : xm_groups()) * l}, lws[1] = {l};
     xm_bytes1(T, tiles, 2048ull * 288);
-    run("moe_down", k, 1, gws, lws);
+    const auto go = [&] { run("moe_down", k, 1, gws, lws); };
+    if (tl) with_expert_args(k, 7, L.il, *tl, go);
+    else go();
   }
 
   // ---- a prompt's chunk
