@@ -248,7 +248,7 @@
     if (mtp_pin_ && ExpertStore::has_experts(f_, mp))
       w += (double)pin_bytes(hp.n_layer);
     const double pk = hp.hc && hp.n_layer < (int)hp.qsa_ratio.size() && hp.qsa_ratio[hp.n_layer] > 0
-                          ? (double)qsa_blocks(ctx) * hp.qsa_dim * 4.0 + 64.0
+                          ? (double)qsa_blocks(ctx) * hp.qsa_dim * (double)qsa_key_bytes() + 64.0
                           : 0.0;
     const double kv = (double)tpg_.nkv * (double)((ctx + 15) / 16 * 16) * (double)kv_pos_bytes() + pk;
     const double scratch = (double)max_chunk * ((double)mtp_hw() * 48 + (double)tpg_.ff * 24) + 0.12 * GiB;

@@ -882,6 +882,14 @@ __kernel void layernorm_quant(__global const float* x, __global const float* w, 
     quant_store16(v, s, m, M, K, aq, asc, absum, act32);
   }
 }
+// -DQSA_K16 (ARC_QSA_K16=1): the pooled keys in half floats, half the bytes qsa_score reads a block
+#ifdef QSA_K16
+#define PK_T half
+#define PK_LD4(p, k) convert_float4(vload4(k, p))
+#else
+#define PK_T float
+#define PK_LD4(p, k) (((__global const float4*)(p))[k])
+#endif
 // pooled keys of the blocks b0 .. b0 + get_num_groups(0) - 1 (complete within positions < pos0 + T); positions
 // before pos0 come from the tail state (positions pos0 / QR * QR .. pos0 - 1). Each rotated at its first member's
 // positions (llama.cpp's new_pool_pos). grid (16 * blocks), local (16).
@@ -889,7 +897,7 @@ __attribute__((intel_reqd_sub_group_size(16)))
 // (-DQSA_PRE, the QSA 27B: each raw key of the chunk RMS-normed with kp, indexer.k_norm.pre_weight, before it is
 //  summed; the tail's keys were normed when qsa_tail kept them)
 __kernel void qsa_pool(__global const float* ixo, int ldx, int pos0, __global const float* tail, __global const float* kn,
-                       int b0, float eps, float theta_scale, int n_rot, __global float* pk, __global const float* kp,
+                       int b0, float eps, float theta_scale, int n_rot, __global PK_T* pk, __global const float* kp,
                        int rope_shift, __global const int* rpos, int use_rpos, int4 sect) {
   const int b = b0 + get_group_id(0), lane = get_sub_group_local_id(), t0 = pos0 / QR * QR;
   float v[QJ];
@@ -935,7 +943,7 @@ __kernel void qsa_pool(__global const float* ixo, int ldx, int pos0, __global co
   qsa_norm_rope(v, kn, eps, rp, theta_scale, n_rot, sect);
 #endif
 #pragma unroll
-  for (int j = 0; j < QJ; ++j) pk[(size_t)b * QD + lane + 16 * j] = v[j];
+  for (int j = 0; j < QJ; ++j) pk[(size_t)b * QD + lane + 16 * j] = (PK_T)v[j];
 }
 // the tail state after the chunk: raw keys of positions (pos0 + T) / QR * QR .. pos0 + T - 1. grid (QD), one group.
 // (-DQSA_PRE: a key taken from the chunk RMS-normed with kp first, as qsa_pool norms it; the branch is the same for
@@ -1031,7 +1039,7 @@ __kernel void qsa_tq(__global const float* ixo, int ldx, int pos0, __global cons
 #define QSA_PART(d, m, hh) fmax((d), 0.0f)
 #define QSA_SCALE rsqrt((float)QD)
 #endif
-__kernel void qsa_score(__global const float* qx, __global const float* pk, int r0, int pos0, __global float* sc,
+__kernel void qsa_score(__global const float* qx, __global const PK_T* pk, int r0, int pos0, __global float* sc,
                         int lds QSA_HW) {
   const int b = get_global_id(0), i = get_global_id(1), m = r0 + i, nv = (pos0 + m + 1) / QR;
   __local float q[QH * QD];
@@ -1040,12 +1048,12 @@ __kernel void qsa_score(__global const float* qx, __global const float* pk, int 
   if (b >= lds) return;
   float s = -1.0f;
   if (b < nv) {
-    __global const float4* kp = (__global const float4*)(pk + (size_t)b * QD);
+    __global const PK_T* kp = pk + (size_t)b * QD;
     s = 0.0f;
     for (int hh = 0; hh < QH; ++hh) {
       float d = 0.0f;
       for (int k = 0; k < QD / 4; ++k) {
-        const float4 kv = kp[k];
+        const float4 kv = PK_LD4(kp, k);
         d += q[hh * QD + 4 * k] * kv.x + q[hh * QD + 4 * k + 1] * kv.y + q[hh * QD + 4 * k + 2] * kv.z + q[hh * QD + 4 * k + 3] * kv.w;
       }
       s += QSA_PART(d, m, hh);
@@ -1061,7 +1069,7 @@ __kernel void qsa_score(__global const float* qx, __global const float* pk, int 
 #ifndef QRT
 #define QRT 8
 #endif
-__kernel void qsa_score_rt(__global const float* qx, __global const float* pk, int r0, int pos0, int R,
+__kernel void qsa_score_rt(__global const float* qx, __global const PK_T* pk, int r0, int pos0, int R,
                            __global float* sc, int lds QSA_HW) {
   const int b = get_global_id(0), i0 = get_global_id(1) * QRT;
   __local float q[QRT * QH * QD];
@@ -1076,9 +1084,9 @@ __kernel void qsa_score_rt(__global const float* qx, __global const float* pk, i
   for (int r = 0; r < QRT; ++r)
 #pragma unroll
     for (int hh = 0; hh < QH; ++hh) d[r][hh] = 0.0f;
-  __global const float4* kp = (__global const float4*)(pk + (size_t)b * QD);
+  __global const PK_T* kp = pk + (size_t)b * QD;
   for (int k = 0; k < QD / 4; ++k) {
-    const float4 kv = kp[k];
+    const float4 kv = PK_LD4(kp, k);
 #pragma unroll
     for (int r = 0; r < QRT; ++r)
 #pragma unroll

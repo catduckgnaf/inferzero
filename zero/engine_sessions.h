@@ -354,6 +354,12 @@
   size_t conv_bytes() const {
     return hp.n_qsa ? qsa_tail_off(hp.n_qsa) : ple_tok_off() + (hp.ple_layer >= 0 ? 16 : 0);
   }
+  // ARC_QSA_K16=1 (opt-in, not bit for bit): the sparse attention's pooled keys in half floats, not floats
+  static bool qsa_k16() {
+    static const bool on = getenv("ARC_QSA_K16") && atoi(getenv("ARC_QSA_K16")) == 1;
+    return on;
+  }
+  static size_t qsa_key_bytes() { return qsa_k16() ? 2 : 4; }
   int qsa_blocks(int c) const { return hp.n_qsa ? (c + 15) / 16 * 16 / hp.qsa_ratio[hp.full_attn_interval - 1] : 0; }
   int qsa_mask_words(int c) const { return (qsa_blocks(c) + 31) / 32; }
   int qsa_tls(int c) const { return (c + 15) / 16 + 2; }  // (a row of qsa_tl_: its count, then up to every tile)
@@ -438,7 +444,9 @@
     if (kv_only) return v;
     if (hp.n_qsa && !br.empty())  // QSA pooled keys of the blocks below the saved positions (the KV blocks' range)
       for (auto& L : layers_)
-        if (L.pk) v.push_back({L.pk, 0, (size_t)std::min(qsa_blocks(ctx), br[0].second * 16 / L.qr) * hp.qsa_dim * 4});
+        if (L.pk)
+          v.push_back({L.pk, 0, (size_t)std::min(qsa_blocks(ctx), br[0].second * 16 / L.qr) * hp.qsa_dim *
+                                    qsa_key_bytes()});
     for (auto& L : layers_)
       if (hp.recurrent(L.il)) {
         v.push_back({L.S, 0, state_bytes()});
@@ -464,7 +472,8 @@
   //  2 state's would spoil)
   int state_flags() const {
     return (frows_ ? 4 | 8 : 0) | (q2_ && !q2mm_ ? 16 : 0) | (kv_v4r() ? 128 : 0) | kv8r() << 9 |
-           (mode_kind() == gemm::ModeKind::Nanbeige && mode_form().runs == 1 ? 8192 : 0);
+           (mode_kind() == gemm::ModeKind::Nanbeige && mode_form().runs == 1 ? 8192 : 0) |
+           (hp.n_qsa && qsa_k16() ? 1 << 20 : 0);  // (ARC_QSA_K16: the pooled keys' type)
   }
   // header and device ranges of save_state()
   void save_layout(int keep_from, std::vector<int32_t>& hdr, std::vector<Seg>& segs, bool host_snapshot = true) {
@@ -662,7 +671,8 @@
     if (opt.pp_begin > 0 || (opt.pp_end >= 0 && opt.pp_end < hp.n_layer)) return;  // (a stage: layers_ are the stage's)
     double real = (double)ctx_bytes(ctx) - (double)ctx_buf_bytes((ctx + 15) / 16 * 16);
     real -= (double)mtp_kv_bytes(ctx);  // (ctx_bytes counts the MTP layer's KV; the estimate has it apart, mtp_part)
-    real -= (double)hp.n_qsa * qsa_blocks((ctx + 15) / 16 * 16) * hp.qsa_dim * 4;  // (QSA's pooled keys: not KV)
+    // (QSA's pooled keys: not KV)
+    real -= (double)hp.n_qsa * qsa_blocks((ctx + 15) / 16 * 16) * hp.qsa_dim * qsa_key_bytes();
     if (real <= 0) return;
     const double d = (kv_est_tight_ - real) / real;
     if (std::fabs(d) > 0.02)

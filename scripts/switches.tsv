@@ -422,6 +422,7 @@ ARC_QSA_ALWAYS	a model's own path: Flash Next	yes	kind	stays hidden: test / log 
 ARC_QSA_DENSE	a model's own path: Flash Next	yes	docs	retire (an alias of ARC_QSA=0)
 ARC_QSA_FX16	a model's own path: Flash Next	yes	kind	opt-in (16-lane XMX; =2 emulated, the laptop's check; KL-checked): the B60 / B70 to measure, then the default where it wins
 ARC_QSA_FX16_WG	a model's own path: Flash Next	yes	kind	stays with ARC_QSA_FX16: its work-group (token groups of 8 x q heads), for the owners' sweep
+ARC_QSA_K16	a model's own path: Flash Next	yes	kind	opt-in (not bit for bit: the sparse attention's pooled keys in half floats, half the bytes the scores read in a long chat)
 ARC_QSA_PAR	a model's own path: Flash Next	yes	kind	the default from 32,768 blocks on the B-series and the iGPUs with 16-lane XMX since 2026-12-28 (the same mask bit for bit: qsa_select's radix passes over many work-groups, for 1-8 token passes; NemoChonk after 135K on four B50s and a B60, a plain token 46.6 -> 38.0 ms); =0 off, =1 that limit on any kind, =N from N blocks; other kinds to measure before default
 ARC_QSA_RT	a model's own path: Flash Next	yes	kind	catalog + tuner
 ARC_QSA_SCAN	a model's own path: Flash Next	yes	docs	the default on every kind since 2026-12-19 (bit for bit: qsa_select's bins counted in runs and found by a scan; the laptop's qsa_select -55 % at 29K, generation +1.7 %); =0 off
