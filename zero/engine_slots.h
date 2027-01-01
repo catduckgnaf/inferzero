@@ -738,6 +738,7 @@
     if (!batch_ok() || B < 1 || B != (int)toks.size() || B > batch_rows_)
       throw std::runtime_error("forward_batch: not for this model or too many rows");
     check_batch(slots, std::vector<int>(B, 1));
+    tier_give_back();
     BatchGuard guard{*this, slot_};
     for (int b = 0; b < B; ++b) {  // (the drafters' waiting rows first where one more has no room, each in its slot)
       bind(slots[b]);
@@ -902,6 +903,7 @@
       n[b] = (int)rows[b].size();
     }
     check_batch(slots, n);
+    tier_give_back();
     BatchGuard guard{*this, slot_};
     for (int b = 0; b < B; ++b) {
       bind(slots[b]);

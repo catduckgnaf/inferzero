@@ -224,7 +224,7 @@ flashnext-tiny.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	97	-	164	-	-	1021312	1
 @row	prompt	Qwen3.5-9B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	fast	676
 @row	token	Qwen3.5-9B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	precise	427
 @row	prompt	Qwen3.5-9B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	precise	676
-@row	prompt	Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	fast	2044
+@row	prompt	Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	fast	1888
 @row	prompt	Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	precise	2081
 @row	prompt	Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	2145
 @row	token	deepseek41-tiny.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	318

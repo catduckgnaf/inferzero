@@ -18,7 +18,20 @@
 
 struct TierFree {
   // a piece [p, p + n) of the tier (none of it free yet: put() gives its free space)
-  void add_piece(char* p, uint64_t n) { pieces_[p] = {p + n, (uint64_t)pieces_.size()}; }
+  void add_piece(char* p, uint64_t n) { pieces_[p] = {p + n, made_++}; }
+  // the piece that starts at p goes, its free ranges with it: its bytes (0: no such piece)
+  uint64_t drop_piece(char* p) {
+    const auto pc = pieces_.find(p);
+    if (pc == pieces_.end()) return 0;
+    char* const end = pc->second.first;
+    for (auto it = by_addr_.lower_bound(p); it != by_addr_.end() && it->first < end; it = by_addr_.lower_bound(p)) {
+      const uint64_t n = it->second;
+      erase(it->first, n);
+      bytes_ -= n;
+    }
+    pieces_.erase(pc);
+    return (uint64_t)(end - p);
+  }
   // the file's record sizes (2026-12-08, #133): with two or more, a cut leaves no sliver (below); with one, none of
   // this applies and every choice is the plain best fit of before
   void set_sizes(uint64_t smallest, uint64_t largest) { min_rec_ = smallest < largest ? smallest : 0; }
@@ -63,6 +76,10 @@ struct TierFree {
     }
     insert(p, n);
   }
+  uint64_t piece_bytes(char* p) const {  // (of the piece that starts at p; 0: no such piece)
+    const auto it = pieces_.find(p);
+    return it == pieces_.end() ? 0 : (uint64_t)(it->second.first - p);
+  }
   uint64_t bytes() const { return bytes_; }  // (free bytes in all)
   size_t ranges() const { return by_addr_.size(); }
   uint64_t largest() const { return by_size_.empty() ? 0 : std::get<0>(*std::prev(by_size_.end())); }
@@ -71,7 +88,7 @@ struct TierFree {
     for (auto it = by_size_.lower_bound({n, 0, nullptr}); it != by_size_.end(); ++it) k += std::get<0>(*it) / n;
     return k;
   }
-  void clear() { by_addr_.clear(), by_size_.clear(), pieces_.clear(), bytes_ = 0; }
+  void clear() { by_addr_.clear(), by_size_.clear(), pieces_.clear(), bytes_ = 0, made_ = 0; }
   uint64_t min_rec_ = 0;  // (the smallest record where sizes differ; 0: one size)
 
  private:
@@ -92,4 +109,5 @@ struct TierFree {
   std::set<std::tuple<uint64_t, uint64_t, char*>> by_size_;     // (bytes, rank, start): the best fit
   std::map<char*, std::pair<char*, uint64_t>> pieces_;         // (start -> its end, its number)
   uint64_t bytes_ = 0;
+  uint64_t made_ = 0;  // (the pieces made so far: a number is never given twice)
 };

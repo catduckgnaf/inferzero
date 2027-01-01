@@ -633,6 +633,10 @@
       xm_src_ = read_file(opt.kernel_dir + "/moe_xm.cl");
       if (xm_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/moe_xm.cl");
     }
+    if (which == "hxm" && hxm_src_.empty()) {  // (Qwen4's mixers in 16-bit floats, ARC_HC_XM: mixer_xm.h)
+      hxm_src_ = read_file(opt.kernel_dir + "/hc_xm.cl");
+      if (hxm_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/hc_xm.cl");
+    }
     if (which == "xe" && xe_src_.empty()) {  // (the same for a chunk, a tile in one launch)
       xe_src_ = read_file(opt.kernel_dir + "/moe_xe.cl");
       if (xe_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/moe_xe.cl");
@@ -725,6 +729,7 @@
                              : which == "xw" ? xw_src_ : which == "xw8" ? xw8_src_
                              : which == "mxw8" ? mxw8_src_ : which == "w8x" ? w8x_src_ : which == "one" ? one_src_
                              : which == "xm" ? xm_src_ : which == "xe" ? xe_src_
+                             : which == "hxm" ? hxm_src_
                              : which == "gdna" ? gdna_src_ : which == "hcx" ? hcx_src_
                              : which == "f32x" ? f32x_src_
                              : ops_.for_kernel(name);

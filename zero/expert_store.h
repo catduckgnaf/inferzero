@@ -594,6 +594,30 @@ struct ExpertStore {
       if (char* home = ram_take(slot, layers[l].rec)) ram_resv_[key] = home;
     }
   }
+  // the tier's pieces, each with its bytes (complement mode)
+  std::vector<std::pair<char*, uint64_t>> comp_pieces() const {
+    std::lock_guard<std::mutex> g(ram_mu_);
+    std::vector<std::pair<char*, uint64_t>> v;
+    for (char* p : ram_pieces_)
+      if (const uint64_t n = comp_free_.piece_bytes(p)) v.push_back({p, n});
+    return v;
+  }
+  // the piece at p freed and the tier smaller by it: no record in it any more (unhook), nothing on the GPU reads it.
+  // Returns the tier's size then; it does not grow again
+  uint64_t comp_drop_piece(char* p) {
+    std::lock_guard<std::mutex> g(ram_mu_);
+    const auto it = std::find(ram_pieces_.begin(), ram_pieces_.end(), p);
+    const uint64_t n = it == ram_pieces_.end() ? 0 : comp_free_.drop_piece(p);
+    if (!n) return ram_cap_;
+    ram_pieces_.erase(it);
+    uint64_t cut = n;
+    if (ram_next_ >= p && ram_next_ <= p + n && ram_left_ && ram_next_ + ram_left_ == p + n)  // (the piece being cut)
+      cut -= ram_left_, ram_left_ = 0, ram_next_ = nullptr;
+    ram_used_ -= std::min(cut, ram_used_);
+    ram_cap_ = ram_used_ + ram_left_;
+    ram_free(p);
+    return ram_cap_;
+  }
   uint64_t ram_capacity() const {  // (the tier's size; 0: none)
     std::lock_guard<std::mutex> g(ram_mu_);
     return ram_rec_ ? ram_cap_ : 0;

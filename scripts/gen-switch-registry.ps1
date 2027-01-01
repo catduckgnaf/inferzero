@@ -424,6 +424,8 @@ $overrides["MOE_XM"] = "opt-in (KL-checked): Qwen4's fast mode with one scale a 
   "measure, then the B-series and the Arc 140V / 130V; =2 only where the GPU or the RAM tier holds every expert"
 $overrides["MOE_XE"] = "with ARC_MOE_XM: a prompt tile in one work-group; =0 four launches"
 $overrides["MOE_XS"] = "with ARC_MOE_XM: a chunk's shared expert the same way; =0 the dense layer's products"
+$overrides["HC_XM"] = "opt-in (KL-checked): Qwen4's fast mode, the mixers in 16-bit floats on 16-lane XMX; a B580 to " +
+  "measure, then the B-series and the Arc 140V / 130V"
 $overrides["OUTCH"] = "opt-in (accuracy only, at a cost; the 27B's KL): the owners' coding task tests decide"
 $overrides["GV_DEEP"] = "opt-in everywhere (bit for bit): the B60 to measure (gemv_probe's gvdeep rows), then the default where it wins"
 $overrides["GEMV_WIDE"] = "opt-in everywhere (bit for bit): the B60 to measure (gemv_probe's wide rows), then the default where it wins"

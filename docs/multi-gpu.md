@@ -48,7 +48,7 @@ Environment variables, read once per process (the one-GPU switches: [tuning.md](
 | `ARC_PP_PIPE_SEG=n` | 8 | with `ARC_PP_PIPE=1` on a server with several slots: a prompt goes in calls of n pieces (2-64) while every expert is cached (a partial expert cache stays at 2). More pieces keep the GPUs busier between two calls, and a request that arrives meanwhile waits longer (16 vs 8 on a 60K prompt: ~17 % less prompt time, against up to 12.7 s in place of 7.2 s for a short request beside it; #341) |
 | `ARC_SYSMAN_VRAM=0` | on (Linux discrete GPUs) | disables the cross-process free-VRAM cap (`zesMemoryGetState`) on single-GPU and tensor-split memory plans so plans use the driver's reported card memory instead of the tightest card's free VRAM |
 | `ARC_TP_PARALLEL_LOAD=1`, `ARC_TP_LINKS_SIM=1` | off | the shards loaded together; the links timed under `ARC_TP_SIM` (tests) |
-| `ARC_TP_HANG`, `ARC_TP_OOM`, `ARC_TP_F16_LIMIT`, `ARC_FAKE_OOM` | off | failsafe tests ("When a GPU hangs"). `ARC_FAKE_OOM=-N` refuses every N-th launch before it runs, as a real shortage does; `ARC_FAKE_OOM_KERNEL=name` counts only the kernels with that in their name |
+| `ARC_TP_HANG`, `ARC_TP_OOM`, `ARC_TP_F16_LIMIT`, `ARC_FAKE_OOM`, `ARC_FAKE_OOM_LIST` | off | failsafe tests ("When a GPU hangs"). `ARC_FAKE_OOM=-N` refuses every N-th launch before it runs, as a real shortage does; `ARC_FAKE_OOM_KERNEL=name` counts only the kernels with that in their name |
 
 ## Choosing the cards
 
@@ -1183,11 +1183,15 @@ left a barrier or gave up a wait, all made the same number of sums and none is i
 nothing (a GPU may still run queued work; a thread given up on may still touch it): the memory waits for a restart.
 
 Other failsafes:
-- **Out of device memory on a GPU** (2026-11-14): a launch or allocation that runs out of memory on a split model's
-  GPU shrinks that GPU's expert cache and retries, as one GPU does (`XCache::shrink_this_gpu`). Before, a split had no
-  such hook: DeepSeek-V4.1 over 4 B60s at 262K ended the server at its first prompt (layer 27, `ds_expand`, issue #4).
+- **Out of device memory on a GPU** (2026-11-14): a launch or allocation that runs out of memory on a split model's GPU
+  shrinks that GPU's expert cache and retries, as one GPU does (`XCache::shrink_this_gpu`). Before, a split had no such
+  hook: DeepSeek-V4.1 over 4 B60s at 262K ended the server at its first prompt (layer 27, `ds_expand`, issue #4).
   `ARC_FAKE_OOM=n` (tests: every n-th launch reported as out of memory): Flash Next over 2 (`ARC_TP_SIM`), both caches
-  5.99 -> 5.00 GiB, the logits identical to the run without it.
+  5.99 -> 5.00 GiB, the logits identical to the run without it. On a GPU that records a MoE model's kernels in lists
+  (`ARC_BATCH`; by default Alchemist on Windows, the Arc 140T / 130T, every GPU under i915), a list that runs out of
+  memory holds several layers' kernels when every expert is cached; the experts of all of them keep a place in the
+  cache, or the error is reported and nothing of the list runs (2027-01-01; before, the earlier layers could read other
+  experts). `ARC_FAKE_OOM_LIST=n` (test) refuses the n-th recorded list once.
 - **f16 range:** a prompt chunk's partial sum beyond 65504 / N (the sum of N parts must fit f16 too), or not a
   number, is flagged by the conversion kernel on any GPU; then every GPU sums that projection in f32 (logged up to
   three times as "summed in f32 (failsafe)"). `ARC_TP_F16_LIMIT=0` (tests) sends every non-zero part there: the

@@ -70,6 +70,10 @@ int main() {
         "GPUReclaim:      1399988 kB\nHugePages_Total:       0\nDirectMap4k:    47104552 kB\n";
     const plat::MemInfo m = plat::parse_meminfo(text);
     CHECK(m.listed && m.gpu_kept == 1399988ull * 1024 && m.avail == 38491104ull * 1024);
+    // the swap counts of a /proc/vmstat text (pages of 4 KB); one of them missing: not known
+    const plat::SwapCount sw = plat::parse_vmstat("nr_free_pages 12\npswpin 3\npswpout 262144\npgalloc_dma 5\n");
+    CHECK(sw.ok && sw.in == 3 * 4096 && sw.out == 1ull << 30);
+    CHECK(!plat::parse_vmstat("pswpin 3\nzswpout 4\n").ok && !plat::parse_vmstat("").ok);
     // an older kernel: no such line, MemAvailable alone
     const plat::MemInfo o =
         plat::parse_meminfo("MemTotal:       32296960 kB\nMemFree:  1048576 kB\nMemAvailable: 16882074 kB\n");

@@ -78,10 +78,32 @@ inline uint64_t pack_room(uint64_t comp) { return std::max<uint64_t>(kGiB / 2, c
 // An automatic size below what it is for (need) grows to it: up to the RAM free now less `floor` (the 4 GiB every
 // automatic size leaves free, and the prompt checkpoints' RAM) and to Windows' room (0: not known). Nothing of the tier
 // is pinned yet. Never below the size it had.
-inline uint64_t grow(uint64_t size, uint64_t need, uint64_t avail, uint64_t floor, uint64_t win_room) {
-  uint64_t top = std::min(need, avail > floor ? avail - floor : 0);
-  if (win_room) top = std::min(top, win_room);
-  return std::max(size, top);
+// host_limit: what Linux' GPU drivers keep in place of host memory (plat::gpu_host_limit, half the RAM): the size from
+// which the tier leaves 6 GiB more free than `floor`. Flash Next UD-IQ4_XS, 62.1 GiB of experts, on a B580 with 45 GB
+// of RAM and a limit of 22.6 GiB (2027-01-01): grown to 38.6 GiB, 4.2 GB left, 62 GB swapped in and not done after
+// 482 s; at 32.7, 10 GiB left, three runs without swap in 54 to 64 s and one that swapped 2.4 GB in once: 13 GB of the
+// driver's buffers went to shared memory at the end of the fill and were back within 12 s. What sets that off is open:
+// all four stood above the limit, two runs with as few free pages (0.3 and 0.4 GB) had none of it. give_back is for it
+inline uint64_t grow(uint64_t size, uint64_t need, uint64_t avail, uint64_t floor, uint64_t win_room,
+                     uint64_t host_limit = UINT64_MAX) {
+  const auto left = [&](uint64_t f) { return avail > f ? avail - f : 0; };
+  const uint64_t top = win_room ? std::min(left(floor), win_room)
+                                : std::max(std::min(left(floor), host_limit), left(floor + 6 * kGiB));
+  return std::max(size, std::min(need, top));
+}
+// What the tier gives back between two passes, in whole GiB (its pieces), from the bytes the system swapped in and out
+// over the last `sec` seconds and the RAM free now. Both ways at once, 256 MiB and 32 MiB/s at least: RAM goes round
+// in circles; one way alone is a program put aside or come back. Another program can swap like that for a while, and
+// the tier does not grow again: for swapping alone it keeps half of `start`, the size the load chose (`size`: the
+// tier's now). Free RAM a GiB under the floor: what is missing, whatever the size
+inline uint64_t give_back(uint64_t in, uint64_t out, double sec, uint64_t avail, uint64_t floor, uint64_t size,
+                          uint64_t start) {
+  const uint64_t both = std::min(in, out);
+  uint64_t g = 0;
+  if (both >= kGiB / 4 && (double)both >= 32.0 * 1048576.0 * sec)
+    g = std::min(std::min((both + kGiB - 1) / kGiB, (uint64_t)4), (size > start / 2 ? size - start / 2 : 0) / kGiB);
+  if (avail && avail + kGiB < floor) g = std::max(g, (floor - avail + kGiB - 1) / kGiB);
+  return g;
 }
 
 // The guard's check and the allocation as one step for the whole process: a split's GPUs fill their tiers on threads

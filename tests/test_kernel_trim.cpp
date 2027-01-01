@@ -108,7 +108,7 @@ int main(int argc, char** argv) {
       {"gemm/tile.h.cl", "gdn_x.cl"}, {"gemm/tile.h.cl", "gdn_ahead.cl"}, {"gemm/tile.h.cl", "hc_x.cl"},
       {"gemm/tile.h.cl", "gemm_w8x.cl"}, {"gemm/tile.h.cl", "vit_x.cl"}, {"gemm/tile.h.cl", "ink_attn_x8.cl"},
       {"gemm.cl"}, {"gemm_x16.cl"}, {"gemm_x8.cl"}, {"gemm_xw.cl"}, {"gemm_xw8.cl"}, {"moe.cl"}, {"moe_one.cl"},
-      {"moe_xm.cl"}, {"moe_xe.cl"},
+      {"moe_xm.cl"}, {"moe_xe.cl"}, {"hc_xm.cl"},
       {"rot.cl", "h8.cl"}, {"tp.cl"}, {"whisper.cl"}, {"asr.cl"}};
   ktrim::Trimmer trimmer;
   double ms = 0;

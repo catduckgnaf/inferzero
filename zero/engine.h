@@ -1104,6 +1104,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       leave_out_ = opt.no_weights && !opt.dry;  // (the model's own matrices only: engine_load.h upload_padded)
       load_weights();
       leave_out_ = false;
+      hx_turn();  // (ARC_HC_XM: the mixers' rows 16 side by side, strategies/mixer_xm.h)
       if (hc_rows_n_[0] + hc_rows_n_[1] + hc_rows_n_[2] + hc_rows_n_[3] + hc_rows_n_[4] + hc_rows_n_[5] && !opt.dry)
         LOG_INF("inferzero: HC mixer matrices: %d as Q8_0, %d as %s, %d as Q4_K's steps, %d as "
                 "BF16, %d as f32 (the exact forms by default; ARC_HC_Q8EXACT=0 would load f32)\n", hc_rows_n_[0],
@@ -1419,6 +1420,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       // pad to a multiple of 128 tokens so GEMM work-groups always get 8 token tiles (rows beyond T are zero)
       const int Mp = T >= 128 ? std::min((T + 127) / 128 * 128, max_chunk) : (T + 15) / 16 * 16;
       if (by_layer) keep_block();
+      tier_give_back();  // (the RAM tier smaller if the system swaps: nothing of this pass runs yet)
       att_guard(T);  // (a snapshot's rings' window copied before this chunk overwrites it: engine_rings.h)
       if (pp_emb()) embed(tokens + c0, T, Mp);
       else {
@@ -1476,6 +1478,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       throw std::runtime_error("forward_layer_major: " + std::to_string(n) + " tokens, the segment's buffer holds " +
                                std::to_string(x_views_.empty() ? 0 : lm_seg_));
     deferred_ = false;
+    tier_give_back();
     att_guard(n);  // (each layer writes the whole span: see forward)
     const int pos0 = pos, nch = (n + max_chunk - 1) / max_chunk;
     // (the experts' deep prefetch, see stream_layer, and their order in the cache, xcache.h SegmentOrder)
@@ -2649,6 +2652,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     if (hp.hc) {  // Flash Next: each block reads the mixed streams and adds its output to every stream
       // (ARC_HC_RINV: each combine tagged 2 il + block; a mixer takes the streams' 1 / rms from the combine just before
       //  it, the tag it names: the previous layer's FFN combine, none before the first layer or the PLE layer's block)
+      if (hx_turned_) return hx_layer(L, T, Mp);  // (ARC_HC_XM: strategies/mixer_xm.h)
       // (ARC_MOE_SEG's third step, moe_seg_part_ 2: the layer from its experts' down on; the part before ran in its
       //  first step, zero/engine_moe_seg.h)
       if (moe_seg_part_ != 2) {
@@ -3006,6 +3010,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
 
 #include "gemm/strategies/w8_wide.h"  // (the W8 prompt tile on 8-lane XMX in wide tiles, ARC_GEMM_W8X)
 #include "gemm/strategies/expert_xm.h"  // (Qwen4's experts with one scale a row, ARC_MOE_XM)
+#include "gemm/strategies/mixer_xm.h"  // Qwen4's mixers in 16-bit floats, their rows turned (ARC_HC_XM)
 #include "gemm/strategies/expert_x.h"  // (the expert GEMMs on XMX from the raw rows, ARC_MOE_RG_XMX: the plan's X1)
 #include "gemm/strategies/ink_attn.h"  // (Inkling 2's prompt attention on XMX, ARC_ATTN_PLAN=tile=3)
 #include "engine_moe.h"  // (Mixture-of-experts FFN (qwen35moe, Flash Next))

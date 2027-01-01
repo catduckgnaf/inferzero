@@ -179,6 +179,7 @@
     if (xc_) {
       const int n = xc_->real_row(L.il);
       if (n < 0) throw std::logic_error("ARC_MOE_SEG: layer " + std::to_string(L.il) + ": an expert not cached");
+      xc_->skip_layer(L.il, 0);  // (the steps read every chunk's experts: shrink() keeps the whole layer's)
       if (moe_seg_xcheck() && n > 0)  // (how many entries were dummies)
         zlog::eprintf("ARC_XCHECK: ARC_MOE_SEG: layer %d, %d dummy table entries restored\n", L.il, n);
     }

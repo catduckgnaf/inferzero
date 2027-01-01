@@ -902,7 +902,7 @@ __kernel void xm_quant(__global const ushort* h, __global const int2* span, int 
 
 // A token's output: its NU slots' halves (their routing weights already in them) and the gated shared expert's. out
 // [token][NO] floats
-// -DXM_OT: halves in tiles of 16 tokens by 128 values instead, as hc_xm.cl hx_add -DHX_OUTT reads them
+// -DXM_OT: halves in tiles of 16 tokens by 128 values instead
 // -DXM_SHH: the shared expert's output as halves (moe_xe.cl xs_mm)
 // grid (16 * NO / 256, T), local (16, 1)
 #ifndef NO

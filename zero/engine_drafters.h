@@ -1639,6 +1639,7 @@
     vrows_ = false;
     if (hp.hc && hp.ple_layer >= 0) hc_spec_save(tok);  // (before embed: it advances the token ids)
     else if (hp.qsa_own) qsa_spec_save();               // (the QSA 27B: its tails, engine_qwen.h)
+    tier_give_back();
     att_guard(T);  // (a snapshot's rings' window, see Engine::forward)
     if (pp_first()) embed(toks.data(), T, 16);
     else {  // (a layer split's later stage: the stage before's rows, as forward)

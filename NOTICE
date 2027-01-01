@@ -8,9 +8,10 @@ This product includes software from other projects:
 - src/iq_tables.h (the IQ quantization formats' codebook grids) and src/unicode_tables.h: extracted from ggml, MIT
   license, Copyright (c) 2023-2026 The ggml authors.
 
-- zero/kernels/moe_xm.cl, zero/kernels/moe_xe.cl, zero/gemm/strategies/expert_xm.h and the turned records in
-  zero/expert_store.h (Qwen4's experts with one scale a row, ARC_MOE_XM): from inferzero-140V by MarkusSecundus, a fork
-  of this project for the Arc 140V, Apache License 2.0; the kernels as they are there, the engine's part changed.
+- zero/kernels/moe_xm.cl, moe_xe.cl and hc_xm.cl, zero/gemm/strategies/expert_xm.h and mixer_xm.h, and the turned
+  records in zero/expert_store.h (Qwen4's experts with one scale a row, ARC_MOE_XM, and its mixers in 16-bit floats,
+  ARC_HC_XM): from inferzero-140V by MarkusSecundus, a fork of this project for the Arc 140V, Apache License 2.0. Every
+  one of these files was changed here.
 
 Ideas from other projects (no code or text taken):
 

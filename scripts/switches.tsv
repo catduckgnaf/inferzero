@@ -86,6 +86,7 @@ ARC_FA_SPLIT	attention	yes	docs	catalog + tuner
 ARC_FAIL_PASS	tests	no	docs	stays hidden: test / log / profile
 ARC_FAKE_OOM	tests	no	docs	stays hidden: test / log / profile
 ARC_FAKE_OOM_KERNEL	tests	no	docs	stays hidden: test / log / profile
+ARC_FAKE_OOM_LIST	tests	no	docs	stays hidden: test / log / profile
 ARC_FFN_GELU	the prompt GEMMs	yes	kind	opt-in (KL-checked: Spark-X's gelu in the up product of prompt chunks, one launch fewer a layer): the box to measure, then the default where it wins
 ARC_FIT_PARTS	memory and the memory plan	no	docs	stays hidden: test / log / profile
 ARC_FN_AB32	a model's own path: Flash Next	yes	docs	registry row
@@ -241,6 +242,7 @@ ARC_HC_UPMIX_X8	a model's own path: Flash Next	yes	kind	the default on Alchemist
 ARC_HC_UPN	a model's own path: Flash Next	yes	kind	the default since 2026-12-07 with HC_RINV (bit for bit, single tokens; Xe-LPG, a B580 and a B390 faster); =0 off
 ARC_HC_W8	a model's own path: Flash Next	yes	kind	the default on the B-series, Xe3-LPG, Xe-LPG and the 140T since 2026-12-08, Lunar Lake since 2026-12-09, Alchemist since 2026-12-10 (DP4a, KL-checked; a 140V +5.6 % precise pp4096; an A770 +4.7 %, +18.7 % with MOE_Q2_GEMM, #125; a B580's mixers 4x faster, two 125Hs +9-10 % precise pp4096, a 140T +10.9 % with MOE_Q2_GEMM and vb), =0 off; opt-in elsewhere
 ARC_HC_W8_ONE	a model's own path: Flash Next	yes	user,kind	on for Alchemist since 2026-12-25 (every Alchemist card with DPAS and the Arc 140T / 130T since 2026-12-26, Xe-LPG without XMX since 2026-12-27) (KL-checked, not bit for bit: an A770's 4K prompt -4.7 % GPU time, a 245K's iGPU +2 to +4 %, the KL level, #125, #307; docs/before-after.md), off elsewhere
+ARC_HC_XM	a model's own path: Flash Next	yes	kind	opt-in (KL-checked): Qwen4's fast mode, the mixers in 16-bit floats on 16-lane XMX; a B580 to measure, then the B-series and the Arc 140V / 130V
 ARC_HCF_NB	a model's own path: Flash Next	yes	kind	catalog + tuner
 ARC_HCF_ROWS	a model's own path: Flash Next	yes	docs	catalog + tuner
 ARC_HEAD_Q	the generation GEMVs and the head	yes	docs	registry row
@@ -568,6 +570,7 @@ ARC_XSTAGE	the expert cache and its file	no	docs	registry row
 ARC_XSTAGE_VRAM	the expert cache and its file	no	docs	registry row
 ARC_XTIER_COMP	the expert cache and its file	no	kind	the default since 2026-12-04 (three owners: the SSD's reads 815 -> 215, 62.3 -> 20.7, 196.5 -> 132.3 GB); =0 the old tier
 ARC_XTIER_FILL	the expert cache and its file	no	kind	registry row
+ARC_XTIER_GIVE	the expert cache and its file	no	kind	registry row
 ARC_XTIER_KEEP	the expert cache and its file	no	kind	registry row
 ARC_XTIER_SCAN	the expert cache and its file	no	kind	the default since 2026-12-09 with XTIER_COMP (#123: a full tier evicts nothing on prompt chunks; bench/xtrace_sim -41 % SSD reads at 85 % cache + tier); =0 evicts on prompts too: a B580 owner's run to confirm
 ARC_XTMP_DAYS	the expert cache and its file	no	docs	registry row

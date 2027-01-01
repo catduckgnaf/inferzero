@@ -164,6 +164,39 @@ int main() {
     CHECK(grow(gib(6.1), need, gib(1), gib(4), 0) == gib(6.1));             // (RAM taken since: never smaller)
     CHECK(pack_room(gib(1)) == gib(0.5) && pack_room(gib(64)) == gib(4));
   }
+  // a B580 with 45 GB of RAM, Flash Next UD-IQ4_XS (2027-01-01): 62.1 GiB of experts, 58.1 of them outside the cache's
+  // 1,603 slots; 42.6 GiB free, 27.0 taken at first, the driver keeps 22.6. 32 and 36 ran, 38.6 did not
+  {
+    const uint64_t comp = gib(58.1), need = comp + pack_room(comp), avail = gib(42.6), lim = gib(22.6);
+    const uint64_t to = grow(gib(27), need, avail, gib(4), 0, lim);
+    CHECK(to > gib(32.5) && to < gib(32.7));                                // (above it: 10 GiB left)
+    CHECK(grow(gib(27), need, avail, gib(4), 0) == gib(38.6));              // (before)
+    CHECK(grow(gib(27), need, avail, gib(4), gib(36), lim) == gib(36));     // (Windows' room: as before)
+    CHECK(grow(gib(27), need, avail, gib(6), 0, lim) == to - gib(2));       // (2 GiB of prompt checkpoints beside it)
+    CHECK(grow(gib(33), need, avail, gib(4), 0, lim) == gib(33));           // (never smaller)
+    // up to the limit: 4 GiB left, as before, whether it reaches need or not
+    CHECK(grow(gib(10), gib(20), gib(24.5), gib(4), 0, lim) == gib(20));
+    CHECK(grow(gib(10), gib(40), gib(24.5), gib(4), 0, lim) == gib(20.5));
+    CHECK(grow(gib(5), gib(40), gib(10), gib(4), 0, gib(16)) == gib(6));
+    // above it, reaching need or not: 10 GiB left
+    CHECK(grow(gib(20), gib(30), gib(41), gib(4), 0, lim) == gib(30));
+    CHECK(grow(gib(20), gib(30), gib(36), gib(4), 0, lim) == gib(26));
+    // 10 GiB left would fall under the limit: the limit
+    CHECK(grow(gib(12), gib(40), gib(30), gib(4), 0, lim) == lim);
+  }
+  // giving room back: nothing for a quiet system, one way only, or a slow trickle; whole GiB, at most 4 for swapping
+  {
+    const auto back = [](double in, double out, double sec, double avail, double size) {
+      return give_back(gib(in), gib(out), sec, gib(avail), gib(4), gib(size), gib(27));
+    };
+    CHECK(back(0, 0, 1, 8, 27) == 0 && back(3, 0, 5, 8, 27) == 0);
+    CHECK(back(1, 1, 3600, 8, 27) == 0 && back(0.1, 0.1, 1, 8, 27) == 0);
+    CHECK(back(1.2, 3, 8, 8, 27) == 2 && back(58, 60, 480, 8, 27) == 4);
+    CHECK(back(58, 60, 480, 8, 15) == 1 && back(58, 60, 480, 8, 14) == 0 && back(58, 60, 480, 8, 3) == 0);  // (half)
+    CHECK(back(0, 0, 1, 3.5, 27) == 0 && back(0, 0, 1, 1.5, 27) == 3);
+    CHECK(back(58, 60, 480, 1.5, 10) == 3);  // (RAM short: below the half too)
+    CHECK(back(0, 0, 1, 0, 27) == 0);        // (the free RAM not known)
+  }
   // a layer split's automatic RAM tier by stage (#219): the offer from the budget still free, weighted by this
   // stage's layers over the layers left, and what a stage that kept less than its offer leaves for the stages
   // after it (zero/xram_plan.h pp_stage_offer / pp_stage_remaining, engine_pp.h's loop)

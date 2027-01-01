@@ -31,7 +31,7 @@ runs on a 32 GB laptop; Qwen4 35B-A3B (experimental) and Inkling 2 Mini likewise
   automatically). Since 2026-12-04 it holds the experts the GPU's cache does not (`ARC_XTIER_COMP`, `=0` the old
   tier): on an Arc B580 12 GB with Qwen3.6 35B-A3B Q3_K_M, the SSD read over 35 requests fell from 815 to 215 GB and
   generation went from 23.5 to 41.0 tok/s (median). Its automatic size starts from half the free RAM (the free RAM less 16 GiB where that is more) and
-  grows towards those experts where at least 4 GiB stays free (one GPU). In a layer split, RAM one GPU leaves free
+  grows towards those experts where at least 4 GiB stays free (one GPU; on Linux 10 GiB for the part above half of the RAM). In a layer split, RAM one GPU leaves free
   goes to the next one's experts (2026-12-18). Since 2026.12.24.01 an expert copied to the card for a prompt keeps its
   place in RAM while there is room (`ARC_XTIER_KEEP`: an A770 with a 6.1 GiB tier, a 4K Qwen4 prompt 817-819 ->
   1,028-1,030 tok/s, a B580 +4 %), and the tier is filled while the model loads, not by the first requests

@@ -125,6 +125,41 @@ int main() {
     CHECK(f.take(KB4) == b + 4 * KB4);
     CHECK(f.take(9 * KB4) == nullptr && f.take(8 * KB4) == b + 20 * KB4);
   }
+  // 3b. a piece given back: its free ranges go with it, the others stay, and the next piece gets a new number
+  {
+    TierFree f;
+    const uint64_t M8 = 8 << 20;
+    for (int i = 0; i < 3; ++i) f.add_piece(b + i * 2 * M8, M8);
+    f.put(b, 4 * KB4), f.put(b + 8 * KB4, 2 * KB4);
+    f.put(b + 2 * M8, 3 * KB4), f.put(b + 2 * M8 + 64 * KB4, 5 * KB4), f.put(b + 3 * M8 - KB4, KB4);
+    f.put(b + 4 * M8, 2 * KB4);
+    CHECK(f.piece_bytes(b + 2 * M8) == M8 && f.piece_bytes(b + KB4) == 0);
+    CHECK(f.drop_piece(b + 2 * M8) == M8 && f.drop_piece(b + 2 * M8) == 0);
+    CHECK(f.bytes() == 8 * KB4 && f.ranges() == 3 && f.largest() == 4 * KB4 && f.piece_bytes(b + 2 * M8) == 0);
+    f.add_piece(b + 6 * M8, M8);
+    f.put(b + 6 * M8, 2 * KB4);
+    CHECK(f.take(2 * KB4) == b + 8 * KB4 && f.take(2 * KB4) == b + 4 * M8 && f.take(2 * KB4) == b + 6 * M8);
+  }
+  // 3c. the store's side: pieces of 1 GiB, one given back, the tier smaller by it and not growing again
+  {
+    ExpertStore s;
+    s.n_expert = 8;
+    s.layers.resize(1);
+    s.layers[0].rec = 256ull << 20;
+    int made = 0, freed = 0;
+    s.ram_alloc = [&](size_t) { return fake((uint64_t)made++ * (2ull << 30)); };
+    s.ram_free = [&](char*) { ++freed; };
+    s.set_ram(4ull << 30);
+    s.set_complement(true);
+    std::vector<char*> r;
+    for (int e = 0; e < 6; ++e) r.push_back(s.comp_new(s.layers[0].rec)), s.publish(0, e, r[e]);
+    CHECK(made == 2 && s.comp_pieces().size() == 2 && s.ram_bytes() == 6 * s.layers[0].rec);
+    for (int e = 0; e < 4; ++e) CHECK(s.unhook(0, e) == r[e]);
+    CHECK(s.comp_drop_piece(r[0]) == 1ull << 30 && freed == 1);  // (the full one: the second's room left stays)
+    CHECK(s.ram_bytes() == 2 * s.layers[0].rec && s.ram_src(0, 4) == r[4] && !s.ram_src(0, 0));
+    CHECK(s.comp_new(s.layers[0].rec) && s.comp_new(s.layers[0].rec) && !s.comp_new(s.layers[0].rec) && made == 2);
+    CHECK(s.comp_drop_piece(fake(KB4)) == 1ull << 30 && freed == 1);  // (no piece starts there)
+  }
   // 4. among equal ranges, the first by (piece, offset), the pieces in the order they were added: the same choices
   //    whatever the pieces' addresses (two runs whose pinned pieces came back in the other order)
   {

@@ -109,6 +109,7 @@
     // (free_x: the engine's own x_; nch: the segment's chunks)
     HcChunks(Engine& en, cl_mem free_x, int nch, bool on) : e(en), out0(en.hco_), lo0(en.hc_lo_) {
       e.hc_lfuse_seq_ = nch <= 1;
+      if (e.hx_turned_) return;  // (ARC_HC_XM: hx_layer adds an FFN's output before the next chunk's turn)
       if (!on || nch <= 1 || hc_lfuse_env() < 2 || !e.hp.hc || e.tp_on() || !e.hc_cnorm_ok(e.max_chunk)) return;
       const size_t a = 4096, M = e.max_chunk, ob = (M * e.hp.n_embd * 4 + a - 1) / a * a,
                    lb = (e.hc_lo_->size + a - 1) / a * a;

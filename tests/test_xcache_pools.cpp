@@ -241,6 +241,17 @@ int main() {
     CHECK(xpools::in_use(4 * 8 + 5, 8, 4, s) && !xpools::in_use(4 * 8 + 3, 8, 4, s));
     CHECK(!xpools::in_use(3 * 8 + 5, 8, 4, s) && !xpools::in_use(-1, 8, 4, s) && !xpools::in_use(5, 8, -1, s));
     CHECK(!xpools::in_use(4 * 8 + 5, 8, 4, {}));  // (no layer noted yet)
+    // (the earlier layers of a recorded list: kept while that list is the one being recorded)
+    xpools::ListLayers q;
+    q.ended(-1, {}, 1);  // (no layer before the first)
+    CHECK(q.v.empty());
+    q.ended(2, std::vector<uint8_t>(8, 2), 1);
+    q.ended(4, s, 1);
+    CHECK(q.in_use(2 * 8 + 3, 8, 1) && q.in_use(4 * 8 + 5, 8, 1));
+    CHECK(!q.in_use(4 * 8 + 3, 8, 1) && !q.in_use(3 * 8 + 5, 8, 1) && !q.in_use(-1, 8, 1));
+    CHECK(!q.in_use(2 * 8 + 3, 8, 2));  // (another list failed: this one has run)
+    q.ended(6, s, 2);  // (layer 6 ended in list 2: the layers that ended in list 1 are done)
+    CHECK(q.v.size() == 1 && q.in_use(6 * 8 + 7, 8, 2) && !q.in_use(4 * 8 + 5, 8, 2));
   }
   fills_in_flight();
   printf(fails ? "%d FAILED\n" : "ALL OK\n", fails);

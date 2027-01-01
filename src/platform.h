@@ -874,6 +874,38 @@ inline MemInfo read_meminfo() {
   return parse_meminfo(text);
 }
 #endif
+// Bytes the system has swapped in and out since its start, from a /proc/vmstat text (pages of 4 KB); ok: both found
+struct SwapCount {
+  uint64_t in = 0, out = 0;
+  bool ok = false;
+};
+inline SwapCount parse_vmstat(const char* text) {
+  SwapCount c;
+  int found = 0;
+  for (const char* p = text; p && *p;) {
+    unsigned long long n = 0;
+    if (sscanf(p, "pswpin %llu", &n) == 1) c.in = (uint64_t)n * 4096, ++found;
+    else if (sscanf(p, "pswpout %llu", &n) == 1) c.out = (uint64_t)n * 4096, ++found;
+    p = strchr(p, '\n');
+    if (p) ++p;
+  }
+  c.ok = found == 2;
+  return c;
+}
+// (not ok on Windows)
+inline SwapCount swap_count() {
+#ifdef _WIN32
+  return {};
+#else
+  FILE* f = fopen("/proc/vmstat", "r");
+  if (!f) return {};
+  static thread_local char text[32768];
+  const size_t n = fread(text, 1, sizeof text - 1, f);
+  fclose(f);
+  text[n] = 0;
+  return parse_vmstat(text);
+#endif
+}
 // The physical memory free now, in bytes (GlobalMemoryStatusEx's ullAvailPhys; Linux: read_meminfo). 0 when unknown.
 inline uint64_t ram_available() {
   if (ram_planned().total) return ram_planned().avail;
@@ -907,6 +939,22 @@ inline uint64_t ram_total() {
 #else
   return (uint64_t)sysconf(_SC_PHYS_PAGES) * (uint64_t)sysconf(_SC_PAGESIZE);
 #endif
+}
+// The host memory Linux' GPU drivers keep where it is, in bytes: the ttm module's pages_limit, half the RAM unless set;
+// beyond it they move buffers out to shared memory. Half the RAM where it cannot be read, and in a plan. Not for
+// Windows, whose own limit is its budget (zrt::video_budget)
+inline uint64_t gpu_host_limit() {
+  const uint64_t half = ram_total() / 2;
+#ifndef _WIN32
+  if (!ram_planned().total)
+    if (FILE* f = fopen("/sys/module/ttm/parameters/pages_limit", "r")) {
+      unsigned long long n = 0;
+      const bool ok = fscanf(f, "%llu", &n) == 1 && n > 0;
+      fclose(f);
+      if (ok) return (uint64_t)n * (uint64_t)sysconf(_SC_PAGESIZE);
+    }
+#endif
+  return half;
 }
 // A FILE*'s position past 2 GB (_fseeki64 / _ftelli64; fseeko / ftello on Linux, whose off_t is 64-bit there)
 inline int fseek64(FILE* f, int64_t off, int whence) {
