@@ -355,11 +355,50 @@ __kernel void moe_route_rows(__global const float* logits, int ldl, __global int
 }
 #endif
 
-// Single token (TM = 1): routing straight into NU one-slot tiles, slot k = the k-th selected expert (no counts,
-// scan or scatter). grid (16), local (16).
+#ifdef ROW_KI
+// The experts' input where it has one scale a row (ARC_MOE_XM): row t of x, ROW_KI floats, to int8, its scale to fs.
+// A work-group of 64, 16 lanes: a sub-group a quarter of the row
+inline void row_quant(__global const float* x, __global uchar* a, __global float* fs, int t) {
+  const int q = ROW_KI / 4, g = get_sub_group_id();
+  float8 v[ROW_KI / 512];
+  float m = 0;
+#pragma unroll
+  for (int c = 0; c < ROW_KI / 512; ++c) {
+    v[c] = as_float8(intel_sub_group_block_read8((__global const uint*)x + (size_t)t * ROW_KI + g * q + c * 128));
+    const float8 b = fabs(v[c]);
+    const float4 d = fmax(b.lo, b.hi);
+    m = fmax(m, fmax(fmax(d.x, d.y), fmax(d.z, d.w)));
+  }
+  m = fmax(work_group_reduce_max(m), 1e-30f);
+  const float r = 127.0f / m;
+  if (get_local_id(0) == 0) fs[t] = m * (1.0f / 127.0f);
+#pragma unroll
+  for (int c = 0; c < ROW_KI / 512; ++c)
+    intel_sub_group_block_write_uc8(a + (size_t)t * ROW_KI + g * q + c * 128, as_uchar8(convert_char8_rte(v[c] * r)));
+}
+// A launch of its own for a pass of 1 - 8 rows. grid (64, T), local (64, 1)
 __attribute__((intel_reqd_sub_group_size(SG)))
-__kernel void moe_route1(__global const float* logits, __global float* sgate, __global int* tiles,
-                         __global int* stok, __global float* swt, __global int* inv ESCALE_ARG ROUTE_ARG) {
+__kernel void moe_row_quant(__global const float* x, __global uchar* a, __global float* fs) {
+  row_quant(x, a, fs, get_group_id(1));
+}
+#define ROW_ARG , __global const float* x, __global uchar* a, __global float* fs
+#else
+#define ROW_ARG
+#endif
+
+// Single token (TM = 1): routing straight into NU one-slot tiles, slot k = the k-th selected expert (no counts,
+// scan or scatter). grid (16), local (16). -DROW_KI: the experts' input beside it, neither reads what the other
+// writes: grid (128), local (64), group 0's first sub-group routes, group 1 quantizes
+__attribute__((intel_reqd_sub_group_size(SG)))
+__kernel void moe_route1(__global const float* logits, __global float* sgate, __global int* tiles, __global int* stok,
+                         __global float* swt, __global int* inv ESCALE_ARG ROUTE_ARG ROW_ARG) {
+#ifdef ROW_KI
+  if (get_group_id(0) == 1) {
+    row_quant(x, a, fs, 0);
+    return;
+  }
+  if (get_sub_group_id() > 0) return;
+#endif
   moe_route1_sg(logits, sgate, tiles, stok, swt, inv ESCALE_PASS ROUTE_PASS);
 }
 

@@ -81,7 +81,7 @@
         xm_kernel("xm_gu1", xm_gu1_defs(T), false);
         xm_kernel(xm_dn1_name(T), xm_tmx(T), T > 2);
       }
-      xm_kernel("xm_quant1", "-DXM_SMALL", false);
+      for (const char* k : {"moe_row_quant", "moe_route1"}) xm_row_kernel(k);
       xm_kernel("xm_scale", "-DXM_SMALL");
       for (const char* d : {"-DXM_SMALL", "-DXM_SMALL -DXM_SHH"}) xm_kernel("xm_combine", d);
       xe_kernel("xe_mm");
@@ -142,11 +142,27 @@
     const size_t items = (size_t)T * hp.n_expert_used * 2 * hp.n_ff_exp / 16;
     return "-DXM_GU" + xm_tmx(T) + (items <= xm_groups() * 32 ? " -DXM_HALF" : "");
   }
+  // (their input, a row with one scale, in xm_a1_: made beside one token's routing (moe.cl moe_route1 -DROW_KI), else
+  //  before the first gate / up launch of the layer; a token's missing experts run in a second one, on the same rows)
+  bool xm_in_ = false;  // (xm_a1_ holds this layer's)
+  cl_mem xm_a1_scale() { return from(xm_a1_, 8 * (size_t)hp.n_embd); }
+  cl_kernel xm_row_kernel(const char* name) {
+    return kernel("moe", "-cl-intel-256-GRF-per-thread -DNE=" + std::to_string(hp.n_expert) + " -DNU=" +
+                             std::to_string(hp.n_expert_used) + " -DTM=8 -DROW_KI=" + std::to_string(hp.n_embd), name);
+  }
+  // one token's routing (rl: its router's logits) and the experts' input, a work-group each
+  void moe_xm_route1(cl_mem rl) {
+    cl_kernel k = xm_row_kernel("moe_route1");
+    set_args(k, 0, rl, sgate_, mtiles_, stok_, swt_, minv_, hco_, xm_a1_, xm_a1_scale());
+    size_t g1 = 128, l1 = 64;
+    run("moe_route", k, 1, &g1, &l1);
+    xm_in_ = true;
+  }
   void moe_xm_gu1(const Layer& L, int T, cl_mem tiles, cl_mem xtab) {
     xm_rows(L);
-    cl_mem fs = from(xm_a1_, 8 * (size_t)hp.n_embd);
-    {
-      cl_kernel k = xm_kernel("xm_quant1", "-DXM_SMALL", false);
+    cl_mem fs = xm_a1_scale();
+    if (!std::exchange(xm_in_, true)) {
+      cl_kernel k = xm_row_kernel("moe_row_quant");
       set_args(k, 0, hco_, xm_a1_, fs);
       size_t gws[2] = {64, (size_t)T}, lws[2] = {64, 1};
       run("moe_quant", k, 2, gws, lws);

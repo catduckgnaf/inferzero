@@ -140,7 +140,10 @@
     //  and moe_gemm read the scan's tstart. Not on a split model, which masks between the three)
     static const bool rows_on = !getenv("ARC_MOE_ROUTE_ROWS") || atoi(getenv("ARC_MOE_ROUTE_ROWS")) != 0;
     const bool route_rows = rows_on && T >= 2 && T <= 8 && (xt || tm <= 8) && !q2g && ex.rg_tm == 16 && !tp_moe();
+    if (pre) xm_in_ = false;
     if (!pre || mroute_.ran) {  // (routed: an earlier step, or in the router's launch)
+    } else if (T == 1 && !q2g && xt) {  // (ARC_MOE_XM: with the experts' input beside it, expert_xm.h)
+      moe_xm_route1(rl);
     } else if (T == 1 && !q2g) {  // one token: its NU experts are the tiles
       cl_kernel k = kernel("moe", defs, "moe_route1");
       set_args(k, 0, rl, sgate_, mtiles_, stok_, swt_, minv_);

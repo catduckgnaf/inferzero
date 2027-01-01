@@ -905,31 +905,12 @@ __kernel void xm_combine(__global float* out, __global const float* sh, __global
   intel_sub_group_block_write8((__global uint*)out + (size_t)t * NO + c + 128, as_uint8(b));
 #endif
 }
-
-// A small pass's expert input: x [token][KI] floats to int8 with one scale a row (fs). grid (64, T), local (64, 1)
-__attribute__((intel_reqd_sub_group_size(16)))
-__kernel void xm_quant1(__global const float* x, __global uchar* a, __global float* fs) {
-  const int t = get_group_id(1), g = get_sub_group_id();
-  float8 v[KI / 512];
-  float m = 0;
-  _Pragma("unroll") for (int c = 0; c < KI / 512; ++c) {
-    v[c] = as_float8(intel_sub_group_block_read8((__global const uint*)x + (size_t)t * KI + g * (KI / 4) + c * 128));
-    const float8 b = fabs(v[c]);
-    const float4 d = fmax(b.lo, b.hi);
-    m = fmax(m, fmax(fmax(d.x, d.y), fmax(d.z, d.w)));
-  }
-  m = fmax(work_group_reduce_max(m), 1e-30f);
-  const float r = 127.0f / m;
-  if (get_local_id(0) == 0) fs[t] = m * (1.0f / 127.0f);
-  _Pragma("unroll") for (int c = 0; c < KI / 512; ++c) intel_sub_group_block_write_uc8(a + (size_t)t * KI + g * (KI / 4)
-      + c * 128, as_uchar8(convert_char8_rte(v[c] * r)));
-}
 #endif
 
 #ifdef XM_SIDE4
 // moe_side1 for a check of 2 - TR rows of drafts: six launches one after the other in one (moe_route, moe_scan,
-// moe_scatter, moe_xm.cl xm_quant1, swiglu_quant and the shared down projection). Group 0: each row's experts, then the
-// slots by expert (then by row) and a tile an expert, as moe_scan and moe_scatter leave them (counts, offs and cursor
+// moe_scatter, moe.cl moe_row_quant, swiglu_quant and the shared down projection). Group 0: each row's experts, then
+// the slots by expert (then by row) and a tile an expert, as moe_scan and moe_scatter leave them (counts, offs, cursor
 // are not used); group 1: the rows' input in int8, one scale a row; the others: 128 rows of w (Q8_0, 512 columns) for
 // all rows of the check on the matrix units; in float arithmetic, as moe_side1, they kept the routing waiting: 20 us,
 // not 12. grid (256 * (2 + N / 128)), local (256)
