@@ -717,6 +717,7 @@ those with a row of their own in sections 2 and 3.
 | `gdn_chunk` on vectors, 4K | 125H, the 4B | `gdn_recur` 252-272 ms -> 2,409 ms | its local-memory reads |
 | `--act256` | 125H, the 35B | KL against the default up to 0.026 | the greedy text changed at the 4th token |
 | 16-bit multiply casts in IQ3_S | Xe2 (counted) | 849 -> 888 instructions | only moves added; a gain on 8-lane GPUs |
+| The prompt attention's reading ahead the 4 pieces a block of 128-dim heads has, not 8 (`attn_fx`, `attn_fxq`), Nanbeige, 4K / 16K | B580 | 5,836 -> 5,822 / 3,242 -> 3,211 | not known (the other 4 belong to the next block); an A770 level: 4,288 -> 4,289 / 2,080 -> 2,080 |
 
 ## 10. Mistakes worth avoiding
 

@@ -333,8 +333,8 @@
     if (float_type(t.type)) {
       if (K % 32) throw std::runtime_error("DFlash: " + t.name + ": float rows not whole Q8_0 / Q4_0 blocks");
       note_requant(t.type);
-      const HostRows q = host_rows(matrix_bytes(fq, N, K), [&] {
-        return requant_rows(fq, t.type, t.data, t.nbytes / (size_t)N, N, K);
+      const HostRows q = host_fill(matrix_bytes(fq, N, K), [&](uint8_t* o) {
+        requant_rows_to(o, fq, t.type, t.data, t.nbytes / (size_t)N, N, K);
       });
       return make_weight(fq, q.data(), q.size(), N, K);
     }
@@ -1430,10 +1430,8 @@
     for (int id = 0; id < V && (int)ids.size() < N; ++id) take(id);  // (past the list: the lowest ids, BPE's first merges)
     std::sort(ids.begin(), ids.end());  // (so the first of equal logits is the lowest id, as in the full head)
     const size_t rb = nbytes / (size_t)V;
-    const HostRows sub = host_rows((size_t)N * rb, [&] {
-      std::vector<uint8_t> s((size_t)N * rb);
-      for (int i = 0; i < N; ++i) memcpy(s.data() + (size_t)i * rb, data + (size_t)ids[i] * rb, rb);
-      return s;
+    const HostRows sub = host_fill((size_t)N * rb, [&](uint8_t* o) {
+      for (int i = 0; i < N; ++i) memcpy(o + (size_t)i * rb, data + (size_t)ids[i] * rb, rb);
     });
     cl_mem head = nullptr;
     try {

@@ -748,7 +748,8 @@ __kernel void hc_mean(__global const float* res, int E, int HC, __global float* 
 // ---- Flash Next PLE (n-gram embedding block of one layer; docs/flash-next-spec.md, llama.cpp qwen4exp)
 // Per row m < M_valid and stream c: s = <rmsnorm(key_c) * wk_c, rmsnorm(res_c) * wq_c> / sqrt(E), gate =
 // sigmoid(sign(s) * sqrt(max(|s|, 1e-6))), gated_c = value * gate, nrm_c = rmsnorm(gated_c) * wc_c.
-// key [M][HC*E], value [M][E], res [M][HC*E]; gated, nrm [M][HC*E]. grid (256, M_valid), local (256, 1).
+// key [M][HC*E], value [M][E], res [M][HC*E]; gated, nrm [M][HC*E]. grid (256 G, M_valid), local (256, 1): the HC
+// streams over G work-groups a row, 1 to HC of them (a stream needs nothing of the others).
 __kernel void ple_gate(__global const float* key, __global const float* value, __global const float* res,
                        __global const float* wk, __global const float* wq, __global const float* wc, int E, int HC,
                        float eps, __global float* gated, __global float* nrm) {
@@ -756,7 +757,7 @@ __kernel void ple_gate(__global const float* key, __global const float* value, _
   __global const float* kr = key + (size_t)m * HCE;
   __global const float* qr = res + (size_t)m * HCE;
   __global const float* vr = value + (size_t)m * E;
-  for (int c = 0; c < HC; ++c) {
+  for (int c = get_group_id(0); c < HC; c += get_num_groups(0)) {
     float kk = 0.0f, qq = 0.0f, kq = 0.0f;
     for (int i = li; i < E; i += ls) {
       const float a = kr[c * E + i], b = qr[c * E + i];

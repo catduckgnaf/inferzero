@@ -40,6 +40,7 @@ foreach ($x in $laptop) {
 }
 if ($Raw) {
   $r = ($rows | ForEach-Object { "$($_.issue)`t$($_.card)`t$($_.kernel)`t$($_.bytes)`t$($_.opts)" }) -join "`n"
+  $Raw = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Raw)
   [IO.File]::WriteAllText($Raw, $r + "`n", (New-Object Text.UTF8Encoding $false))
 }
 $ic = [Globalization.CultureInfo]::InvariantCulture
@@ -56,5 +57,7 @@ foreach ($g in $groups) {
   $iss = (@($g.Group | ForEach-Object { $_.issue } | Select-Object -Unique) | Sort-Object) -join ", "
   [void]$sb.Append("| ``$($g.Group[0].kernel)`` | $($g.Group[0].card) | $b | $(if ($forms) { $forms } else { '-' }) | $iss |`n")
 }
+# (.NET takes a relative path from the process's folder, not from PowerShell's)
+$Out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Out)
 [IO.File]::WriteAllText($Out, $sb.ToString(), (New-Object Text.UTF8Encoding $false))
 "spill rows: $($rows.Count), kernel and GPU pairs: $($groups.Count) -> $Out"

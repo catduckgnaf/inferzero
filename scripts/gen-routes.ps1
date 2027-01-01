@@ -119,5 +119,7 @@ foreach ($hk in $hKeys) {
   $h = $hBy[$hk]
   [void]$sb.Append("| ``$($h[0])`` | ``$($h[1])`` | $($h[2]) | $($h[3]) | $($h[4]) | old default |`n"); $n++
 }
+# (.NET takes a relative path from the process's folder, not from PowerShell's: run in a worktree it wrote elsewhere)
+$Out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Out)
 [IO.File]::WriteAllText($Out, $sb.ToString(), $utf8)
 "rows: $n, without a rule: $miss, total kernels: $($rows.Count), CPU / NPU paths: $($hostPaths.Count)"

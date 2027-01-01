@@ -119,7 +119,8 @@
     const bool sh = hp.n_ff_shexp > 0 && N % 256 && padded_k(N) == hp.n_ff_shexp;
     return hp.n_embd_file && (N == hp.n_embd_file || sh) ? padded_k(N) : N;
   }
-  // t's rows padded to whole superblocks, in `keep` (float types as f32): the output head
+  // t's rows padded to whole superblocks, in `keep` (float types as f32): the output head. (The whole matrix at once;
+  //  a float head of a model with a padded width would take N x K floats of RAM here: no model known has both)
   GgufTensor padded_tensor(const GgufTensor& t, std::vector<uint8_t>& keep) {
     const int K = (int)t.dims[0], N = (int)t.dims[1], Kp = padded_k(K);
     GgufTensor r = t;

@@ -295,12 +295,9 @@
     int N = 0;
     for (int i = 0; i < 5; ++i)
       if (in[i]) bytes += t[i]->nbytes, L.so[i] = N, N += parts[i].N;
-    const HostRows cat = host_rows(bytes, [&] {
-      std::vector<uint8_t> c(bytes);
-      size_t off_b = 0;
+    const HostRows cat = host_fill(bytes, [&](uint8_t* o) {
       for (int i = 0; i < 5; ++i)
-        if (in[i]) memcpy(c.data() + off_b, t[i]->data, t[i]->nbytes), off_b += t[i]->nbytes;
-      return c;
+        if (in[i]) memcpy(o, t[i]->data, t[i]->nbytes), o += t[i]->nbytes;
     });
     L.stk.N = N, L.stk.K = E;
     L.stk.w.type = type, L.stk.w.N = N, L.stk.w.K = E, L.stk.w.role = kRoles - 1;

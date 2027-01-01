@@ -487,24 +487,28 @@
     for (int r0 = 0; r0 < T; r0 += 256) {
       const int R = std::min(256, T - r0);
       int rr = r0;
+      // (the blocks its last row sees: no row's selection reads a score past its own. Rows that see no more than they
+      //  may select take all of them and read none)
+      const int seen = (p0 + rr + R) / QR;
+      const size_t sb = (size_t)(seen + 63) / 64 * 64;
       // (ARC_QSA_RT: query rows per qsa_score_rt work-group, each block's keys read once for them; 1 = qsa_score,
       //  one row per work-group. Flash Next 32K prompt: qsa_score 13.8 -> 2.4 s, 131-146 -> 153-154 tok/s, the same
       //  logits)
       static const int qrt_env = getenv("ARC_QSA_RT") ? std::max(1, atoi(getenv("ARC_QSA_RT"))) : 8;
       // (its local q block, qrt x heads x 128 floats, within 32 KB: Xe-LPG has 64 KB of local memory in all)
       const int qrt = std::min(qrt_env, std::max(1, 32768 / (H * hp.qsa_dim * 4)));
-      if (qrt > 1) {
+      if (seen > ntop && qrt > 1) {
         cl_kernel k = kernel("ops", defs + " -DQRT=" + std::to_string(qrt), "qsa_score_rt");
         int RR = R;
         set_args(k, 0, qsa_qx_, L.pk, rr, p0, RR, qsa_sc_, lds);
         if (hw) set_args(k, 7, hw);
-        size_t gws[2] = {(size_t)(lds + 63) / 64 * 64, (size_t)(R + qrt - 1) / qrt}, lws[2] = {64, 1};
+        size_t gws[2] = {sb, (size_t)(R + qrt - 1) / qrt}, lws[2] = {64, 1};
         run("qsa_score", k, 2, gws, lws);
-      } else {
+      } else if (seen > ntop) {
         cl_kernel k = kernel("ops", defs, "qsa_score");
         set_args(k, 0, qsa_qx_, L.pk, rr, p0, qsa_sc_, lds);
         if (hw) set_args(k, 6, hw);
-        size_t gws[2] = {(size_t)(lds + 63) / 64 * 64, (size_t)R}, lws[2] = {64, 1};
+        size_t gws[2] = {sb, (size_t)R}, lws[2] = {64, 1};
         run("qsa_score", k, 2, gws, lws);
       }
       {
@@ -512,7 +516,7 @@
         qsa_listed_ = T <= 8 && qsa_tl_ && attn_plan().qsl && (qmw + 255) / 256 <= 8 && QR <= 16 && 16 % QR == 0;
         if (qsa_listed_ || T > 8 || !qsa_select_par(defs, R, lds, rr, p0, nt, qmw, QR)) {
           // (the scores in local memory, sized for the last row's blocks: QSA_SLMN, qsa_slm_words)
-          const int slmn = qsa_slm_words((p0 + rr + R) / QR);
+          const int slmn = qsa_slm_words(seen);
           const std::string sdefs = defs + (qsa_listed_ ? " -DQSA_LIST" : "") + (qsa_scan() ? " -DQSA_SCAN" : "") +
                                     (slmn ? " -DQSA_SLMN=" + std::to_string(slmn) : std::string());
           cl_kernel k = kernel("ops", sdefs, "qsa_select");

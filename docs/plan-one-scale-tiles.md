@@ -168,6 +168,12 @@ Each step: bits or KL, A B B A, the launch budget, off by default first, then a 
    above and behind the cards' generation work.
 9. **D and A:** the dense products and the sparse attention, against our H8 and shared key lists; whichever is faster
    stays, for each kind.
+   **Moved up (2027-01-01): the dense products come right after the sparse attention, before the one-token experts of
+   the other weight types.** B580, Qwen4 IQ4_XS in Fast, the first 16 layers, 4K: with E and M on, 218.9 ms of GPU time
+   against the fork's 149.6. The DeltaNet is 34 ms of that, the mixers 12, the attention and its scores 7, and of the
+   last 16 ms the dense products are 11.6: q / k / v 4.4, their weights decoded 3.1, their inputs 2.0, the other
+   products 2.1. The rest: the DeltaNet's gated norm 1.3, the n-gram block 1.4, the experts' sum 0.7, the head 0.7.
+   These products run in every model. One profile of each.
 
 Steps 4 and 6 do not wait for one another, and a step that waits for the box does not hold up the writing of the next.
 Speeds are measured with every expert on the card (`--first-layers N`) for the kernels, and with the whole model for

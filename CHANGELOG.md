@@ -13,6 +13,17 @@
   in MXFP4, in Fast and Precise: with any other model or weight type the load says one line and runs as without the
   switch. The load takes two to three minutes longer here, because the parts are cut from the model file each time. If a
   card fails or does not answer within `ARC_TP_TIMEOUT`, the request fails and the model has to be loaded again.
+- **Files with 16-bit weights load faster and with less RAM** (reported by manoreken2, #131). The engine turns such
+  matrices into 8 bits while loading, and the output head was first written out whole as floats: 2.65 GB for
+  DeepSeek-V4.1's. It now goes 1,024 rows at a time, and every such matrix is written straight where it stays. On an
+  A770, Xiaomi-OCR (BF16) loads in 2.46 instead of 2.85 s with at most 334 instead of 1,301 MB of RAM. The same weights
+  byte for byte. Files whose weights the GPU reads as they are load as before.
+- **Qwen4 and Flash Next: two small savings, the answers the same bit for bit.** A prompt's sparse attention no longer
+  scores blocks of text that none of its rows can look at: on a B580 that step takes 2.1 instead of 5.5 ms of a
+  4K prompt's first 16 layers (an A770: 3.3 instead of 6.9), and a 16K prompt runs 0.6 % faster there; on the A770 the
+  whole prompt is level. And the gate of the n-gram block uses more of the GPU for each written token: 1.0 instead of
+  2.4 ms over 64 tokens on the B580, 2.4 instead of 4.3 on the A770, which makes the first 16 layers write 0.5 % and
+  about 0.3 % faster. On for every GPU; these two have been timed.
 - **Qwen4 in Balanced, the default mode, writes faster once a chat is longer than 2,048 tokens.** The attention of one
   token read the newest keys, up to 128 kept in 16-bit floats, in a single piece for each group of heads. They are now
   shared out 32 at a time, and the older keys are shared over the ones the token really looks at (that part by lact-lab,

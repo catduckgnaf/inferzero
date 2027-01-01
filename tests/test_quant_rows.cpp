@@ -5,7 +5,9 @@
 // dequantize to the same K values followed by zeros.
 #include "../src/gguf.h"
 #include "../src/quants.h"
+#include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 static int q51_reference_test() {
@@ -154,10 +156,96 @@ static int nvfp4_reference_test() {
   return 0;
 }
 
+// requant_rows against the form it replaced in the output head's loader: the whole matrix as floats, then the quantizer
+// over all of them. The three quantizers stand here as they were on 2027-01-01, so a change in src/quants.h shows.
+// Every type dequant_row reads, to Q8_0, Q4_0 and Q5_0, with row counts that are and are not multiples of 1,024.
+static std::vector<uint8_t> old_quantize(uint32_t to, const float* src, int N, int K) {
+  const int nb = to == GGML_Q8_0 ? 34 : to == GGML_Q4_0 ? 18 : 22;
+  std::vector<uint8_t> out((size_t)N * (K / 32) * nb);
+  for (size_t b = 0; b < (size_t)N * (K / 32); ++b) {
+    const float* v = src + b * 32;
+    uint8_t* blk = out.data() + b * nb;
+    float amax = 0, mx = 0;
+    if (to == GGML_Q8_0) {
+      for (int i = 0; i < 32; ++i) amax = std::fmax(amax, std::fabs(v[i]));
+      const float d = amax / 127.0f, inv = d > 0 ? 1.0f / d : 0.0f;
+      const uint16_t dh = f32_to_fp16(d);
+      memcpy(blk, &dh, 2);
+      for (int i = 0; i < 32; ++i) blk[2 + i] = (uint8_t)(int8_t)std::lrintf(v[i] * inv);
+      continue;
+    }
+    for (int i = 0; i < 32; ++i)
+      if (std::fabs(v[i]) > amax) amax = std::fabs(v[i]), mx = v[i];
+    const bool q4 = to == GGML_Q4_0;
+    const float d = mx / (q4 ? -8.0f : -16.0f), id = d != 0 ? 1.0f / d : 0.0f, add = q4 ? 8.5f : 16.5f;
+    const int top = q4 ? 15 : 31;
+    const uint16_t dh = f32_to_fp16(d);
+    memcpy(blk, &dh, 2);
+    uint32_t qh = 0;
+    for (int i = 0; i < 16; ++i) {
+      const int q0 = std::min(top, (int)(v[i] * id + add)), q1 = std::min(top, (int)(v[i + 16] * id + add));
+      blk[(q4 ? 2 : 6) + i] = (uint8_t)((q0 & 15) | ((q1 & 15) << 4));
+      qh |= (uint32_t)((q0 >> 4) & 1) << i | (uint32_t)((q1 >> 4) & 1) << (i + 16);
+    }
+    if (!q4) memcpy(blk + 2, &qh, 4);
+  }
+  return out;
+}
+static int requant_test() {
+  const uint32_t types[] = {GGML_F32,  GGML_F16,  GGML_BF16,    GGML_Q4_0,   GGML_Q4_1,  GGML_Q5_0,   GGML_Q5_1,
+                            GGML_Q8_0, GGML_Q8_1, GGML_Q2_K,    GGML_Q3_K,   GGML_Q4_K,  GGML_Q5_K,   GGML_Q6_K,
+                            GGML_IQ1_S, GGML_IQ1_M, GGML_IQ2_XXS, GGML_IQ2_XS, GGML_IQ2_S, GGML_IQ3_XXS, GGML_IQ3_S,
+                            GGML_IQ4_XS, GGML_IQ4_NL, GGML_MXFP4, GGML_MXFP8, GGML_NVFP4, GGML_Q1_0,   GGML_Q2_0};
+  uint32_t seed = 12345;
+  auto rnd = [&] { return seed = seed * 1664525u + 1013904223u, seed >> 16; };
+  int cases = 0;
+  for (const uint32_t t : types) {
+    int blk = 0, bytes = 0;
+    ggml_block_info(t, blk, bytes);
+    for (const int K : {256, 320, 512}) {
+      if (K % blk) continue;
+      const int top = 2600;
+      const size_t rb = matrix_bytes(t, 1, K);
+      std::vector<uint8_t> src((size_t)top * rb);
+      std::vector<float> one(blk), all((size_t)top * K);
+      for (size_t b = 0; b < src.size() / bytes; ++b)  // (random blocks; one with a value no weight has is drawn again)
+        for (bool ok = false; !ok;) {
+          for (int i = 0; i < bytes; ++i) src[b * bytes + i] = b % 61 == 7 ? 0 : (uint8_t)rnd();
+          dequant_row(t, &src[b * bytes], blk, one.data());
+          ok = true;
+          for (const float x : one) ok = ok && std::fabs(x) < 1e6f;
+        }
+      dequant_row(t, src.data(), top * K, all.data());  // (the whole matrix in one call, as the loader did)
+      for (const int N : {1, 1000, 1024, 1025, 2048, top})
+        for (const uint32_t to : {GGML_Q8_0, GGML_Q4_0, GGML_Q5_0}) {
+          const std::vector<uint8_t> want = old_quantize(to, all.data(), N, K);
+          const std::vector<uint8_t> got = requant_rows(to, t, src.data(), rb, N, K);
+          // (and into memory that holds other bytes: every byte of the rows is written, none beside them)
+          bool all_written = true;
+          for (const uint8_t fill : {0x00, 0xA5}) {
+            std::vector<uint8_t> m(want.size() + 128, fill);
+            requant_rows_to(m.data() + 64, to, t, src.data(), rb, N, K);
+            all_written = all_written && !memcmp(m.data() + 64, want.data(), want.size());
+            for (int i = 0; i < 64; ++i) all_written = all_written && m[i] == fill && m[m.size() - 1 - i] == fill;
+          }
+          if (got != want || !all_written) {
+            std::printf("FAIL requant_rows %s to %s, %d x %d: other bytes\n", ggml_type_name(t), ggml_type_name(to),
+                        N, K);
+            return 1;
+          }
+          ++cases;
+        }
+    }
+  }
+  std::printf("test_quant_rows: requant_rows gives the whole matrix's bytes (%d cases)\n", cases);
+  return 0;
+}
+
 int main(int argc, char** argv) {
   if (argc == 1 || (argc == 2 && std::string(argv[1]) == "--self-test")) {
     if (const int r = nvfp4_reference_test()) return 10 + r;
     if (const int r = q8_copy_test()) return 20 + r;
+    if (const int r = requant_test()) return 30 + r;
     return q51_reference_test();
   }
   if (argc < 3) { fprintf(stderr, "usage: test_quant_rows model.gguf TENSOR [row] [n]\n"); return 1; }
