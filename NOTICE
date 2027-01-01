@@ -24,3 +24,6 @@ Ideas from other projects (no code or text taken):
   mlxrunner/model/inkling2/draft.go and model.go compute it (ollama, MIT license, Copyright (c) Ollama): the taps of
   the target's layer visits, the fused context keys, the 8-row block and the Markov head. vLLM's and SGLang's DSpark
   drafters (Apache License 2.0) were read as cross-checks.
+- docs/design-shared-gemm.md 3.13 (Inkling 2's looped layers, 2026-11-25) and parts of Inkling 2's plan follow a
+  reading of Basalt (jesdga95/basalt, MIT license, Copyright (c) 2026 Jesús Gulfo): what it joins into one launch and
+  how it cuts attention into slices.
