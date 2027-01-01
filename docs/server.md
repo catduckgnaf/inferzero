@@ -363,10 +363,10 @@
 - Images (`image_url` content parts, data URLs) and audio (`input_audio`, `/v1/audio/transcriptions`) when the
   model's `mmproj-*.gguf` is next to it (or given with `--mmproj`): images on Qwen3.5 4B /
   9B, Qwen3.8 27B, Qwen3.6 35B, Qwen4, Flash Next, Muse Glimmer and Inkling 2 Mini (one GPU); the encoders run on the GPU.
-- Constrained tool calls (Qwen and NemoChonk): while the model writes a tool call, only tokens that keep the call
-  valid for the tool's JSON schema are allowed (required arguments such as `path` cannot be left out, only known
-  keys); the content stays the model's choice. `ARC_TOOL_CONSTRAINT=0` turns it off; `ARC_LOG_TOOLCALLS=file.jsonl`
-  logs the raw text of every tool call.
+- Constrained tool calls (Qwen, NemoChonk and DeepSeek-V4.1) allow only tokens that keep a call valid for the
+  tool's JSON schema. Required arguments such as `path` cannot be left out. On DeepSeek-V4.1, the DSML block ends
+  the answer. `parallel_tool_calls: false` limits it to one call, and a named tool choice applies to every call.
+  `ARC_TOOL_CONSTRAINT=0` turns constraints off. `ARC_LOG_TOOLCALLS=file.jsonl` logs the raw text of every call.
 - During a prompt, streaming responses carry `: prefill N/M` progress comments (also shown in the web UI): one at once,
   with the part taken from the cache as N, then as the GPU finishes layers, at most ~7 a second (a split model: after
   each piece of the prompt).

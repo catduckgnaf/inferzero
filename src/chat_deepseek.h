@@ -8,12 +8,15 @@
 // their own: they are <tool_result> blocks of the user turn. A tool call is written as
 // <|DSML| calls><|DSML| invoke name="..."><|DSML| parameter name="..." string="true|false">VALUE.
 #pragma once
+#include "call_tags.h"
 #include "chat.h"
 #include "json.h"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace deepseek {
@@ -27,12 +30,16 @@ inline constexpr const char* kSystem = "<" DS_BAR "System" DS_BAR ">";
 inline constexpr const char* kUser = "<" DS_BAR "User" DS_BAR ">";
 inline constexpr const char* kAssistant = "<" DS_BAR "Assistant" DS_BAR ">";
 inline constexpr const char* kDsml = DS_DSML;  // (one token: tool_choice "none" never draws it)
+inline constexpr const char* kOpenHead = "<" DS_DSML;
+inline constexpr const char* kCloseHead = "</" DS_DSML;
 inline constexpr const char* kCalls = "<" DS_DSML " calls>";
 inline constexpr const char* kCallsEnd = "</" DS_DSML " calls>";
 inline constexpr const char* kInvoke = "<" DS_DSML " invoke name=\"";
 inline constexpr const char* kInvokeEnd = "</" DS_DSML " invoke>";
 inline constexpr const char* kParam = "<" DS_DSML " parameter name=\"";
 inline constexpr const char* kParamEnd = "</" DS_DSML " parameter>";
+inline constexpr const char* kTagEnd = "\">";
+inline constexpr CallTags kTags = {kInvoke, '"', true, kParam, "\" string=\"", kTagEnd, kParamEnd, kInvokeEnd, false};
 inline constexpr const char* kNlCalls = "\n\n<" DS_DSML " calls>";  // (as a call follows the answer's text)
 inline constexpr const char* kTools =
     "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing "
@@ -80,6 +87,24 @@ inline std::string qualified_name(const std::string& name, const Json& ns) {
   return n.empty() ? name : n + "::" + bare;
 }
 
+inline std::string tool_name(const Json& tool) {
+  const Json& fn = tool["function"].is_object() ? tool["function"] : tool;
+  return qualified_name(fn["name"].str(), tool["namespace"].is_null() ? fn["namespace"] : tool["namespace"]);
+}
+
+// A named choice can give the bare name. The forced prefix must use the spelling in the prompt.
+inline std::string forced_call(const Json& tools, const std::string& name, std::string& only) {
+  only.clear();
+  if (!name.empty()) {
+    for (const Json& t : tools.items()) {
+      const std::string full = tool_name(t);
+      if (name == full) { only = full; break; }
+      if (only.empty() && name == t["function"]["name"].str(t["name"].str())) only = full;
+    }
+  }
+  return std::string(kNlCalls) + "\n" + kInvoke + (only.empty() ? std::string() : only + kTagEnd + "\n");
+}
+
 inline std::string render_tools(const Json& tools) {
   std::string out = kTools;
   for (size_t i = 0; i < tools.size(); ++i) {
@@ -89,7 +114,7 @@ inline std::string render_tools(const Json& tools) {
     Json spec = Json::object();  // (the function as it was sent, its keys in their order, without the namespace)
     for (const auto& [k, v] : fn.entries())
       if (k != "namespace" && !(&fn == &tool && k == "type")) spec.set(k, v);
-    spec.set("name", qualified_name(fn["name"].str(), ns));
+    spec.set("name", tool_name(tool));
     if (ns.is_object() && !ns["description"].str().empty())
       spec.set("description", ns["description"].str() + "\n" + fn["description"].str());
     out += (i ? "\n" : "") + spec.dump(true);
@@ -134,8 +159,8 @@ inline std::string render_arguments(const Json& fn) {
   }
   std::string out;
   for (const auto& [k, v] : a.entries())
-    out += (out.empty() ? "" : "\n") + std::string(kParam) + k + "\" string=\"" + (v.is_string() ? "true" : "false") +
-           "\">" + (v.is_string() ? v.as_string() : v.dump(true)) + kParamEnd;
+    out += (out.empty() ? "" : "\n") + std::string(kParam) + k + kTags.param_end + (v.is_string() ? "true" : "false") +
+           kTagEnd + (v.is_string() ? v.as_string() : v.dump(true)) + kParamEnd;
   return out;
 }
 
@@ -224,9 +249,7 @@ inline std::string render(const Json& messages, const Json& tools, bool thinking
         out += std::string(kNlCalls) + "\n";
         for (const Json& tc : m["tool_calls"].items()) {
           const Json& fn = tc["function"];
-          const Json& ns = tc["namespace"].is_null() ? fn["namespace"] : tc["namespace"];
-          out += kInvoke + qualified_name(fn["name"].str(), ns) + "\">\n" + render_arguments(fn) + "\n" + kInvokeEnd +
-                 "\n";
+          out += kInvoke + tool_name(tc) + kTagEnd + "\n" + render_arguments(fn) + "\n" + kInvokeEnd + "\n";
         }
         out += kCallsEnd;
       }
@@ -248,31 +271,38 @@ struct Parsed {
   std::vector<chat::ToolCall> tool_calls;
 };
 
-// One call at s[i..), right after kInvoke; i: behind it. False: not complete (or not written as the format says)
-inline bool parse_invoke(const std::string& s, size_t& i, chat::ToolCall& tc) {
-  const std::string open = kParam, close = kParamEnd, end = kInvokeEnd;
-  size_t q = s.find("\">", i);
-  if (q == std::string::npos) return false;
-  tc.name = s.substr(i, q - i);
-  tc.arguments = Json::object();
-  for (size_t p = q + 2;;) {
-    while (p < s.size() && (s[p] == '\n' || s[p] == ' ')) ++p;
-    if (s.compare(p, end.size(), end) == 0) {
-      i = p + end.size();
-      return !tc.name.empty();
-    }
-    if (s.compare(p, open.size(), open) != 0) return false;
-    p += open.size();
-    static const std::string mid = "\" string=\"";
-    const size_t a = s.find(mid, p), b = a == std::string::npos ? a : s.find("\">", a + mid.size());
-    const size_t e = b == std::string::npos ? b : s.find(close, b + 2);
-    if (e == std::string::npos) return false;
-    const std::string val = s.substr(b + 2, e - b - 2);
+// Stop at the next invoke even if this one lost its closing tag. It must never borrow another call's parameters.
+inline bool parse_invoke(std::string_view s, chat::ToolCall& tc) {
+  auto take = [&](std::string_view tag) {
+    if (!s.starts_with(tag)) return false;
+    s.remove_prefix(tag.size());
+    return true;
+  };
+  auto name = [&](std::string& out, const char* end) {
+    const size_t n = s.find_first_of("\"<\n");
+    if (!n || n == s.npos) return false;
+    out = s.substr(0, n);
+    s.remove_prefix(n);
+    return take(end);
+  };
+  if (!name(tc.name, kTagEnd)) return false;
+  for (;;) {
+    while (!s.empty() && (s.front() == '\n' || s.front() == ' ')) s.remove_prefix(1);
+    if (take(kInvokeEnd)) return true;
+    std::string key;
+    if (!take(kParam) || !name(key, kTags.param_end)) return false;
+    const bool raw = take("true");
+    if ((!raw && !take("false")) || !take(kTagEnd)) return false;
+    const size_t e = s.find(kParamEnd);
+    if (e == s.npos) return false;
+    const auto body = s.substr(0, e);
+    if (body.find(kOpenHead) != s.npos || body.find(kCloseHead) != s.npos) return false;
+    const std::string val(body);
     Json v;
     // (a value that says it is JSON and is not: kept as text, so nothing is lost)
-    if (s.compare(a + mid.size(), b - a - mid.size(), "true") == 0 || !Json::try_parse(val, v)) v = Json(val);
-    tc.arguments.set(s.substr(p, a - p), v);
-    p = e + close.size();
+    if (raw || !Json::try_parse(val, v)) v = Json(val);
+    tc.arguments.set(key, std::move(v));
+    s.remove_prefix(e + strlen(kParamEnd));
   }
 }
 
@@ -304,16 +334,14 @@ inline Parsed parse(const std::string& s, bool thinking, bool final = true) {
   }
   r.content = t.substr(pos, c - pos);
   if (chat::ends_with(r.content, "\n\n")) r.content.resize(r.content.size() - 2);
-  size_t i = c + calls.size();
-  for (;;) {
-    size_t p = i;
-    while (p < t.size() && (t[p] == '\n' || t[p] == ' ')) ++p;
-    if (t.compare(p, invoke.size(), invoke) != 0) break;
-    p += invoke.size();
+  std::string_view block(t);
+  block.remove_prefix(c + calls.size());
+  block = block.substr(0, block.find(kCallsEnd));
+  for (size_t p = block.find(invoke); p != block.npos;) {
+    const size_t start = p + invoke.size();
+    p = block.find(invoke, start);
     chat::ToolCall tc;
-    if (!parse_invoke(t, p, tc)) break;
-    r.tool_calls.push_back(std::move(tc));
-    i = p;
+    if (parse_invoke(block.substr(start, p - start), tc)) r.tool_calls.push_back(std::move(tc));
   }
   if (final && r.tool_calls.empty()) r.content = t.substr(pos);
   return r;

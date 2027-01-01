@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **DeepSeek-V4.1 checks tool calls against their schemas.** The server checks names, required parameters, values
+  and the DSML string flag as it draws tokens. It skips a malformed call so later complete calls still reach the
+  client. A call cut short by the token limit stays out of the list. Thanks to manoreken2 for the contribution.
+
 - **The dense Qwen3.5, 3.6 and 3.8, and Qwen4 in Balanced: prompts 7 to 13 % faster on Arc B-series cards.** The
   DeltaNet layers take a prompt in blocks of 16 tokens on the matrix units. On a B580 a 4,096-token prompt goes from
   3,110 to 3,315 tok/s on Qwen4 UD-IQ4_XS in Balanced, its default mode, and from 2,144 to 2,422 on Qwen3.8 27B
