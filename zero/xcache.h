@@ -649,7 +649,8 @@ struct XCache {
     if (retake_) retake_();
     if (!budget)
       LOG_ERR("inferzero: the GPU ran out of memory (other programs use the shared GPU memory too): expert "
-              "cache reduced by %.2f GiB to %.2f GiB\n", bytes / 1073741824.0, cache_bytes / 1073741824.0);
+              "cache reduced by %.2f GiB to %.2f GiB, %zu experts in use moved\n", bytes / 1073741824.0,
+              cache_bytes / 1073741824.0, rescue.size() / 2);
     return true;
   }
 
