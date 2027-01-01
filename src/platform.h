@@ -41,6 +41,7 @@
 #include <sys/file.h>  // (flock: BuildLock)
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>  // (major, minor: AsyncFile::on_hard_disk)
 #include <sys/syscall.h>  // (SYS_ioprio_set: io_background_this_thread)
 #include <unistd.h>
 #ifndef __stdcall
@@ -292,6 +293,23 @@ class AsyncFile {
     return true;
 #endif
   }
+#ifndef _WIN32
+  // the open file lies on a disk that turns, by the kernel's flag for it (root: another folder, for the test). false
+  // too where there is none to read: a network or FUSE filesystem, or one over several disks (btrfs, ZFS)
+  bool on_hard_disk(const char* root = "/sys/dev/block") const {
+    struct stat st;
+    if (fd_ < 0 || fstat(fd_, &st) != 0) return false;
+    const std::string d = std::string(root) + "/" + std::to_string(major(st.st_dev)) + ":" +
+                          std::to_string(minor(st.st_dev));
+    for (const char* p : {"/queue/rotational", "/../queue/rotational"})  // (a partition's flag is its disk's)
+      if (FILE* f = fopen((d + p).c_str(), "re")) {
+        const int c = fgetc(f);
+        fclose(f);
+        return c == '1';
+      }
+    return false;
+  }
+#endif
   // waits for one of the n slots in ss to finish: its index in ss, or -1 (the wait failed)
   int wait_any(const int* ss, int n) {
 #ifdef _WIN32
