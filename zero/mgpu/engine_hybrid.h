@@ -189,8 +189,26 @@ struct Engine::Hybrid {
     }
     if (failed) throw std::runtime_error("ARC_HYBRID: a GPU's part failed: " + why);
   }
+  // ARC_HYBRID_X: how a product's outputs cross, 0 one copy a row (default), 1 one launch as half floats (not bit for
+  // bit; the draft head's only change drafts), 2 one launch as floats (the same bits). ARC_HYBRID_XP: which, a sum: 1 the
+  // input products, 2 the dense FFN layers, 4 the head, 8 the draft head (default 11: the head's logits stay floats)
+  static int xmode(Kind k) {
+    static const int v = getenv("ARC_HYBRID_X") ? atoi(getenv("ARC_HYBRID_X")) : 0;
+    static const int p = getenv("ARC_HYBRID_XP") ? atoi(getenv("ARC_HYBRID_XP")) : 11;
+    const int bit = k == Qkvz ? 1 : k == FfUp || k == FfDn ? 2 : k == Head ? 4 : k == DHead ? 8 : 0;
+    return (p & bit) && (v == 1 || v == 2) ? v : 0;
+  }
+  static const char* xdefs(int m) { return m == 1 ? "-DHX -DHX_F16" : "-DHX"; }
   // rows [off, off + n) of each of T_ outputs of ld floats, from the host buffer at `base` floats into d
-  static void get_rows(cl_mem h, size_t base, cl_mem d, size_t ld, size_t off, size_t n, int T_) {
+  static void get_rows(Engine& e, Kind kd, cl_mem h, size_t base, cl_mem d, size_t ld, size_t off, size_t n, int T_) {
+    if (const int m = xmode(kd); m && n && n % 128 == 0) {
+      cl_kernel k = e.kernel("ops", xdefs(m), "hx_get");
+      int b = (int)(base + off), l = (int)ld, o = (int)off;
+      set_args(k, 0, h, b, l, d, o, l);
+      size_t gws[2] = {n / 8, (size_t)T_}, lws[2] = {16, 1};
+      e.run("hyb_get", k, 2, gws, lws);
+      return;
+    }
     for (size_t t = 0; t < (size_t)T_ && n; ++t) copy(h, d, (base + t * ld + off) * 4, (t * ld + off) * 4, n * 4);
   }
   void put_input(Engine& e, const Card& me, int T_, int Mp_, int K = 0) {
@@ -207,6 +225,14 @@ struct Engine::Hybrid {
   // outputs crossed a slow link as single floats: a B50 on x2 took 108 us for a slice, one on x8 82)
   void put_rows(Engine& e, const char* name, const GpuWeight& w, cl_mem h, size_t base, size_t ld, size_t off) {
     e.linear(name, w, Mp, e.big_, w.N, 0, 0, a32);
+    if (const int m = xmode(kind); m && w.N % 128 == 0) {
+      cl_kernel k = e.kernel("ops", xdefs(m), "hx_put");
+      int n = w.N, b = (int)(base + off), l = (int)ld;
+      set_args(k, 0, e.big_, n, h, b, l);
+      size_t gws[2] = {(size_t)n / 8, (size_t)T}, lws[2] = {16, 1};
+      e.run("hyb_put", k, 2, gws, lws);
+      return;
+    }
     for (size_t t = 0; t < (size_t)T; ++t) copy(e.big_, h, t * w.N * 4, (base + t * ld + off) * 4, (size_t)w.N * 4);
   }
   void slices(Card& c) {
@@ -547,7 +573,7 @@ inline bool Engine::hyb_ffn(Layer& L, int T, int Mp) {
     const int ld = dn ? h.E : h.F;
     const auto rows = [&](int r) -> const Hybrid::Rows& { return dn ? h.cards[r]->ff_dn[L.il] : h.cards[r]->ff_up[L.il]; };
     if (rows(hyb_stage_).w.N) linear(dn ? "hyb_down" : "hyb_up", rows(hyb_stage_).w, Mp, dst, ld, rows(hyb_stage_).off, 0, true);
-    h.each_done(s, hyb_stage_, [&](int r) { Hybrid::get_rows(me.out_m, 0, dst, ld, rows(r).off, rows(r).w.N, T); });
+    h.each_done(s, hyb_stage_, [&](int r) { Hybrid::get_rows(*this, dn ? Hybrid::FfDn : Hybrid::FfUp, me.out_m, 0, dst, ld, rows(r).off, rows(r).w.N, T); });
   }
   return true;
 }
@@ -561,7 +587,7 @@ inline bool Engine::hyb_head(int T, int Mp) {
   const uint64_t s = h.post(Hybrid::Head, 0, T, Mp, hyb_stage_, true);
   if (me.head.N) linear("hyb_head", me.head, Mp, logits_, h.NV, me.head0, 0, true);
   h.each_done(s, hyb_stage_, [&](int r) {
-    Hybrid::get_rows(me.hout_m, 0, logits_, h.NV, h.cards[r]->head0, h.cards[r]->head.N, T);
+    Hybrid::get_rows(*this, Hybrid::Head, me.hout_m, 0, logits_, h.NV, h.cards[r]->head0, h.cards[r]->head.N, T);
   });
   if (Hybrid::timed()) zrt::sync();
   ++logits_gen_;  // (new rows in logits_, as linear() counts)
@@ -577,7 +603,7 @@ inline bool Engine::hyb_draft_head(int T, int Mp) {
   const uint64_t s = h.post(Hybrid::DHead, 0, T, Mp, hyb_stage_, true);
   if (me.dhead.N) linear("hyb_dhead", me.dhead, Mp, logits_, h.ND, me.dhead0, 0, true);
   h.each_done(s, hyb_stage_, [&](int r) {
-    Hybrid::get_rows(me.hout_m, 0, logits_, h.ND, h.cards[r]->dhead0, h.cards[r]->dhead.N, T);
+    Hybrid::get_rows(*this, Hybrid::DHead, me.hout_m, 0, logits_, h.ND, h.cards[r]->dhead0, h.cards[r]->dhead.N, T);
   });
   ++logits_gen_;
   return true;
@@ -611,10 +637,10 @@ inline bool Engine::hyb_qkvz(Layer& L, int T, int Mp, cl_mem bigc, cl_mem zc, bo
   h.each_done(s, hyb_stage_, [&](int r) {
     for (const Hybrid::Piece& p : h.cards[r]->layers[L.il]) {
       if (p.qkv_n > 0) {
-        Hybrid::get_rows(me.out_m, 0, bigc, h.C, p.off, p.qkv_n, T);
-        Hybrid::get_rows(me.out_m, (size_t)8 * h.C, zc, h.Di, 0, p.w.N - p.qkv_n, T);
+        Hybrid::get_rows(*this, Hybrid::Shexp, me.out_m, 0, bigc, h.C, p.off, p.qkv_n, T);
+        Hybrid::get_rows(*this, Hybrid::Shexp, me.out_m, (size_t)8 * h.C, zc, h.Di, 0, p.w.N - p.qkv_n, T);
       } else {
-        Hybrid::get_rows(me.out_m, p.z ? (size_t)8 * h.C : 0, p.z ? zc : bigc, p.z ? h.Di : h.C, p.off, p.w.N, T);
+        Hybrid::get_rows(*this, Hybrid::Qkvz, me.out_m, p.z ? (size_t)8 * h.C : 0, p.z ? zc : bigc, p.z ? h.Di : h.C, p.off, p.w.N, T);
       }
     }
   });

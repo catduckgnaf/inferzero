@@ -177,6 +177,33 @@ __kernel void expert_sum(__global float* x, __global const float* h, int W, int 
   for (int r = 1; r < W; ++r) v += h[(size_t)r * stride + j];
   x[j] = v;
 }
+// ARC_HYBRID_X: n floats of each row (n a multiple of 128) between a GPU's memory and the host buffer in one launch, by
+// block messages of 128 values a sub-group; as half floats with -DHX_F16. grid (n / 8, rows), local (16, 1).
+#ifdef HX
+#pragma OPENCL EXTENSION cl_khr_fp16 : enable
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void hx_put(__global const float* x, int ldx, __global uchar* h, int base, int ldh) {
+  const size_t g = (size_t)get_group_id(0) * 128, t = get_global_id(1);
+  const float8 v = as_float8(intel_sub_group_block_read8((__global const uint*)(x + t * ldx + g)));
+  const size_t at = (size_t)base + t * ldh + g;
+#ifdef HX_F16
+  intel_sub_group_block_write_us8((__global ushort*)h + at, as_ushort8(convert_half8_rte(v)));
+#else
+  intel_sub_group_block_write8((__global uint*)h + at, as_uint8(v));
+#endif
+}
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void hx_get(__global const uchar* h, int base, int ldh, __global float* x, int off, int ldx) {
+  const size_t g = (size_t)get_group_id(0) * 128, t = get_global_id(1);
+  const size_t at = (size_t)base + t * ldh + g;
+#ifdef HX_F16
+  const float8 v = convert_float8(as_half8(intel_sub_group_block_read_us8((__global const ushort*)h + at)));
+#else
+  const float8 v = as_float8(intel_sub_group_block_read8((__global const uint*)h + at));
+#endif
+  intel_sub_group_block_write8((__global uint*)(x + off + t * ldx + g), as_uint8(v));
+}
+#endif
 __kernel void dfl_add(__global float* x, __global const float* y, int E) {
   const size_t j = (size_t)get_global_id(1) * E + get_global_id(0);
   x[j] += y[j];
