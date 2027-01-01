@@ -976,6 +976,7 @@ struct ExpertStore {
         const int s = w ? w : slots[0].id;  // (a caller's own slot is 0 or kQD, a thread's between them)
         if (af_.start(s, r.dst, (uint32_t)L.rec, L.off + (uint64_t)r.expert * L.rec) && af_.finish(s)) {
           bytes_read += L.rec;
+          if (turned(r.layer)) turn((uint8_t*)r.dst, r.layer);  // (the other threads read on meanwhile)
         } else {
           const std::string why = "expert read failed (" + std::to_string(af_.error(s)) + ")";
           if (!zero_failed) throw ExpertReadError(why);
@@ -989,6 +990,7 @@ struct ExpertStore {
     size_t next = 0, done = 0;
     int busy = 0;
     size_t of[2 * kQD] = {};  // (slot -> the request it reads)
+    std::vector<size_t> unturned;  // (read, not turned yet)
     auto issue = [&](int s) {
       Slot& sl = slots[s];
       while (next < reqs.size()) {
@@ -1012,6 +1014,12 @@ struct ExpertStore {
       while (done < reqs.size()) {
         int ids[kQD], map[kQD], n = 0;
         for (int s = 0; s < kQD; ++s) if (slots[s].busy) ids[n] = slots[s].id, map[n++] = s;
+        // (turned while the other reads are in flight; what comes in faster than that, by all threads below)
+        while (!unturned.empty() && !af_.ready(ids, n)) {
+          const Req& r = reqs[unturned.back()];
+          unturned.pop_back();
+          turn((uint8_t*)r.dst, r.layer);
+        }
         const int w = af_.wait_any(ids, n);
         if (w < 0) throw ExpertReadError("expert read: wait failed (" + std::to_string(af_.error()) + ")");
         const int s = map[w];
@@ -1022,6 +1030,7 @@ struct ExpertStore {
         slots[s].busy = false;
         --busy;
         ++done;
+        if (turned(reqs[of[s]].layer)) unturned.push_back(of[s]);
         g_expert_reads_done.fetch_add(1, std::memory_order_relaxed);  // (a sign of life for a split model's waits)
         if (next < reqs.size()) issue(s);
       }
@@ -1036,12 +1045,9 @@ struct ExpertStore {
       throw;
     }
     reads += reqs.size();
-    if (!turn_rb.empty()) {
-      const int n = (int)reqs.size();
-#pragma omp parallel for schedule(dynamic, 1) if (n > 2)
-      for (int i = 0; i < n; ++i)
-        if (turned(reqs[i].layer)) turn((uint8_t*)reqs[i].dst, reqs[i].layer);
-    }
+    const int late = (int)unturned.size();
+#pragma omp parallel for schedule(dynamic, 1) if (late > 2)
+    for (int i = 0; i < late; ++i) turn((uint8_t*)reqs[unturned[i]].dst, reqs[unturned[i]].layer);
   }
   void zero_record(const Req& r, const std::string& why) {
     memset(r.dst, 0, layers[r.layer].rec);

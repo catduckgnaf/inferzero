@@ -305,6 +305,17 @@ class AsyncFile {
     return n > 0 ? 0 : -1;  // (every read finished in start)
 #endif
   }
+  // whether wait_any would return at once (on Linux it always does)
+  bool ready(const int* ss, int n) const {
+#ifdef _WIN32
+    HANDLE evs[kMaxSlots];
+    for (int i = 0; i < n; ++i) evs[i] = ev_[ss[i]];
+    return WaitForMultipleObjects((DWORD)n, evs, FALSE, 0) != WAIT_TIMEOUT;
+#else
+    (void)ss, (void)n;
+    return true;
+#endif
+  }
   // the finished read on slot s: true when it read everything it asked for
   bool finish(int s) {
 #ifdef _WIN32
