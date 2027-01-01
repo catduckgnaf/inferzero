@@ -506,8 +506,8 @@ struct GpuDefaults {
   // Xe-LPG without XMX (DP4a) since 2026-12-27
   bool moe_one_fast = false;
   // ... from records whose rows lie side by side, IQ4_XS and Q4_K on 16-lane XMX with cores of 64 threads (ARC_MOE_XM,
-  // expert_xm.h; KL-checked, not bit for bit), where every expert is on the GPU or in RAM (moe_xm_room): opt-in until a
-  // B580's runs decide
+  // expert_xm.h; KL-checked, not bit for bit), where the GPU holds most experts or the RAM every one (moe_xm_room):
+  // opt-in until a B580's runs decide
   bool moe_xm = false;
   // Qwen4's precise mode: the same experts with their two residuals, and the larger dense products in H8 with the
   // weights in two int8 planes, three products in one launch (ARC_MOE_ONE, ARC_H8_DENSE, ARC_H8_W2=2 by default there;

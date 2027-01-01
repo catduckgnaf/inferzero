@@ -48,14 +48,20 @@
     if (!e) return gemm_defaults().moe_xm ? kXmByRoom : kXmNever;
     return atoi(e) == 0 ? kXmNever : atoi(e) == 2 ? kXmByRoom : kXmAlways;
   }
-  // Where kXmByRoom takes them, nullptr elsewhere. cache: the bytes the expert cache may have. One token's gain shows
-  // only without misses, a prompt's also where the card streams; a tier that holds only what the cache drops lost
+  // (the share of the experts on the GPU from which fewer than 5 % of a token's layers wait for a copy: the routes of
+  //  1,000 tokens Qwen4 wrote after 4,096, replayed through the cache's rule: code 5.2 % of the layers at 80 %, 4.7 at
+  //  81, 54 at 40; prose 3.7, 3.4, 45. --ctx auto leaves them ~90 % on 24 and 32 GB)
+  static constexpr double kXmShare = 0.81;
+  // Where kXmByRoom takes them, empty elsewhere. cache: the bytes the expert cache may have. One token's gain shows
+  // only with few misses, a prompt's also where the card streams; a tier that holds only what the cache drops lost
   // 2.6 % of generation on a B580 (11 GB of RAM) and keeps the shared tiles
-  const char* moe_xm_room(const XCache& x, uint64_t cache) const {
-    if (x.share_of(cache) >= 1.0) return "every expert fits on the GPU";
+  std::string moe_xm_room(const XCache& x, uint64_t cache) const {
+    const double share = x.share_of(cache);
+    if (share >= kXmShare)
+      return "the GPU holds " + std::to_string((int)(100 * std::min(share, 1.0))) + " % of the experts";
     if (!x.st.complement() && x.st.ram_cap() >= xtier_share(x))
       return "the RAM tier holds every expert the GPU does not";
-    return nullptr;
+    return "";
   }
   // (why none of this model's experts can take them on this GPU in this mode, nullptr: they can; a dry load, which
   //  checks no XMX, goes by what the GPU says it has)
@@ -103,7 +109,7 @@
         x.st.set_complement(xtier_complement(x, ram));
       }
       const uint64_t used = gpu_bytes + bytes + (uint64_t)driver_slack(), all = device_mem();
-      if (!moe_xm_room(x, all > used ? all - used : 0)) return 0;
+      if (moe_xm_room(x, all > used ? all - used : 0).empty()) return 0;
     }
     return bytes;
   }
@@ -118,7 +124,7 @@
       return;
     }
     // (not even the whole card would do: no kernel is built for it)
-    if (mode == kXmByRoom && !moe_xm_room(*xc_, device_mem())) return moe_xm_no_room();
+    if (mode == kXmByRoom && moe_xm_room(*xc_, device_mem()).empty()) return moe_xm_no_room();
     auto& st = xc_->st;
     std::vector<std::array<uint32_t, 3>> rb(st.layers.size(), {0u, 0u, 0u});
     int n = 0;
@@ -159,8 +165,8 @@
       LOG_INF("inferzero: %d layers' experts with one scale a row, their records turned (ARC_MOE_XM)\n", n);
   }
   void moe_xm_no_room() const {
-    LOG_INF("inferzero: the experts stay on the shared tiles: neither the GPU nor the RAM tier holds them all "
-            "(ARC_MOE_XM)\n");
+    LOG_INF("inferzero: the experts stay on the shared tiles: the GPU holds under %d %% of them, the RAM tier not all "
+            "(ARC_MOE_XM)\n", (int)(100 * kXmShare + 0.5));
   }
   // kXmByRoom, once the weights and buffers are there and before the cache takes its room (size_expert_cache): cache
   // is what it would get. False: taken back, the records stay as in the file and the scales' buffers are free again,
@@ -168,10 +174,10 @@
   bool moe_turn_by_room(uint64_t cache) {
     auto& st = xc_->st;
     if (st.turn_rb.empty() || moe_xm_mode() != kXmByRoom) return true;
-    if (const char* why = moe_xm_room(*xc_, cache)) {
+    if (const std::string why = moe_xm_room(*xc_, cache); !why.empty()) {
       const auto n = std::count_if(st.turn_rb.begin(), st.turn_rb.end(), [](const auto& r) { return r[0] != 0; });
       LOG_INF("inferzero: %d layers' experts with one scale a row, their records turned: %s (ARC_MOE_XM)\n", (int)n,
-              why);
+              why.c_str());
       return true;
     }
     st.turn_rb.clear();
