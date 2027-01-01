@@ -375,7 +375,7 @@ ARC_MOE_X8	the experts	yes	sweep,kind	catalog + tuner
 ARC_MOE_XE	the experts	yes	kind	with ARC_MOE_XM: a prompt tile in one work-group; =0 four launches
 ARC_MOE_XEMU	tests	no	docs	stays hidden: test / log / profile
 ARC_MOE_XGROUP	the experts	yes	kind	catalog + tuner
-ARC_MOE_XM	the experts	yes	kind	opt-in (KL-checked): Qwen4's fast mode with one scale a row on 16-lane XMX; a B580 to measure, then the B-series and the Arc 140V / 130V; =2 only where the GPU or the RAM tier holds every expert
+ARC_MOE_XM	the experts	yes	kind	the default on 16-lane XMX since 2027-01-02 (KL-checked): Qwen4's fast mode with one scale a row; =0 the shared tiles
 ARC_MOE_XS	the experts	yes	kind	with ARC_MOE_XM: a chunk's shared expert the same way; =0 the dense layer's products
 ARC_MOE_XUNPACK	the experts	yes	kind	catalog + tuner
 ARC_MOE_XUNPACK_NT	the experts	yes	kind	catalog + tuner

@@ -423,8 +423,8 @@ $overrides["MOE_ADDR"] = "opt-in, discrete cards (bit for bit: one token's exper
   "or as arguments, not over PCIe): the A770 and the B-series to measure, then the default where it wins"
 $overrides["MOE_ONE_T8"] = "on on Alchemist and the iGPUs with 8-lane XMX since 2026-12-28 (bit for bit; an A770, " +
   "Qwen4 balanced pp4096 +0.8 to +1.4 %); the 16-lane kinds and Xe-LPG to time"
-$overrides["MOE_XM"] = "opt-in (KL-checked): Qwen4's fast mode with one scale a row on 16-lane XMX; a B580 to " +
-  "measure, then the B-series and the Arc 140V / 130V; =2 only where the GPU or the RAM tier holds every expert"
+$overrides["MOE_XM"] = "the default on 16-lane XMX since 2027-01-02 (KL-checked): Qwen4's fast mode with one " +
+  "scale a row; =0 the shared tiles"
 $overrides["MOE_XE"] = "with ARC_MOE_XM: a prompt tile in one work-group; =0 four launches"
 $overrides["MOE_XS"] = "with ARC_MOE_XM: a chunk's shared expert the same way; =0 the dense layer's products"
 $overrides["HC_XM"] = "opt-in (KL-checked): Qwen4's fast mode, the mixers in 16-bit floats on 16-lane XMX; a B580 to " +

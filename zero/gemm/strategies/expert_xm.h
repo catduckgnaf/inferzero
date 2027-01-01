@@ -12,9 +12,7 @@
 //
 // The records are turned as they are read (ExpertStore::turn), and no other kernel reads a turned record. So
 // moe_turn_setup decides once, before the first record is read and after the XMX check, and a layer it turned takes
-// the kernels here in every pass. ARC_MOE_XM=2 (moe_turn_by_room) takes them back where too many experts are read from
-// the SSD, before the cache is made, so still before the first record. The mode is the engine's own
-// (a server's variant is an engine and cache of its own)
+// the kernels here in every pass. The mode is the engine's own (a server's variant is an engine and cache of its own)
 
   // layer -> its rows' scales, halves: gate and up [NE][2][F], then down [NE][E]
   std::vector<cl_mem> xm_rows_;
@@ -23,6 +21,7 @@
   cl_mem xm_ids_ = nullptr;  // (xm_rows: its experts' addresses [NE], then their numbers)
   cl_mem xm_span_ = nullptr;
   cl_mem xm_a1_ = nullptr;  // (a small pass's FFN input with one scale a row: 8 rows of int8, then their scales)
+  bool xm_four_ = false;    // (a prompt's tiles in four launches: ARC_MOE_XE=0, or xe_mm spills with this driver)
   bool xe_done_ = false;    // (this chunk's outputs are in my_ already)
   bool xs_done_ = false;    // (msh_ holds halves: moe_xm_combine)
 
@@ -41,27 +40,9 @@
   size_t xm_groups() const { return std::max<size_t>(1, zrt::cores64()); }
   size_t xm_rows_dn() const { return (size_t)hp.n_expert * 2 * hp.n_ff_exp * 2; }  // (the down's scales in xm_rows_)
 
-  // (kXmByRoom: a kind's default, and ARC_MOE_XM=2)
-  enum XmMode { kXmNever, kXmAlways, kXmByRoom };
-  XmMode moe_xm_mode() const {
+  bool moe_xm_on() const {  // (the kind's default or the switch)
     static const char* const e = getenv("ARC_MOE_XM");
-    if (!e) return gemm_defaults().moe_xm ? kXmByRoom : kXmNever;
-    return atoi(e) == 0 ? kXmNever : atoi(e) == 2 ? kXmByRoom : kXmAlways;
-  }
-  // (the share of the experts on the GPU from which fewer than 5 % of a token's layers wait for a copy: the routes of
-  //  1,000 tokens Qwen4 wrote after 4,096, replayed through the cache's rule: code 5.2 % of the layers at 80 %, 4.7 at
-  //  81, 54 at 40; prose 3.7, 3.4, 45. --ctx auto leaves them ~90 % on 24 and 32 GB)
-  static constexpr double kXmShare = 0.81;
-  // Where kXmByRoom takes them, empty elsewhere. cache: the bytes the expert cache may have. One token's gain shows
-  // only with few misses, a prompt's also where the card streams; a tier that holds only what the cache drops lost
-  // 2.6 % of generation on a B580 (11 GB of RAM) and keeps the shared tiles
-  std::string moe_xm_room(const XCache& x, uint64_t cache) const {
-    const double share = x.share_of(cache);
-    if (share >= kXmShare)
-      return "the GPU holds " + std::to_string((int)(100 * std::min(share, 1.0))) + " % of the experts";
-    if (!x.st.complement() && x.st.ram_cap() >= xtier_share(x))
-      return "the RAM tier holds every expert the GPU does not";
-    return "";
+    return e && *e ? atoi(e) != 0 : gemm_defaults().moe_xm;
   }
   // (why none of this model's experts can take them on this GPU in this mode, nullptr: they can; a dry load, which
   //  checks no XMX, goes by what the GPU says it has)
@@ -91,40 +72,32 @@
   size_t xm_layer_bytes() const { return xm_rows_dn() + (size_t)hp.n_expert * hp.n_embd * 2; }
   size_t xm_ids_bytes() const { return (size_t)hp.n_expert * 12; }
   size_t xm_a1_bytes() const { return 8 * (size_t)hp.n_embd + 64; }
+  // (xm_mm reads its rows in sixteens, up to 15 rows of 32 bytes past the last tile's: the bytes mhq_ has for them
+  //  behind its rows, alloc_buffers; my_ is four times what its rows take)
+  static constexpr size_t kXmPast = 512;
+  size_t xm_past() const { return xc_ && !xc_->st.turn_rb.empty() ? kXmPast : 0; }
   // What moe_turn_setup will allocate, for a dry load (--ctx auto, --plan-for): 0 where the shared tiles will run
   uint64_t moe_xm_plan_bytes() {
-    const XmMode mode = moe_xm_mode();
-    if (mode == kXmNever || moe_xm_refused()) return 0;
+    if (!moe_xm_on() || moe_xm_refused()) return 0;
     XCache x;
     plan_cache_layout(x);
     uint64_t n = 0;
     for (size_t l = 0; l < x.st.layers.size(); ++l) n += moe_xm_layer(x.st, l);
-    if (!n) return 0;
-    const uint64_t bytes = n * xm_layer_bytes() + xm_ids_bytes() + xm_a1_bytes();
-    if (mode == kXmByRoom) {
-      std::string note;
-      const uint64_t ram = xram_size(x, note);
-      if (ram >= (1ull << 30)) {  // (as plan_expert_cache: the tier's table only)
-        x.st.set_ram(ram);
-        x.st.set_complement(xtier_complement(x, ram));
-      }
-      const uint64_t used = gpu_bytes + bytes + (uint64_t)driver_slack(), all = device_mem();
-      if (moe_xm_room(x, all > used ? all - used : 0).empty()) return 0;
-    }
-    return bytes;
+    return n ? n * xm_layer_bytes() + xm_ids_bytes() + xm_a1_bytes() + kXmPast : 0;
+  }
+  // (these kernels' inline code changes values in place, so none may spill: kernel_spill, clrt.h)
+  static void xm_sound(cl_kernel k, const char* name) {
+    if (kernel_spill(k)) throw std::runtime_error(std::string(name) + " spills");
   }
   // Which layers' records are turned: called once, after init_xmx and before the expert cache's first read. Anything
   // that reads a record another way (the CPU's experts, ARC_XHOST=1, the debug check, kept decoded copies, a split
   // model) leaves them all as the file has them
   void moe_turn_setup() {
-    const XmMode mode = xc_ ? moe_xm_mode() : kXmNever;
-    if (mode == kXmNever) return;
+    if (!xc_ || !moe_xm_on()) return;
     if (const char* why = moe_xm_refused()) {
       if (getenv("ARC_MOE_XM")) LOG_WRN("inferzero: ARC_MOE_XM: not taken (%s)\n", why);
       return;
     }
-    // (not even the whole card would do: no kernel is built for it)
-    if (mode == kXmByRoom && moe_xm_room(*xc_, device_mem()).empty()) return moe_xm_no_room();
     auto& st = xc_->st;
     std::vector<std::array<uint32_t, 3>> rb(st.layers.size(), {0u, 0u, 0u});
     int n = 0;
@@ -132,22 +105,23 @@
       if (moe_xm_layer(st, l)) rb[l] = {1088u, 1088u, 288u}, ++n;
     if (!n) return;
     try {  // (every kernel a turned layer can need, built before a record is turned)
-      for (const char* d : {"-DXM_ROWS -DXM_PL -DXM_GU", "-DXM_ROWS -DXM_PL"}) xm_kernel("xm_rows", d);
+      for (const char* d : {"-DXM_ROWS -DXM_PL -DXM_GU", "-DXM_ROWS -DXM_PL"}) xm_sound(xm_kernel("xm_rows", d), "xm_rows");
       for (int T : {1, 2, 4, 8}) {
-        xm_kernel("xm_gu1", xm_gu1_defs(T), false);
-        xm_kernel("xm_dn1", xm_tmx(T), T > 2);
+        xm_sound(xm_kernel("xm_gu1", xm_gu1_defs(T), false), "xm_gu1");
+        xm_sound(xm_kernel("xm_dn1", xm_tmx(T), T > 2), "xm_dn1");
       }
       if (moe_addr() & 2) {
-        xm_kernel("xm_gu1", xm_gu1_defs(1) + " -DXM_XD", false);
-        xm_kernel("xm_dn1", xm_tmx(1) + " -DXM_XD", false);
+        xm_sound(xm_kernel("xm_gu1", xm_gu1_defs(1) + " -DXM_XD", false), "xm_gu1");
+        xm_sound(xm_kernel("xm_dn1", xm_tmx(1) + " -DXM_XD", false), "xm_dn1");
       }
       for (const char* k : {"moe_row_quant", "moe_route1"}) xm_row_kernel(k);
       xm_kernel("xm_scale", "-DXM_SMALL");
       for (const char* d : {"-DXM_SMALL", "-DXM_SMALL -DXM_SHH"}) xm_kernel("xm_combine", d);
-      xe_kernel("xe_mm");
-      for (const char* k : {"xs_stage", "xs_mm"}) xe_kernel(k, "-DXE_SH");
-      if (!moe_xe_env()) {
-        for (const char* d : {"-DXM_MM -DXM_PL -DXM_GU", "-DXM_MM -DXM_PL"}) xm_kernel("xm_mm", d);
+      for (const char* k : {"xs_stage", "xs_mm"}) xm_sound(xe_kernel(k, "-DXE_SH"), k);
+      // (xe_mm takes all 256 registers: ocloc 26.40 spills one on the B390)
+      xm_four_ = !moe_xe_env() || kernel_spill(xe_kernel("xe_mm"));
+      if (xm_four_) {
+        for (const char* d : {"-DXM_MM -DXM_PL -DXM_GU", "-DXM_MM -DXM_PL"}) xm_sound(xm_kernel("xm_mm", d), "xm_mm");
         for (const char* k : {"xm_gather", "xm_quant"}) xm_kernel(k, "-DXM_SMALL");
       }
     } catch (const std::exception& e) {
@@ -165,31 +139,8 @@
     xm_ids_ = buf(xm_ids_bytes());
     xm_a1_ = buf(xm_a1_bytes());
     st.turn_rb = std::move(rb);
-    if (mode == kXmAlways)
-      LOG_INF("inferzero: %d layers' experts with one scale a row, their records turned (ARC_MOE_XM)\n", n);
-  }
-  void moe_xm_no_room() const {
-    LOG_INF("inferzero: the experts stay on the shared tiles: the GPU holds under %d %% of them, the RAM tier not all "
-            "(ARC_MOE_XM)\n", (int)(100 * kXmShare + 0.5));
-  }
-  // kXmByRoom, once the weights and buffers are there and before the cache takes its room (size_expert_cache): cache
-  // is what it would get. False: taken back, the records stay as in the file and the scales' buffers are free again,
-  // so the cache is sized anew
-  bool moe_turn_by_room(uint64_t cache) {
-    auto& st = xc_->st;
-    if (st.turn_rb.empty() || moe_xm_mode() != kXmByRoom) return true;
-    if (const std::string why = moe_xm_room(*xc_, cache); !why.empty()) {
-      const auto n = std::count_if(st.turn_rb.begin(), st.turn_rb.end(), [](const auto& r) { return r[0] != 0; });
-      LOG_INF("inferzero: %d layers' experts with one scale a row, their records turned: %s (ARC_MOE_XM)\n", (int)n,
-              why.c_str());
-      return true;
-    }
-    st.turn_rb.clear();
-    for (cl_mem& m : xm_rows_) free_buf(m);
-    xm_rows_.clear(), xm_done_.clear();
-    free_buf(xm_ids_), free_buf(xm_a1_);
-    moe_xm_no_room();
-    return false;
+    LOG_INF("inferzero: %d layers' experts with one scale a row, their records turned (ARC_MOE_XM)%s\n", n,
+            xm_four_ ? ", a prompt's tiles in four launches (ARC_MOE_XE)" : "");
   }
 
   // The scales of this layer's experts that have none yet. kXmUse: before the layer's kernels, its experts in a slot
@@ -358,7 +309,7 @@
       size_t gws[1] = {((size_t)T + 15) / 16 * 16}, lws[1] = {16};
       run("moe_gather", k, 1, gws, lws);
     }
-    if (moe_xe_env()) return moe_xe(L, T, fs);
+    if (!xm_four_) return moe_xe(L, T, fs);
     if (!xm_span_) xm_span_ = buf((size_t)slots_ * 8);
     cl_kernel k = xm_kernel("xm_gather", "-DXM_SMALL");
     set_args(k, 0, aq_, asct_, stok_, mtiles_, my_, xm_span_);

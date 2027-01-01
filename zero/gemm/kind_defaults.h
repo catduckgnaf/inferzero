@@ -515,8 +515,8 @@ struct GpuDefaults {
   // Xe-LPG without XMX (DP4a) since 2026-12-27
   bool moe_one_fast = false;
   // ... from records whose rows lie side by side, IQ4_XS and Q4_K on 16-lane XMX with cores of 64 threads (ARC_MOE_XM,
-  // expert_xm.h; KL-checked, not bit for bit), where the GPU holds most experts or the RAM every one (moe_xm_room):
-  // opt-in until a B580's runs decide
+  // expert_xm.h; KL-checked, not bit for bit): the B-series (a B580) and, by architecture, Lunar and Panther Lake
+  // since 2027-01-02
   bool moe_xm = false;
   // Qwen4's mixers in fast mode in 16-bit floats, their rows laid side by side at load (ARC_HC_XM, mixer_xm.h;
   // KL-checked, not bit for bit): the B-series (a B580) and, by architecture, Lunar and Panther Lake since 2027-01-01
@@ -798,7 +798,7 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   //  152.1 -> 149.1. The iGPUs with XMX by architecture)
   d.gdn_slots = k == Kind::XeLPG || x8 || x16;
   d.h8_out = (x8 || x16) && dpas;
-  d.hc_xm = x16 && dpas, d.gdn_xm = x16 && dpas;
+  d.hc_xm = d.gdn_xm = d.moe_xm = x16 && dpas;
   d.vit_xmx = e.vit_xmx, d.vit_attn_xmx = e.vit_attn_xmx;
   d.f32_xmx = x16;
   // (2026-12-24: at the 1,280 threads of the B580 and B60; 2026-12-25: also at the 1,024 threads of a Pro B50,
