@@ -382,6 +382,8 @@ ARC_MOE_XW8	the experts	yes	sweep,kind	catalog + tuner
 ARC_MOE_XW8_TEST	tests	no	kind	stays hidden: test / log / profile
 ARC_MT_STACK	the generation GEMVs and the head	yes	kind	the default on Alchemist since 2026-12-19 (bit for bit: two A770s +2.3-5.5 % with MTP on the 35B MoE models, #228) and the B-series since 2026-12-22 (two B70s +2.6 % / +1 %, #122); other kinds to measure before default
 ARC_MTP_AUTO	drafting	no	docs	stays: the server's drafting guard, on by default since 2026-12-10 (a slot drafts only while drafting is faster than plain decoding, measured per slot); =0 drafts at every step, as before
+ARC_MTP_FIRST_P	drafting	no	kind	opt-in (the text the same: a first draft the MTP block gives less than this probability is not checked, one chat alone)
+ARC_MTP_PTRACE	drafting	no	kind	stays hidden: test / log / profile
 ARC_MTP_TRACE	drafting	no	docs	registry row
 ARC_MTP_VOCAB	drafting	no	user,kind,test	stays: a user option
 ARC_MTP_VOCAB_TIER	drafting	no	kind	opt-in (2-hit non-ASCII full-head fallback for ARC_MTP_VOCAB, per slot; bit for bit)

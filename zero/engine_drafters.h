@@ -1488,6 +1488,32 @@
     return hp.streams() ? 3 : hp.moe ? 5 : hp.n_embd >= 5120 ? 7 : hp.n_embd <= 2560 ? 3 : 2;
   }
   int max_drafts() const { return std::clamp(opt.mtp_drafts, 2, kMaxDrafts); }
+  // ARC_MTP_FIRST_P=x (opt-in): a first draft the block gives less than x is not checked, the token runs alone. A
+  // checked row that is rejected costs its part of the pass; the text is the same either way. Only where the caller can
+  // take a step without drafts (first_gate: a chat on its own, not a pass of several)
+  static double mtp_first_p() {
+    static const double v = getenv("ARC_MTP_FIRST_P") ? std::clamp(atof(getenv("ARC_MTP_FIRST_P")), 0.0, 1.0) : 0.0;
+    return v;
+  }
+  bool first_gate = false;
+  // ARC_MTP_PTRACE=1 (a test): a line a pass: ms since the last one, rows, drafts accepted, the block's probability of
+  // each draft (none: copied drafts)
+  static bool mtp_ptrace() {
+    static const bool v = getenv("ARC_MTP_PTRACE") && atoi(getenv("ARC_MTP_PTRACE")) != 0;
+    return v;
+  }
+  std::vector<float> ptrace_;
+  std::chrono::steady_clock::time_point ptrace_t_ = std::chrono::steady_clock::now();
+  void ptrace_line(int rows, int accepted) {
+    const auto t = std::chrono::steady_clock::now();
+    std::string s;
+    char b[16];
+    for (float p : ptrace_) snprintf(b, sizeof b, " %.3f", p), s += b;
+    zlog::eprintf("MTP_P %.2f %d %d%s\n", std::chrono::duration<double, std::milli>(t - ptrace_t_).count(), rows,
+                  accepted, s.c_str());
+    ptrace_t_ = t;
+    ptrace_.clear();
+  }
   // The MTP block's KV rows of the pending accepted drafts and of `tok`, as its own drafts would write them, when
   // another drafter (DFlash2, copy drafting) drafts this step: the block attends to every position once it drafts again
   // (without the rows: stale memory)
@@ -1551,6 +1577,7 @@
                         TpMirror::kNone, 0);
     const PartScope part(*this, kDraft);
     copy_used_ = false;
+    ptrace_.clear();
     if (dsp_) return dsp_draft(tok, max_drafts);  // (Inkling 2's DSpark drafter, zero/engine_dspark.h)
     if (hist && copy_on()) {
       const int md = std::clamp(max_drafts, 1, std::min(this->max_drafts(), std::max(1, ctx - pos - 1)));
@@ -1608,8 +1635,17 @@
       const int local_id = dh ? draft_ids_[at] : (int)at;
       const int d = tp_on() ? mtp_global_argmax(mx, local_id, dh) : local_id;
       drafts.push_back(d);
-      if ((int)drafts.size() >= max_drafts) break;
+      const bool full = (int)drafts.size() >= max_drafts;
+      const bool gate = k == 0 && first_gate && !tp_on() && mtp_first_p() > 0;
+      if (full && !gate && !mtp_ptrace()) break;
       const double z = logit_scan::exp_sum(mtp_logits_host_.data(), nl, mx);
+      if (mtp_ptrace()) ptrace_.push_back((float)(1.0 / z));
+      if (gate && 1.0 / z < mtp_first_p()) {
+        drafts.clear();
+        if (mtp_ptrace()) ptrace_line(1, 0);  // (its ms: up to here, the token's own pass is in the next line's)
+        break;
+      }
+      if (full) break;
       // A vocab-sharded head has only a local softmax denominator; making this decision
       // per shard can desynchronize the next draft collective. Keep all TP ranks in lockstep.
       if (!tp_on() && 1.0 / z < mtp_min_p()) break;  // not confident: verify one draft only
@@ -1690,6 +1726,7 @@
     vrows_ = false;
     const int nd = (int)last_drafts_.size();
     accepted = std::clamp(accepted, 0, nd);
+    if (mtp_ptrace() && has_mtp) ptrace_line(1 + nd, accepted);
     for (auto& L : layers_) {
         if (!hp.recurrent(L.il)) continue;
         if (hp.mamba2) {
