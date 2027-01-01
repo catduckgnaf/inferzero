@@ -320,6 +320,7 @@ ARC_MOE_COMBINE	the experts	yes	kind	opt-in everywhere (bit for bit, barrier-fre
 ARC_MOE_DN_QIN	the experts	yes	kind	alias of ARC_MOE_PLAN's qin= (a one-line note); retire after a release
 ARC_MOE_DPASW	the experts	yes	sweep,kind	catalog + tuner
 ARC_MOE_FOUR_SEQ	the experts	yes	kind	the default on Alchemist and the 140T since 2026-12-26 (bit for bit: the DP4a expert tile of the types with four scales a 64 values, 16 tokens at a time; an A770 +10 % at 4K); a 245K's iGPU slower: off there
+ARC_MOE_FP4_U	the experts	yes	docs	opt-in (bit for bit: MXFP4 experts' codes unpacked by arithmetic, no look-up table, in a 1-8 token pass)
 ARC_MOE_G	the experts	yes	docs	catalog + tuner
 ARC_MOE_GEMM_MIN	the experts	yes	kind,test	catalog + tuner
 ARC_MOE_GEMM_PAD	the experts	yes	sweep,kind	catalog + tuner

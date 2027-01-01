@@ -571,7 +571,11 @@ std::string expert_q2f_defs(const gemm::ExpertParams& x) const {
   return x.q2f ? " -DQ2F" + q2_defs_ + " -DQ2M=" + std::to_string(q2m_hq_) + " -DQ2MS=" + std::to_string(q2m_sc_ / 4)
                : std::string();
 }
+// ... and MXFP4's codes unpacked by arithmetic in the vector decoder of a 1-8 token pass's experts (decode.cl vblock
+// -DFP4_U; the same words): ARC_MOE_FP4_U=1, opt-in; else the four tables
 static std::string expert_nv_defs(const gemm::ExpertParams& x, uint32_t t) {
+  static const bool u = getenv("ARC_MOE_FP4_U") && atoi(getenv("ARC_MOE_FP4_U")) == 1;
+  if (t == GGML_MXFP4 && u) return " -DFP4_U";
   return t == GGML_NVFP4 && x.nv_fold ? std::string(" -DNV_FOLD") : std::string();
 }
 static constexpr const char* kGrf256 = "-cl-intel-256-GRF-per-thread ";
