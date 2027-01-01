@@ -158,7 +158,7 @@
     n += rows * hp.n_head_kv * kv_pos_bytes() + nl * v4w_bytes();  // (+ ARC_KV_V4R_WIN's window)
     // (a tensor split's MTP block, on GPU 0, keeps the whole model's kv-heads; the layers hold this shard's)
     if (mtp_block_ && mtp_g_nkv_ > hp.n_head_kv) n += (size_t)c * (mtp_g_nkv_ - hp.n_head_kv) * kv_pos_bytes();
-    n += (size_t)stage_qsa_count() * qsa_blocks(c) * hp.qsa_dim * 4;  // QSA pooled keys
+    n += (size_t)stage_qsa_count() * qsa_blocks(c) * hp.qsa_dim * qsa_key_bytes();  // QSA pooled keys
     return n;
   }
   size_t qsa_tail_bytes() const { return qsa_host() < 0 ? (size_t)stage_qsa_count() * 4096 : 0; }

@@ -248,7 +248,7 @@
     if (mtp_pin_ && ExpertStore::has_experts(f_, mp))
       w += (double)pin_bytes(hp.n_layer);
     const double pk = hp.streams() && hp.n_layer < (int)hp.qsa_ratio.size() && hp.qsa_ratio[hp.n_layer] > 0
-                          ? (double)qsa_blocks(ctx) * hp.qsa_dim * 4.0 + 64.0
+                          ? (double)qsa_blocks(ctx) * hp.qsa_dim * (double)qsa_key_bytes() + 64.0
                           : 0.0;
     const double kv = (double)tpg_.nkv * (double)((ctx + 15) / 16 * 16) * (double)kv_pos_bytes() + pk;
     const double hw = hp.hc_lin ? (double)hp.hce() : (double)mtp_hw();

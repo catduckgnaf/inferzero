@@ -349,7 +349,7 @@
   // pre-norm weight they read (Flash Next: a stand-in, never read)
   std::string qsa_defs(const Layer& L) const {
     return "-DQR=" + std::to_string(L.qr) + " -DQH=" + std::to_string(hp.qsa_heads) + (L.ix_kp ? " -DQSA_PRE" : "") +
-           (hp.qsa_own ? " -DQSA_OWN" : "") + (hp.qsa_ln ? " -DQSA_LN" : "");
+           (hp.qsa_own ? " -DQSA_OWN" : "") + (hp.qsa_ln ? " -DQSA_LN" : "") + (qsa_k16() ? " -DQSA_K16" : "");
   }
   // qsa_select's bins counted in runs and found by a scan (-DQSA_SCAN, the same mask): ARC_QSA_SCAN=0 / 1, else
   // the kind's GpuDefaults::qsa_scan
