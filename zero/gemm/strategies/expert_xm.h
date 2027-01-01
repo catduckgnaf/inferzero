@@ -135,11 +135,11 @@
       for (const char* d : {"-DXM_ROWS -DXM_PL -DXM_GU", "-DXM_ROWS -DXM_PL"}) xm_kernel("xm_rows", d);
       for (int T : {1, 2, 4, 8}) {
         xm_kernel("xm_gu1", xm_gu1_defs(T), false);
-        xm_kernel(xm_dn1_name(T), xm_tmx(T), T > 2);
+        xm_kernel("xm_dn1", xm_tmx(T), T > 2);
       }
       if (moe_addr() & 2) {
         xm_kernel("xm_gu1", xm_gu1_defs(1) + " -DXM_XD", false);
-        xm_kernel(xm_dn1_name(1), xm_tmx(1) + " -DXM_XD", false);
+        xm_kernel("xm_dn1", xm_tmx(1) + " -DXM_XD", false);
       }
       for (const char* k : {"moe_row_quant", "moe_route1"}) xm_row_kernel(k);
       xm_kernel("xm_scale", "-DXM_SMALL");
@@ -301,18 +301,15 @@
     if (tl) with_expert_args(k, 9, L.il, *tl, go);
     else go();
   }
-  // (one row where there is a core for every 128 outputs, Qwen4's 16: a core makes each expert's input once, the same
-  //  bits)
-  size_t xm_dn1_cores() const { return (size_t)hp.n_embd / 128; }
-  const char* xm_dn1_name(int T) const { return T == 1 && xm_groups() >= xm_dn1_cores() ? "xm_dn1c" : "xm_dn1"; }
+  // (each item makes its experts' input itself: made once a core instead, in a kernel of its own for one row, it was
+  //  slower on the B580, docs/before-after.md)
   void moe_xm_dn1(const Layer& L, int T, cl_mem tiles, cl_mem xtab, const std::vector<int>* tl = nullptr) {
     const bool big = T > 2;  // (more rows' inputs than 128 registers hold)
-    const std::string name = xm_dn1_name(T);
-    cl_kernel k = xm_kernel(name.c_str(), xm_tmx(T) + (tl ? " -DXM_XD" : ""), big);
+    cl_kernel k = xm_kernel("xm_dn1", xm_tmx(T) + (tl ? " -DXM_XD" : ""), big);
     const int o0 = xoff(L, 2);
     set_args(k, 0, xtab, o0, tiles, mh_, my_, swt_, from(xm_rows_[L.il], xm_rows_dn()));
     const size_t l = big ? 512 : 1024;
-    size_t gws[1] = {(name == "xm_dn1c" ? xm_dn1_cores() : xm_groups()) * l}, lws[1] = {l};
+    size_t gws[1] = {xm_groups() * l}, lws[1] = {l};
     xm_bytes1(T, tiles, 2048ull * 288);
     const auto go = [&] { run("moe_down", k, 1, gws, lws); };
     if (tl) with_expert_args(k, 7, L.il, *tl, go);

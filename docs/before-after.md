@@ -80,6 +80,29 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+### One token's experts with one scale a row: scales at load, one kernel fewer (2027-01-02; `ARC_MOE_XM`, off by default)
+
+Qwen4 35B UD-IQ4_XS, Fast, an Arc B580, generation in tok/s, each form run twice or four times in turns.
+
+- The weight rows' scales of every expert in the cache or the RAM tier are made at load (0.09 s for 10,240 experts), so a
+  missing expert is read in the RAM tier again instead of copied first. The logits are the same bits, fed 1, 2, 4 and 8
+  tokens at a time with misses.
+- One token's down projection makes each expert's input in every item of 32 outputs. The other kernel (`xm_dn1c`: once a
+  core, two threads an item) is gone: the same bits, and slower in every pair.
+
+| generation | today's experts | scales at first use | scales at load |
+|---|---|---|---|
+| whole model, RAM tier of 11 GB | 51.91 / 51.91 | 51.75 / 51.54 | 52.45 / 52.36 |
+| whole model, the tier's own size | not run | 63.58 / 63.67 | 63.48 / 63.72 |
+
+| the first 16 layers, no misses | `xm_dn1c` | `xm_dn1` |
+|---|---|---|
+| generation | 217.39 / 217.40 / 217.33 / 217.33 | 217.67 / 217.62 / 217.70 / 217.72 |
+| `moe_down`, ms of 64 tokens | 16.94 | 15.73 |
+
+With 11 GB the forms do not miss the same number of experts (6,096 / 5,046 and 4,723 / 6,392), so the 1 % there is this
+text's.
+
 - **2027-01-01, the RAM tier leaves more RAM free above what the GPU driver keeps, and gives some back when the system
   swaps** (`grow`, `give_back`, `zero/xram_plan.h`; `plat::gpu_host_limit`; `tier_give_back`, `zero/engine_stream.h`;
   `ARC_XTIER_GIVE=0` turns the giving back off). Before, an automatic tier short of the experts the GPU's cache does not
