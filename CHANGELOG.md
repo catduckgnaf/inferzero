@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Linux: a faster first prompt after a start on MoE models whose experts come from the SSD, +57 % on Qwen4.** Four
+  experts are read at once instead of one after the other. On a B580 with Qwen4 UD-IQ4_XS in Fast and an NVMe SSD, the
+  first 4,096-token prompt goes from 1,262 to 1,981 tok/s, and the cache fills in 2.7 s instead of 5.2. The same
+  results bit for bit. On a hard disk it stays one read at a time; `ARC_XREAD_THREADS=N` sets the number. Windows
+  already read several at once.
+
 - **The dense Qwen3.5, 3.6 and 3.8, and Qwen4 in Balanced: prompts 7 to 13 % faster on Arc B-series cards.** The
   DeltaNet layers take a prompt in blocks of 16 tokens on the matrix units. On a B580 a 4,096-token prompt goes from
   3,110 to 3,315 tok/s on Qwen4 UD-IQ4_XS in Balanced, its default mode, and from 2,144 to 2,422 on Qwen3.8 27B
