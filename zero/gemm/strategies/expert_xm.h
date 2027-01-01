@@ -158,8 +158,10 @@
     xm_bytes1(T, tiles, 2ull * 512 * 1088);
     run("moe_gateup", k, 1, gws, lws);
   }
-  // (one row on 16 cores or more: a core takes 128 outputs and makes each expert's input once, the same bits)
-  const char* xm_dn1_name(int T) const { return T == 1 && xm_groups() >= 16 ? "xm_dn1c" : "xm_dn1"; }
+  // (one row where there is a core for every 128 outputs, Qwen4's 16: a core makes each expert's input once, the same
+  //  bits)
+  size_t xm_dn1_cores() const { return (size_t)hp.n_embd / 128; }
+  const char* xm_dn1_name(int T) const { return T == 1 && xm_groups() >= xm_dn1_cores() ? "xm_dn1c" : "xm_dn1"; }
   void moe_xm_dn1(const Layer& L, int T, cl_mem tiles, cl_mem xtab) {
     const bool big = T > 2;  // (more rows' inputs than 128 registers hold)
     const std::string name = xm_dn1_name(T);
@@ -167,7 +169,7 @@
     const int o0 = xoff(L, 2);
     set_args(k, 0, xtab, o0, tiles, mh_, my_, swt_, from(xm_rows_[L.il], xm_rows_dn()));
     const size_t l = big ? 512 : 1024;
-    size_t gws[1] = {(name == "xm_dn1c" ? 16 : xm_groups()) * l}, lws[1] = {l};
+    size_t gws[1] = {(name == "xm_dn1c" ? xm_dn1_cores() : xm_groups()) * l}, lws[1] = {l};
     xm_bytes1(T, tiles, 2048ull * 288);
     run("moe_down", k, 1, gws, lws);
   }
