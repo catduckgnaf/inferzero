@@ -1574,6 +1574,9 @@ static int run_main(int argc, char** argv) {
             "engine:\n"
             "  --ctx N               context (default: what the prompt needs)     --chunk N   prompt tokens per step\n"
             "  --feed-step N         feed the prompt in calls of N tokens (tests resuming mid-prompt)\n"
+            "  --bench-fed           --bench-pp's steps take the text's own next tokens, not the model's: forms\n"
+            "                        whose answers differ, timed on the same tokens (a MoE model's misses\n"
+            "                        follow the text)\n"
             "  --first-layers N      a speed test, not a use: the model's first N layers alone, then its norm and\n"
             "                        head (a MoE model whose experts then all fit the GPU). The text means nothing.\n"
             "                        With --bench-pp the text goes on in place of the generated tokens\n"
@@ -1689,6 +1692,7 @@ static int run_main(int argc, char** argv) {
   bool prompt_given = false;  // (a prompt option on the line, whatever its file held)
   std::string ppl_kl_save, ppl_kl;
   int ppl_ctx = 512, ppl_chunks = 0, ppl_score_last = 0, ppl_score_step = 0;
+  bool bench_fed = false;  // (--bench-fed)
   int n_gen = 16, chunk = 0, ctx = 0, bench_pp = 0, feed_step = 0, gpus = 1;
   EngineOptions eo;
   bool prof = false, show = false, prof_gen = false, kl_decode = false, slots_check = false, must_fit = false;
@@ -1728,6 +1732,7 @@ static int run_main(int argc, char** argv) {
     else if (a == "--dump-ids") dump_ids = next();  // write the prompt's token ids (comma separated) and exit
     else if (a == "--must-fit") must_fit = true;  // exit (code 6) when the model and context exceed the GPU share
     else if (a == "--feed-step") feed_step = atoi(next());
+    else if (a == "--bench-fed") bench_fed = true;
     else if (a == "--first-layers") {
       eo.first_layers = eo.pp_end = atoi(next());
       if (eo.first_layers < 1) { zlog::eprintf("--first-layers: a number from 1\n"); return 1; }
@@ -1876,7 +1881,11 @@ static int run_main(int argc, char** argv) {
     toks = Vocab(g).encode(text_prompt);
     bos_first();
   }
-  std::vector<int> fed;  // (--first-layers: the tokens of --bench-pp's steps)
+  if (bench_fed && (bench_pp <= 0 || (!prompt_given && toks.empty()))) {
+    zlog::eprintf("--bench-fed needs --bench-pp N and a text longer than N tokens\n");
+    return 1;
+  }
+  std::vector<int> fed;  // (--first-layers, --bench-fed: the tokens of --bench-pp's steps)
   // (before anything loads. A file that is missing or empty too: not the made-up ids in its place)
   if (bench_pp > 0 && (prompt_given || !toks.empty())) {
     if ((int)toks.size() < bench_pp) {
@@ -1884,11 +1893,12 @@ static int run_main(int argc, char** argv) {
                     toks.size());
       return 1;
     }
-    if (eo.first_layers > 0) {  // (the text's own next tokens for the steps: a wrong one changes the experts used)
+    if (eo.first_layers > 0 || bench_fed) {  // (the text's own tokens: a wrong one changes the experts used)
       const size_t want = (size_t)n_gen * (prof_gen ? 2 : 1);
       fed.assign(toks.begin() + bench_pp, toks.begin() + std::min(toks.size(), bench_pp + want));
       if (fed.size() < want) {
-        zlog::eprintf("--first-layers: the text has only %zu tokens after the prompt, %zu wanted\n", fed.size(), want);
+        zlog::eprintf("%s: only %zu tokens of text after the prompt, %zu wanted\n",
+                      bench_fed ? "--bench-fed" : "--first-layers", fed.size(), want);
         return 1;
       }
     }
@@ -3019,6 +3029,7 @@ static int run_main(int argc, char** argv) {
     // (--n 0: the prompt only; the summary reads step_ms[0], which crashed before the pp lines were flushed, 2026-11-12)
     if (n_gen > 0) {
       printf("tg%d: %.1f ms  ->  %.2f tokens/s%s\n", n_gen, ms, n_gen / ms * 1000.0, note);
+      if (bench_fed) printf("(tg%d was fed the text's own tokens: --bench-fed)\n", n_gen);
       // (--bench-pp's generation is one token a step, never drafted: with --mtp it measured plain decoding plus the MTP
       //  block's upkeep, and an A770 owner read it as MTP losing to plain; issue #45, 2026-11-18)
       if (eng.has_mtp)
