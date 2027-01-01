@@ -105,7 +105,8 @@
       if (moe_xm_layer(st, l)) rb[l] = {1088u, 1088u, 288u}, ++n;
     if (!n) return;
     try {  // (every kernel a turned layer can need, built before a record is turned)
-      for (const char* d : {"-DXM_ROWS -DXM_PL -DXM_GU", "-DXM_ROWS -DXM_PL"}) xm_sound(xm_kernel("xm_rows", d), "xm_rows");
+      for (const char* d : {"-DXM_ROWS -DXM_PL -DXM_GU", "-DXM_ROWS -DXM_PL"})
+        xm_sound(xm_kernel("xm_rows", d), "xm_rows");
       for (int T : {1, 2, 4, 8}) {
         xm_sound(xm_kernel("xm_gu1", xm_gu1_defs(T), false), "xm_gu1");
         xm_sound(xm_kernel("xm_dn1", xm_tmx(T), T > 2), "xm_dn1");
