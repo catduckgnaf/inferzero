@@ -86,8 +86,14 @@
     return n ? n * xm_layer_bytes() + xm_ids_bytes() + xm_a1_bytes() + kXmPast : 0;
   }
   // (these kernels' inline code changes values in place, so none may spill: kernel_spill, clrt.h)
-  static void xm_sound(cl_kernel k, const char* name) {
-    if (kernel_spill(k)) throw std::runtime_error(std::string(name) + " spills");
+  // told: the driver's answers, for the log
+  static bool xm_spills(cl_kernel k, const char* name, std::string& told) {
+    const uint32_t n = kernel_spill(k);
+    told += std::string(" ") + name + " " + (n == ~0u ? "no count" : std::to_string(n));
+    return n != 0;
+  }
+  static void xm_sound(cl_kernel k, const char* name, std::string& told) {
+    if (xm_spills(k, name, told)) throw std::runtime_error("a kernel spills registers:" + told);
   }
   // Which layers' records are turned: called once, after init_xmx and before the expert cache's first read. Anything
   // that reads a record another way (the CPU's experts, ARC_XHOST=1, the debug check, kept decoded copies, a split
@@ -104,31 +110,34 @@
     for (size_t l = 0; l < st.layers.size(); ++l)
       if (moe_xm_layer(st, l)) rb[l] = {1088u, 1088u, 288u}, ++n;
     if (!n) return;
+    std::string told;
     try {  // (every kernel a turned layer can need, built before a record is turned)
       for (const char* d : {"-DXM_ROWS -DXM_PL -DXM_GU", "-DXM_ROWS -DXM_PL"})
-        xm_sound(xm_kernel("xm_rows", d), "xm_rows");
+        xm_sound(xm_kernel("xm_rows", d), "xm_rows", told);
       for (int T : {1, 2, 4, 8}) {
-        xm_sound(xm_kernel("xm_gu1", xm_gu1_defs(T), false), "xm_gu1");
-        xm_sound(xm_kernel("xm_dn1", xm_tmx(T), T > 2), "xm_dn1");
+        xm_sound(xm_kernel("xm_gu1", xm_gu1_defs(T), false), "xm_gu1", told);
+        xm_sound(xm_kernel("xm_dn1", xm_tmx(T), T > 2), "xm_dn1", told);
       }
       if (moe_addr() & 2) {
-        xm_sound(xm_kernel("xm_gu1", xm_gu1_defs(1) + " -DXM_XD", false), "xm_gu1");
-        xm_sound(xm_kernel("xm_dn1", xm_tmx(1) + " -DXM_XD", false), "xm_dn1");
+        xm_sound(xm_kernel("xm_gu1", xm_gu1_defs(1) + " -DXM_XD", false), "xm_gu1", told);
+        xm_sound(xm_kernel("xm_dn1", xm_tmx(1) + " -DXM_XD", false), "xm_dn1", told);
       }
       for (const char* k : {"moe_row_quant", "moe_route1"}) xm_row_kernel(k);
       xm_kernel("xm_scale", "-DXM_SMALL");
       for (const char* d : {"-DXM_SMALL", "-DXM_SMALL -DXM_SHH"}) xm_kernel("xm_combine", d);
-      for (const char* k : {"xs_stage", "xs_mm"}) xm_sound(xe_kernel(k, "-DXE_SH"), k);
+      for (const char* k : {"xs_stage", "xs_mm"}) xm_sound(xe_kernel(k, "-DXE_SH"), k, told);
       // (xe_mm takes all 256 registers: ocloc 26.40 spills one on the B390)
-      xm_four_ = !moe_xe_env() || kernel_spill(xe_kernel("xe_mm"));
+      xm_four_ = xm_spills(xe_kernel("xe_mm"), "xe_mm", told) || !moe_xe_env();
       if (xm_four_) {
-        for (const char* d : {"-DXM_MM -DXM_PL -DXM_GU", "-DXM_MM -DXM_PL"}) xm_sound(xm_kernel("xm_mm", d), "xm_mm");
+        for (const char* d : {"-DXM_MM -DXM_PL -DXM_GU", "-DXM_MM -DXM_PL"})
+          xm_sound(xm_kernel("xm_mm", d), "xm_mm", told);
         for (const char* k : {"xm_gather", "xm_quant"}) xm_kernel(k, "-DXM_SMALL");
       }
     } catch (const std::exception& e) {
       LOG_WRN("inferzero: the experts with one scale a row did not build, the shared tiles instead: %s\n", e.what());
       return;
     }
+    if (getenv("ARC_MOE_XM")) LOG_INF("inferzero: ARC_MOE_XM: bytes its kernels spill:%s\n", told.c_str());
     // (their buffers now, before the expert cache takes the room that is left)
     xm_rows_.assign(st.layers.size(), nullptr);
     xm_done_.assign(st.layers.size(), {});
