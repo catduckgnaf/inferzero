@@ -51,11 +51,61 @@
   // Where kXmByRoom takes them, nullptr elsewhere. cache: the bytes the expert cache may have. One token's gain shows
   // only without misses, a prompt's also where the card streams; a tier that holds only what the cache drops lost
   // 2.6 % of generation on a B580 (11 GB of RAM) and keeps the shared tiles
-  const char* moe_xm_room(uint64_t cache) const {
-    if (xc_->share_of(cache) >= 1.0) return "every expert fits on the GPU";
-    if (!xc_->st.complement() && xc_->st.ram_cap() >= xtier_share(*xc_))
+  const char* moe_xm_room(const XCache& x, uint64_t cache) const {
+    if (x.share_of(cache) >= 1.0) return "every expert fits on the GPU";
+    if (!x.st.complement() && x.st.ram_cap() >= xtier_share(x))
       return "the RAM tier holds every expert the GPU does not";
     return nullptr;
+  }
+  // (why none of this model's experts can take them on this GPU in this mode, nullptr: they can; a dry load, which
+  //  checks no XMX, goes by what the GPU says it has)
+  const char* moe_xm_refused() const {
+    if (!hp.qwen4 || !hp.hc || hp.n_embd != 2048 || hp.n_ff_exp != 512 || hp.n_ff_exp_pad != 512 ||
+        hp.n_expert_used != 8)
+      return "Qwen4's experts only";
+    if (fn_precise() || q2mm_) return "fast mode only";
+    if (!(xmx_ || opt.dry) || !cl_.xmx || cl_.sg8) return "it needs 16-lane XMX that passed its check";
+    if (!zrt::cores64()) return "it needs cores of 64 threads";
+    if (tp_on()) return "not on a tensor split";
+    if (moe_seg_env()) return "not with ARC_MOE_SEG";
+    if (xcpu_on()) return "not with ARC_XCPU";
+    if (XCache::xhost_mode() == 1) return "not with ARC_XHOST=1";
+    if (getenv("ARC_XVERIFY") && atoi(getenv("ARC_XVERIFY")) != 0) return "not with ARC_XVERIFY";
+    if (getenv("ARC_MOE_W8_CACHE_GB")) return "not with ARC_MOE_W8_CACHE_GB";
+    return nullptr;
+  }
+  // (a layer with the types and sizes the kernels read)
+  bool moe_xm_layer(const ExpertStore& st, size_t l) const {
+    if (mtp_own_ && (int)l >= hp.n_layer) return false;  // (its records are built from its own file, engine_stream.h)
+    const auto& i = st.layers[l];
+    return i.rec && i.type[0] == GGML_IQ4_XS && i.type[1] == GGML_IQ4_XS && i.type[2] == GGML_Q4_K &&
+           i.part[0] == 512ull * 1088 && i.part[1] == 512ull * 1088 && i.part[2] == 2048ull * 288;
+  }
+  // The buffers beside the records, bytes: a layer's scales; the experts' addresses; a small pass's input
+  size_t xm_layer_bytes() const { return xm_rows_dn() + (size_t)hp.n_expert * hp.n_embd * 2; }
+  size_t xm_ids_bytes() const { return (size_t)hp.n_expert * 12; }
+  size_t xm_a1_bytes() const { return 8 * (size_t)hp.n_embd + 64; }
+  // What moe_turn_setup will allocate, for a dry load (--ctx auto, --plan-for): 0 where the shared tiles will run
+  uint64_t moe_xm_plan_bytes() {
+    const XmMode mode = moe_xm_mode();
+    if (mode == kXmNever || moe_xm_refused()) return 0;
+    XCache x;
+    plan_cache_layout(x);
+    uint64_t n = 0;
+    for (size_t l = 0; l < x.st.layers.size(); ++l) n += moe_xm_layer(x.st, l);
+    if (!n) return 0;
+    const uint64_t bytes = n * xm_layer_bytes() + xm_ids_bytes() + xm_a1_bytes();
+    if (mode == kXmByRoom) {
+      std::string note;
+      const uint64_t ram = xram_size(x, note);
+      if (ram >= (1ull << 30)) {  // (as plan_expert_cache: the tier's table only)
+        x.st.set_ram(ram);
+        x.st.set_complement(xtier_complement(x, ram));
+      }
+      const uint64_t used = gpu_bytes + bytes + (uint64_t)driver_slack(), all = device_mem();
+      if (!moe_xm_room(x, all > used ? all - used : 0)) return 0;
+    }
+    return bytes;
   }
   // Which layers' records are turned: called once, after init_xmx and before the expert cache's first read. Anything
   // that reads a record another way (the CPU's experts, ARC_XHOST=1, the debug check, kept decoded copies, a split
@@ -63,36 +113,17 @@
   void moe_turn_setup() {
     const XmMode mode = xc_ ? moe_xm_mode() : kXmNever;
     if (mode == kXmNever) return;
-    const char* why = nullptr;
-    if (!hp.qwen4 || !hp.hc || hp.n_embd != 2048 || hp.n_ff_exp != 512 || hp.n_ff_exp_pad != 512 ||
-        hp.n_expert_used != 8)
-      why = "Qwen4's experts only";
-    else if (fn_precise() || q2mm_) why = "fast mode only";
-    else if (!xmx_ || !cl_.xmx || cl_.sg8) why = "it needs 16-lane XMX that passed its check";
-    else if (!zrt::cores64()) why = "it needs cores of 64 threads";
-    else if (tp_on()) why = "not on a tensor split";
-    else if (moe_seg_env()) why = "not with ARC_MOE_SEG";
-    else if (xcpu_on()) why = "not with ARC_XCPU";
-    else if (XCache::xhost_mode() == 1) why = "not with ARC_XHOST=1";
-    else if (getenv("ARC_XVERIFY") && atoi(getenv("ARC_XVERIFY")) != 0) why = "not with ARC_XVERIFY";
-    else if (getenv("ARC_MOE_W8_CACHE_GB")) why = "not with ARC_MOE_W8_CACHE_GB";
-    if (why) {
+    if (const char* why = moe_xm_refused()) {
       if (getenv("ARC_MOE_XM")) LOG_WRN("inferzero: ARC_MOE_XM: not taken (%s)\n", why);
       return;
     }
     // (not even the whole card would do: no kernel is built for it)
-    if (mode == kXmByRoom && !moe_xm_room(device_mem())) return moe_xm_no_room();
+    if (mode == kXmByRoom && !moe_xm_room(*xc_, device_mem())) return moe_xm_no_room();
     auto& st = xc_->st;
     std::vector<std::array<uint32_t, 3>> rb(st.layers.size(), {0u, 0u, 0u});
     int n = 0;
-    for (size_t l = 0; l < st.layers.size(); ++l) {
-      const auto& i = st.layers[l];
-      if (mtp_own_ && (int)l >= hp.n_layer) continue;  // (its records are built from its own file, engine_stream.h)
-      if (!i.rec || i.type[0] != GGML_IQ4_XS || i.type[1] != GGML_IQ4_XS || i.type[2] != GGML_Q4_K ||
-          i.part[0] != 512ull * 1088 || i.part[1] != 512ull * 1088 || i.part[2] != 2048ull * 288)
-        continue;
-      rb[l] = {1088u, 1088u, 288u}, ++n;
-    }
+    for (size_t l = 0; l < st.layers.size(); ++l)
+      if (moe_xm_layer(st, l)) rb[l] = {1088u, 1088u, 288u}, ++n;
     if (!n) return;
     try {  // (every kernel a turned layer can need, built before a record is turned)
       for (const char* d : {"-DXM_ROWS -DXM_PL -DXM_GU", "-DXM_ROWS -DXM_PL"}) xm_kernel("xm_rows", d);
@@ -118,11 +149,11 @@
     xm_done_.assign(st.layers.size(), {});
     for (size_t l = 0; l < rb.size(); ++l)
       if (rb[l][0]) {
-        xm_rows_[l] = buf(xm_rows_dn() + (size_t)hp.n_expert * hp.n_embd * 2);
+        xm_rows_[l] = buf(xm_layer_bytes());
         xm_done_[l].assign(hp.n_expert, 0);
       }
-    xm_ids_ = buf((size_t)hp.n_expert * 12);
-    xm_a1_ = buf(8 * (size_t)hp.n_embd + 64);
+    xm_ids_ = buf(xm_ids_bytes());
+    xm_a1_ = buf(xm_a1_bytes());
     st.turn_rb = std::move(rb);
     if (mode == kXmAlways)
       LOG_INF("inferzero: %d layers' experts with one scale a row, their records turned (ARC_MOE_XM)\n", n);
@@ -137,7 +168,7 @@
   bool moe_turn_by_room(uint64_t cache) {
     auto& st = xc_->st;
     if (st.turn_rb.empty() || moe_xm_mode() != kXmByRoom) return true;
-    if (const char* why = moe_xm_room(cache)) {
+    if (const char* why = moe_xm_room(*xc_, cache)) {
       const auto n = std::count_if(st.turn_rb.begin(), st.turn_rb.end(), [](const auto& r) { return r[0] != 0; });
       LOG_INF("inferzero: %d layers' experts with one scale a row, their records turned: %s (ARC_MOE_XM)\n", (int)n,
               why);

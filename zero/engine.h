@@ -1139,6 +1139,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       opt.slots = 1;
     }
     if (opt.slots > 1) add_slots(opt.slots);  // (before the expert cache takes what is left)
+    if (stream_ && opt.dry) gpu_bytes += moe_xm_plan_bytes();  // (ARC_MOE_XM: a load has them by now, expert_xm.h)
     w8_part_auto();  // (ARC_W8_PARTIAL_GB=auto: resident W8 in the room the context left, engine_load.h)
     if (xc_) {
       lm_late_step(*xc_);
