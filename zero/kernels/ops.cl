@@ -38,6 +38,7 @@
 // shared expert's swiglu_quant in the routed experts' gate / up launch: the same functions, so the same bytes;
 // zero/engine_setup.h swq_src)
 inline float silu(float x) { return x / (1.0f + exp(-x)); }
+inline float gelu_erf(float x) { return 0.5f * x * (1.0f + erf(x * 0.70710678118654752f)); }
 
 // Quantizes superblock s of row m to int8. Lane l holds v[i] = element s*256 + 16*l + i.
 // Scale per 256 elements (asc [K/256][M]) or, with act32, per 32 elements (asc [K/32][M]).
@@ -116,8 +117,9 @@ inline float relu2(float x) {
 #endif
   return r * r;
 }
-// superblock s of row m of y = silu(gate) * up (with `fused` gr holds y already), quantized:
-// swiglu_quant's body, and moe_gateup_q's -DGU_SWQ row (decode_moe.cl). gr: the row, [gate | up] (2F) or y (F)
+// superblock s of row m of y = silu(gate) * up (-DSWI_GELU: gelu_erf(gate) * up; with `fused` gr holds y),
+// quantized: swiglu_quant's body, and moe_gateup_q's -DGU_SWQ row (decode_moe.cl). gr: the row, [gate | up] (2F) or
+// y (F)
 inline void swiglu_sb(__global const float* gr, int F, int s, int m, int M, bool valid, int fused,
                       __global char* aq, __global float* asc, __global ushort* absum, int act32) {
   const int lane = get_sub_group_local_id();
@@ -147,6 +149,9 @@ inline void swiglu_sb(__global const float* gr, int F, int s, int m, int M, bool
 #ifdef SWI_CLAMP  // (DeepSeek-V4.1's shared expert: silu(min(g, L)) * clamp(u, -L, L))
 #pragma unroll
       for (int i = 0; i < 16; ++i) v[i] = silu(fmin(gv[i], SWI_CLAMP)) * clamp(uv[i], -SWI_CLAMP, SWI_CLAMP);
+#elif defined(SWI_GELU)  // (Spark-X, Hparams::gelu_erf)
+#pragma unroll
+      for (int i = 0; i < 16; ++i) v[i] = gelu_erf(gv[i]) * uv[i];
 #else
 #pragma unroll
       for (int i = 0; i < 16; ++i) v[i] = silu(gv[i]) * uv[i];
@@ -760,7 +765,7 @@ __kernel void quant_groups(__global const float* gu, int F, int M, int M_valid, 
 // ---- Whisper (zero/whisper_engine.h): its LayerNorms and the GELU of its FFN together with the next GEMM's
 // quantization, one launch instead of two or three (the values as zero/kernels/whisper.cl wh_bias_res /
 // wh_layernorm / wh_bias_gelu compute them, quantized as swiglu_quant does; no f32 copy written in between)
-inline float wh_gelu_erf(float x) { return 0.5f * x * (1.0f + erf(x * 0.70710678118654752f)); }
+
 // with_res: x[m] += y[m] + rb first (the residual after a projection; rows < M_valid); then the LayerNorm (eps 1e-5,
 // g, b) of row m, quantized; rows >= M_valid quantize as zeros. grid (256, Mp), local (256, 1).
 __attribute__((intel_reqd_sub_group_size(SG)))
@@ -817,7 +822,7 @@ __kernel void wh_gelu_quant(__global const float* ff, int F, __global const half
     const int base = s * 256 + 16 * lane;
     float v[16];
 #pragma unroll
-    for (int i = 0; i < 16; ++i) v[i] = valid ? wh_gelu_erf(fr[base + i] + vload_half(base + i, b)) : 0.0f;
+    for (int i = 0; i < 16; ++i) v[i] = valid ? gelu_erf(fr[base + i] + vload_half(base + i, b)) : 0.0f;
     quant_store16(v, s, m, M, F, aq, asc, absum, act32);
   }
 }

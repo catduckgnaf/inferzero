@@ -233,6 +233,15 @@ int main() {
       CHECK(T.n[0] >= 256 && T.n[1] >= 256 && T.n[0] <= 40 * 256 && T.n[1] <= 256);
     }
   }
+  {  // (which experts shrink() keeps for the current layer)
+    const std::vector<uint8_t> s = xpools::seen_of({2, 5, 0, 1, 7, 1, 1, 3, 2, 1}, 8);  // (the third is past the count)
+    CHECK(s.size() == 8 && s[5] == 1 && s[7] == 1 && s[3] == 0 && s[0] == 0);
+    CHECK(xpools::seen_of({0}, 8) == std::vector<uint8_t>(8, 0));
+    CHECK(xpools::seen_of({1, 8, 0, 1}, 8) == std::vector<uint8_t>(8, 0));  // (no such expert)
+    CHECK(xpools::in_use(4 * 8 + 5, 8, 4, s) && !xpools::in_use(4 * 8 + 3, 8, 4, s));
+    CHECK(!xpools::in_use(3 * 8 + 5, 8, 4, s) && !xpools::in_use(-1, 8, 4, s) && !xpools::in_use(5, 8, -1, s));
+    CHECK(!xpools::in_use(4 * 8 + 5, 8, 4, {}));  // (no layer noted yet)
+  }
   fills_in_flight();
   printf(fails ? "%d FAILED\n" : "ALL OK\n", fails);
   return fails ? 1 : 0;

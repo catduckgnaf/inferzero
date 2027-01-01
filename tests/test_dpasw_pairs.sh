@@ -40,6 +40,12 @@ form "gemm_xw8_w2, two planes" $K/gemm_xw8.cl gemm_xw8_w2 \
 for q in 100 101; do
   form "gemm_x8 expert tile, layout $q" $K/gemm_x8.cl gemm_x8 "-DACT32 -DMOE_TILES -DQTYPE=$q -DX8_DPASW"
 done
+for q in 100 101 102 103 8; do
+  for f in "" "-DFFN_GELU"; do
+    form "gemm_w8x, layout $q ${f#-D}" $K/gemm/tile.h.cl,$K/gemm_w8x.cl gemm_w8x \
+      "-DACT32 -DQTYPE=$q -DW8X_TM=32 -DW8X_NC=1 -DW8X_WGX=2 -DW8X_DPASW $f"
+  done
+done
 DEC=$K/ink_conv.h.cl,$K/decode.cl,$K/decode_moe.cl
 for q in 8 20 21 23; do
   form "moe_rg, type $q" "$DEC" moe_rg "-DMOE_RG -DQT=$q -DRG_XMX -DRG_SG8 -DRG_DPASW"

@@ -33,8 +33,8 @@ The template GitHub shows when you open one asks for all of this:
   drafting) it changes, and that everything else is unchanged.
 - **Accuracy:**
   - a change meant to give the same results: `runz --dump-logits` before and after, the hashes;
-  - a change that moves the numbers: the KL against the f32 reference (mean, max, top-token share), as
-    CONTRIBUTING.md section 2 says.
+  - a change that moves the numbers: the KL against the f32 reference (mean, max, top-token share), and
+    `tests/test_tool_choice.sh` for a model that calls tools, as CONTRIBUTING.md section 2 says.
 - **Speed:** before and after, measured the same way on your hardware. The command, the GPU, the driver, the release
   or commit, and several alternated runs (A B B A), not one each.
 - **The start lines** of your measured runs, so each number is known to come from the path you meant.

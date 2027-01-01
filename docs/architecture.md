@@ -15,12 +15,14 @@
   engine checks that at start before it uses them: every weight layout on random data, launched as the engine
   launches them (split-K, accumulate, fused SwiGLU, the mixture-of-experts tiles); a kernel that fails to build or
   differs keeps DP4a (`ARC_NO_XMX=1`: off).
-- **H8 prompt GEMMs on XMX** (`zero/engine_h8.h`, `kernels/rot.cl`, `h8.cl`, `gemm_xw.cl` / `gemm_xw8.cl`): on GPUs
-  with XMX the Qwen dense models' prompt GEMMs rotate weights and activations by a Walsh-Hadamard transform and
-  quantize them to int8 with one scale per column and per token, so the scales are applied once at the end of K.
-  A sub-group holds a wide tile (32 tokens x 64 columns on 16 lanes, 32 x 16 on 8), checked at start bit for bit
-  against the reference GEMM. On by default on the B-series and the 16-lane iGPUs (B390), and in the Arc 140T preset
-  (the 140T, Alchemist cards); the defaults per GPU kind: [xe2-tuning.md](xe2-tuning.md).
+- **H8 prompt GEMMs on XMX** (`zero/engine_h8.h`, `zero/gemm/strategies/h8_wide.h`, `zero/gemm/h8_dense.h`,
+  `kernels/rot.cl`, `h8.cl`, `gemm_xw.cl` / `gemm_xw8.cl`): weights and activations are rotated by a Walsh-Hadamard
+  transform and quantized to int8 with one scale per column and per token, applied once at the end of K. It covers
+  Qwen dense models (not Qwen3 dense), and with `ARC_H8_DENSE` the larger dense prompt products of Qwen4, Inkling 2
+  and Qwen3.6 35B-A3B (Fast and Balanced only, not Precise). A sub-group holds 32 x 64 on 16 lanes (64 x 32 on
+  BMG-G21) and 32 x 32 through local memory where it fits on 8 lanes (else 32 x 16), checked at start bit for bit
+  against the reference GEMM. On by default on GPUs with XMX, with a DP4a form on Xe-LPG iGPUs; exceptions and
+  per-kind defaults are in [tuning.md](tuning.md).
 - **Just-in-time weight decoding.** Every GGUF quant type is decoded into W8 on the GPU: IQ/K types without
   block minimums losslessly; types with minimums (Q2_K/Q4_K/Q5_K) are requantized to signed int8 with a per-16/32
   scale (adds ~1/10 of their own quantization noise; +0.05% perplexity on Qwen3.5-4B), which lets them use the
@@ -105,7 +107,8 @@ zero/       the engine: engine.h (the forward passes, dispatch) with its parts, 
             engine_nemochonk.h (NemoChonk: its hyperparameters),
             engine_nemotron.h (Nemotron-H: its hyperparameters, Mamba-2, one mixer a layer), engine_streams.h
             (NemoChonk's residual streams and latent experts), engine_glimmer.h (Muse Glimmer: its hyperparameters only; the shared
-            layers run it), engine_h8.h (the H8 prompt GEMMs), clrt.h (OpenCL-style calls on Level
+            layers run it), engine_nanbeige.h (Nanbeige4.3, likewise: layers that run twice),
+            engine_spark.h (Spark-X2.6, likewise), engine_h8.h (the H8 prompt GEMMs), clrt.h (OpenCL-style calls on Level
             Zero) + ze_min.h, xcache.h + expert_store.h + io_beat.h (MoE experts on the SSD, in RAM, GPU cache;
             xtrace_replay.h replays a route trace through the cache; tier_free.h and xram_plan.h: the RAM tier's free
             space and its room on Windows), hc_rows.h (how Flash Next's and Qwen4's mixers are stored),
@@ -119,7 +122,8 @@ zero/       the engine: engine.h (the forward passes, dispatch) with its parts, 
             kernels/ (gemm.cl DP4a / int8 XMX GEMM, gemm_x8.cl its 8-lane XMX form, gemm_xw.cl /
             gemm_xw8.cl the wide-tile H8 GEMM on 16 / 8 lanes, h8.cl + rot.cl H8's rotation, gemm_x16.cl f16 XMX
             GEMM (ARC_X16), decode.cl JIT decode + GEMV (decode_moe.cl: MoE experts), ops*.cl norms / DeltaNet /
-            attention / quantization / encoders / Flash Next / DFlash2 / DeepSeek in parts (a kernel builds from its
+            attention / quantization / encoders / Flash Next / DFlash2 (and Spark-X2.6's DSpark drafter, the same
+            path: engine_drafters.h) / DeepSeek in parts (a kernel builds from its
             part and the ones before it: KernelParts in clrt.h; ops_inkling.cl + ink_conv.h.cl Inkling 2,
             ops_mamba.cl Mamba-2), gemm/tile.h.cl the shared tile functions, attn_x.cl / attn_fx.cl / attn_fxq.cl /
             attn_fx16.cl / gdn_x.cl / gdn_ahead.cl attention and DeltaNet on XMX, ink_attn_x.cl / ink_attn_x8.cl
@@ -162,7 +166,7 @@ tools/      server.cpp (the HTTP API, built by zero/serverz.cpp) with server_cac
             convert_gsq.cpp (ISTA GSQ checkpoint -> GGUF), zero_recorder.cpp, tok_test.cpp, chat_render.cpp, gguf_dump.cpp, clinfo.cpp
 bench/      micro-benchmarks (gemv_bench, attn_dec_bench, attn_bench, bw_bench, gpu_bench, membw_probe, xw_peak, ...),
             run_bench.ps1 (comparison with llama.cpp), website_bench.ps1 / .sh (the website's numbers),
-            prompt_bench.ps1, review_data.ps1 (review data); gpu_sweep.ps1 / .sh (every setting, tile and drafting mode on any GPU) /
+            prompt_bench.ps1; gpu_sweep.ps1 / .sh (every setting, tile and drafting mode on any GPU) /
             f33_sweep.ps1 / gemv_probe.ps1 / replay_probe.cpp (settings and launch costs to
             measure on a discrete card)
 scripts/    zero-server.ps1 (server in the background), zero-launcher.ps1 (launcher window, zero-launcher.cmd) with
@@ -173,8 +177,8 @@ docker/     Dockerfile (Ubuntu 24.04, Intel's GPU runtime, a release's Linux pac
             (Intel's GPU device plugin), entrypoint.sh (run on Unraid; Kubernetes not tested yet: docs/install.md)
 tests/      run_tests.ps1, fail_inject.ps1, the unit tests (test_*.cpp) and their reference data
 webui/      index.html (chat, files and documents, terminal, web search tools, Talk voice mode)
-docs/       before-after.md (every change, before / after, accuracy), review.md (results), speed-progress.md
-            (speed by date), lessons-intel-arc-igpu.md, xe2-tuning.md (GPUs with XMX), multi-gpu.md, linux-port.md,
+docs/       before-after.md (every change, before / after, accuracy), tuning.md (every switch, defaults per GPU
+            kind, lessons), multi-gpu.md, linux-port.md,
             logging.md, install.md, flash-next-spec.md, deepseek41-spec.md, npu-experiment.md (the NPU next to the
             GPU), qwen3-asr.md + whisper-native.md (speech to text), the plan
             (plan-2026-11-30.md), archive/ (arcinferzero-log.md,
@@ -192,8 +196,8 @@ setup.cmd   setup.ps1: checks, builds, downloads models, connects Pi;  build.ps1
 - `tools/ref_forward` is an independent f32 CPU implementation of the model; `runz --kl-ref` reports the KL
   divergence of the engine's next-token distributions against it (averaged over the prompt positions), and
   `--kl-decode` does the same through the token-by-token generation path.
-- `tools/make_tiny_inkling2`, `make_tiny_glimmer`, `make_tiny_nemochonk`, `make_tiny_nemotron` and
-  `make_tiny_flashnext` write small models with the real files' keys and tensor names and random weights (their encoders
+- `tools/make_tiny_inkling2`, `make_tiny_glimmer`, `make_tiny_nemochonk`, `make_tiny_nemotron`,
+  `make_tiny_nanbeige`, `make_tiny_spark` and `make_tiny_flashnext` write small models with the real files' keys and tensor names and random weights (their encoders
   and writer shared, `tools/tiny_gguf.h`): `--mats-type T` puts every matrix in one GGUF type, so each type's path is
   checked against `tools/ref_forward` without the real model.
 - `tests/run_tests.ps1` runs all of the above plus chat-template rendering against the GGUF Jinja templates and an
@@ -202,7 +206,8 @@ setup.cmd   setup.ps1: checks, builds, downloads models, connects Pi;  build.ps1
   runs `runz --slots-check` (two conversations alone, interleaved and batched: bit-identical; misuse refused; a
   slot's memory counted exactly), and `tests/fail_inject.ps1` makes a generation pass fail on purpose
   (`ARC_FAIL_PASS=N`): the requests of that pass get an error (a streamed one an error event), the server stays up,
-  and the next answers are the same as before the failure.
+  and the next answers are the same as before the failure. `ARC_FAIL_PASS=pN` makes the N-th layer of a prompt fail
+  instead; no test in the repository uses it yet.
 - Mean KL of the next-token distributions vs the f32 reference: Qwen3.5-4B 0.0021; Qwen3.6-35B-A3B 0.0008 with the
   GSQ file, 0.004-0.008 with UD-IQ4_XS (generation path); Flash Next 0.0143 (363 tokens),
   0.0186 at 3.5K. `tools/ref_forward` can also simulate each engine rounding on its own

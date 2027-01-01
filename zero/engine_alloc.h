@@ -62,6 +62,11 @@
     asc_ = buf(M * (maxK / 32) * 4 * (q2mm_ ? 2 : 1));
     if (hp.moe) asct_ = buf(M * (hp.n_embd / 32) * 4);
     absum_ = buf(M * (maxK / 16) * 2 * (q2mm_ ? 2 : 1));
+    if (head2_) {  // (16 rows, the norm's row stride, of each pass)
+      head2_aq_ = buf(head2_oaq_ * 2);
+      head2_asc_ = buf(head2_osc_ * 2);
+      head2_absum_ = buf(head2_oab_ * 2);
+    }
     big_ = buf(M * big_w * 4);
     // MoE: the expert activations / outputs (mh_ [slots][F], my_ [slots][E] f32) share memory with buffers that are
     // only used inside the attention / DeltaNet part of a layer (z_; conv_out_, o_, qrope_): never live at the same time
@@ -119,7 +124,8 @@
     if (frows_) qf_ = buf(M * nh_a * hp.head_dim * 4);  // (the f32 queries of attn_fa_g)
     qsc_ = buf(M * nh_a * (hp.head_dim / 64) * 4);  // q scales per 64-dim block
     if (hp.streams() && !opt.attn_int8) fa_part_ = buf((size_t)8 * nh_a * 64 * (hp.head_dim + 2) * 4);
-    if (hp.qwen3) rope_tab_ = buf(M * (hp.head_dim / 2) * 8);  // (Qwen3 dense: attn_prep_g with the table)
+    // (attn_prep_g with the table: Qwen3 dense, Nanbeige4.3's float form)
+    if (float_attn_model() && hp.n_rot > 0) rope_tab_ = buf(M * (hp.head_dim / 2) * 8);
     // decode key-split partials: up to 4 rows x splits (small splits only while splits * sub-groups < 512)
     apart_ = hp.ds41 ? buf(64) : buf((size_t)4 * std::max(ctx / 256 + 1, 512) * nh_a * (hp.head_dim + 2) * 4);
     // rows of a speculative verification pass or a batched pass over the slots
@@ -226,7 +232,7 @@
         mems_.push_back(hfin1_);
       }
       hlast_ = buf(hw * 4);
-      hpend_ = buf((size_t)max_drafts() * hw * 4);  // (hidden states of the accepted drafts)
+      hpend_ = buf((size_t)kMaxDrafts * hw * 4);  // (hidden states of accepted drafts' and batched steps' rows)
       hver_ = buf((size_t)(1 + max_drafts()) * hw * 4);
       mtp_h_ = buf(hw * 4);
       fill(hlast_, hw * 4);

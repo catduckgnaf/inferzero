@@ -34,8 +34,10 @@ int main() {
   r = tp_rules::find(Block::AttnGate, "attn_gate.weight");
   CHECK(r && !r->cols && r->unit == Unit::QHeads && r->per == tp_rules::Per::One && r->planned);
   CHECK(!tp_rules::find(Block::Attention, "attn_gate.weight"));
+  // Spark-X's fused q | k | v of a full-attention layer: rows by its heads, not DeltaNet's k-heads
+  r = tp_rules::find(Block::Attention, "attn_qkv.weight");
+  CHECK(r && !r->cols && r->unit == Unit::HeadQkv && r->per == tp_rules::Per::Head && r->planned);
   // a tensor in another block kind's rules, or in none, is whole
-  CHECK(!tp_rules::find(Block::Attention, "attn_qkv.weight"));
   CHECK(!tp_rules::find(Block::DeltaNet, "attn_q.weight"));
   CHECK(!tp_rules::find(Block::DenseFfn, "ffn_gate_exps.weight"));
   CHECK(!tp_rules::find(Block::Attention, "attn_norm.weight"));

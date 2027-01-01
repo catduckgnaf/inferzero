@@ -258,6 +258,7 @@ MOE=(
   "ARC_MOE_TM|16 32|16 32"                 # tokens per expert tile
   "ARC_MOE_RG_XMX|0 1|0 1"                 # the expert GEMMs on XMX from the raw rows
   "ARC_MOE_X8|0 1|0 1"                     # the expert GEMMs on 8-lane XMX (Alchemist, the 140T)
+  "ARC_GEMM_W8X|0 1 16|0 1 16"            # the prompt GEMMs without H8 on 8-lane XMX in wide tiles (gemm_w8x)
   "ARC_MOE_XW8|0 1|0 1"                    # the same on wide tiles (moe_xw8: 16 tokens x 32 columns)
   "ARC_MOE_DPASW|0 1|0 1"                  # the split DPAS in those (Alchemist)
   "ARC_MOE_GEMM_PAD|0 1|0 1"               # padded experts (Flash Next)

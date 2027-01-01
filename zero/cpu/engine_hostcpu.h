@@ -32,18 +32,52 @@ struct HostRaw {
   size_t nsb = 0;
 };
 std::unordered_map<cl_mem, HostRaw> host_raw_;
+// (rows of a stacked matrix used as a matrix of their own (the DeltaNet's qkv, z and gates; a MoE layer's router and
+//  shared gate / up): the stack and the first row. One token takes the whole stack, 2-8 rows its parts: without this
+//  the parts went to the GPU, with the file's weights in place of the CPU's int8 copy)
+std::unordered_map<cl_mem, std::pair<cl_mem, int>> host_views_;
+void host_view_note(cl_mem view, cl_mem stack, int row0) {
+  if (view && (host_mat_.count(stack) || host_raw_.count(stack))) host_views_[view] = {stack, row0};
+}
+// (the CPU's rows of a weight: its int8 copy or its own blocks, from row `row0` on; both null: the GPU's)
+struct HostPart {
+  const HostMat* mat = nullptr;
+  const HostRaw* raw = nullptr;
+  int row0 = 0;
+};
+HostPart host_part(const GpuWeight& w) const {
+  HostPart p;
+  cl_mem m = w.raw;
+  const auto v = host_views_.find(m);
+  if (v != host_views_.end()) m = v->second.first, p.row0 = v->second.second;
+  const auto it = host_mat_.find(m);
+  const auto itr = it == host_mat_.end() ? host_raw_.find(m) : host_raw_.end();
+  if (it != host_mat_.end()) p.mat = &it->second;
+  if (itr != host_raw_.end()) p.raw = &itr->second;
+  // (a matrix of its own: exactly its rows; a stack's part: inside the stack)
+  const size_t end = (size_t)(p.row0 + w.N) * w.K;
+  const size_t have = p.mat ? p.mat->q.size() : p.raw ? p.raw->nsb * 256 : 0;
+  if (v == host_views_.end() ? have != end : have < end) return {};
+  return p;
+}
+void host_forget(cl_mem m) {  // (free_buf: a later buffer at the same address must not find the copy)
+  host_mat_.erase(m);
+  host_raw_.erase(m);
+  for (auto v = host_views_.begin(); v != host_views_.end();)
+    v = v->first == m || v->second.first == m ? host_views_.erase(v) : std::next(v);
+}
 static bool host_native_on() {
   static const bool e = getenv("ARC_HOST_CPU_NATIVE") && atoi(getenv("ARC_HOST_CPU_NATIVE")) != 0;
   return e;
 }
 uint64_t hcpu_native_n_ = 0;
 std::vector<int8_t> hcpu_q_;
-std::vector<float> hcpu_y_, hcpu_sc_;
+std::vector<float> hcpu_y_, hcpu_c_, hcpu_sc_;
 uint64_t hcpu_n_ = 0;
 double hcpu_ms_ = 0, hcpu_last_ms_ = 0;
 // (the input copy's shape and the zrt::gpu_writes count after the last host matrix: host_cpu_gemv's one read per input)
 uint64_t hcpu_seen_ = ~0ull, hcpu_reused_ = 0;
-int hcpu_inK_ = -1, hcpu_inM_ = -1;
+int hcpu_inK_ = -1, hcpu_inM_ = -1, hcpu_inT_ = -1;
 
 // (on by default on discrete cards since 2026-11-19: d-dorok's B580 (PCIe 3.0, i9-9900KF), the 27B, two rounds each:
 //  0.49 GiB in RAM (ARC_HOST_KEEP_GB=0.75) 7.11 -> 13.70 tok/s (a step 140.6 -> 72.6 ms), the default 0.85 GiB 4.54 ->
@@ -203,55 +237,56 @@ static float host_dot_iq3s(const uint8_t* row, int ns, const int8_t* a, const fl
   return r;
 #endif
 }
-// Whether the CPU computes this one-token product (a matrix in host memory it holds in a form of its own): the test
+// Whether the CPU computes this product of 1-8 rows (a matrix in host memory it holds in a form of its own): the test
 // alone, no state touched, so the shared layer's planner (plan_dense) picks this route before any GEMV value is chosen
 bool host_cpu_takes(const GpuWeight& w, int acc) const {
-  if (!host_cpu_on() || acc > 1 || q2mm_) return false;
+  if (!host_cpu_on() || acc > 1 || q2mm_ || mt_split_.s1 > 0) return false;  // (a stacked launch's outputs: the GPU's)
   if (&w == &lm_head_ && hp.softcap > 0.0f) return false;  // (host_cpu_head_off: on the GPU)
-  const auto it = host_mat_.find(w.raw);
-  const auto itr = it == host_mat_.end() ? host_raw_.find(w.raw) : host_raw_.end();
-  if (it == host_mat_.end() && itr == host_raw_.end()) return false;
-  const HostMat* hm = it != host_mat_.end() ? &it->second : nullptr;
-  const HostRaw* hr = hm ? nullptr : &itr->second;
-  const int N = w.N, K = w.K;
-  if (N <= 0 || K % 32) return false;
-  if (hm && hm->q.size() != (size_t)N * K) return false;
-  if (hr && (K % 256 || hr->nsb != (size_t)N * (K / 256))) return false;
-  return true;
+  if (w.N <= 0 || w.K % 32) return false;
+  const HostPart p = host_part(w);
+  return p.mat || (p.raw && w.K % 256 == 0);
 }
-// (matmul1, one token: true when the CPU did it; C[c_off + n] (+)= sum_k W[n][k] * a[k])
-bool host_cpu_gemv(const GpuWeight& w, int M, cl_mem C, int c_off, int acc) {
+// (matmul1, T = cur_T_ rows, 1-8: C[t * ldc + c_off + n] (+)= sum_k W[n][k] * a[t][k]. Several rows (chats in one
+//  step, a verification pass) read each weight row from RAM once, and each equals the same row computed alone bit for
+//  bit; they went to the GPU over PCIe until 2026-12-27, with the file's weights in place of the CPU's int8 copy: four
+//  chats of a 27B on a B580, 1.15 GiB of it in host memory, logits up to 0.76 from each chat alone)
+void host_cpu_gemv(const GpuWeight& w, int M, cl_mem C, int ldc, int c_off, int acc) {
   // (with --prof / --prof-gen too since 2026-11-23: a profile without it timed the GPU reading these matrices over
   //  PCIe, a path the plain run does not take (skipzx-lab's A770 at 92K, #45: the GEMVs 2-4x slower in the profile).
   //  Its time is the profile's row "<matrix> (CPU)", matmul1)
-  if (!host_cpu_takes(w, acc)) return false;
-  const auto it = host_mat_.find(w.raw);
-  const auto itr = it == host_mat_.end() ? host_raw_.find(w.raw) : host_raw_.end();
-  const HostMat* hm = it != host_mat_.end() ? &it->second : nullptr;
-  const HostRaw* hr = hm ? nullptr : &itr->second;
-  const int N = w.N, K = w.K, nb = K / 32;
-  hcpu_y_.resize(N);
+  if (!host_cpu_takes(w, acc)) throw std::logic_error("host_cpu_gemv: not a matrix of the CPU's");
+  const HostPart part = host_part(w);
+  const HostMat* hm = part.mat;
+  const HostRaw* hr = part.raw;
+  const int N = w.N, K = w.K, nb = K / 32, T = cur_T_;
+  hcpu_y_.resize((size_t)T * N);
   // (the activations: int8 values, then one scale per 32 values at stride M (quant_store16, act32); the blocking
   //  read last, so the queue has run up to here. One read per input since 2026-11-23: where nothing that can write a
   //  GPU buffer was enqueued since the last read of this shape (zrt::gpu_writes), the copy is the same input. The
   //  matrices of one input in host memory one after another (gate and up; qkv, z and ab) read it once: skipzx-lab's
   //  A770 at 92K, #45, ~1.4 ms a matrix of fixed cost, the read and the queue's drain part of it)
-  const bool same_in = hcpu_seen_ == zrt::gpu_writes.load(std::memory_order_relaxed) && hcpu_inK_ == K && hcpu_inM_ == M;
+  const bool same_in = hcpu_seen_ == zrt::gpu_writes.load(std::memory_order_relaxed) && hcpu_inK_ == K &&
+                       hcpu_inM_ == M && hcpu_inT_ == T;
   if (!same_in) {
-    hcpu_q_.resize(K);
+    hcpu_q_.resize((size_t)T * K);
     hcpu_sc_.resize((size_t)nb * M);
-    CL_CHECK(clEnqueueReadBuffer(cl_.queue, aq_, CL_FALSE, 0, (size_t)K, hcpu_q_.data(), 0, nullptr, nullptr));
+    CL_CHECK(clEnqueueReadBuffer(cl_.queue, aq_, CL_FALSE, 0, hcpu_q_.size(), hcpu_q_.data(), 0, nullptr, nullptr));
     CL_CHECK(clEnqueueReadBuffer(cl_.queue, asc_, CL_TRUE, 0, hcpu_sc_.size() * 4, hcpu_sc_.data(), 0, nullptr, nullptr));
-    hcpu_inK_ = K, hcpu_inM_ = M;
+    hcpu_inK_ = K, hcpu_inM_ = M, hcpu_inT_ = T;
   } else {
     ++hcpu_reused_;
   }
-  if (acc) CL_CHECK(clEnqueueReadBuffer(cl_.queue, C, CL_TRUE, (size_t)c_off * 4, (size_t)N * 4, hcpu_y_.data(), 0, nullptr, nullptr));
+  if (acc) {  // (what the output holds, its rows ldc apart)
+    hcpu_c_.resize((size_t)(T - 1) * ldc + N);
+    CL_CHECK(clEnqueueReadBuffer(cl_.queue, C, CL_TRUE, (size_t)c_off * 4, hcpu_c_.size() * 4, hcpu_c_.data(), 0,
+                                 nullptr, nullptr));
+  }
   // (timed from here: the blocking reads above also waited for the GPU's earlier work, which the profile counts
   //  under its own kernels)
   const auto t0 = std::chrono::steady_clock::now();
-  std::vector<float> ad(nb);
-  for (int b = 0; b < nb; ++b) ad[b] = hcpu_sc_[(size_t)b * M];
+  std::vector<float> ad((size_t)T * nb);
+  for (int t = 0; t < T; ++t)
+    for (int b = 0; b < nb; ++b) ad[(size_t)t * nb + b] = hcpu_sc_[(size_t)b * M + t];
   float* y = hcpu_y_.data();
   const int8_t* a = hcpu_q_.data();
   // (the threads of this loop: the CPU's physical cores since 2026-11-23, not every logical processor: skipzx-lab's
@@ -261,9 +296,14 @@ bool host_cpu_gemv(const GpuWeight& w, int M, cl_mem C, int c_off, int acc) {
                                                          : plat::physical_cores();
   const int nsr = K / 256;
   auto row = [&](int n) {
-    const float s = hm ? host_dot(hm->q.data() + (size_t)n * K, hm->d.data() + (size_t)n * nb, a, ad.data(), nb)
-                       : host_dot_iq3s(hr->b.data() + (size_t)n * nsr * 110, nsr, a, ad.data());
-    y[n] = acc ? y[n] + s : s;
+    const size_t wn = (size_t)part.row0 + n;  // (its row in the CPU's copy)
+    for (int t = 0; t < T; ++t) {
+      const int8_t* at = a + (size_t)t * K;
+      const float* adt = ad.data() + (size_t)t * nb;
+      const float s = hm ? host_dot(hm->q.data() + wn * K, hm->d.data() + wn * nb, at, adt, nb)
+                         : host_dot_iq3s(hr->b.data() + wn * nsr * 110, nsr, at, adt);
+      y[(size_t)t * N + n] = acc ? hcpu_c_[(size_t)t * ldc + n] + s : s;
+    }
   };
   if (hr) ++hcpu_native_n_;
   if (nthr > 0) {
@@ -273,12 +313,11 @@ bool host_cpu_gemv(const GpuWeight& w, int M, cl_mem C, int c_off, int acc) {
 #pragma omp parallel for schedule(static)
     for (int n = 0; n < N; ++n) row(n);
   }
-  CL_CHECK(clEnqueueWriteBuffer(cl_.queue, C, CL_TRUE, (size_t)c_off * 4, (size_t)N * 4, y, 0, nullptr, nullptr));
+  CL_CHECK(zrt::write_rows(C, (size_t)c_off * 4, (size_t)ldc * 4, (size_t)N * 4, T, y));
   // (after our own write, which counts: the next host matrix of this input finds the count unchanged. C is never the
   //  input buffer aq_ / asc_, so this write leaves the copy valid)
   hcpu_seen_ = zrt::gpu_writes.load(std::memory_order_relaxed);
   ++hcpu_n_;
   hcpu_last_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   hcpu_ms_ += hcpu_last_ms_;
-  return true;
 }

@@ -291,7 +291,7 @@ the model repeat a token; not taken again on real text.
 - **ARC_HC_UPQ=0 as the B-series default (3a): dropped, then taken (2026-12-13: +7 % on a B60 and a B70).**
   Andr010's A B B A showed it as a wash: plain steps 18.19 / 18.31 ms fused against 18.49 / 17.92 apart.
 - **The fused hc_up1 (-DHC_UPQ) at 54 % of bandwidth against the separate form's 68 %: not a gap.** The ~7.7 us a
-  launch it adds are fences and barriers, not bytes (docs/lessons-intel-arc-igpu.md, Measurement). The profile
+  launch it adds are fences and barriers, not bytes (docs/tuning.md, Measurement). The profile
   serializes the kernels, so it shows that cost, but it hides the launch the separate form adds; plain steps show
   both.
 - **An idea, not built (and the fused form it changes is removed): -DHC_UPQ_SGA.** Each sub-group would count

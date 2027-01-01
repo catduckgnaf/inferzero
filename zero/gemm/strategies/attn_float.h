@@ -1,5 +1,6 @@
 // A part of class Engine (zero/engine.h), included inside the class body through zero/gemm/layer.h: the float
-// attention of the models whose KL needs more than the int8 one (Qwen3 dense, Nemotron-H). A model file describes a
+// attention of the models whose KL needs more than the int8 one (Qwen3 dense, Nemotron-H, and
+// Nanbeige4.3 with ARC_NB_FLOAT=1). A model file describes a
 // layer (FloatAttnLayer) and calls float_attention between its q / k / v products and its output product; the form,
 // build options and grids come from gemm::plan_float_attn (zero/gemm/float_attn.h).
 
@@ -9,6 +10,8 @@ struct FloatAttnLayer {
   float rope_base = 0.0f;          // (0: no RoPE)
   float q_scale = 1.0f;            // the scores' scale, on the query
   bool plain = false;              // q and k as projected: no norms, no positions (attn_prep_g -DPREP_PLAIN)
+  bool qk_norm = true;             // (false: no norms, the positions kept: -DNO_QKNORM)
+  bool rope_norm = false;          // RoPE on consecutive pairs (-DROPE_NORM), not on halves of a head
 };
 
 // big_'s rows [q | k | v] of the pass to o_'s rows: the norms, RoPE, the cache's rows and the attention. A batched
@@ -16,7 +19,7 @@ struct FloatAttnLayer {
 void float_attention(const Layer& L, const FloatAttnLayer& d, int T) {
   if (batch_.empty()) {
     float_prep(L, d, 0, T, pos);
-    float_scores(L, d, 0, T, pos);
+    if (!kv_only_) float_scores(L, d, 0, T, pos);
     return;
   }
   for (const BatchSeq& q : batch_) {
@@ -36,10 +39,13 @@ void float_prep(const Layer& L, const FloatAttnLayer& d, int r0, int n, int p0) 
   float eps = hp.eps, base = d.rope_base, qs = d.q_scale;
   cl_kernel k = kernel("ops", (small ? std::string() : std::string("-cl-intel-256-GRF-per-thread ")) + "-DHD=" +
                                   std::to_string(hd) + sb_opt(hd) + (d.a.kf16 ? " -DK_F16" : "") +
-                                  (d.plain ? " -DPREP_PLAIN" : ""),
+                                  (d.plain ? " -DPREP_PLAIN"
+                                           : std::string(d.qk_norm ? "" : " -DNO_QKNORM") +
+                                                 (d.rope_norm ? " -DROPE_NORM" : "")),
                        "attn_prep_g");
-  // (a plain layer's kernel reads neither weights nor angles: any buffer stands for them)
-  const cl_mem qnw = d.plain ? qsc_ : L.q_norm, knw = d.plain ? qsc_ : L.k_norm;
+  // (weights or angles a layer has none of are not read: any buffer stands for them)
+  const bool norms = !d.plain && d.qk_norm;
+  const cl_mem qnw = norms ? L.q_norm : qsc_, knw = norms ? L.k_norm : qsc_;
   const cl_mem rt = d.plain || base <= 0.0f ? qsc_ : rope_table(hd, base, p0, n);
   set_args(k, 0, from(big_, (size_t)r0 * ld * 4), ld, nn, nk, qnw, knw, TT, pp, eps, base, qs, cap, rt,
            from(qf_, (size_t)r0 * nn * hd * 4), L.kc, L.vc);

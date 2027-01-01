@@ -89,7 +89,7 @@ same as `--dry` without loading. Users see why a model is slow before they wait 
 ## 4. Each card runs its own tuned path
 
 A shard is an `Engine` on its device with that device's defaults, exactly the ones it uses alone
-([xe2-tuning.md](xe2-tuning.md)): a B60 its discrete-Battlemage set (H8 on `gemm_xw` WGX 4, 2D + prefetch 3 / 2,
+([tuning.md](tuning.md)): a B60 its discrete-Battlemage set (H8 on `gemm_xw` WGX 4, 2D + prefetch 3 / 2,
 SPLIT 34, H8_NORM, H8_GRF 128, GEMV_WAVE / DB, GDN_L1PF 2, `attn_fx`, MOE_GRF 128); an A770 the Alchemist set (the
 140T preset: H8 on `gemm_xw8` 32 x 16 PACK 3 WGX 2 for chunks of 512+, SPLIT 17, H8_GRF 256, GVROWS 1 on Linux,
 ARC_BATCH 64 (Windows and Linux), XSPLIT_TAB, the GEMV switches off); a B580 / B70 / 140V / B390 / Max 1550 likewise. Rules:

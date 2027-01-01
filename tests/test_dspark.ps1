@@ -5,7 +5,8 @@
 #   2. zero-server start -DryRun -Json with a stand-in bin\serverz.exe (built with the .NET Framework's csc.exe; it
 #      only prints a model list): --dspark "<file>" for Inkling 2 by default, with -Drafter dspark / auto / <file> and
 #      -DSpark <file>; none with -Drafter off, -DSpark off, -NoMtp or a preset's DSpark off; never --mtp for Inkling 2;
-#      never --dspark for another model, and the wrong combinations refused.
+#      never --dspark for another model, and the wrong combinations refused; Spark-X2.6's drafter, which goes as
+#      --dflash.
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\test_dspark.ps1   (and the same with pwsh)
 # Prints "test_dspark: all passed" or each problem, and exits 1 then. Windows PowerShell 5.1 and 7.
 $ErrorActionPreference = "Stop"
@@ -26,6 +27,7 @@ try {
   $bart = New-File "$hub\models--bartowski--Inkling-2-Mini-GGUF\snapshots\ad66863f\Inkling-2-Mini-Q4_K_M.gguf"
   $other = New-File "$hub\models--someone--Inkling-3-Big-GGUF\snapshots\0001\Inkling-3-Big-Q4_K_M.gguf"
   $qwen = New-File "$hub\models--unsloth--Qwen3.5-4B-MTP-GGUF\snapshots\0002\Qwen3.5-4B-UD-Q4_K_XL.gguf"
+  $spark = New-File "$T\spark\Spark-X2.6-4B-Q4_K_M.gguf"
   $ownModel = New-File "$T\own\Inkling-2-Mini-Q6_K.gguf"
   $ownDraft = New-File "$T\own\dspark-my-own.gguf"
   Check "family of dspark-Inkling-2-Mini-Q8_0.gguf" ((Get-DSparkFamily "dspark-Inkling-2-Mini-Q8_0.gguf") -eq "Inkling-2-Mini") (Get-DSparkFamily "dspark-Inkling-2-Mini-Q8_0.gguf")
@@ -55,7 +57,11 @@ try {
     $null = & $csc /nologo /out:"$pkg\bin\serverz.exe" $cs
     if ($LASTEXITCODE -ne 0) { throw "csc could not build the stand-in serverz.exe" }
     function Row($alias, $path, $arch, [bool]$mtp) { [ordered]@{ name = $alias; file = (Split-Path $path -Leaf); path = $path; arch = $arch; supported = $true; mtp = $mtp; vision = $false; moe = $false; alias = $alias; short = ""; draft = "auto"; dflash = $false } }
-    $list = @((Row "inkling-a" $unModel "inkling2_loop" $false), (Row "inkling-b" $bart "inkling2_loop" $false), (Row "inkling-c" $other "inkling2" $false), (Row "qwen-4b" $qwen "qwen35" $true))
+    $list = @((Row "inkling-a" $unModel "inkling2_loop" $false), (Row "inkling-b" $bart "inkling2_loop" $false),
+      (Row "inkling-c" $other "inkling2" $false), (Row "qwen-4b" $qwen "qwen35" $true),
+      (Row "spark-4b" $spark "spark2_5" $true), (Row "spark-alone" $spark "spark2_5" $false))
+    # (as serverz lists a model without an MTP block)
+    foreach ($s in $list | Where-Object { $_.arch -eq "spark2_5" }) { $s.draft = "dflash" }
     [IO.File]::WriteAllText((Join-Path $pkg "bin\models.json"), (ConvertTo-Json -InputObject $list -Depth 4), (New-Object Text.UTF8Encoding $false))
     [IO.File]::WriteAllText((Join-Path $T "data\presets\nodsp.json"), '{"Model": "inkling-a", "DSpark": "off"}', (New-Object Text.UTF8Encoding $false))
     $env:ARC_DATA_DIR = Join-Path $T "data"
@@ -89,11 +95,22 @@ try {
     Check "Inkling 2 with no drafter found: none" ($r.ok -and $r.cmd -notmatch '--dspark') $r.out
     $r = Dry @("-Model", "qwen-4b")
     Check "another model: --mtp, no --dspark" ($r.ok -and $r.cmd -match '--mtp' -and $r.cmd -notmatch '--dspark') $r.out
+    $r = Dry @("-Model", "spark-4b", "-Drafter", "dspark")
+    Check "Spark-X: -Drafter dspark" ($r.ok -and $r.cmd -match '--mtp' -and $r.cmd -notmatch '--dspark') $r.out
+    $r = Dry @("-Model", "spark-4b", "-DSpark", $ownDraft)
+    Check "Spark-X: -DSpark <file>" ($r.ok -and
+       $r.cmd.Contains("--dflash $q$ownDraft$q") -and $r.cmd -notmatch '--dspark') $r.out
+    $r = Dry @("-Model", "spark-4b", "-DSpark", "off")
+    Check "Spark-X: -DSpark off" ($r.ok -and $r.cmd -match '--no-dflash' -and $r.cmd -notmatch '--dspark') $r.out
     $r = Dry @("-Model", "qwen-4b", "-Mode", "Balanced")
     Check "-Mode Balanced: --mode balanced" ($r.ok -and $r.cmd -match '--mode "?balanced') $r.out
     $refused = @(
-      @{ what = "-Drafter dspark for another model"; args = @("-Model", "qwen-4b", "-Drafter", "dspark"); msg = "is not Inkling 2" },
-      @{ what = "-DSpark <file> for another model"; args = @("-Model", "qwen-4b", "-DSpark", $ownDraft); msg = "is not Inkling 2" },
+      @{ what = "-Drafter dspark for another model"; args = @("-Model", "qwen-4b", "-Drafter", "dspark")
+         msg = "has no DSpark drafter" },
+      @{ what = "-Drafter dspark for Spark-X without one"; args = @("-Model", "spark-alone", "-Drafter", "dspark")
+         msg = "no DSpark drafter was found" },
+      @{ what = "-DSpark <file> for another model"; args = @("-Model", "qwen-4b", "-DSpark", $ownDraft)
+         msg = "takes no DSpark drafter" },
       @{ what = "-Drafter mtp for Inkling 2"; args = @("-Model", "inkling-a", "-Drafter", "mtp"); msg = "DSpark drafter only" },
       @{ what = "-Drafter dspark with none found"; args = @("-Model", "inkling-c", "-Drafter", "dspark"); msg = "no DSpark drafter" },
       @{ what = "-DSpark <file> with -NoMtp"; args = @("-Model", "inkling-a", "-DSpark", $ownDraft, "-NoMtp"); msg = "-DSpark with -NoMtp" },

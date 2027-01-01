@@ -216,7 +216,7 @@
   // (the device's 64-bit atomics at run time (CL_DEVICE_EXTENSIONS, zero/clrt.h i64max), not the compiler's: without
   //  them the head is built without -DHEAD_AMAX and greedy reads go through lg_max as before, with one line)
   bool amax_wanted() const {
-    if (!compact_ok() || q2mm_) return false;
+    if (!compact_ok() || q2mm_ || head2_) return false;
     if (!cl_.i64max) {
       static std::atomic<bool> said{false};
       if (!said.exchange(true))

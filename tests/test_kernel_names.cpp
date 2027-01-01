@@ -42,7 +42,7 @@ int main() {
     const std::string file = e.path().filename().string();
     auto has = [&](const char* n) { return std::find(names.begin(), names.end(), n) != names.end(); };
     if (file == "ops.cl") lg = has("lg_max") && has("lg_hist") && has("lg_compact");
-    if (file == "ops_dflash.cl") dfl = has("dfl_attn_t");
+    if (file == "ops_dflash.cl") dfl = has("dfl_norm_rope");
     ++files, all += names.size();
   }
   CHECK(files > 0);

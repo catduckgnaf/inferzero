@@ -608,17 +608,17 @@
       //  raw rows and FAILed by the copy's rounding, with no kernel in the log: 12 rows of 2e-3 - 9e-3 on a B580 with
       //  the 27B, #123. The IQ3_S rows kept as their own blocks (ARC_HOST_CPU_NATIVE) are the raw rows)
       const bool cpu = hcpu_n_ > hcpu0;
-      const auto hm = cpu ? host_mat_.find(w.raw) : host_mat_.end();
+      const HostPart hp_cpu = cpu ? host_part(w) : HostPart{};
       if (cpu) {
         r.form = "host CPU";
         r.kernels += std::string(r.kernels.empty() ? "" : "; ") + "host_cpu_gemv (CPU)";
       }
-      if (T <= 8 && hm != host_mat_.end() && hm->second.q.size() == (size_t)N * K) {
+      if (T <= 8 && hp_cpu.mat) {
         wref.assign(cols.size() * (size_t)K, 0.0);
         for (size_t ci = 0; ci < cols.size(); ++ci)
           for (int k = 0; k < K; ++k) {
-            const size_t i = (size_t)cols[ci] * K + k;
-            wref[ci * K + k] = (double)hm->second.q[i] * hm->second.d[i / 32];
+            const size_t i = (size_t)(hp_cpu.row0 + cols[ci]) * K + k;
+            wref[ci * K + k] = (double)hp_cpu.mat->q[i] * hp_cpu.mat->d[i / 32];
           }
         r.ref = "the CPU's int8 copy x int8";
       } else if (T <= 8) {

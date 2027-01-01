@@ -18,7 +18,9 @@ foreach ($l in $lines[1..($lines.Count - 1)]) {
   if ($f.Count -ne 7) { $bad.Add("case '$l': $($f.Count) fields, not 7"); continue }
   $ch = @{}
   foreach ($c in (Split-Dash $f[4])) { $p = $c -split '=', 2; $ch[$p[0]] = $p[1] }
-  $st = @{ words = @(Split-Dash $f[0]); pc = @(Split-Dash $f[1]); gpus = [int]$f[2]; drafting = $f[3] -eq "1"; choice = $ch }
+  $md = "$($ch['mode'])"; $ch.Remove("mode")  # (mode=fast among the choices: the start's mode)
+  $st = @{ mode = $md; words = @(Split-Dash $f[0]); pc = @(Split-Dash $f[1]); gpus = [int]$f[2]
+    drafting = $f[3] -eq "1"; choice = $ch }
   $o = Get-SwRow $cat $f[5]
   if (-not $o) { $bad.Add("case '$l': no option $($f[5])"); continue }
   $got = Get-SwReason $cat $o $st

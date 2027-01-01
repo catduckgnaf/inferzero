@@ -52,25 +52,34 @@
     }();
     return m;
   }
-  // ARC_FN_QWEN4=1 (opt-in, 2026-12-24, the user: "Implement Qwen4 changes to QFN"): Flash Next takes what was held
+  // ARC_FN_QWEN4=1 (2026-12-24, the user: "Implement Qwen4 changes to QFN"): Flash Next takes what was held
   // to Qwen4 until its KL is measured, the GPU kind's defaults (the int8 K/V cache is the default without it since
   // 2026-12-27): hc_cnorm (bit for bit); with other logits gdn_ahead in every mode, h8_dense and qfx in the fast
   // mode, precise_one's dense products in two planes (h8p_precise, ARC_H8_W2=2) in the precise ones; and a DFlash2
-  // drafter's learned mix of the streams (dfl_mixed). Each one's own switch still wins. Not ARC_MOE_ONE, which does
+  // drafter's learned mix of the streams (dfl_mixed). =0: none of it. Unset: on in balanced and precise where the
+  // kind has it (GpuDefaults::fn_qwen4: Alchemist, which makes it hc_cnorm and the two planes), without the drafter's
+  // mix, which nobody has timed on Flash Next. Each one's own switch still wins. Not ARC_MOE_ONE, which does
   // not take experts padded to 768 rows, nor the 4,096-token chunks of small cards (its larger experts need the
   // cache), nor the image encoder's XMX forms (Flash Next magnifies the encoder's rounding)
-  static bool fn_qwen4_env() {
-    static const bool on = getenv("ARC_FN_QWEN4") && atoi(getenv("ARC_FN_QWEN4")) != 0;
-    return on;
+  static int fn_qwen4_env() {  // (-1 unset)
+    static const int v = getenv("ARC_FN_QWEN4") ? (atoi(getenv("ARC_FN_QWEN4")) != 0 ? 1 : 0) : -1;
+    return v;
   }
-  bool q4_forms() const { return hp.qwen4 || (hp.hc && fn_qwen4_env()); }
+  bool fn_q4_forms() const {  // (Flash Next with them)
+    return hp.hc && !hp.qwen4 && gemm::fn_takes_qwen4(fn_qwen4_env(), gemm_defaults().fn_qwen4, mode_form());
+  }
+  bool q4_forms() const { return hp.qwen4 || fn_q4_forms(); }
   // (precise mode with the int8 K/V cache, Qwen4 and Flash Next: ARC_FN_PRECISE=2, Qwen4's default since 2026-12-22,
   //  Flash Next's since 2026-12-27; not with ARC_FN_KV16, and kv8_precise_on not with
   //  --attn-f32 either)
   bool kv8_hc() const { return mode_form().kv == gemm::KvForm::Int8Blocks && !fn_kv16(); }
   bool kv8_precise_on() const { return kv8_hc() && opt.attn_int8; }
   // the server's saved states: this mode's folder suffix, and the build their numbers come from (src/state_key.h)
-  const char* state_mode() const { return gemm::mode_states(mode_kind(), mode_form().runs); }
+  // (Flash Next with Qwen4's forms computes other numbers: a folder of its own, so that no state of the runs without
+  //  them is gone on from. The build's key does not change with a default in the C++ code)
+  std::string state_mode() const {
+    return std::string(gemm::mode_states(mode_kind(), mode_form().runs)) + (fn_q4_forms() ? gemm::kFnQwen4States : "");
+  }
   std::string state_build() const { return ahead_stamp(); }
   // the kernel files are not the ones this program was built with (the load's warning, note_kernel_dir)
   bool kernels_foreign() const { return !kernels_warning(kernels_built(), kernels_sum_, "").empty(); }
@@ -449,6 +458,7 @@
     if (has_mtp) {
       write_buf(hlast_, hsnap_.h);
       pend_toks_.clear();
+      dfl_pend_ = 0;
       mtp_tier_.reset();
     }
     pos = hsnap_.pos;
@@ -704,17 +714,15 @@
   // The parts that work row by row (norms, every projection and FFN / MoE GEMV, the output head) run once for all rows,
   // so the weights are read once per step instead of once per slot; the parts that follow a sequence (DeltaNet conv
   // and recurrence, RoPE and the K/V write, attention) run per slot on its rows with its state (point_to). Then each
-  // slot's MTP block KV / hidden state and DFlash2 context take their row. Returns the logits rows (row b: slot b).
-  // Dense and MoE Qwen models and Flash Next (Flash Next without a drafter: its PLE token ids, conv and history and its
-  // QSA blocks per sequence too); every slot's drafts settled; up to 1 + max(drafts, slots - 1) rows.
+  // slot keeps its row for its drafters (keep_draft_rows). Returns the logits rows (row b: slot b).
+  // Dense and MoE Qwen models, Qwen4 and Flash Next (their PLE token ids, conv and history and QSA blocks per sequence
+  // too), with a drafter loaded or not; every slot's drafts settled; up to 1 + max(drafts, slots - 1) rows.
   // The bound slot stays bound.
-  // (float attention: Qwen4 / Flash Next's precise mode, hp.hc with attn_int8 off, engine.h. The batched pass runs it
-  //  per sequence (qsa_float_attention, layer_attn's batch_ branch, since the precise repair of 2026-11-13), but this
-  //  gate kept int8 only, so Qwen4's slots, precise by default, ran one at a time: zchef2k's 2 x A770, serverz --split
-  //  layer, 1 / 2 / 4 slots 44.6 / 42.5 / 44.9 tok/s in all, #151, 2026-12-10. Checked as every batched model is: runz
-  //  --bench-batch, the batched steps' logits against each slot's alone, bit for bit)
+  // (every attention form runs per sequence in the pass, the float ones too: layer_attn's batch_ branch. A gate here
+  //  kept Qwen4's precise mode out until #151 and NemoChonk's until 2026-12-27: their chats took turns. Checked for
+  //  every model with runz --bench-batch, the batched steps' logits against each slot's alone, bit for bit)
   bool batch_ok() const {
-    return (!hp.hc || !has_mtp) && (opt.attn_int8 || (hp.hc && fn_precise())) && slot_ptrs_.size() > 1;
+    return slot_ptrs_.size() > 1;
   }
   // (streamed experts: the host reads each token's routing from the GPU to pick the cache's hits; runz --spill-scan's
   //  passes without kernels (launch_dry) need the routing real, so not with these)
@@ -731,9 +739,10 @@
       throw std::runtime_error("forward_batch: not for this model or too many rows");
     check_batch(slots, std::vector<int>(B, 1));
     BatchGuard guard{*this, slot_};
-    for (int b = 0; b < B; ++b) {  // (pending MTP rows of accepted drafts first, each in its slot)
+    for (int b = 0; b < B; ++b) {  // (the drafters' waiting rows first where one more has no room, each in its slot)
       bind(slots[b]);
-      if (has_mtp) flush_mtp_pending();
+      if (has_mtp && !draft_room()) flush_mtp_pending();
+      pend_toks_.reserve(kMaxDrafts);  // (keep_draft_rows adds one: it cannot throw)
       att_guard(1);
     }
     bind(guard.bound);
@@ -769,38 +778,8 @@
       pp_out_->assign((size_t)B * hp.hce(), 0.0f);
       pp_save(0, B, x_);
     }
-    for (const BatchSeq& q : seqs) {
-      point_to(q.slot);
-      pos = q.pos;
-      rope_shift = q.rs;
-      if (mtp_block_ && hp.hc) {  // (Flash Next, QUEUE F34: the row's residual streams as they are)
-        const size_t W4 = mtp_hw() * 4;
-        CL_CHECK(clEnqueueCopyBuffer(cl_.queue, hlast_, hfin_, 0, 0, W4, 0, nullptr, nullptr));
-        CL_CHECK(clEnqueueCopyBuffer(cl_.queue, x_, hfin_, (size_t)q.row * W4, W4, W4, 0, nullptr, nullptr));
-        CL_CHECK(clEnqueueCopyBuffer(cl_.queue, hfin_, hlast_, W4, 0, W4, 0, nullptr, nullptr));
-        mtp_rows(&toks[q.row], hfin_, 1, q.pos, false);
-      } else if (mtp_block_) {  // as mtp_prefill for its row: hlast_, then the row's final hidden state, then the MTP block
-        const size_t E4 = (size_t)hp.n_embd * 4;
-        CL_CHECK(clEnqueueCopyBuffer(cl_.queue, hlast_, hfin_, 0, 0, E4, 0, nullptr, nullptr));
-        float eps = hp.eps;
-        int E = hp.n_embd, M = Mp, TT = 1, r0 = q.row, wh = 1, a32 = 1;
-        set_args(k_rmsnorm_, 0, x_, r0, out_norm_, E, M, TT, eps, aq_, asc_, absum_, hfin1_, wh, a32);
-        size_t gws[2] = {256, 1}, lws[2] = {256, 1};
-        run("mtp_concat", k_rmsnorm_, 2, gws, lws);
-        CL_CHECK(clEnqueueCopyBuffer(cl_.queue, hfin_, hlast_, E4, 0, E4, 0, nullptr, nullptr));
-        mtp_rows(&toks[q.row], hfin_, 1, q.pos, false);
-      }
-      if (has_mtp && hlast_ && mtp_block_ && hp.hc) {
-        // (done above: hlast_ holds the row's streams)
-      } else if (has_mtp && hlast_) {  // (as head() leaves it: the normed hidden state of the row; the drafters start there)
-        float eps = hp.eps;
-        int E = hp.n_embd, M = Mp, TT = 1, r0 = q.row, wh = 1, a32 = 1;
-        set_args(k_rmsnorm_, 0, x_, r0, out_norm_, E, M, TT, eps, aq_, asc_, absum_, hlast_, wh, a32);
-        size_t gws[2] = {256, 1}, lws[2] = {256, 1};
-        run("rmsnorm_quant", k_rmsnorm_, 2, gws, lws);
-      }
-      if (dfl_) dfl_commit(0, q.row, 1, q.pos);
-    }
+    if (has_mtp)
+      for (const BatchSeq& q : seqs) keep_draft_rows(q.slot, q.row, toks[q.row], Mp);
     clFinish(cl_.queue);
     for (const BatchSeq& q : seqs) {  // (the slots advance once the pass is done; their rings' slots taken)
       SlotHost& h = slot_host_[q.slot];
@@ -814,17 +793,58 @@
     collect_profile();
     return batch_logits_host_;
   }
+  // the drafters of a slot after its row of a plain batched step (its state parked): the hidden state they start from,
+  // and the row they have not read yet. The MTP block's K / V rows and DFlash2's context used to be made here, at every
+  // step and in a launch chain per slot, although no slot drafts while several generate. They wait instead, up to
+  // kMaxDrafts of them, and are made together when somebody reads them (flush_mtp_pending, mtp_draft), as the rows of
+  // accepted drafts do
+  void keep_draft_rows(int slot, int row, int tok, int Mp) {
+    SlotHost& h = slot_host_[slot];
+    point_to(slot);
+    if (mtp_block_) {  // (token `tok` pairs with the hidden state of the row before it)
+      const size_t W4 = mtp_hw() * 4;
+      CL_CHECK(clEnqueueCopyBuffer(cl_.queue, hlast_, hpend_, 0, h.pend.size() * W4, W4, 0, nullptr, nullptr));
+      h.pend.push_back(tok);
+      if (hp.streams()) {  // (Flash Next, Qwen4, QUEUE F34: the row's residual streams as they are)
+        CL_CHECK(clEnqueueCopyBuffer(cl_.queue, x_, hlast_, (size_t)row * W4, 0, W4, 0, nullptr, nullptr));
+      } else {  // (as head() leaves it: the row's normed hidden state)
+        float eps = hp.eps;
+        int E = hp.n_embd, M = Mp, TT = 1, r0 = row, wh = 1, a32 = 1;
+        set_args(k_rmsnorm_, 0, x_, r0, out_norm_, E, M, TT, eps, aq_, asc_, absum_, hlast_, wh, a32);
+        size_t gws[2] = {256, 1}, lws[2] = {256, 1};
+        run("rmsnorm_quant", k_rmsnorm_, 2, gws, lws);
+      }
+    }
+    // (a tensor split's other shards hold no accumulator; a layer split's earlier stages pass theirs on after the pass,
+    //  dfl_hand_out, and keep no waiting rows: the last stage alone has the rings that take them)
+    if (dfl_ && pp_last() && !dfl_acc_.empty()) {
+      const size_t E4 = (size_t)hp.n_embd * 4;
+      CL_CHECK(clEnqueueCopyBuffer(cl_.queue, dfl_acc_[0], dfl_vrows_, (size_t)row * E4, (size_t)h.dfl_pend * E4, E4, 0,
+                                   nullptr, nullptr));
+      ++h.dfl_pend;
+    }
+  }
   int batch_rows() const { return batch_rows_; }
-  // the rows of a batched verification (verify_batch), every slot's token and drafts together: at most 8, the many-row
-  // GEMV's, so each slot's rows equal its verify() alone bit for bit. Past 8 the products take the prompt tile and
-  // the answers changed with the number of conversations (two DFlash2 slots, 16 rows, until 2026-12-21; the user's
-  // rule via the Researcher: batched equals alone). Plain batched steps (forward_batch) keep batch_rows()
+  // the rows of a batched verification (verify_batch), both slots' tokens and drafts together: at most 8, the
+  // many-row GEMV's, so each slot's rows equal its verify() alone bit for bit. Past 8 the products take the prompt
+  // tile and the answers changed with the number of conversations (two DFlash2 slots, 16 rows, until 2026-12-21).
+  // Plain batched steps (forward_batch) keep batch_rows()
   int batch_verify_rows() const { return std::min(batch_rows_, 8); }
   // (tests of the error paths: the fail_after-th verification or batched pass from now throws after its layers have
   //  written their state; 0 = never. The server sets it from ARC_FAIL_PASS)
   long fail_after = 0;
   void fail_point() {
     if (fail_after > 0 && --fail_after == 0) throw std::runtime_error("injected failure (ARC_FAIL_PASS)");
+  }
+  // (ARC_FAIL_PASS=pN: the N-th layer of a prompt from now throws, counted once for all chunks of a segment, else once
+  //  a chunk; passes of up to 8 rows not counted. From then on the drafter's launches throw too while an error is on
+  //  its way out, as after a real one, #361: dfl_commit)
+  long fail_prompt = 0;
+  bool fail_unwind_ = false;
+  void fail_prompt_layer(int rows) {
+    if (fail_prompt <= 0 || rows <= 8 || --fail_prompt != 0) return;
+    fail_unwind_ = true;
+    throw std::runtime_error("injected failure in a prompt (ARC_FAIL_PASS)");
   }
   size_t slot_real_bytes_ = 0, slot_est_bytes_ = 0;  // (add_slots: one slot's buffers, and what slot_bytes() counted)
  private:
@@ -861,8 +881,9 @@
     }
   };
  public:
-  // verify() for several slots in one pass: rows[b] = {token, drafts...} of slot slots[b] (drafts from mtp_draft in
-  // that slot). Returns the logits rows of every slot one after the other; then each slot settles its own with
+  // verify() for two slots in one pass: rows[b] = {token, drafts...} of slot slots[b] (drafts from mtp_draft in that
+  // slot). More chats that draft verify in pairs or in turn (tools/server.cpp gen_step).
+  // Returns the logits rows of one slot after the other's; then each slot settles its own with
   // verify_done() (bound to it, in any order, other slots' passes may run in between). At most batch_verify_rows()
   // rows (8 or fewer keep the single-token kernels: the rows bit-identical to verify() of each slot alone).
   const std::vector<float>& verify_batch(const std::vector<int>& slots, const std::vector<std::vector<int>>& rows) {
@@ -872,7 +893,7 @@
     // (a tensor split: every shard's pass at once, as verify(); the other shards hold no MTP block, so only shard 0
     //  asks batch_verify_ok)
     TP_MIRROR_ROWS(verify_batch(slots, rows), TpMirror::kBatch, R);
-    if ((opt.tp_rank > 0 ? !batch_ok() : !batch_verify_ok()) || B < 1 || B != (int)rows.size() ||
+    if ((opt.tp_rank > 0 ? !batch_ok() : !batch_verify_ok()) || B != 2 || B != (int)rows.size() ||
         R > batch_verify_rows() || (dfl_ && R > dfl_vrows_rows_))
       throw std::runtime_error("verify_batch: not for this model or too many rows");
     std::vector<int> n(B);
@@ -959,6 +980,7 @@
     h.att_hi = att_hi_;
     h.att_lo = att_lo_;
     h.pend = std::move(pend_toks_);
+    h.dfl_pend = dfl_pend_;
     h.ple_prev[0] = ple_prev_[0];
     h.ple_prev[1] = ple_prev_[1];
     h.snaps = std::move(snaps_);
@@ -986,6 +1008,7 @@
     att_hi_ = g.att_hi;
     att_lo_ = g.att_lo;
     pend_toks_ = std::move(g.pend);
+    dfl_pend_ = g.dfl_pend;
     ple_prev_[0] = g.ple_prev[0];
     ple_prev_[1] = g.ple_prev[1];
     snaps_ = std::move(g.snaps);
@@ -1012,7 +1035,8 @@
   std::vector<BatchSeq> batch_;
   bool vrows_ = false;            // the pending verification is a batched one: its DFlash2 rows in dfl_vrows_
   int dfl_vrows_rows_ = 0;
-  cl_mem dfl_vrows_ = nullptr;    // (slots with DFlash2: a slot's rows of a batched verification pass)
+  int dfl_pend_ = 0;              // DFlash2's context rows in dfl_vrows_ not in its rings yet, the last ones before pos
+  cl_mem dfl_vrows_ = nullptr;    // (slots with DFlash2: a slot's rows of batched passes, until its rings take them)
   int batch_rows_ = 1;
   std::vector<float> batch_logits_host_;
   // a working buffer from byte `off` on (rows of a sequence inside a batched pass), made once
@@ -1054,8 +1078,8 @@
       }
     n += qsa_tail_bytes();
     if (hp.hc && !has_ple() && spec && stage_qsa_count() > 0) n += qsa_bak_bytes();
-    if (has_mtp) n += mtp_hw() * 4 * (1 + max_drafts() + 1 + max_drafts());  // (hlast_, hpend_, hver_)
-    n += dfl_l_.size() * 2 * (size_t)dfl_R_ * dfl_nkv_ * 128 * 4;
+    if (has_mtp) n += mtp_hw() * 4 * (1 + kMaxDrafts + 1 + max_drafts());  // (hlast_, hpend_, hver_)
+    n += dfl_l_.size() * 2 * (size_t)dfl_R_ * dfl_nkv_ * dfl_hd_ * 4;
     if (dfl_) n += (size_t)batch_rows_ * hp.n_embd * 4;
     return n + snapshot_bytes();
   }

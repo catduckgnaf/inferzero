@@ -26,7 +26,7 @@
 
   bool h8_ = false;
   // (mxw8: zero/kernels/moe_xw8.cl, ARC_MOE_XW8; one: moe_one.cl, ARC_MOE_ONE; f32x: f32_x.cl, ARC_F32_XMX)
-  std::string h8_src_, x8_src_, rot_src_, mxw8_src_, one_src_, hcx_src_, f32x_src_;
+  std::string h8_src_, x8_src_, rot_src_, mxw8_src_, one_src_, hcx_src_, f32x_src_, w8x_src_;
   cl_mem h8_aq_ = nullptr, h8_asc_ = nullptr;   // (one GEMM input rotated: int8 [M][K], per-256 scales [K / 256][M])
   cl_mem stage_hh_[kRoles] = {};                // (the H8 scales of the weight staged per role)
   bool stage_h8_[kRoles] = {};                  // (the staged weight is in its rotated H8 form, not W8: the 140T preset mixes both)
@@ -62,7 +62,8 @@
   // weight's rounding, 8 bits a value at one scale a column, is most of that mode's KL; its residual is a second plane
   // made in the same decode, and a third GEMM adds activations x residual (residual x residual is left out)
   // ARC_H8_W2=2: the same three products in one launch on XMX (h8_wide.h xw_w2_matmul)
-  // Unset: =2 in Qwen4's precise mode where the kind has it (GpuDefaults::precise_one)
+  // Unset: =2 in Qwen4's precise mode where the kind has it (GpuDefaults::precise_one), and in Flash Next's where it
+  // takes Qwen4's forms (q4_forms)
   int h8_w2_env() const {
     static const int v = getenv("ARC_H8_W2") ? std::max(0, atoi(getenv("ARC_H8_W2"))) : -1;
     return v >= 0 ? v : q4_forms() && gemm_defaults().precise_one ? 2 : 0;
@@ -153,8 +154,11 @@
                     "(an Arc B390's 27B 4K prompt 628 tok/s alone, at most 330 with the NPU)\n");
     // (once per kind of GPU: a split model's shards each init, one kind; a layer split of unlike cards each)
     if (h8_ && !h8p_ && !opt.dry && first_for_device("h8_on"))  // (h8p_: h8p_init's line)
-      zlog::eprintf("inferzero: H8 on for the prompt GEMMs (Hadamard-rotated int8, one scale per %s)\n",
-                    h8_row() ? "column and token" : "256 values");
+      zlog::eprintf("inferzero: H8 on for the prompt GEMMs (Hadamard-rotated int8, one scale per %s)%s\n",
+                    h8_row() ? "column and token" : "256 values",
+                    h8_parts() == gemm::H8Parts::GateUp   ? ", the FFN's gate and up only"
+                    : h8_parts() == gemm::H8Parts::NoDown ? ", not the FFN's down"
+                                                          : "");
     if (h8_ && h8f_off_ && !opt.dry && first_for_device("h8f"))
       zlog::eprintf("inferzero: H8 rotates the activations from f32\n");
   }
@@ -169,8 +173,18 @@
     while (hb * 2 <= cap && K % (hb * 2) == 0) hb *= 2;
     return hb;
   }
+  // ARC_H8_PARTS (0 / 1 / 2: gemm::H8Parts; unset: the model's mode, gemm/modes.h): the matrices H8 runs on. The others
+  // keep a scale every 32 values: more exact, slower prompts
+  gemm::H8Parts h8_parts() const {
+    static const int e = getenv("ARC_H8_PARTS") ? std::clamp(atoi(getenv("ARC_H8_PARTS")), 0, 2) : -1;
+    return e >= 0 ? (gemm::H8Parts)e : mode_form().h8;
+  }
+  bool h8_part(int role) const {  // (weight_role: 7 the FFN's gate, 8 up, 9 down)
+    const gemm::H8Parts p = h8_parts();
+    return p == gemm::H8Parts::All || (p == gemm::H8Parts::NoDown ? role != 9 : role == 7 || role == 8);
+  }
   bool h8_ok(const GpuWeight& w) const {
-    return h8_ && w.role >= 0 && w.role <= 10 &&  // (weight_role's named matrices of the text model)
+    return h8_ && w.role >= 0 && w.role <= 10 && h8_part(w.role) &&  // (weight_role's named matrices of the text model)
            (w.gemm_qtype == (int)GGML_Q8_0 || (w.gemm_qtype >= 100 && w.gemm_qtype <= 103)) && w.K % 256 == 0 && w.N % 16 == 0 &&
            (!h8_row() || (w.K / h8_block(w.K) <= 32 && w.K <= 130000));  // (H8R: red[32]; the sum over K within int32)
   }
@@ -216,6 +230,8 @@
                             (src ? " -DSRC=" + std::to_string(src) : std::string()) + extra, name);
   }
   // H8R: a weight's column scales (N floats), computed once from its decoded form, then the weight rotated in place
+  // (this record and the two like it, h8_res_rot_ and h8_res_, are by GpuWeight::own(): one a buffer, not one a run of
+  //  a layer that runs again)
   std::map<const GpuWeight*, cl_mem> h8_col_;
   // (the resident copies (w.wq) rotated in place for H8R: their own record, not h8_col_'s entries, which the staged path
   //  also makes (its column scales, reused at each decode of the stage buffer). 2026-11-23, StealthDrifter's B580, #80:
@@ -227,14 +243,14 @@
     const int hb = h8_block(w.K);
     int K = w.K;
     size_t gws[2] = {(size_t)w.N / 16 * 256, (size_t)(w.K / hb)}, lws[2] = {256, 1};
-    auto it = h8_col_.find(&w);
+    auto it = h8_col_.find(w.own());
     if (it == h8_col_.end()) {
       const std::vector<uint32_t> zero((size_t)w.N, 0u);
       cl_mem col = buf(zero.size() * 4, zero.data());
       cl_kernel km = h8r_kernel(hb, w.gemm_qtype, "h8r_colmax");
       set_args(km, 0, wq, wh, col, K);
       run("h8_colmax", km, 2, gws, lws);
-      it = h8_col_.emplace(&w, col).first;
+      it = h8_col_.emplace(w.own(), col).first;
     }
     // (-DROT_BYVAL: rot.cl's lane stages value by value, the same results; without it ocloc 26.40 spilled 128 bytes on
     //  dg2-g10 / arl-h for SRC 100 in the packed order, an Alchemist owner's driver too, #99; 2026-12-04)
@@ -442,6 +458,11 @@
   // (on by default on discrete 8-lane cards, Alchemist, since 2026-11-23: skipzx-lab's A770, #45, h8_act 101 -> 75 ms, the 27B
   //  4K +0.7 %; on the B-series since 2026-12-25: a B580, the 27B 4K 2,145 -> 2,198 tok/s; on the iGPUs with XMX
   //  by architecture since 2026-12-26; =0 off, =1 on elsewhere)
+  static bool h8_out_asked() {  // (by hand: the sized prep's gates take it only so, engine_qwen.h)
+    static const bool on = getenv("ARC_H8_OUT") && atoi(getenv("ARC_H8_OUT")) > 0;
+    return on;
+  }
+  std::string gate_defs_;  // (the sized prep's head size and gate, attn_gate_quant's and attn_gate_h8r's options)
   bool h8_out_env() const {
     static const int e = getenv("ARC_H8_OUT") ? atoi(getenv("ARC_H8_OUT")) : -1;
     return e > 0 || (e < 0 && gemm_defaults().h8_out);
@@ -452,7 +473,7 @@
            next.K == K && K % 256 == 0 && K % hb == 0 && K / hb <= 16 && (size_t)K * 4 + 64 <= 60 * 1024;
   }
   // (name: gated_norm_h8r or attn_gate_h8r; args: the kernel's own up to act32, set by the caller after this builds it;
-  //  extra: further options, attn_gate_h8r's -DV4R)
+  //  extra: further options, attn_gate_h8r's -DV4R and gate_defs_)
   cl_kernel h8_out_kernel(const char* name, int K, int Mp, int role, const std::string& extra = std::string()) {
     XwRole xr(this, role);  // (the input in the order of the GEMM that reads it, as rmsnorm_h8)
     static const bool d = getenv("ARC_H8_D") && atoi(getenv("ARC_H8_D")) != 0;
@@ -477,7 +498,9 @@
   // (and at start, after the buffers: one H8 prompt GEMM replayed end to end through the engine's own path (the norm and
   //  its quantization into aq_, h8_act, the GEMM) on random rows: input A, then B, then A again. A's two results must
   //  be equal bit for bit and B's clearly different, which a stale or misrouted input breaks; the GEMM kernels' own
-  //  start checks feed them from the host and could not see it. A failure stops the load with an error (not H8 turned
+  //  start checks feed them from the host and could not see it. Where layers run again (Nanbeige4.3), the second A is
+  //  through the later run's weight, whose buffers are the first's: a copy rotated once more would differ.
+  //  A failure stops the load with an error (not H8 turned
   //  off: the replay may have rotated a resident weight in place for H8, which the DP4a GEMMs would then read wrong);
   //  ARC_H8=0 runs without H8. The first layer's first H8 matrix, chunks of up to 256 tokens; dense Qwen only.
   //  ARC_H8_E2E=0: skipped)
@@ -506,10 +529,12 @@
       return x;
     };
     const std::vector<float> xa = rows(), xb = rows();
-    auto pass = [&](const std::vector<float>& x) {
+    const bool loops = hp.loop_layers > 0 && (int)layers_.size() > hp.loop_layers;
+    const GpuWeight* again = loops ? &layers_[hp.loop_layers].wq : w;
+    auto pass = [&](const std::vector<float>& x, const GpuWeight* by) {
       CL_CHECK(clEnqueueWriteBuffer(cl_.queue, x_, CL_TRUE, 0, x.size() * 4, x.data(), 0, nullptr, nullptr));
       rmsnorm_quant(x_, 0, L.attn_norm, E, Mp, Mp, a_in);
-      linear("h8_e2e", *w, Mp, C, N, 0, 0, a_in);
+      linear("h8_e2e", *by, Mp, C, N, 0, 0, a_in);
       std::vector<float> c((size_t)Mp * N);
       CL_CHECK(clEnqueueReadBuffer(cl_.queue, C, CL_TRUE, 0, c.size() * 4, c.data(), 0, nullptr, nullptr));
       return c;
@@ -533,7 +558,7 @@
         for (int r = 0; r < kRoles; ++r) e->stage_owner_[r] = nullptr, e->stage_h8_[r] = false;
       }
     } restore{this, had};
-    const std::vector<float> c1 = pass(xa), c2 = pass(xb), c3 = pass(xa);
+    const std::vector<float> c1 = pass(xa, w), c2 = pass(xb, w), c3 = pass(xa, again);
     double d = 0, n = 0;
     bool finite = true;
     for (size_t i = 0; i < c1.size(); ++i) {
@@ -597,18 +622,18 @@
   int h8_prepare(const GpuWeight& w, cl_mem& wq, cl_mem& hh, int packed = 0) {
     if (w.wq && h8_row() && !p140_res_) {  // (p140_res_: the resident copy stays unrotated for the short chunks)
       if (packed) throw std::logic_error("h8_prepare: a resident weight in the packed order");
-      if (!h8_res_rot_.count(&w)) {  // (rotate this resident copy once; h8r_weights reuses column scales it finds)
+      if (!h8_res_rot_.count(w.own())) {  // (rotate this resident copy once; h8r_weights reuses column scales it finds)
         hh = h8r_weights(w, w.wq, w.wh);
-        h8_res_rot_.insert(&w);
+        h8_res_rot_.insert(w.own());
       } else {
-        hh = h8_col_.at(&w);
+        hh = h8_col_.at(w.own());
       }
       wq = w.wq;
       return 0;
     }
     if (h8_row()) {
       wq = stage_q_[w.role];
-      auto it = h8_col_.find(&w);
+      auto it = h8_col_.find(w.own());
       // (the block order only from the one-pass decode: h8r_weights rotates in place, within each group's region)
       const bool one = it != h8_col_.end() && h8_dec_ok(w);
       const int order = packed > 1 && !one ? 1 : packed;
@@ -624,16 +649,16 @@
         stage_h8_[w.role] = true;
         stage_packed_[w.role] = order;
       } else {
-        hh = h8_col_.at(&w);
+        hh = h8_col_.at(w.own());
       }
       return order;
     }
     if (w.wq) {
-      auto it = h8_res_.find(&w);
+      auto it = h8_res_.find(w.own());
       if (it == h8_res_.end()) {
         cl_mem h = buf((size_t)w.N * (w.K / 256) * 4);
         h8_weights(w, w.wq, w.wh, h);
-        it = h8_res_.emplace(&w, h).first;
+        it = h8_res_.emplace(w.own(), h).first;
       }
       wq = w.wq;
       hh = it->second;

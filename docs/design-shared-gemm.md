@@ -159,7 +159,7 @@ Each strategy says:
 | `gemv_mt` | `gemv_mt`, `gemv_mt_v` | T 2-8 |
 | `tile_dp4a` | gemm.cl `gemm` (+ `-DMOE_TILES`) | prompts without XMX (the 125H); also the reference |
 | `tile_xmx16` | gemm.cl `-DXMX` (+ `X2D`, `WPF`) | Xe2 prompts |
-| `tile_xmx8` | gemm_x8.cl | 140T, Alchemist |
+| `tile_xmx8` | gemm_x8.cl; gemm_w8x.cl (wide, `ARC_GEMM_W8X`) | 140T, Alchemist |
 | `wide_h8r` | gemm_xw.cl / gemm_xw8.cl, with H8R weights | discrete prompt GEMMs |
 | `wide_blk` | none yet (below) | XMX prompt GEMMs on the file's own weights: experts, and models H8 doesn't fit |
 | `tile_f16` | gemm_x16.cl (not exact) | opt-in |
@@ -301,7 +301,9 @@ It is an ops part in front of `ops_attn.cl` (`KernelParts::kOps`) and is put in 
   describes a layer (`FloatAttnLayer`: heads, the cache's rows, window, RoPE, how V is made, q's scale, whether it
   writes K / V) and calls `float_attention` between its products. `gemm::plan_float_attn`
   (`zero/gemm/float_attn.h`, a plain header) picks the form, build options and grid; `tests/test_float_attn.cpp`
-  checks it against the two attentions it replaced.
+  checks it against the two attentions it replaced. Nemotron-H (no positions, no q / k norms: `-DPREP_PLAIN`) runs it
+  too, and Nanbeige4.3 with `ARC_NB_FLOAT=1` (no q / k norms, RoPE on consecutive pairs: `-DNO_QKNORM -DROPE_NORM`, as
+  in `attn_prep`).
 - **Gemma 4's layers (after Qwen3 dense's).** They run `layer_float_attn` and `layer_ffn` with every other model's:
   `Hparams::post_norms` (the output norms, as Muse Glimmer), `geglu`, and a layer's output scale. `engine_gemma.h` keeps
   what no other model has: the attention's description, the 26B's experts beside the dense FFN, the per-layer
@@ -314,16 +316,29 @@ It is an ops part in front of `ops_attn.cl` (`KernelParts::kOps`) and is put in 
     whose keys are kept in a ring). Its routes are `attn_q8` and the decode kernels, built for the head size, both
     with the layer's window; `attn_ps` (256 dims only) and the XMX forms stay off there until they are checked at
     other sizes (`attn_fx` has no window).
-  The model describes its heads (`Hparams::rope_norm`, `attn_gate_sep`, and each layer's `gemm::AttnLayer` in
-  `Hparams::attn_layers`: its window, its ring, RoPE or not), and the plan picks the form. `layer_attn` passes a
+  The model describes its heads (`Hparams::rope_norm`, `qk_norm`, `attn_gate`, and each layer's `gemm::AttnLayer` in
+  `Hparams::attn_layers`: its window, its ring, RoPE or not, and its own RoPE base and count of dims), and the plan picks the form. `layer_attn` passes a
   layer's (`Layer::att`) to `attn_prep` (its n_rot and the cache's rows), `attn_q8` and the decode kernels; every
   other model's are 0, the context and its n_rot, as before.
   `attn_gate_quant` reads the gate at the head size (`-DGATE_HD`). A model whose output gate is a matrix of its own
   (Muse Glimmer: its quant type differs from q's in the files, layer by layer) keeps it apart: `-DGATE_SEP`, q's rows
   without it, and the gate's own product (`Layer::wg`, its own type) writes it after k and v, where `attn_gate_quant
-  -DGATE_SEP` reads it. Qwen3.5's q | gate rows stay as they are in its files. Gemma 4, Inkling 2 and Qwen3 dense
-  keep their own preps for now and can move onto this one in their own turns.
+  -DGATE_SEP` reads it. Qwen3.5's q | gate rows stay as they are in its files. A model with no gate and no q / k norms
+  (Nanbeige4.3, NemoChonk, 2026-12-24) builds them with `-DGATE_NONE` and `-DNO_QKNORM`, in either form of the prep:
+  NemoChonk's 256-dim heads keep the fixed one and its routes. Spark-X2.6 (2026-12-24) has one gate value a head
+  (`AttnGate::Head`, `-DGATE_HEAD`: the gate's matrix has a row a head, whole on every shard of a split), q, k and v
+  in one matrix of the file (`attn_qkv`, one product; a split takes each shard's heads out of its three parts,
+  `tp_rules::Unit::HeadQkv`), and NEOX RoPE over 256 dims in its window layers and 64 in its full ones
+  (`Hparams::rope_halves`, `-DROPE_HALVES`: the pairs' lanes follow n_rot). Gemma 4, Inkling 2 and Qwen3 dense keep
+  their own preps for now and can move onto this one in their own turns.
   `tests/test_attn_plan.cpp` checks the rule on every kind, and `tests/test_fa.cpp` checks the kernels' new forms.
+- **Layers that run twice (2026-12-24, Nanbeige4.3).** `Hparams::loop_layers`: the file has that many layers and the
+  engine runs them again as further `Layer`s, whose weights are the first run's GPU buffers (`share_loop_weights`) and
+  whose KV caches are their own. Slots, snapshots, context sizing and the splits see plain layers.
+- **One stack, two uses (2026-12-25, Nanbeige4.3).** H8 wants a prompt's q, k, v, gate and up apart (one rotation of
+  the input for each group, fused epilogues); a token wants them in as few launches as it can. `load_w_stack` with its
+  parts stores the raw rows once: up to 8 rows run the stack (`Layer::wqs`, `gus`), a prompt chunk's products read
+  views of it, as the DeltaNet's `qz` does. `takes_stack` keeps the parts for a stack in host memory.
 - **The rings (2026-12-19, Muse Glimmer's G4).** A ring layer's K / V rows are its window and a prompt chunk
   (`Engine::att_cap`, 16-aligned, at most the context: 6,144 at chunks of 4,096, 4,096 at 2,048), so a chunk's first
   query still sees its whole window while the chunk's keys are written. `load_attn` allocates them, `ctx_bytes` counts
@@ -413,6 +428,8 @@ Three of these points aren't obvious:
 | Qwen3 dense, Qwen3-ASR's decoder | [norm → q / k / v] · [attention] · [o + residual] · [norm → gate / up] · [down + residual] | 5 | 11 | |
 | Gemma 4 dense (31B: 60 layers) | as Qwen3 dense. The post-attention norm, residual and FFN norm (`add_norm_quant`) go into gate / up's prologue (two row reductions in a row, both per work-group). The post-FFN norm and out_scale go into the next layer's prologue. KV-shared layers skip k / v inside the same launch | 5. **31B: 301** | 14 | ~840 |
 | Muse Glimmer 1.5 30B (52 layers, 39 sliding; added 2026-12-20) | as Gemma 4 dense: the gate a product of the layer input with q / k / v; the post-attention norm, residual and FFN norm in gate / up's prologue, the post-FFN norm in the next layer's prologue | 5. **261** | 17 (the post norms in launches of their own) | 886 |
+| Nanbeige4.3 3B (22 layers run twice: 44; added 2026-12-25, counted from the code) | as Qwen3 dense, plus the norm between the two runs. Today: norm · qkv · prep · attention · merge + quantization · o · norm · gate / up · SwiGLU · down. Left to the floor: the two norms and SwiGLU in a neighbour's launch, the prep in qkv's epilogue, the merge by way 7 | 5. **222** | 10 (14 with `ARC_DENSE_FOLD=0`) | ~443 (~619) |
+| Spark-X2.6 4B (36 layers; added 2026-12-25, counted from the code) | as Nanbeige4.3, one run, with a gate a head in the merge and gelu for silu. Today: norm · qkv (· gate, where of another type) · prep · attention · merge + gate + quantization · o · norm · gate / up · gelu · down | 5. **180** | 10 or 11 (13 with `ARC_DENSE_FOLD=0`) | ~360 or ~396 (~468) + ~3 |
 | Gemma 4 26B MoE | qkv · attention · o · [the dense FFN's gate / up + the router, each with its own norm as a per-weight prologue] · [the experts' gate / up + the dense down, by way 6] · [the experts' down] | 6 | ~26 | |
 | Gemma 4 E2B / E4B (per-layer embeddings) | 5, plus 2 for the PLE: [`ple_gate`, which reads the layer's whole output] · [`ple_proj`, which reads the gate's whole output]; `gemm_ple_model` once a token | 7 (+1 a token) | ~18 | |
 | Flash Next (48 layers, 3 DeltaNet to 1 attention, hc 4 streams) | before each of the two blocks, the hc mixer is 2 global steps that can't be prologues: `hc_down` (K = 10,240, 6.9 MB of weights) and `hc_up` (10.5 MB), both too large to repeat per work-group. Then the block: the mixer's 3 or the MoE's 3. `hc_combine` goes into the block's last epilogue | 10. **~483**, plus 1 an attention layer for QSA past ~2K positions (scores + top-k in one launch by way 7) and 2 for the PLE at layer 1 | 21-25 | ~1,050 |
@@ -421,7 +438,7 @@ Three of these points aren't obvious:
 | Whisper's decoder | [LN → qkv, KV store] · [self-attention] · [out + residual] · [LN → cross q] · [cross-attention, combine by way 7] · [cross out + residual] · [LN → fc1, GELU] · [fc2 + residual] | 8 | 16 | |
 | Encoders (Whisper, ViT, Gemma's audio), per layer per window or image | [LN → qkv] · [attention] · [out + residual] · [LN → fc1 / up, activation] · [down + residual] | 5 | ~10 | (once per input, not per token) |
 
-The gap is largest where today's chain has the most norm, quantization and elementwise launches: DeepSeek (~4.6x its floor), Inkling (3.5x), Flash Next (2.2x), the 27B (2.2x), Gemma (2.8x). On the 125H, replay_probe's tiny kernels cost ~1.5-2 µs a launch, but in the real models the GPU idles ~7 µs between dependent kernels (xe2-tuning.md: the 35B 5.2 ms of a 51.8 ms token over 692 launches), so Inkling's gap of ~970 launches is ~7 ms of a ~115 ms token. On the laptop the floor is about fewer passes over memory (each fused norm, quantization and elementwise step reads and writes its row once less), more than about launch cost. On the B60 (2.7 µs under Windows) the same gap is ~2.6 ms of a ~35 ms token. q / k norm in the q / k / v epilogue needs a work-group's N tile to cover whole heads (head size 128 / 256). The planner either picks such a tile or moves the norm into the attention's prologue. A split decode attention (split over the keys) stays one launch only with way 7 below.
+The gap is largest where today's chain has the most norm, quantization and elementwise launches: DeepSeek (~4.6x its floor), Inkling (3.5x), Flash Next (2.2x), the 27B (2.2x), Gemma (2.8x). On the 125H, replay_probe's tiny kernels cost ~1.5-2 µs a launch, but in the real models the GPU idles ~7 µs between dependent kernels (tuning.md: the 35B 5.2 ms of a 51.8 ms token over 692 launches), so Inkling's gap of ~970 launches is ~7 ms of a ~115 ms token. On the laptop the floor is about fewer passes over memory (each fused norm, quantization and elementwise step reads and writes its row once less), more than about launch cost. On the B60 (2.7 µs under Windows) the same gap is ~2.6 ms of a ~35 ms token. q / k norm in the q / k / v epilogue needs a work-group's N tile to cover whole heads (head size 128 / 256). The planner either picks such a tile or moves the norm into the attention's prologue. A split decode attention (split over the keys) stays one launch only with way 7 below.
 
 `ARC_GEMM_PLAN=1` prints three numbers per model, so each fusion shows how much is left:
 - today's launches a token;
@@ -450,7 +467,7 @@ Not proposed:
 
 **Why it matters on the laptop too:** in the real models, the GPU idles ~7 µs between dependent kernels on the
 125H. The 35B spends 5.2 ms of a 51.8 ms token on that over 692 launches, the 27B 6.8 of 208.7 over 933
-(xe2-tuning.md). replay_probe's 1.5-2 µs is for tiny kernels, not a model's. So Inkling's ~970 launches above its
+(tuning.md). replay_probe's 1.5-2 µs is for tiny kernels, not a model's. So Inkling's ~970 launches above its
 floor cost ~7 ms of a ~115 ms token, and the lowest count below would save ~7 ms against today.
 
 The floor above is what ways 1-8 reach. The lowest count possible without a persistent kernel is set by the true
@@ -683,7 +700,7 @@ what something still runs:
 - older forms that one kind still picks as its fastest.
 
 A form is removed only after the owners' runs on the newest release show no kind picks it: the same rule as a
-default (docs/xe2-tuning.md: owners' winners become the kind's default), measured, never assumed.
+default (docs/tuning.md: owners' winners become the kind's default), measured, never assumed.
 
 **First target:** Qwen4 35B-A3B decode without a drafter, on the box's B580 and A770, then its 245K iGPU. Checks: the
 logits bit for bit with `ARC_MEGA=0`, plain A B B A generation speed, the launches a token in `ARC_GEMM_PLAN`, and
@@ -731,7 +748,7 @@ These become one submission layer under `gemm::run` and the other kernels (`zero
 
 `replay_probe`'s numbers decide the preset, and a new card runs the probe once and caches the answer like the tuning cache. Kernels never call the list API themselves. That keeps one place that knows how a token's launches are recorded, so replay works for every model and not only for Inkling's `fix/replay-inkling`. The host budget in 3.8 counts this layer's work too.
 
-**Replay part: removed 2026-12-05 (the user).** In the engine, replay was neutral or slower than the immediate list on every card measured (a Pro B60 within the noise; Qwen4 -0.6 to -5 % on two Pro B60s and a Pro B50; a 35B -12 % on an older release), although `replay_probe` halved a launch's cost in isolation. The launches it saved were already overlapped with the GPU's work. So the submission layer has two forms: the immediate list, and Alchemist's batched lists (`ARC_BATCH`). `bench/replay_probe.cpp` stays, so a card can still be measured; replay comes back only where a card measures it faster than the immediate list ([xe2-tuning.md](xe2-tuning.md) section 20).
+**Replay part: removed 2026-12-05 (the user).** In the engine, replay was neutral or slower than the immediate list on every card measured (a Pro B60 within the noise; Qwen4 -0.6 to -5 % on two Pro B60s and a Pro B50; a 35B -12 % on an older release), although `replay_probe` halved a launch's cost in isolation. The launches it saved were already overlapped with the GPU's work. So the submission layer has two forms: the immediate list, and Alchemist's batched lists (`ARC_BATCH`). `bench/replay_probe.cpp` stays, so a card can still be measured; replay comes back only where a card measures it faster than the immediate list ([tuning.md](tuning.md) section 9).
 
 **Several sequences at once** (the server's slots, `--bench-batch`). Their rows stack into one `GemmOp`: M = the sum of the rows of all sequences in the step. One GEMM or GEMV launch then serves every sequence, and the planner's shape classes (T = 1, 2-8, 9-255) pick the kernel by the total rows. Two sequences decoding one token each take `gemv_mt` with T = 2, not two `gemv` launches. Expert tiles already gather rows across tokens, and they gather across sequences the same way. Only the attention stays per sequence, since each has its own cache, and it runs as one launch over the sequences with their offsets. Each sequence's results are the same as when it runs alone only for exact strategies whose sums don't depend on the other rows. Every exact strategy is like that (a row's sums use only that row), so batching never changes a sequence's output.
 
@@ -983,7 +1000,7 @@ Generation gets the same treatment as prompts: catalog strategies and fusion. Th
 - the gate + up GEMV (`gemv_gu`);
 - the head's GEMV.
 
-They're chosen by the shape classes (T = 1, 2-8, 9-16), with strategy strings, catalog entries per family and a fitted model. Their target is different from a prompt's: a GEMV is bound by memory, so its model and its budget measure the **share of the measured bandwidth** per weight type, not TOPS. The B70 reaches 88 % of its measured 590 GB/s on the 27B (xe2-tuning.md:871). The Arc 140T (a Core Ultra 9 285H) reaches ~84 % of its memory's on the 27B (#5, release 2026.11.18.07, site/results.html). Split-K over K stays approximate, as in section 4, unless its parts are added in K order.
+They're chosen by the shape classes (T = 1, 2-8, 9-16), with strategy strings, catalog entries per family and a fitted model. Their target is different from a prompt's: a GEMV is bound by memory, so its model and its budget measure the **share of the measured bandwidth** per weight type, not TOPS. The B70 reaches 88 % of its measured 590 GB/s on the 27B (tuning.md section 9). The Arc 140T (a Core Ultra 9 285H) reaches ~84 % of its memory's on the 27B (#5, release 2026.11.18.07, site/results.html). Split-K over K stays approximate, as in section 4, unless its parts are added in K order.
 
 **2. Generation fusions.** At one row the activations are tiny, but the KV cache, the partial sums and the launches aren't:
 - the norm + quantization in the GEMV's prologue, recomputed per work-group (way 5);
@@ -1232,7 +1249,7 @@ These are the fixes. Each is binding on every step below.
   - `tools/server_catalog.h`'s memory estimates;
   - the launcher tests (`launcher_switch_cases.tsv`, `test_launcher_*`);
   - `bench/gpu_sweep.*`, `kl_options.*`, `f33_sweep.ps1`;
-  - `docs/xe2-tuning.md`, USAGE.md (which carries the alias table, since packages ship it), `site/`;
+  - `docs/tuning.md`, USAGE.md (which carries the alias table, since packages ship it), `site/`;
   - `src/arc_switches.h` (both names listed during the alias release).
 - Switches the migration adds have fates too:
   - `ARC_GEMM_SHARED` (Phase 1's gate) is deleted at Phase 4;
@@ -1320,7 +1337,7 @@ code goes by GPU kind:
 | gemm.cl DP4a tile (`gemm`, `-DMOE_TILES`); `matmul1`; `ARC_GEMM_*` tile switches | `tile_dp4a` staged (3.10), the oneDNN Xe-LPG entry | the laptop |
 | decode.cl `gemv` / `gemv_v` / `gemv_mt` / `gemv_mt_v` (+ `GU2`, `SPLITK`, `Q2F`); `ARC_GEMV_*` | `gemv`, `gemv_mt` (merged where one form is as fast) | the laptop, then every family |
 | gemm.cl `-DXMX` (+ `X2D`, `WPF`) | `tile_xmx16` | B-series, B390 |
-| gemm_x8.cl | `tile_xmx8` | 140T, Alchemist |
+| gemm_x8.cl, gemm_w8x.cl | `tile_xmx8` | 140T, Alchemist |
 | gemm_xw.cl / gemm_xw8.cl and the H8R forms; zero/xe2/engine_xw.h; `ARC_GEMM_XW_*`, `ARC_H8_*` | `wide_h8r` / the XMX strategies, fusion rules as catalog data (3.11) | B-series, Alchemist, 140T |
 | gemm_x16.cl; `ARC_GEMM_X16` | `tile_f16` (approximate), or deleted if it never beats int8 | 140T |
 | moe.cl `moe_gateup` / `moe_down` (GSQ legacy) | deleted if no supported model uses it | (check) |
@@ -1385,7 +1402,7 @@ code goes by GPU kind:
 | `zero/xe2/`, `engine_xe2.h` | every GPU kind's defaults and presets (Xe-LP to Xe-HPC, iGPUs without XMX included), and the XMX code | moved 2026-12-26, the folder is gone: `zero/gemm/switches.h`, `strategies/h8_wide.h`, `strategies/expert_x.h`; the defaults are in `kind_defaults.h` |
 | `zero/kernels/decode.cl` | the one-token GEMVs (`gemv`, `gemv_v`, `gemv_mt`, `gemv_mt_v`) and the W8 decodes (`decode_w8_*`, `h8r_decode`) | the GEMVs as the layer's GEMV strategies, the decodes as the weight loaders: each in a file named for it |
 | `zero/kernels/ops.cl` | the norms and their quantization, Whisper's layer norm and GELU (`wh_*`), DeltaNet's conv, gates and recurrence | prologues / epilogues (the norms), the encoder's file (Whisper's), the DeltaNet chain's file |
-| `docs/xe2-tuning.md` | every GPU kind's switches, measurements and defaults | one page per GPU kind's catalog, or a name for all of them |
+| `docs/tuning.md` | every GPU kind's switches, measurements and defaults | one page per GPU kind's catalog, or a name for all of them |
 
 The inventory (docs/gemm-inventory.md, table I) adds a row whenever another one is found.
 **The code shrinks visibly.** `ARC_GEMM_PLAN=1` prints the counts of routes, kernel files and switches. `docs/routes.md` keeps them per release, and they only go down: a change that adds a route without retiring one says why in its commit.

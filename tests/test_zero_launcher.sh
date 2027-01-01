@@ -23,7 +23,14 @@ no_temp() { [ -z "$(find "$(dirname "$UNIT")" -name '.inferzero-*' 2>/dev/null)"
 
 # 1. a fresh unit is written, no temporary file left
 setup; install; rc=$?
-grep -q 'ExecStart="/usr/bin/serverz"' "$UNIT" && [ $rc -eq 0 ] && no_temp; ok $? "fresh unit"; teardown
+grep -q 'ExecStart="/usr/bin/serverz"' "$UNIT" && [ $rc -eq 0 ] && no_temp; ok $? "fresh unit"
+# (systemd itself accepts it, where its tool is installed and the program is there)
+if command -v systemd-analyze >/dev/null 2>&1; then
+  sed 's|"/usr/bin/serverz"|"/bin/true"|' "$UNIT" > "$T/inferzero-check.service"
+  v=$(systemd-analyze verify --user "$T/inferzero-check.service" 2>&1 | grep -F inferzero-check)
+  [ -z "$v" ]; ok $? "systemd reads the unit ($v)"
+fi
+teardown
 # 2. an existing unit is left unchanged, and the message names --replace-service
 setup; mkdir -p "$(dirname "$UNIT")"; printf 'private Pi unit\n' > "$UNIT"; install; rc=$?
 [ $rc -eq 1 ] && [ "$(cat "$UNIT")" = "private Pi unit" ] && [[ "$OUT" == *--replace-service* ]]; ok $? "existing unit unchanged"; teardown
@@ -78,7 +85,11 @@ nc=0 bad=0
 while IFS=$'\t' read -r words pc gpus drafting choices id expect; do
   [ "$words" = words ] && continue
   OPTC=()
-  if [ "$choices" != - ]; then IFS=',' read -r -a cs <<< "$choices"; for c in "${cs[@]}"; do OPTC[${c%%=*}]=${c#*=}; done; fi
+  SW_MODE=""  # (mode=fast among the choices: the start's mode)
+  if [ "$choices" != - ]; then
+    IFS=',' read -r -a cs <<< "$choices"
+    for c in "${cs[@]}"; do [ "${c%%=*}" = mode ] && SW_MODE=${c#*=} || OPTC[${c%%=*}]=${c#*=}; done
+  fi
   SW_WORDS=${words//;/ }; SW_PC=${pc//;/ }; [ "$pc" = - ] && SW_PC=""; SW_GPUS=$gpus; SW_DRAFTING=$drafting
   got=$(sw_reason "$id"); [ -z "$got" ] && got=-
   nc=$((nc + 1))
@@ -199,6 +210,9 @@ TUI_KEYS=(qwen4); TUI_SEL=0; TUI_FOC=0; GL_WHY=""; tui_toggle; a=${TUI_MODE[qwen
 tui_item_line_v qwen4 mode; TUI_MODE=(); tui_mem_load; mode_ready qwen4
 [ $? = 0 ] && [ "$a ${TUI_MODE[qwen4]}" = "fast balanced" ] && [[ "$TUI_LINE" == *"(Balanced)"* ]]
 ok $? "Space steps the mode, and it is kept ($TUI_LINE)"
+TUI_KEYS=(nb3b); a=""; for i in 1 2 3; do tui_toggle; a+=" ${TUI_MODE[nb3b]}"; done; tui_item_line_v nb3b mode
+[ "$a" = " balanced precise balanced" ] && [[ "$TUI_LINE" != *Fast* ]]
+ok $? "a model with two modes: Space goes between them ($a | $TUI_LINE)"
 YES=1; mode_pick qwen4 > "$T/o"; a=$MODE; TUI_MODE=(); MODE=""; mode_pick flash >> "$T/o" < /dev/null; b=$MODE; YES=0
 [ "$a" = balanced ] && [ -z "$b" ] && grep -q "the model's default" "$T/o"
 ok $? "a start without a terminal never waits"
@@ -249,6 +263,13 @@ OUT=$(bash "$root/zero-launcher.sh" --dspark nope --check 2>&1); rc=$?
   [[ "$c" == *"--dspark $own"* ]] && [[ "$e" != *"--dspark $drf"* ]] && [[ "$e" == *"--dspark /x/dspark-y.gguf"* ]] &&
   [[ "$d" == *--mtp* ]] && [[ "$d" != *--dspark* ]] && [ $r = 1 ] && [ $rc = 2 ] && [[ "$OUT" == *"--dspark: auto, off"* ]]
 ok $? "--dspark in the command (auto: $a | off: $b | file: $c | after --: $e | other model: $d, file refused $r, bad value $rc)"
+# (Spark-X2.6: a drafter file goes in as --dflash, off leaves --mtp out, auto is --mtp alone: the server finds it)
+MTP=1; DSPARK=$own; dspark_pick "$T/q/Spark-X2.6-4B-Q4_K_M.gguf"; server_cmd /m.gguf "$MTP"; a="${CMD[*]}"
+DSPARK=auto; dspark_pick "$T/q/Spark-X2.6-4B-Q4_K_M.gguf"; server_cmd /m.gguf "$MTP"; b="${CMD[*]}"
+DSPARK=off; dspark_pick "$T/q/Spark-X2.6-4B-Q4_K_M.gguf"; server_cmd /m.gguf "$MTP"; c="${CMD[*]}"
+[[ "$a" == *"--dflash $own"* ]] && [[ "$a" != *--dspark* ]] && [[ "$b" == *--mtp* ]] && [[ "$b" != *--dflash* ]] &&
+  [[ "$c" != *--mtp* ]] && [[ "$c" != *--dflash* ]]
+ok $? "Spark-X's drafter (file: $a | auto: $b | off: $c)"
 # (the catalog's inkling by its key: the menu offers Off / DSpark; its drafter passed, left out with Off, no --mtp;
 #  Qwen4 by its key: --mtp and no --dspark)
 mk() { CMD=(); OUT=$( model_path() { printf '%s' "$MP"; }; run_server() { printf '%s' "${CMD[*]}"; }; best_auto() { :; }

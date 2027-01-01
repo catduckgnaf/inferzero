@@ -26,6 +26,9 @@ foreach ($f in Get-ChildItem zero -Recurse -Filter *.h) {
 $rules = @(
   @('^gemm\.cl$', '.', 'Phase 1 wraps; Phase 2 (27B pilot)', 'dense GEMM strategies (`tile_dp4a`, `tile_xmx16`), the W8 / H8 GEMM forms', 'golden (laptop: DP4a, H8 on the 4B / 9B), gemm_check; XMX: contributors'),
   @('^gemm_x8\.cl$', '.', 'Phase 2 (8-lane XMX: the 140T, Alchemist)', '`tile_xmx8` strategy', 'contributors (140T, A770), gemm_check'),
+  @('^gemm_w8x\.cl$', '.', 'Phase 2 (8-lane XMX: Alchemist, the 140T)',
+    '`tile_xmx8` strategy, the wide tile (`zero/gemm/strategies/w8_wide.h`, `ARC_GEMM_W8X`)',
+    'its start check against `gemm` (DP4a)'),
   @('^gemm_x16\.cl$', '.', 'Phase 2', '`tile_f16` (or deleted if it never beats int8); `act_half` its prologue', 'contributors (140T)'),
   @('^gemm_xw8?\.cl$', '.', 'Phase 2 (discrete / 140T)', '`wide_h8r` strategy', 'contributors (B-series, 140T, A770), xw_peak'),
   @('^h8\.cl$|^rot\.cl$', '.', 'Phase 2 (the 4B / 9B take H8 on the iGPU; the 27B does not)', 'the H8 rotation as the GEMM prologue (activations) and the weight loader (weights)', 'golden 4B / 9B, gemm_check'),

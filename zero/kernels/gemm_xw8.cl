@@ -5,7 +5,7 @@
 //
 // gemm_x8.cl (the 140T's XMX GEMM) reads gemm.cl's 16-lane weight layout with 8 lanes one word a lane at a time: 16
 // reads of 32 bytes per column half and 64 values, and each activation row in two 32-byte reads; ocloc arl-h counts
-// ~110 instructions and ~13 sends per DPAS (docs/xe2-tuning.md section 12). Here:
+// ~110 instructions and ~13 sends per DPAS (docs/tuning.md section 9). Here:
 //   - a 16-column group's 64 values of a chunk in 4 block reads of 8 words: lane l gets word w of column l (half 0)
 //     in component 2k and of column 8 + l (half 1) in 2k + 1, as the layout interleaves them every 16 words;
 //   - an activation row's 64 bytes of a chunk in one 2-word block read (values 0..31, 32..63);
@@ -34,6 +34,13 @@
 //   -DXW_PACKW: wq in [N / 16 groups][K / 64 chunks][lo0, lo1, hi0, hi1][8 words][8 lanes] (lo0: columns 0..7, words
 //     0..7; lo1: columns 8..15; hi: words 8..15): the 4 block reads land in the DPAS B operands as they are, no
 //     register shuffles.
+
+// the fused FFN's activation of the gate g: silu, or with -DFFN_GELU the exact gelu, as ops.cl's silu and gelu_erf
+#ifdef FFN_GELU
+#define FFN_ACT(g) (0.5f * (g) * (1.0f + erf((g) * 0.70710678118654752f)))
+#else
+#define FFN_ACT(g) ((g) / (1.0f + exp(-(g))))
+#endif
 
 #ifdef XW_LOCK
 #pragma OPENCL EXTENSION cl_intel_split_work_group_barrier : enable
@@ -447,7 +454,7 @@ __kernel void gemm_xw8(__global const uint* restrict wq, __global const uint* re
 #define XS_RD(p) as_int8(intel_sub_group_block_read8((__local const uint*)(p)))
 #define XS_WR(p, x) intel_sub_group_block_write8((__local uint*)(p), as_uint8(x))
 #ifdef XW_PTR
-  // -DXW_PTR (ARC_GEMM_XW_PTR, 2026-11-21, opt-in; the kernel-loop audit, docs/xe2-tuning.md 16): the copy's
+  // -DXW_PTR (ARC_GEMM_XW_PTR, 2026-11-21, opt-in; the kernel-loop audit, docs/tuning.md 9): the copy's
   // addresses set once. ocloc dg2-g10 counted the big tile's loop at 410 instructions for 33 DPAS, most of them
   // XS_SRC's 64-bit address rebuilt from the chunk index for every unit, and the units' `v < XS_U * XS_CPS` tests in
   // branches. Here each of this sub-group's units gets its source at the first stage, its step a stage (A's chunks 128
@@ -862,7 +869,7 @@ __kernel void gemm_xw8(__global const uint* restrict wq, __global const uint* re
         const int iu[8] = {xu.s0, xu.s1, xu.s2, xu.s3, xu.s4, xu.s5, xu.s6, xu.s7};
         const float gt = as * dg[h] * (float)ig[r];
         float v = as * du[h] * (float)iu[r];
-        v *= gt / (1.0f + exp(-gt));
+        v *= FFN_ACT(gt);
         ow[h] = as_uint(v);
       }
       GU_WR(cp, o);
@@ -908,7 +915,7 @@ __kernel void gemm_xw8(__global const uint* restrict wq, __global const uint* re
 #define EPI_SWI_OP                     \
   {                                    \
     const float gt = as_float(ow[h]);  \
-    v *= gt / (1.0f + exp(-gt));       \
+    v *= FFN_ACT(gt);                  \
   }
   // (store and add share one loop with the add under its per-value condition, as in the plain epilogue: a loop for
   //  the add alone let -cl-mad-enable fuse the product into it, and split-K sums differed by an ulp (the 125H's
@@ -942,7 +949,7 @@ __kernel void gemm_xw8(__global const uint* restrict wq, __global const uint* re
           v += as_float(intel_sub_group_block_read(cp));
         } else if (accumulate == 2) {  // fused SwiGLU: C holds the gate projection, v the up projection
           const float gt = as_float(intel_sub_group_block_read(cp));
-          v *= gt / (1.0f + exp(-gt));
+          v *= FFN_ACT(gt);
         }
         intel_sub_group_block_write(cp, as_uint(v));
       }

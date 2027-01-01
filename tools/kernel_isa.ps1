@@ -6,7 +6,7 @@
 # The PowerShell port of the former kernel_isa.py (2026-11-21, the user: no Python in the repository); the same
 # summary. Windows PowerShell 5.1 or 7.
 #   powershell -File tools\kernel_isa.ps1 FILE.cl KERNEL -Options "BUILD OPTIONS" [-Device mtl] [-OutDir out_dir] [-Loops]
-# (-Loops: each loop's body counted too, the biggest first, with its instructions a DPAS / DP4a: docs/xe2-tuning.md 16)
+# (-Loops: each loop's body counted too, the biggest first, with its instructions a DPAS / DP4a: docs/tuning.md 9)
 # (-Options named: build options start with a dash, which PowerShell would otherwise take for a parameter)
 # The .asm is kept in out_dir (default: a new folder in %TEMP%) for reading. $env:OCLOC: ocloc's path if not the one
 # below. ocloc carries its own compiler version, which can differ slightly from the one in the graphics driver.

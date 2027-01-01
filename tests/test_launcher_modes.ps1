@@ -41,6 +41,24 @@ try {
   [IO.File]::AppendAllText($f, "no tab`nC:\x.gguf`tquick`n")
   Check "a broken line left out" (Read-ModeChoices $f).Count 2
 
+  # the helpers the scripts share (scripts\app-dir.ps1)
+  . (Join-Path $root "scripts\app-dir.ps1")
+  foreach ($c in @(@("qwen4", "qwen4"), @("D:\my chats\", '"D:\my chats\\"'), @('"C:\a b.gguf"', '"C:\a b.gguf"'),
+      @("my id", '"my id"'), @("auto", "auto"))) {
+    Check "a value for a command line: $($c[0])" (Format-ArgValue $c[0]) $c[1]
+    Check "and back: $($c[0])" (Read-ArgValue (Format-ArgValue $c[0])) $c[0].Trim('"')
+  }
+  foreach ($c in @(@("", "127.0.0.1"), @("0.0.0.0", "127.0.0.1"), @("localhost", "127.0.0.1"), @("::", "[::1]"),
+      @("192.168.1.5", "192.168.1.5"), @("[fe80::1]", "[fe80::1]"))) {
+    Check "the address to reach -ListenHost '$($c[0])'" (Get-UrlHost $c[0]) $c[1]
+  }
+  $h = [pscustomobject]@{ port = 8090; extra = "--host 192.168.1.5|think 8192" }
+  Check "a running server's address" (Get-StateHost $h 8090) "192.168.1.5"
+  Check "another port's server" (Get-StateHost $h 8091) ""
+  [IO.File]::WriteAllText((Join-Path $dir "cut.json"), '{"pid": 1')
+  Check "a server.json cut short" ($null -eq (Read-ServerState (Join-Path $dir "cut.json"))) $true
+  Check "no server.json" ($null -eq (Read-ServerState (Join-Path $dir "none.json"))) $true
+
   # the scripts, as a user runs them (each a process of its own, its files in the temporary folder)
   $ps = (Get-Process -Id $PID).Path
   function Run([string]$script, [string[]]$more) {
@@ -184,6 +202,29 @@ try {
     Write-State "qwen4.gguf" "qwen4" "--slots 2"
     $o = Plan @("restart")
     Check "a server.json of before: as before ($o)" ($o.Contains("--slots 2") -and -not $o.Contains("--ctx 4096")) $true
+    # start -Exact (the launcher's Start): an option put back to its default restarts the server that has it
+    function Write-Run([string]$flags, [string]$ctx, [string]$chunk) {
+      Write-Text "data\server.json" (ConvertTo-Json @{ path = (Join-Path $dir "qwen4.gguf"); alias = "qwen4"
+        engine = "zero"; extra = "$flags|think 8192"; ctx = $ctx; chunk = $chunk; sess = "8"; port = $port })
+    }
+    $served.body = Get-ServedJson "qwen4" "balanced" ""
+    Write-Run "" "auto" "default"
+    $o = Plan @("start", "-Model", "qwen4", "-Exact")
+    Check "-Exact: the same options keep it ($o)" $o.Contains("would keep the running server") $true
+    foreach ($c in @(@("--host 0.0.0.0", "auto", "default", "the network"), @("--slots 2", "auto", "default", "slots"),
+        @("", "4096", "default", "the context"), @("", "auto", "512", "the chunk"))) {
+      Write-Run $c[0] $c[1] $c[2]
+      $o = Plan @("start", "-Model", "qwen4", "-Exact")
+      Check "-Exact: $($c[3]) back to its default ($o)" ($o.Contains("would switch the running server") -and
+        -not ($o -match "--host 0|--slots 2|--ctx 4096|--chunk 512")) $true
+    }
+    Write-Run "--slots 2" "auto" "default"
+    $o = Plan @("restart", "-Exact")
+    Check "-Exact is start's ($o)" $o.Contains("-Exact is for zero-server start") $true
+    # a server.json cut short: as none
+    Write-Text "data\server.json" '{"pid": 12'
+    $o = Plan @("start", "-Model", "qwen4")
+    Check "a damaged server.json ($o)" $o.Contains("Dry run") $true
     $o = Plan @("start", "-Defaults")
     Check "-Defaults is restart's ($o)" $o.Contains("-Defaults is for zero-server restart") $true
     [IO.File]::Delete((Join-Path $dir "data\server.json"))

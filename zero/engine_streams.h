@@ -4,6 +4,12 @@
 // Next's blocks leave theirs, goes back as streams = mix x streams + write x r. The parts themselves are the shared
 // layers (layer_gdn, layer_attn, the experts), which take a prepared input wherever Hparams::streams() holds.
 
+  struct Lend;  // (ARC_HYBRID=1, zero/mgpu/engine_lend.h: owned by PpEngine)
+  Lend* lend_ = nullptr;
+  bool lend_takes(const GpuWeight& w, int T, int Mp) const;
+  void lend_run(const GpuWeight& w, int T, cl_mem out0, cl_mem out1 = nullptr);
+  uint64_t lend_beside(const GpuWeight& up, int T, int Mp);
+  bool lend_beside_get(uint64_t s, const GpuWeight& up, int T);
   std::array<float, 3> out_hcl_ = {};  // (the head's read)
   cl_mem hcm_ = nullptr;  // (the experts' input rows, f32: read before the layer's first part writes, used after it)
   std::vector<float> small_f32(const std::string& name, size_t n) {
@@ -96,10 +102,12 @@
     run(name, k, 2, gws, lws);
   }
   void layer_streams(Layer& L, int T, int Mp) {
-    if (L.ffn == 2) stream_read(L.hcl_read[2], L.moe_norm, 0, T, Mp, -1, hcm_);  // (before the first part writes)
+    if (L.ffn == 2 && !kv_only_)
+      stream_read(L.hcl_read[2], L.moe_norm, 0, T, Mp, -1, hcm_);  // (before the first part writes)
     stream_read(L.hcl_read[0], L.attn_norm, 0, T, Mp, act32_for(false), hco_);
     if (hp.recurrent(L.il)) layer_gdn(L, T, Mp);
     else layer_attn(L, T, Mp);
+    if (kv_only_) return;  // (TailStop)
     stream_write(L.hcl_write[0], T);
     if (dbg_rows) dbg_row(T - 1);
     if (L.ffn) {
@@ -113,7 +121,8 @@
   // hco_ = relu2(aq_ * up^T) * down^T (Hparams::ffn_relu2): the dense FFN, and the shared expert
   void ffn_relu2(const GpuWeight& up, const GpuWeight& down, int T, int Mp, const char* nu, const char* nd) {
     const int F = up.N;
-    linear(nu, up, Mp, big_, F, 0, 0, 1);
+    if (lend_takes(up, T, Mp)) lend_run(up, T, big_);
+    else linear(nu, up, Mp, big_, F, 0, 0, 1);
     relu2_down(down, F, T, Mp, nd);
   }
   // ...its second half: big_'s F columns squared where positive, quantized into aq_, and the down product
@@ -125,6 +134,7 @@
     if (wide_rows(T)) run_rows_wide("swiglu_quant", k_relu2_, F, T);
     else run("swiglu_quant", k_relu2_, 2, gws, lws);
     h8_last_K_ = -1;
+    if (lend_takes(down, T, Mp)) return lend_run(down, T, hco_);
     if (hp.one_mixer) tp_out(nd, down, Mp, 1);  // (into the residual)
     else tp_out_hc(nd, down, Mp, 1);
   }
@@ -210,13 +220,18 @@
   // input in aq_, the router's logits in rl_, the sum into lat_
   void layer_moe_latent(Layer& L, int T, int Mp) {
     const int E = hp.n_embd, EL = hp.n_embd_exp;
-    ffn_relu2(L.up_sh, L.down_sh, T, Mp, "gemm_up_sh", "gemm_down_sh");
+    const uint64_t ls = lend_beside(L.up_sh, T, Mp);  // (ARC_HYBRID=1: on another GPU meanwhile)
+    if (!ls) ffn_relu2(L.up_sh, L.down_sh, T, Mp, "gemm_up_sh", "gemm_down_sh");
     router_f32(L, T, Mp);
     quant_rows(hcm_, E, Mp, T, 1);  // (not shexp_beside: hcm_ is a read of the streams of its own, not the shared
                                     //  expert's input)
     linear("gemm_lat_down", L.lat_dn, Mp, lat_, EL, 0, 0, 1);
     quant_rows(lat_, EL, Mp, T, 1);
     layer_moe(L, T, Mp);
+    if (ls && !lend_beside_get(ls, L.up_sh, T)) {  // (its GPU failed: here, the input read again)
+      stream_read(L.hcl_read[1], L.post_norm, 0, T, Mp, 1, hco_);
+      ffn_relu2(L.up_sh, L.down_sh, T, Mp, "gemm_up_sh", "gemm_down_sh");
+    }
     rmsnorm_quant(lat_, 0, L.routed_norm, EL, Mp, T, 1);
     tp_out_to("gemm_lat_up", L.lat_up, Mp, 1, hco_, true);
   }

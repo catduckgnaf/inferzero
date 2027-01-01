@@ -1,11 +1,13 @@
 # The launch budget (docs/design-shared-gemm.md 3.7 and 3.16; docs/gemm-inventory.md table G): per model in
 # tests/launch_budget.txt, the kernel launches of one generated token and of one 512-row prompt chunk must not grow.
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests\test_launch_budget.ps1 [-Models a.gguf,b.gguf]
-#       [-Budget <file>] [-TimeoutS 1200] [-HostRuns 3] [-AllowNone] [-Feature KEY,KEY]
+#       [-Budget <file>] [-TimeoutS 1200] [-HostRuns 3] [-AllowNone] [-Feature KEY,KEY] [-Ctx N]
 # (Linux: tests/test_launch_budget.sh, the same checks against the same rows, with --write to record a card's rows)
 # Per model, two runs through bench\gpu_guard.ps1, as table G measured them:
 #   a token  ARC_LAUNCH_STATS=1 runz --bench-pp 512 --n 32: "launches: N per token"
 #   a chunk  runz --bench-pp 512 --n 1 --prof: the launches of the profile's table (the last profiled prompt pass)
+# -Ctx N: a model's runs above with that context, not the automatic one, which on an iGPU takes most of the RAM (the
+# features keep their own).
 # A row is a model file and a card: the GPU's OpenCL name and PCI device id, as runz prints them ("kernels compiled by
 # ... (NAME, driver D, PCI id 0xID)"), written "NAME 0xID": one OpenCL name covers several iGPUs (the 125H's, Arrow
 # Lake H's, the 140T's), so the id keeps a card from being compared with another's rows (audit 2026-11-30 #3).
@@ -36,8 +38,10 @@ param(
   [int]$TimeoutS = 1200,
   [int]$HostRuns = 3,
   [switch]$AllowNone,
-  [string[]]$Feature = @()
+  [string[]]$Feature = @(),
+  [ValidateRange(0, 1048576)][int]$Ctx = 0
 )
+$ctxArg = @(if ($Ctx -gt 0) { "--ctx", "$Ctx" })
 if ($HostRuns -lt 1) { $HostRuns = 1 }
 $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot -Parent
@@ -190,10 +194,10 @@ try {
   foreach ($m in @($Models | Where-Object { $base })) {
     $name = [IO.Path]::GetFileName($m)
     $env:ARC_LAUNCH_STATS = "1"
-    $o1 = Invoke-Runz @($m, "--bench-pp", "512", "--n", "32")
+    $o1 = Invoke-Runz (@($m, "--bench-pp", "512", "--n", "32") + $ctxArg)
     $c1 = $script:code
     Remove-Item Env:ARC_LAUNCH_STATS -ErrorAction SilentlyContinue
-    $o2 = Invoke-Runz @($m, "--bench-pp", "512", "--n", "1", "--prof")
+    $o2 = Invoke-Runz (@($m, "--bench-pp", "512", "--n", "1", "--prof") + $ctxArg)
     $c2 = $script:code
     $card = Get-Card $o1
     $tok = if ($o1 -match 'launches: (\d+) per token') { [int]$matches[1] } else { -1 }
@@ -208,7 +212,7 @@ try {
     $hostAll = @($hostus)
     $env:ARC_LAUNCH_STATS = "1"
     for ($k = 2; $k -le $HostRuns -and $c1 -eq 0; $k++) {
-      $ok = Invoke-Runz @($m, "--bench-pp", "512", "--n", "32")
+      $ok = Invoke-Runz (@($m, "--bench-pp", "512", "--n", "32") + $ctxArg)
       if ($script:code -ne 0) { $c1 = $script:code; break }
       $tk = if ($ok -match 'launches: (\d+) per token') { [int]$matches[1] } else { -1 }
       if ($tk -ne $tok) { Write-Host "ERROR    $name : host run $k gave $tk launches a token, the first $tok"; $errors++ }

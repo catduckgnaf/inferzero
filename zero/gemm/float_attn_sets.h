@@ -11,12 +11,16 @@ namespace gemm {
 struct FloatSetKeys {
   int most = 0;     // the longest list a row of the launch can have, both sets together (0: no split form)
   bool i8 = false;  // the key rows in int8, a scale per 128 values behind each row (else f16 / f32, FloatAttn::kf16)
+  bool kv = false;  // the first set alone, f32 K and V in rows of their own that hold every kv head's values (-DFA_KV)
+  bool block = false;  // kv: every row's window starts where the launch's first row's does (-DFA_BLOCK_WIN)
+  bool gate = false;   // kv: a gate value a head on the output (-DFA_GATE)
 };
 constexpr int kSetSplits = 8;  // (the split form's splits a row at most: -DFA_SMAX, the partials' buffer)
 inline size_t float_set_row_bytes(int hd, bool kf16, bool i8) {
   return i8 ? (size_t)hd + hd / 32 : (size_t)hd * (kf16 ? 2 : 4);
 }
-// up to 8 rows with keys.most set: the split form, else the prompt chunks' form; Plain: no form for these heads
+// up to 8 rows with keys.most set, and any number with keys.kv: the split form, else the prompt chunks' form; Plain:
+// no form for these heads
 inline FloatLaunch plan_float_attn_sets(const FloatAttn& a, int n, const FloatAttnEnv& env, FloatSetKeys keys = {}) {
   auto opt = [](const char* k, int v) { return " -D" + std::string(k) + "=" + std::to_string(v); };
   const int hd = a.hd, hpg = a.hpg();
@@ -24,14 +28,16 @@ inline FloatLaunch plan_float_attn_sets(const FloatAttn& a, int n, const FloatAt
   const std::string kdef = keys.i8 ? " -DK_I8" : a.kf16 ? " -DK_F16" : "";
   FloatLaunch l;
   if (keys.i8 && hd % 128) return l;
-  if (n <= 8 && keys.most > 0) {
+  if (keys.kv && (keys.most < 1 || keys.i8 || a.kf16 || a.nh % a.nkv)) return l;
+  if ((n <= 8 && keys.most > 0) || keys.kv) {
     // (the lists are short, a few hundred keys: splits of at least 2 blocks of 16, not 8)
-    if (hd % 256) return l;
+    if (hd % 256 && !(keys.kv && hd == 128)) return l;
     const int gq = float_gq(hpg, env.gq ? env.gq : hd >= 512 ? 2 : 4), bps = 2;
     l.form = FloatForm::Split;
     l.splits = std::clamp(((keys.most + 15) / 16 + bps - 1) / bps, 1, kSetSplits);
     l.defs = big + " -DFA_G -DFA_SPLIT" + opt("HD", hd) + opt("GQ", gq) + opt("FA_SMAX", kSetSplits) +
-             opt("FA_BPS", bps) + kdef;
+             opt("FA_BPS", bps) + kdef + (keys.kv ? " -DFA_KV" : "") +
+             (keys.kv && keys.block ? " -DFA_BLOCK_WIN" : "") + (keys.kv && keys.gate ? " -DFA_GATE" : "");
     l.gws[0] = 16, l.gws[1] = (size_t)(a.nh / gq), l.gws[2] = (size_t)n * l.splits;
     l.lws[0] = 16, l.lws[1] = l.lws[2] = 1;
     return l;

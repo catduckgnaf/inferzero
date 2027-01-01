@@ -791,6 +791,11 @@ inline void Engine::tpo_chunk(int c) {
     o.pend[c] = nullptr;
   }
 }
+// (the FFN's sum of this chunk may still run: Nanbeige's norm between its two runs and the drafters' capture read x_
+//  before the chunk's next layer)
+inline void Engine::tpo_rows() {
+  if (tpo_ && tpo_->live) tpo_chunk(tpo_->chunk);
+}
 // (the sum thread given up on: the model faulted, so it is never freed while that thread may still use it, TpHold)
 inline void Engine::tpo_gave_up() {
   tp_->fault = true;
@@ -1329,7 +1334,8 @@ class TpEngine {
     for (int r = 1; r < n; ++r)  // (failsafe: a drafter on some shards only; their draft steps would not meet)
       if (shards_[r]->dfl_ != e0.dfl_)
         throw std::runtime_error("--gpus: GPU " + std::to_string(r) +
-                                 " could not read the DFlash2 drafter that GPU 0 did: give --no-dflash");
+                                 " could not read the " + (e0.dfl_ ? e0.dfl_name() : shards_[r]->dfl_name()) +
+                                 " drafter that another GPU did: give --no-dflash");
     comm_.mtp_on = e0.mtp_placed() || e0.dsp_on() || e0.dfl_;
     for (int r = 0; r < n; ++r) shards_[r]->mtp_split_on_ = comm_.mtp_on;
     comm_.mtp_row.assign((size_t)e0.hp.n_embd, 0.0f);
@@ -1339,11 +1345,13 @@ class TpEngine {
       comm_.dsp_x.assign((size_t)n * comm_.dsp_part, 0.0f);
       zlog::eprintf("inferzero: DSpark drafting on the split: the block on GPU 0, the candidates on every GPU\n");
     }
-    if (e0.dfl_) {  // (DFlash2: its 15 draft rows of n_embd from GPU 0, or 15 rows x (2 top-K + 2) floats a shard)
+    if (e0.dfl_) {  // (DFlash2, and a DSpark drafter read as one (Spark-X): at most kMaxDrafts rows of n_embd from
+                    //  GPU 0, or as many rows x (2 top-K + 2) floats a shard; room for 15)
       comm_.dsp_part = std::max({comm_.dsp_part, (size_t)15 * e0.hp.n_embd,
                                   (size_t)15 * (2 * e0.dfl_top_k() + 2)});
       comm_.dsp_x.assign((size_t)n * comm_.dsp_part, 0.0f);
-      zlog::eprintf("inferzero: DFlash2 drafting on the split: the drafter on GPU 0, the head on every GPU\n");
+      zlog::eprintf("inferzero: %s drafting on the split: the drafter on GPU 0, the head on every GPU\n",
+                    e0.dfl_name());
     }
     comm_.slot_floats = (size_t)e0.max_chunk * e0.hp.n_embd;
     zrt::oom_throws = true;
@@ -1971,6 +1979,7 @@ inline void TpMirror::start(Engine* e, std::function<void(Engine&)> f, Gather g,
     Engine& s = t.shard(r);
     s.rope_shift = e->rope_shift;
     s.dfl_later = e->dfl_later;
+    s.prompt_more = e->prompt_more;  // (every shard's last layer stops, or none's: TailStop, zero/engine.h)
     s.profile = e->profile;
     // (a cancel only where shard 0 has one, so every shard takes the same path; shard 0 answers: tp_cancelled)
     s.cancel = e->cancel ? std::function<bool()>([] { return false; }) : nullptr;

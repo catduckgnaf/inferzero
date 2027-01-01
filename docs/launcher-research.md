@@ -369,7 +369,7 @@ screenshots: how the window looks is inferred from the code). Abbreviations: L `
 |---|---|---|---|
 | serverz `--help` | high | The default port is 8080 (SV982, SV1254) where zero-server, both launchers, README and USAGE say 8090 | 8090 as serverz's default too |
 | serverz `--help` | high | ~135 lines, no examples; the common options under `--list-models` / `--speech-reserve` details (SV1248-1252) | a short default (10 common options, 3 examples), the rest behind `--help all`, as zero-server does |
-| serverz `--help` | medium | Engine internals (SV1329-1337: H8 GEMM, 2D block loads, `ARC_W8_PARTIAL_GB`, `ARC_GEMV_WAVE`); `--budget` explained through "decoded copy / Arc 140T preset" (SV1303-1307) | internals to docs/xe2-tuning.md; `--budget` in plain words |
+| serverz `--help` | medium | Engine internals (SV1329-1337: H8 GEMM, 2D block loads, `ARC_W8_PARTIAL_GB`, `ARC_GEMV_WAVE`); `--budget` explained through "decoded copy / Arc 140T preset" (SV1303-1307) | internals to docs/tuning.md; `--budget` in plain words |
 | serverz `--help` | medium | Defaults that differ from the wrappers' without saying so: `--think-budget` none vs 8192, `--ctx` 40960 vs auto, `--session-cache-gb` 0 vs 8 (only the last is said); the usage names it `inferzero-server` | "(zero-server / launcher: X)" for each; the program's own name |
 | serverz `--help` | low | `--speech-reserve` only with `--list-models` and missing from the option table (SV974, SV1007-1024) | in the table |
 | runz `--help` | medium | 14 lines of dated `ARC_*` test switches (RZ358-371); no examples | `runz --help env` for the switches; three example lines (bench, KL, `--dump-logits` before / after) |

@@ -120,7 +120,9 @@ function Show-GetModels([bool]$first) {
   $vramGb = Get-ArcVramGb
   $memGb = $ramGb + $vramGb  # (the memory a model can use: the RAM, and a discrete card's own)
   $hub = Get-HfHub
-  $drive = Get-PSDrive ((Split-Path $hub -Qualifier).TrimEnd(":")) -ErrorAction SilentlyContinue
+  # (a cache on a network share has no drive letter: no free-space line then)
+  $drive = $null
+  try { $drive = Get-PSDrive ((Split-Path $hub -Qualifier -ErrorAction Stop).TrimEnd(":")) -ErrorAction Stop } catch {}
   $chat = @($ArcModels | Where-Object { -not $_.speech })
   $speech = @($ArcModels | Where-Object { $_.speech })
   $rec = if ($memGb -ge 30) { "35b" } else { "4b" }
@@ -162,7 +164,6 @@ function Show-GetModels([bool]$first) {
   $sp.AutoSize = $true; $sp.MaximumSize = New-Object System.Drawing.Size((S 700), 0); $sp.Margin = New-Object System.Windows.Forms.Padding(3, 14, 3, 0)
   $spGb = ($speech | Measure-Object gb -Sum).Sum
   $sp.Text = "Also speech to text ({0:N1} GB): transcripts of recordings and meetings, voice messages (Qwen3-ASR and Whisper)" -f $spGb
-  $sp.Checked = -not $first -and $false
   $p.Controls.Add($sp)
   $sc = New-Object System.Windows.Forms.CheckBox
   $sc.AutoSize = $true; $sc.Text = "Put an inferzero shortcut on the desktop"; $sc.Margin = New-Object System.Windows.Forms.Padding(3, 8, 3, 0)
@@ -206,6 +207,11 @@ function Show-GetModels([bool]$first) {
       if ($state.proc.HasExited) {
         $t.Stop()
         $fails = @($lines | Where-Object { $_ -like "FAIL *" })
+        # (ended without a word, stopped or crashed: not finished either)
+        $dn = @($lines | Where-Object { $_ -like "DONE *" }).Count
+        if (-not $fails.Count -and $dn -lt [math]::Max(1, @($lines | Where-Object { $_ -like "START *" }).Count)) {
+          $fails = @("FAIL the download stopped")
+        }
         $state.proc = $null
         if ($fails.Count) {
           $info.Text = "Not finished: " + (($fails | ForEach-Object { $_ -replace '^FAIL ', '' }) -join "; ")

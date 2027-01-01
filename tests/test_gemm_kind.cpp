@@ -95,6 +95,10 @@ int main() {
           only([](const D& g) { return g.stream_row_wg; }, like_b) &&
           only([](const D& g) { return g.qsa_par_from == 32768; }, like_b) &&
           only([](const D& g) { return g.moe_gemm_q8 == 1; }, like_b));
+  def("Flash Next's precise and balanced modes with Qwen4's forms: Alchemist with DPAS alone (2026-12-31)",
+      only([](const D& g) { return g.fn_qwen4; }, [](K k) { return k == K::XeHPG; }) &&
+          !gemm::defaults_for(K::XeHPG, false, 4096, false).fn_qwen4 &&
+          !gemm::defaults_for(K::XeHPG, false, 0, true).fn_qwen4);
   const auto both = [&](K k) { return like_a770(k) || like_b(k); };
   def("the forms both cards have on the three iGPU kinds with XMX too (2026-12-26)",
       only([](const D& g) { return g.rope_tab; }, both) && only([](const D& g) { return g.mt_stack; }, both) &&
@@ -118,6 +122,14 @@ int main() {
         d(K::XeLPGPlus, 1024).hc_down2 && d(K::Xe2LPG, 0).hc_cnorm);
     def("off where an owner timed today's kernel slower: fz 1 on the 140T, gdn_ahead on the B390",
         gemm::kind_entry(K::XeLPGPlus).attn.fa_fz == 16 && !d(K::Xe3LPG, 0).gdn_ahead && !d(K::Xe2LPG, 0).gdn_ahead);
+  }
+  {
+    bool rk = true;
+    for (int k = 0; k < (int)K::Count; ++k) {
+      const gemm::KindAttn& a = gemm::kind_entry((K)k).attn;
+      rk = rk && a.dec_rk == 32 && a.dec_rk_fn == 0;
+    }
+    def("the balanced mode's f16 window on every kind: Qwen4 in splits of 32 keys, Flash Next as before", rk);
   }
   def("B60 (1,280 threads): R 4 for every type", d(K::Xe2HPG, 1280).moe_hc_rl_gu_any);
   def("B70 (2,048 threads): not", !d(K::Xe2HPG, 2048).moe_hc_rl_gu_any && d(K::Xe2HPG, 2048).moe_hc_rl_gu_1p == 4);
@@ -250,6 +262,12 @@ int main() {
             d(K::XeLPGPlus, 1024).h8_dense_ink && !gemm::defaults_for(K::XeLPGPlus, false, 1024, false).h8_dense_ink &&
             d(K::XeHPG, 4096).h8_dense && !nod.h8_dense && d(K::XeHPG, 4096).xdeep_off_ink && !nod.h8_dense_ink);
   }
+  {  // (a prompt reads the next layer with experts ahead, ARC_XPF_NEXT: the kinds with XMX, 2026-12-31)
+    bool only = d(K::XeHPG, 4096).xpf_next && d(K::Xe2HPG, 1280).xpf_next;
+    for (int k = 0; k < (int)K::Count; ++k)
+      only = only && d((K)k, 0).xpf_next == (gemm::kinds_xmx8((K)k) || gemm::kinds_xmx16((K)k));
+    def("the next layer with experts read ahead: on the kinds with XMX", only);
+  }
   {  // (switch, --compare's choice, the kind's default, an encoder it holds for, DPAS offered)
     const auto m = gemm::encoder_xmx_mode;
     def("an encoder's XMX form: the kind's default for the encoders it was measured with, with DPAS only",
@@ -306,6 +324,14 @@ int main() {
   def("hc_down at 128 registers on the 140T alone (2026-12-19)",
       d(K::XeLPGPlus, 1024).hc_down_grf128 && !d(K::XeLPG, 896).hc_down_grf128 && !d(K::XeHPG, 4096).hc_down_grf128 &&
           !d(K::Xe2HPG, 2048).hc_down_grf128 && !d(K::Xe3LPG, 0).hc_down_grf128 && !d(K::XeLP, 0).hc_down_grf128);
+  // (the kinds' tile tokens for a 4,096-token chunk of f32 activations: at the kind's registers, and at 128)
+  auto tm = [](const gemm::GpuDefaults& g, bool g128) { return gemm::tile_tokens(g, 4096, true, g128); };
+  def("hc_down's 128-register tile keeps 16 tokens on the 140T, its other f32 products 32 (2026-12-31)",
+      tm(d(K::XeLPGPlus, 1024), true) == 16 && tm(d(K::XeLPGPlus, 1024), false) == 32 &&
+          gemm::tile_tokens(d(K::XeLPGPlus, 1024), 4096, false, false) == 16 &&
+          gemm::tile_tokens(d(K::XeLPGPlus, 1024), 4080, true, false) == 16);
+  for (K k : {K::XeLPG, K::XeHPG, K::Xe2HPG, K::Xe2LPG, K::Xe3LPG, K::XeLP})
+    def("the other kinds: the same tokens with ARC_HC_DOWN_GRF=128", tm(d(k, 0), true) == tm(d(k, 0), false));
   def("32-token tiles for f32 activations on the 140T alone (2026-12-20)",
       d(K::XeLPGPlus, 1024).tile_tm_act32 == 32 && d(K::XeLPGPlus, 1024).tile_tm == 16 &&
           d(K::XeLPG, 896).tile_tm_act32 == 0 && d(K::XeHPG, 4096).tile_tm_act32 == 0 &&
@@ -408,6 +434,11 @@ int main() {
   def("same_tp_die rejects cross-architecture and zero/non-matching pairs",
       !gemm::same_tp_die(0xE211, 0x56A0) && !gemm::same_tp_die(0xE212, 0x7D55) &&
           !gemm::same_tp_die(0xE211, 0));
+  bool sums_ok = true;
+  for (int k = 0; k < (int)K::Count; ++k)
+    sums_ok = sums_ok && d((K)k, 1280).ink_sums ==
+                             ((K)k == K::XeLPG || gemm::kinds_xmx8((K)k) || gemm::kinds_xmx16((K)k));
+  def("Inkling's norms and state mixing with fewer barriers on Xe-LPG and every XMX kind (2026-12-28)", sums_ok);
   def("Inkling's f32 rows read ahead on 16-lane XMX only (2026-12-27)",
       d(K::Xe2HPG, 2048).ink_f32_ahead && d(K::Xe2LPG, 0).ink_f32_ahead && d(K::Xe3LPG, 0).ink_f32_ahead &&
           !d(K::XeHPG, 4096).ink_f32_ahead && !d(K::XeLPGPlus, 1024).ink_f32_ahead &&
@@ -416,6 +447,50 @@ int main() {
       d(K::XeHPG, 4096).w8_sl_rows == 64 && d(K::XeLPGPlus, 1024).w8_sl_rows == 64 &&
           d(K::XeLPG, 896).w8_sl_rows == 16 && d(K::Xe2HPG, 2048).w8_sl_rows == 16 &&
           d(K::Xe2LPG, 0).w8_sl_rows == 16 && d(K::Xe3LPG, 0).w8_sl_rows == 16);
+  using gemm::one_round_rows;
+  def("one_round_rows: one round where the choice leaves one part-filled (ARC_GEMV_ROUND, 2026-12-31)",
+      one_round_rows(3072, 2, 1280) == 3 && one_round_rows(3072, 1, 1280) == 3 && one_round_rows(4096, 1, 1280) == 4 &&
+          one_round_rows(2048, 1, 1280) == 2 && one_round_rows(5120, 4, 2048) == 3 &&
+          one_round_rows(4096, 4, 2048) == 2);
+  def("one_round_rows: full rounds, N <= T, N > 4T, no thread count: as they were",
+      one_round_rows(5120, 2, 1280) == 2 && one_round_rows(2560, 1, 1280) == 1 && one_round_rows(1024, 1, 1280) == 1 &&
+          one_round_rows(8192, 2, 1280) == 2 && one_round_rows(5121, 2, 1280) == 2 && one_round_rows(3072, 2, 0) == 2);
+  def("one token's rows by rounds on a B580 / B60, a B50, a B570 and a B70, Lunar and Panther Lake (2026-12-31)",
+      d(K::Xe2HPG, 1280).gemv_round == 2 && d(K::Xe2HPG, 1024).gemv_round == 2 && d(K::Xe2HPG, 1152).gemv_round == 2 &&
+          d(K::Xe2HPG, 2048).gemv_round == 2 && d(K::Xe2LPG, 512).gemv_round == 2 && d(K::Xe3LPG, 960).gemv_round == 2);
+  def("... not with an unknown thread count, on Alchemist, the 140T, Xe-LPG, a Max or Xe-LP",
+      d(K::Xe2HPG, 0).gemv_round == 0 && d(K::XeHPG, 4096).gemv_round == 0 &&
+          d(K::XeLPGPlus, 1024).gemv_round == 0 && d(K::XeLPG, 896).gemv_round == 0 &&
+          d(K::XeHPC, 4096).gemv_round == 0 && d(K::XeLP, 672).gemv_round == 0);
+  def("one token's Q6_K, every row's reads first: the kinds with 64-byte registers (ARC_GEMV_Q6_FIRST, 2026-12-31)",
+      d(K::Xe2HPG, 1280).gemv_q6_first && d(K::Xe2HPG, 2048).gemv_q6_first && d(K::Xe2HPG, 0).gemv_q6_first &&
+          d(K::Xe2LPG, 512).gemv_q6_first && d(K::Xe3LPG, 960).gemv_q6_first);
+  def("... not on Alchemist, the 140T, Xe-LPG, a Max or Xe-LP",
+      !d(K::XeHPG, 4096).gemv_q6_first && !d(K::XeLPGPlus, 1024).gemv_q6_first && !d(K::XeLPG, 896).gemv_q6_first &&
+          !d(K::XeHPC, 4096).gemv_q6_first && !d(K::XeLP, 672).gemv_q6_first);
+  // (the rows the box's runs printed, before and after: {matrix rows, before, after} on 1,280 threads)
+  struct Rows { int N, was, now; bool q8_0, head; };
+  const Rows seen[] = {{3072, 2, 3, false, false},     // Nanbeige4.3 Q6_K: down
+                       {3072, 1, 3, false, false},     // ... o
+                       {21504, 2, 2, false, false},    // ... gate and up, stacked
+                       {166144, 2, 4, false, true},    // ... the head
+                       {4096, 1, 4, false, false},     // the 9B: Q4_K / Q5_K down, o, z
+                       {4096, 2, 4, false, false},     // ... Q6_K down
+                       {12288, 4, 4, false, false},    // ... gate, up
+                       {8192, 2, 2, false, false},     // ... q
+                       {1024, 1, 1, false, false},     // ... k, v
+                       {4096, 1, 1, true, false},      // ... ssm_out, Q8_0
+                       {248320, 2, 4, false, true},    // ... the head
+                       {2048, 1, 1, true, false},      // the 35B: ssm_out, o, Q8_0
+                       {166144, 2, 2, true, true}};    // a Q8_0 head
+  bool on_ok = true, off_ok = true;
+  for (const Rows& r : seen) {
+    on_ok = on_ok && gemm::round_rule_rows(2, r.q8_0, r.head, r.N, r.was, 1280) == r.now;
+    off_ok = off_ok && gemm::round_rule_rows(0, r.q8_0, r.head, r.N, r.was, 1280) == r.was;
+  }
+  def("Nanbeige4.3's, the 9B's and the 35B's one-token rows on 1,280 threads, Q8_0 as it was", on_ok);
+  def("... with the rule off, all as they were", off_ok);
+  def("mode 1 leaves the head", gemm::round_rule_rows(1, false, true, 166144, 2, 1280) == 2);
   printf(fails ? "%d FAILED\n" : "ALL OK\n", fails);
   return fails ? 1 : 0;
 }

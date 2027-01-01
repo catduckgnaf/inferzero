@@ -284,7 +284,7 @@ These run only with the user's go-ahead, with the user at the machine.
 4. `gpu_guard.ps1` / `.sh` (section 5), and from then on every laptop GPU test through it.
 5. `--edge` in attn_bench and xw_peak (section 6). Then R3 again.
 
-The steps come in one or two commits, with a CHANGELOG entry, a note in `docs/lessons-intel-arc-igpu.md` (what happened, what the failsafe does), and `docs/logging.md` for the new messages.
+The steps come in one or two commits, with a CHANGELOG entry, a note in `docs/tuning.md` (what happened, what the failsafe does), and `docs/logging.md` for the new messages.
 
 ## See also
 

@@ -1,7 +1,7 @@
 # The launcher window's Mode row (docs/launcher-design.md, "Choosing the mode"), for the models with more than one mode
 # (serverz --list-models "modes"). Nothing is chosen for the user: Start waits for the first choice of each model, which
 # is kept. Dot-sourced by zero-launcher.ps1, after launcher-gpus.ps1; the rules are scripts\modes.ps1's.
-$modeFile = Join-Path $env:USERPROFILE ".inferzero\mode-choice.tsv"
+$modeFile = Join-Path $stateDir "mode-choice.tsv"
 $script:modeSel = ""; $script:modeModel = ""
 function Get-ModelModes { return @(@((Sel-Entry).modes) | Where-Object { $_ }) }
 # a model selected: the mode kept for it, or none
@@ -30,7 +30,7 @@ function Set-ModeChoice([string]$mode, [switch]$Session) {
     try { Save-ModeChoice $modeFile "$($g.path)" $mode } catch {
       $msg.Text = "The mode could not be saved: $($_.Exception.Message)" }
   }
-  Update-ModeRow; Update-Fit; Update-StartButton
+  Update-ModeRow; Update-Switches; Update-Fit; Update-StartButton
 }
 # why Start cannot run ("": it can)
 function Get-ModeStartReason {

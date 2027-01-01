@@ -1176,21 +1176,40 @@ static int run_tp(const std::string& model, const EngineOptions& eo, int gpus, c
     auto feed = [&](int s) -> const std::vector<float>& {
       tp.bind(s);
       tp.reset();
+      for (int r = 0; r < gpus; ++r) tp.shard(r).reset_drafter_choice();
       return tp.forward(prompt.data(), (int)prompt.size() - s);
     };
     std::vector<std::vector<uint64_t>> alone(NS), batched(NS);
+    // (with a drafter: a drafted step of each slot before the batched ones and one after, as on one GPU)
+    using Drafted = std::pair<std::vector<int>, std::vector<uint64_t>>;  // the drafts, their verified rows
+    std::vector<Drafted> before[2], after[2];
+    auto draft_step = [&](int t, std::vector<Drafted>& to) {
+      if (!tp.mtp_drafting()) return t;
+      Drafted d;
+      bool copied = false;
+      const std::vector<float>& l = tp.draft_verify(t, e0.opt.mtp_drafts, nullptr, d.first, copied);
+      const int nd = (int)d.first.size();
+      for (int k = 0; k <= nd; ++k) d.second.push_back(fnv(&l[k * V]));
+      int acc = 0;
+      while (acc < nd && argmax(&l[acc * V]) == d.first[acc]) ++acc;
+      t = argmax(&l[acc * V]);
+      tp.verify_done_all(acc);
+      to.push_back(d);
+      return t;
+    };
     std::vector<int> sl(NS), tk(NS);
     for (int s = 0; s < NS; ++s) {  // each slot alone, K greedy steps
-      int t = argmax(feed(s).data());
+      int t = draft_step(argmax(feed(s).data()), before[0]);
       for (int k = 0; k < K; ++k) {
         const std::vector<float>& l = tp.forward(&t, 1);
         alone[s].push_back(fnv(l.data()));
         t = argmax(l.data());
       }
+      draft_step(t, after[0]);
     }
     for (int s = 0; s < NS; ++s) {
       sl[s] = s;
-      tk[s] = argmax(feed(s).data());
+      tk[s] = draft_step(argmax(feed(s).data()), before[1]);
     }
     for (int k = 0; k < K; ++k) {  // the same K steps, every slot in one pass
       const std::vector<float>& l = tp.forward_batch(sl, tk);
@@ -1199,8 +1218,18 @@ static int run_tp(const std::string& model, const EngineOptions& eo, int gpus, c
         tk[s] = argmax(&l[s * V]);
       }
     }
-    const bool same = alone == batched;
+    bool same = alone == batched;
     printf("batched vs each slot alone, %d slots x %d steps: logits %s\n", NS, K, same ? "bit-identical" : "DIFFER");
+    if (tp.mtp_drafting()) {
+      for (int s = 0; s < NS; ++s) {
+        tp.bind(s);
+        draft_step(tk[s], after[1]);
+      }
+      const bool ok = before[0] == before[1] && after[0] == after[1];
+      printf("drafted steps before and after them, %d slots: drafts %s, verified rows %s\n", NS,
+             ok ? "the same" : "DIFFER", ok ? "bit-identical" : "DIFFER");
+      same = same && ok;
+    }
     const int reps = 16;
     for (int B = 1; B <= std::min(NS, tp.batch_rows()); ++B) {
       double best = 1e30, one = 1e30, wait = 0;
@@ -1533,7 +1562,8 @@ static int run_main(int argc, char** argv) {
             "                        base model's .gguf, whose block must match it; Qwen4: in place of the file's own\n"
             "                        block); default: an mtp-*.gguf next to the model\n"
             "  --dflash DIR|FILE     speculative decoding with a DFlash2 block drafter (Qwen3.8 27B, Qwen3.6 35B-A3B,\n"
-            "                        Qwen4 35B-A3B, Flash Next: a folder; Muse Glimmer: its dflash-*.gguf)\n"
+            "                        Qwen4 35B-A3B, Flash Next: a folder; Muse Glimmer: its dflash-*.gguf;\n"
+            "                        Spark-X2.6: its DSpark .gguf)\n"
             "  --dspark FILE         Inkling 2: drafting with its DSpark drafter (dspark-*.gguf; 3 drafts a step)\n"
             "  --draft auto|mtp|dflash  with --dflash: both drafters picked per step (auto), the MTP block only, or\n"
             "                        DFlash2 only (the MTP block is not loaded)\n"
@@ -1544,6 +1574,9 @@ static int run_main(int argc, char** argv) {
             "engine:\n"
             "  --ctx N               context (default: what the prompt needs)     --chunk N   prompt tokens per step\n"
             "  --feed-step N         feed the prompt in calls of N tokens (tests resuming mid-prompt)\n"
+            "  --first-layers N      a speed test, not a use: the model's first N layers alone, then its norm and\n"
+            "                        head (a MoE model whose experts then all fit the GPU). The text means nothing.\n"
+            "                        With --bench-pp the text goes on in place of the generated tokens\n"
             "  --budget GB           keep decoded weights resident when the model and them fit in GB. Default: as the\n"
             "                        server, resident when they fit the GPU with the context (system RAM on an iGPU: the\n"
             "                        start line says how much), else within 9 GB; Alchemist cards (A770, A750, A580)\n"
@@ -1564,8 +1597,8 @@ static int run_main(int argc, char** argv) {
             "  --mode fast|balanced|precise   speed against accuracy (Qwen4, Flash Next; NemoChonk: fast or precise,\n"
             "                        balanced is its precise). fast: the fastest, less exact on code and tables.\n"
             "                        balanced: nearly as exact as precise, faster, with less memory; the default.\n"
-            "                        precise: the closest to full precision. Other models have\n"
-            "                        one mode (ARC_FN_PRECISE=0, 2, 1)\n"
+            "                        precise: the closest to full precision. Nanbeige4.3: balanced or precise. Other\n"
+            "                        models have one mode (ARC_FN_PRECISE=0, 2, 1)\n"
             "  --npu on|off|force    the NPU computes part of each prompt chunk next to the GPU (27B; force: any\n"
             "                        Qwen3.5 / 3.6 / 3.8 model; default off, or ARC_NPU)\n"
             "profiling:\n"
@@ -1695,6 +1728,10 @@ static int run_main(int argc, char** argv) {
     else if (a == "--dump-ids") dump_ids = next();  // write the prompt's token ids (comma separated) and exit
     else if (a == "--must-fit") must_fit = true;  // exit (code 6) when the model and context exceed the GPU share
     else if (a == "--feed-step") feed_step = atoi(next());
+    else if (a == "--first-layers") {
+      eo.first_layers = eo.pp_end = atoi(next());
+      if (eo.first_layers < 1) { zlog::eprintf("--first-layers: a number from 1\n"); return 1; }
+    }
     else if (a == "--n") n_gen = atoi(next());
     else if (a == "--chunk") chunk = atoi(next());
     else if (a == "--ctx") ctx = atoi(next());
@@ -1768,12 +1805,16 @@ static int run_main(int argc, char** argv) {
   //  checked, 2026-12-24)
   {
     const bool layers = gpus > 1 && split_mode == "layer";
+    if (eo.first_layers > 0 && (gpus > 1 || eo.mtp || eo.copy_draft)) {
+      zlog::eprintf("--first-layers runs on one GPU, without a drafter\n");
+      return 1;
+    }
     if (gpus > 1) {
       const std::pair<bool, const char*> one[] = {
           {!ppl_file.empty(), "--perplexity"}, {ckpt_check, "--ckpt-check"}, {sample_check, "--sample-check"},
           {feed_step > 0, "--feed-step"},
           {layers && !kl_ref.empty(), "--kl-ref"}, {layers && kl_decode, "--kl-decode"},
-          {layers && slots_check, "--slots-check"}, {layers && bench_batch > 1, "--bench-batch"}};
+          {layers && bench_batch > 1, "--bench-batch"}};
       for (const auto& [on, name] : one)
         if (on) {
           zlog::eprintf("%s does not run on a model split %s\n", name, layers ? "by layers" : "over GPUs");
@@ -1835,12 +1876,21 @@ static int run_main(int argc, char** argv) {
     toks = Vocab(g).encode(text_prompt);
     bos_first();
   }
+  std::vector<int> fed;  // (--first-layers: the tokens of --bench-pp's steps)
   // (before anything loads. A file that is missing or empty too: not the made-up ids in its place)
   if (bench_pp > 0 && (prompt_given || !toks.empty())) {
     if ((int)toks.size() < bench_pp) {
       zlog::eprintf("--bench-pp %d: the text has only %zu tokens; give a longer one or a smaller N\n", bench_pp,
                     toks.size());
       return 1;
+    }
+    if (eo.first_layers > 0) {  // (the text's own next tokens for the steps: a wrong one changes the experts used)
+      const size_t want = (size_t)n_gen * (prof_gen ? 2 : 1);
+      fed.assign(toks.begin() + bench_pp, toks.begin() + std::min(toks.size(), bench_pp + want));
+      if (fed.size() < want) {
+        zlog::eprintf("--first-layers: the text has only %zu tokens after the prompt, %zu wanted\n", fed.size(), want);
+        return 1;
+      }
     }
     toks.resize(bench_pp);
   }
@@ -1964,10 +2014,12 @@ static int run_main(int argc, char** argv) {
     return 0;
   }
   warn_gpu_neighbours();
-  if (gpus > 1 && split_mode == "layer" && snap_test) {  // (the last stage drives the split, its calls mirrored)
+  // (the last stage drives the split, its calls mirrored)
+  if (gpus > 1 && split_mode == "layer" && (snap_test || slots_check)) {
+    if (slots_check) eo.slots = 2;
     PpEngine pp(model, eo, gpus, split_shares);
     pp.serve();
-    return run_snap_test(pp.last(), toks, true);
+    return slots_check ? run_slots_check(pp.last(), toks, n_gen) : run_snap_test(pp.last(), toks, true);
   }
   if (gpus > 1 && split_mode == "layer") {
     return run_pp(model, eo, gpus, split_shares, toks, n_gen, bench_pp, dump_logits, show, prof || prof_gen, prof_gen,
@@ -2028,6 +2080,8 @@ static int run_main(int argc, char** argv) {
     }
   }
   Engine eng(model, eo);
+  if (eo.first_layers > 0)
+    printf("TEST, not a speed of this model: --first-layers, %d of its %d layers\n", eo.first_layers, eng.hp.n_layer);
   if (const double w8b = eng.w8_resident_bytes(); w8b > 0)
     zlog::eprintf("inferzero: W8 resident for faster prompts: %.2f GiB of %s hold the decoded weights (a speed choice, not "
                   "a leak; --budget 0 decodes them just in time)\n",
@@ -2239,7 +2293,9 @@ static int run_main(int argc, char** argv) {
     if (!eng.batch_ok()) { zlog::eprintf("--bench-batch: no batched decoding for this model\n"); return 1; }
     bool tops_same = true;
     {  // (2026-11-19) the check the split model's form has: K greedy steps of every slot in one pass against each
-       // slot alone, logits compared bit for bit; where they differ, the largest difference and the top tokens
+       // slot alone, logits compared bit for bit; where they differ, the largest difference and the top tokens.
+       // With a drafter each slot drafts one step before them and one after, as a chat does that others join and leave:
+       // the drafts and their verified rows are compared too
       const int K = 8;
       std::vector<std::vector<std::vector<float>>> alone(NS);
       auto argmax = [](const std::vector<float>& l, size_t off, size_t V) {
@@ -2249,18 +2305,40 @@ static int run_main(int argc, char** argv) {
       auto feed = [&](int s) -> const std::vector<float>& {
         eng.bind(s);
         eng.reset();
+        eng.reset_drafter_choice();  // (as the server does for a conversation that starts over)
         return eng.forward(toks.data(), (int)toks.size() - s);
       };
       size_t V = 0;
+      struct Drafted { std::vector<int> drafts; std::vector<float> rows; };
+      std::vector<Drafted> before[2], after[2];  // [0] each slot alone, [1] around the batched steps
+      // the bound slot drafts after token t, its accepted drafts settled; returns the token to go on with
+      auto draft_step = [&](int t, std::vector<Drafted>& to) {
+        if (!eng.has_mtp) return t;
+        Drafted d;
+        d.drafts = eng.mtp_draft(t, eng.opt.mtp_drafts);
+        if (d.drafts.empty()) {
+          d.rows = eng.forward(&t, 1);
+          to.push_back(d);
+          return argmax(d.rows, 0, V);
+        }
+        d.rows = eng.verify(t, d.drafts);
+        d.rows.resize((1 + d.drafts.size()) * V);
+        int acc = 0;
+        while (acc < (int)d.drafts.size() && argmax(d.rows, acc * V, V) == d.drafts[acc]) ++acc;
+        eng.verify_done(acc);
+        to.push_back(d);
+        return argmax(d.rows, acc * V, V);
+      };
       for (int s = 0; s < NS; ++s) {
         const std::vector<float>& l0 = feed(s);
         V = l0.size();
-        int t = argmax(l0, 0, V);
+        int t = draft_step(argmax(l0, 0, V), before[0]);
         for (int k = 0; k < K; ++k) {
           const std::vector<float>& l = eng.forward(&t, 1);
           alone[s].push_back(l);
           t = argmax(l, 0, V);
         }
+        draft_step(t, after[0]);
       }
       // the slots of a pass: all of them, then from three slots on sets as a server's chats leave them: every other one
       // (a chat between two has ended), and three out of order
@@ -2274,7 +2352,9 @@ static int run_main(int argc, char** argv) {
       for (const std::vector<int>& sl : sets) {
         const int B = (int)sl.size();
         std::vector<int> tk(B);
-        for (int b = 0; b < B; ++b) tk[b] = argmax(feed(sl[b]), 0, V);
+        before[1].clear();
+        after[1].clear();
+        for (int b = 0; b < B; ++b) tk[b] = draft_step(argmax(feed(sl[b]), 0, V), before[1]);
         int diff_rows = 0, top_same = 0;
         double max_d = 0;
         for (int k = 0; k < K; ++k) {
@@ -2301,10 +2381,22 @@ static int run_main(int argc, char** argv) {
           printf("batched vs each slot alone, %d slots x %d steps%s: logits DIFFER in %d of %d rows (largest "
                  "difference %.4f), top token the same in %d / %d\n",
                  B, K, which.c_str(), diff_rows, B * K, max_d, top_same, B * K);
+        if (!eng.has_mtp) continue;
+        int bad_d = 0, bad_r = 0;
+        for (int b = 0; b < B; ++b) {
+          eng.bind(sl[b]);
+          draft_step(tk[b], after[1]);
+          const Drafted &b0 = before[0][sl[b]], &a0 = after[0][sl[b]];
+          bad_d += b0.drafts != before[1][b].drafts || a0.drafts != after[1][b].drafts;
+          bad_r += b0.rows != before[1][b].rows || a0.rows != after[1][b].rows;
+        }
+        printf("drafted steps before and after them, %d slots%s: drafts %s, verified rows %s\n", B, which.c_str(),
+               bad_d ? "DIFFER" : "the same", bad_r ? "DIFFER" : "bit-identical");
+        tops_same = tops_same && bad_d == 0;
       }
       if (NS >= 3) {  // (slots that join and leave between steps: every third step without each, one alone after four)
         std::vector<int> tk(NS), at(NS, 0);
-        for (int s = 0; s < NS; ++s) tk[s] = argmax(feed(s), 0, V);
+        for (int s = 0; s < NS; ++s) tk[s] = draft_step(argmax(feed(s), 0, V), before[1]);  // (as alone[s] began)
         int diff_rows = 0, rows = 0, passes = 0;
         for (int k = 0; *std::min_element(at.begin(), at.end()) < K; ++k) {
           std::vector<int> sl, in;
@@ -2353,6 +2445,7 @@ static int run_main(int argc, char** argv) {
       zrt::print_launches("slots-" + std::to_string(B), (double)ln_best / reps, "a batched step");
       if (prof_gen) {  // (--prof-gen: GPU time per kernel of a step, alone and batched, over `reps` steps each)
         std::map<std::string, double> a, b;
+        std::map<std::string, int> nb;  // (launches, all of the batched steps)
         auto run_prof = [&](std::map<std::string, double>& out, bool batched) {
           eng.prof_clear();
           eng.profile = true;
@@ -2362,6 +2455,7 @@ static int run_main(int argc, char** argv) {
           }
           eng.profile = false;
           for (auto& [n, ms] : eng.prof_ms) out[n] = ms / reps;
+          if (batched) nb = eng.prof_n;
         };
         run_prof(a, false);
         run_prof(b, true);
@@ -2376,45 +2470,48 @@ static int run_main(int argc, char** argv) {
         std::sort(rows.rbegin(), rows.rend());
         printf("  GPU ms per step by kernel: alone %.1f, batched %.1f (B x alone %.1f)\n", ta, tb, B * ta);
         for (auto& [ms, n] : rows)
-          if (ms > 0.2 || a[n] > 0.2) printf("    %-20s alone %7.2f  batched %7.2f  (%.2fx)\n", n.c_str(), a[n], ms, a[n] > 0 ? ms / a[n] : 0.0);
+          if (ms > 0.2 || a[n] > 0.2)
+            printf("    %-20s alone %7.2f  batched %7.2f  (%.2fx), %.0f launches\n", n.c_str(), a[n], ms,
+                   a[n] > 0 ? ms / a[n] : 0.0, (double)nb[n] / reps);
       }
     }
-    if (eng.has_mtp)  // with drafts (as many as B slots' rows fit one pass; none accepted, the same work every step)
-      for (int B = 2; B <= NS && 2 * B <= eng.batch_verify_rows(); ++B) {
-        const int nd = std::min(eng.opt.mtp_drafts, eng.batch_verify_rows() / B - 1);
-        double alt = 1e30, bat = 1e30;
-        for (int round = 0; round < 3; ++round) {
-          auto t0 = std::chrono::steady_clock::now();
-          for (int r = 0; r < reps / 2; ++r)
-            for (int b = 0; b < B; ++b) {  // each slot alone, in turn
-              eng.bind(b);
-              eng.verify(toks[b], eng.mtp_draft(toks[b], nd));
-              eng.verify_done(0);
-            }
-          alt = std::min(alt, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / (reps / 2));
-          t0 = std::chrono::steady_clock::now();
-          for (int r = 0; r < reps / 2; ++r) {  // the drafts of every slot, one verification pass, each settled
-            std::vector<int> sl;
-            std::vector<std::vector<int>> rows;
-            for (int b = 0; b < B; ++b) {
-              eng.bind(b);
-              std::vector<int> row{toks[b]};
-              for (int d : eng.mtp_draft(toks[b], nd)) row.push_back(d);
-              sl.push_back(b);
-              rows.push_back(row);
-            }
-            eng.verify_batch(sl, rows);
-            for (int b = 0; b < B; ++b) {
-              eng.bind(b);
-              eng.verify_done(0);
-            }
+    // two slots with drafts (as many as fit one pass; none accepted, the same work every step), where the model takes
+    // two slots' drafts in one pass (Qwen4 and Flash Next do not)
+    if (const int B = 2; eng.batch_verify_ok() && NS >= B && 2 * B <= eng.batch_verify_rows()) {
+      const int nd = std::min(eng.opt.mtp_drafts, eng.batch_verify_rows() / B - 1);
+      double alt = 1e30, bat = 1e30;
+      for (int round = 0; round < 3; ++round) {
+        auto t0 = std::chrono::steady_clock::now();
+        for (int r = 0; r < reps / 2; ++r)
+          for (int b = 0; b < B; ++b) {  // each slot alone, in turn
+            eng.bind(b);
+            eng.verify(toks[b], eng.mtp_draft(toks[b], nd));
+            eng.verify_done(0);
           }
-          bat = std::min(bat, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / (reps / 2));
+        alt = std::min(alt, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / (reps / 2));
+        t0 = std::chrono::steady_clock::now();
+        for (int r = 0; r < reps / 2; ++r) {  // the drafts of every slot, one verification pass, each settled
+          std::vector<int> sl;
+          std::vector<std::vector<int>> rows;
+          for (int b = 0; b < B; ++b) {
+            eng.bind(b);
+            std::vector<int> row{toks[b]};
+            for (int d : eng.mtp_draft(toks[b], nd)) row.push_back(d);
+            sl.push_back(b);
+            rows.push_back(row);
+          }
+          eng.verify_batch(sl, rows);
+          for (int b = 0; b < B; ++b) {
+            eng.bind(b);
+            eng.verify_done(0);
+          }
         }
-        eng.bind(0);
-        printf("B %d with %d drafts each: %.1f ms per step of every slot in turn, %.1f ms batched: %.2fx\n", B, nd, alt, bat,
-               alt / bat);
+        bat = std::min(bat, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / (reps / 2));
       }
+      eng.bind(0);
+      printf("B %d with %d drafts each: %.1f ms per step of every slot in turn, %.1f ms batched: %.2fx\n", B, nd, alt, bat,
+             alt / bat);
+    }
     return tops_same ? 0 : 1;  // (another token than the slot alone: a failure; rounding in the logits is only said)
   }
   if (sample_check) {
@@ -2878,7 +2975,9 @@ static int run_main(int argc, char** argv) {
     //  ARC_LOGITS_FULL=1: the row read, as before)
     std::vector<Engine::CompactRow> amax;
     std::vector<float> amax_row;
+    size_t fed_at = 0;
     auto gen_step = [&](int t) {
+      if (fed_at < fed.size()) t = fed[fed_at++];
       if (!eng.compact_ok()) {
         const auto& lg = eng.forward(&t, 1);
         return (int)logit_scan::first_max(lg.data(), lg.size());

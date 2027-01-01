@@ -18,7 +18,7 @@
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icon.png">
-<link rel="stylesheet" href="style.css?v=2026122601">
+<link rel="stylesheet" href="style.css?v=2026122901">
 </head>
 <body>
 <a class="skip" href="#main">Skip to the content</a>
@@ -53,12 +53,15 @@
       word.</dd>
     <dt>With drafting</dt><dd>generation with the model's drafter, which gives exactly the same text.</dd>
   </dl>
-  <p class="after">Default settings, one card, unless a row says otherwise. The files and releases differ from row to
+  <p class="after">Default settings, one card, unless a row says otherwise. "2026.12.31.01's code" means a run of the
+    code that
+    release holds, made in the days before it. The files and releases differ from row to
     row, so compare cards with care. Your card isn't here? <a
     href="https://github.com/rizagp/inferzero/blob/main/CONTRIBUTING.md">Measure it</a>: that helps the most.</p>
   <nav class="jump" aria-label="Models"><a href="#s-qwen4">Qwen4 35B-A3B</a><a href="#s-qwen36">Qwen3.6 35B-A3B</a><a
     href="#s-qwen38">Qwen3.8 27B</a><a href="#s-inkling">Inkling 2 Mini</a><a href="#s-glimmer">Muse Glimmer</a><a
-    href="#s-gemma">Gemma 4</a><a href="#s-nemotron">Nemotron</a><a href="#s-small">Smaller models</a><a
+    href="#s-gemma">Gemma 4</a><a href="#s-nemotron">Nemotron</a><a
+    href="#s-nemochonk">NemoChonk</a><a href="#s-small">Smaller models</a><a
     href="#s-multi">Several cards</a></nav>
 </div>
 
@@ -71,48 +74,31 @@
       <thead><tr><th>Card, file</th><th class="n">Balanced: prefill</th><th class="n">Balanced: generation</th><th
         class="n">Fast: prefill</th><th class="n">Fast: generation</th><th>Release, who</th></tr></thead>
       <tbody>
-        <tr><td>Arc Pro B70, Windows <small>UD-IQ4_XS</small></td>
-          <td class="n">2,449-2,452</td>
-          <td class="n">86.1</td>
-          <td class="n">4,651-4,680</td>
-          <td class="n">104.9</td>
-          <td>2026.12.22.07 <small>WitcherWanderer, <a
-            href="https://github.com/rizagp/inferzero/issues/122#issuecomment-7951875738">#122</a></small></td></tr>
-        <tr><td>Arc Pro B70, Windows <small>UD-Q4_K_XL</small></td>
-          <td class="n">2,093-2,125</td>
-          <td class="n">89.1-89.4</td>
-          <td class="n">4,419-4,421</td>
-          <td class="n">97.7-98.0</td>
-          <td>2026.12.18.07 <small>WitcherWanderer, <a
-            href="https://github.com/rizagp/inferzero/issues/122#issuecomment-7766648070">#122</a></small></td></tr>
+        <tr><td>Arc Pro B70, Linux <small>UD-IQ4_XS</small></td>
+          <td class="n">2,318</td>
+          <td class="n">89.0</td>
+          <td class="n">4,810</td>
+          <td class="n">117.8</td>
+          <td>2026.12.28.01 <small>hibagus, <a
+            href="https://github.com/rizagp/inferzero/issues/122#issuecomment-8200557655">#122</a></small></td></tr>
         <tr><td>Arc Pro B60, Linux <small>UD-IQ4_XS</small></td>
-          <td class="n">2,432-2,442</td>
-          <td class="n">61.3-61.5</td>
-          <td class="n">3,574 <small>timed with the profiler on</small></td>
-          <td class="n">–</td>
-          <td>2026.12.25.01's code, before the release <small>catduckgnaf, <a
-            href="https://github.com/rizagp/inferzero/issues/121#issuecomment-8057751036">#121</a></small></td></tr>
-        <tr><td>Arc B580 12 GB, Linux <small>UD-IQ4_XS, a code text</small></td>
-          <td class="n">2,881-2,900</td>
+          <td class="n">2,715-2,735 <small>timed with the profiler on</small></td>
+          <td class="n">74.3-75.3 <small>after a 512-token prompt</small></td>
+          <td class="n">3,662</td>
+          <td class="n">84.0-84.5 <small>after a 512-token prompt</small></td>
+          <td>Balanced prefill: the code of 2026.12.28.01 <small>metalchef1, <a
+            href="https://github.com/rizagp/inferzero/issues/121#issuecomment-8143183894">#121</a></small>; the
+            rest: 2026.12.25.01's defaults, before the release <small>catduckgnaf, <a
+            href="https://github.com/rizagp/inferzero/issues/121#issuecomment-8057751036">#121</a>, <a
+            href="https://github.com/rizagp/inferzero/issues/302#issuecomment-8061785443">#302</a></small></td></tr>
+        <tr><td>Arc B580 12 GB, Linux <small>UD-IQ4_XS, a real text</small></td>
+          <td class="n">3,115-3,119 <small>2,978-2,980 at 16K</small></td>
           <td class="n">57.6-58.4</td>
-          <td class="n">3,908-4,016</td>
-          <td class="n">72.7</td>
-          <td>2026.12.25.01 <small>our test machine, <a
+          <td class="n">4,059-4,078</td>
+          <td class="n">72.1-72.2</td>
+          <td>Balanced prefill: 2026.12.30.01's code, generation: 2026.12.25.01;
+            Fast: 2026.12.31.01's code <small>our test machine, <a
             href="https://github.com/rizagp/inferzero/blob/main/docs/before-after.md">before-after</a></small></td></tr>
-        <tr><td>Arc B580 12 GB, Linux <small>UD-IQ2_XXS, a code text</small></td>
-          <td class="n">3,022-3,023</td>
-          <td class="n">70.1-70.6</td>
-          <td class="n">–</td>
-          <td class="n">–</td>
-          <td>2026.12.25.01 <small>our test machine, <a
-            href="https://github.com/rizagp/inferzero/blob/main/docs/before-after.md">before-after</a></small></td></tr>
-        <tr><td>Arc B580 12 GB, Windows <small>UD-IQ4_XS, a 25K prompt</small></td>
-          <td class="n">2,027-2,133</td>
-          <td class="n">58.2</td>
-          <td class="n">2,877</td>
-          <td class="n">63.6</td>
-          <td>2026.12.25.01 <small>polar4079, <a
-            href="https://github.com/rizagp/inferzero/issues/123#issuecomment-8073196499">#123</a></small></td></tr>
         <tr><td>Arc Pro B50 16 GB, Linux <small>UD-IQ2_XXS</small></td>
           <td class="n">1,549-1,559</td>
           <td class="n">50.1-50.3</td>
@@ -120,34 +106,22 @@
           <td class="n">61.5-61.6</td>
           <td>2026.12.25.01's code, before the release <small>catduckgnaf, <a
             href="https://github.com/rizagp/inferzero/pull/310">#310</a></small></td></tr>
-        <tr><td>Arc Pro B50 16 GB, Linux <small>UD-IQ4_XS, larger than the card</small></td>
-          <td class="n">768-775</td>
-          <td class="n">35.6</td>
-          <td class="n">1,402-1,461</td>
-          <td class="n">44.7 <small>after a 16K prompt</small></td>
-          <td>2026.12.22.07 <small>catduckgnaf, <a
-            href="https://github.com/rizagp/inferzero/issues/124#issuecomment-7950107072">#124</a></small></td></tr>
-        <tr><td>Arc A770 16 GB, Linux <small>UD-IQ4_XS, a code text</small></td>
-          <td class="n">1,322-1,334</td>
+        <tr><td>Arc A770 16 GB, Linux <small>UD-IQ4_XS, a real text; in a PCIe 4.0 x4 slot, 69 % of the experts on
+            the card</small></td>
+          <td class="n">1,449 <small>1,654-1,655 at 16K</small></td>
           <td class="n">42.9</td>
-          <td class="n">1,814-1,816</td>
-          <td class="n">53.8</td>
-          <td>2026.12.25.01 <small>our test machine, <a
+          <td class="n">1,890-1,891</td>
+          <td class="n">56.7</td>
+          <td>Balanced prefill: 2026.12.30.01's code, generation: 2026.12.25.01;
+            Fast: 2026.12.31.01's code <small>our test machine, <a
             href="https://github.com/rizagp/inferzero/blob/main/docs/before-after.md">before-after</a></small></td></tr>
-        <tr><td>Arc A770 16 GB, Linux <small>UD-IQ2_XXS, a code text</small></td>
-          <td class="n">2,034-2,035</td>
-          <td class="n">52.9-53.1</td>
+        <tr><td>Arc A770 16 GB, Linux <small>UD-IQ2_XXS, a real text; every expert on the card</small></td>
           <td class="n">–</td>
           <td class="n">–</td>
-          <td>2026.12.25.01 <small>our test machine, <a
+          <td class="n">3,397-3,401</td>
+          <td class="n">76.7-76.9</td>
+          <td>2026.12.31.01's code <small>our test machine, <a
             href="https://github.com/rizagp/inferzero/blob/main/docs/before-after.md">before-after</a></small></td></tr>
-        <tr><td>Arc B390 (Core Ultra X7 358H), Windows <small>UD-IQ4_XS</small></td>
-          <td class="n">616</td>
-          <td class="n">–</td>
-          <td class="n">1,043</td>
-          <td class="n">–</td>
-          <td>2026.12.16.01 <small>gee456, <a
-            href="https://github.com/rizagp/inferzero/issues/126#issuecomment-7747425737">#126</a></small></td></tr>
         <tr><td>Arc B390, Linux <small>UD-IQ4_XS</small></td>
           <td class="n">–</td>
           <td class="n">–</td>
@@ -162,20 +136,20 @@
           <td class="n">25.2 <small>after a 16K prompt</small></td>
           <td>2026.12.22.05 <small>officesneak222, <a
             href="https://github.com/rizagp/inferzero/issues/128#issuecomment-7949624939">#128</a></small></td></tr>
-        <tr><td>Arc 140V (Core Ultra 7 258V), Windows <small>UD-IQ4_XS</small></td>
-          <td class="n">334</td>
-          <td class="n">21.7-23.4</td>
-          <td class="n">542</td>
-          <td class="n">25.4-27.0</td>
-          <td>2026.12.20.01 <small>a1ex4, <a
-            href="https://github.com/rizagp/inferzero/issues/128#issuecomment-7885325042">#128</a></small></td></tr>
-        <tr><td>Arc 140T (Core Ultra 9 285H), Linux <small>UD-IQ4_XS</small></td>
-          <td class="n">371</td>
-          <td class="n">16.5 <small>after a 16K prompt</small></td>
-          <td class="n">639-651</td>
-          <td class="n">19.6 <small>after a 16K prompt</small></td>
-          <td>2026.12.22.05 <small>pengsolaris, <a
-            href="https://github.com/rizagp/inferzero/issues/127#issuecomment-7941442610">#127</a></small></td></tr>
+        <tr><td>Arc 140V (Core Ultra 7 258V), Linux <small>UD-IQ4_XS</small></td>
+          <td class="n">800-801</td>
+          <td class="n">26.5</td>
+          <td class="n">1,325</td>
+          <td class="n">30.3</td>
+          <td>2026.12.28.01 <small>CloudLand12, <a
+            href="https://github.com/rizagp/inferzero/issues/128#issuecomment-8176831066">#128</a></small></td></tr>
+        <tr><td>Arc 140T (Core Ultra 9 285H), Linux <small>UD-Q4_K_XL, a code text</small></td>
+          <td class="n">540-541 <small>the release's code</small></td>
+          <td class="n">–</td>
+          <td class="n">847</td>
+          <td class="n">19.4</td>
+          <td>2026.12.28.01 <small>pengsolaris, <a
+            href="https://github.com/rizagp/inferzero/issues/127#issuecomment-8144218826">#127</a></small></td></tr>
         <tr><td>Arc 130T, Windows <small>an abliterated UD-IQ4_XS, 66 % of the experts in the cache</small></td>
           <td class="n">302-310</td>
           <td class="n">15.6-16.4</td>
@@ -184,12 +158,26 @@
           <td>main, 12-21 <small>C1-BA-B1-F3, <a
             href="https://github.com/rizagp/inferzero/issues/127#issuecomment-7906815752">#127</a></small></td></tr>
         <tr><td>Core Ultra 5 125H, Windows <small>UD-IQ4_XS</small></td>
-          <td class="n">277-281</td>
-          <td class="n">17.5-17.7</td>
-          <td class="n">481-487</td>
-          <td class="n">19.3-19.5</td>
-          <td>2026.12.09.07 <small>dramaDM, <a
-            href="https://github.com/rizagp/inferzero/issues/129#issuecomment-7554434146">#129</a></small></td></tr>
+          <td class="n">–</td>
+          <td class="n">–</td>
+          <td class="n">508-518</td>
+          <td class="n">16.9-19.4</td>
+          <td>2026.12.13.02 <small>our laptop, <a
+            href="https://github.com/rizagp/inferzero/#results-at-a-glance">README</a></small></td></tr>
+        <tr><td>Core Ultra 5 125H, Windows <small>GSQ-RCO IQ3_S, a real text</small></td>
+          <td class="n">–</td>
+          <td class="n">–</td>
+          <td class="n">622-670</td>
+          <td class="n">20.1-20.3</td>
+          <td>2026.12.31.01's code <small>our laptop, <a
+            href="https://github.com/rizagp/inferzero/#results-at-a-glance">README</a></small></td></tr>
+        <tr><td>Core Ultra 5 245K, Linux <small>UD-IQ4_XS</small></td>
+          <td class="n">217 <small>a 16K prompt</small></td>
+          <td class="n">–</td>
+          <td class="n">485</td>
+          <td class="n">20.0</td>
+          <td>Balanced: 2026.12.30.01's code; Fast: 2026.12.31.01's code <small>our test machine, <a
+            href="https://github.com/rizagp/inferzero/blob/main/docs/before-after.md">before-after</a></small></td></tr>
         <tr><td>Core Ultra 5 250K Plus, Linux <small>GSQ-RCO IQ3_XXS</small></td>
           <td class="n">–</td>
           <td class="n">–</td>
@@ -204,11 +192,11 @@
       <thead><tr><th>Card, file, mode</th><th class="n">Code</th><th class="n">Prose</th><th>Release,
         who</th></tr></thead>
       <tbody>
-        <tr><td>Arc Pro B70, Linux <small>UD-IQ4_XS, Fast</small></td>
-          <td class="n">183.5-184.4</td>
-          <td class="n">126.0-131.3</td>
-          <td>2026.12.19.01 <small>Chief-Parrott, <a
-            href="https://github.com/rizagp/inferzero/issues/122#issuecomment-7859920538">#122</a></small></td></tr>
+        <tr><td>Arc Pro B70, Windows <small>UD-IQ4_XS, Fast; Balanced 144.5-144.7</small></td>
+          <td class="n">187.3-187.5</td>
+          <td class="n">–</td>
+          <td>2026.12.25.01's defaults, before the release <small>WitcherWanderer, <a
+            href="https://github.com/rizagp/inferzero/pull/299">#299</a></small></td></tr>
         <tr><td>Arc Pro B60, Linux <small>GSQ-RCO Q2_K_XL, Fast</small></td>
           <td class="n">124.8-135.2</td>
           <td class="n">114.8-116.5</td>
@@ -224,6 +212,11 @@
           <td class="n">–</td>
           <td>2026.12.19.05 <small>Odnoyko, <a
             href="https://github.com/rizagp/inferzero/issues/125#issuecomment-7873047466">#125</a></small></td></tr>
+        <tr><td>Arc Pro B50 16 GB, Linux <small>UD-IQ2_XXS, Fast</small></td>
+          <td class="n">86.3-93.5</td>
+          <td class="n">–</td>
+          <td>2026.12.22.07 <small>catduckgnaf, <a
+            href="https://github.com/rizagp/inferzero/issues/124#issuecomment-7959311143">#124</a></small></td></tr>
         <tr><td>Arc 140V, Windows <small>UD-IQ4_XS, Fast</small></td>
           <td class="n">42.3</td>
           <td class="n">26.7</td>
@@ -234,11 +227,11 @@
           <td class="n">–</td>
           <td>2026.12.13.02 <small>our laptop, <a
             href="https://github.com/rizagp/inferzero/#results-at-a-glance">README</a></small></td></tr>
-        <tr><td>Arc 140T, Linux <small>UD-Q4_K_XL, Balanced</small></td>
-          <td class="n">20.6</td>
-          <td class="n">–</td>
-          <td>2026.12.20.02 <small>pengsolaris, <a
-            href="https://github.com/rizagp/inferzero/issues/127#issuecomment-7890207212">#127</a></small></td></tr>
+        <tr><td>Arc 140T, Linux <small>UD-Q4_K_XL, Fast; five short prompts, 19.9 to 20.0 without drafting</small></td>
+          <td class="n">21.3</td>
+          <td class="n">21.0-29.5</td>
+          <td>2026.12.28.01 <small>pengsolaris, <a
+            href="https://github.com/rizagp/inferzero/issues/127#issuecomment-8150653679">#127</a></small></td></tr>
       </tbody>
     </table></div>
     <p class="note">Drafting helps most on code; on prose it can be slower, and the server then stops drafting by
@@ -263,54 +256,37 @@
           <td class="n">136.4</td>
           <td>2026.12.22.07 <small>hibagus, <a
             href="https://github.com/rizagp/inferzero/issues/122#issuecomment-7961356773">#122</a></small></td></tr>
-        <tr><td>Arc Pro B70, Linux <small>UD-Q6_K</small></td>
-          <td class="n">5,230</td>
-          <td class="n">–</td>
-          <td class="n">116.1</td>
-          <td>2026.12.18.05 <small>Chief-Parrott, <a
-            href="https://github.com/rizagp/inferzero/issues/122#issuecomment-7833322360">#122</a></small></td></tr>
         <tr><td>Arc Pro B60, Linux <small>UD-IQ4_XS</small></td>
           <td class="n">4,119-4,120</td>
           <td class="n">3,816-3,825 <small>16K</small></td>
           <td class="n">93.9-94.2</td>
           <td>2026.12.18.05 <small>skipzx-lab, <a
             href="https://github.com/rizagp/inferzero/issues/121#issuecomment-7833243628">#121</a></small></td></tr>
-        <tr><td>Arc B580 12 GB, Linux <small>UD-IQ4_XS, a code text</small></td>
-          <td class="n">4,328-4,355</td>
-          <td class="n">–</td>
-          <td class="n">78.1-78.2</td>
-          <td>2026.12.25.01 <small>our test machine, <a
+        <tr><td>Arc B580 12 GB, Linux <small>UD-IQ4_XS, a real text</small></td>
+          <td class="n">4,742-4,758</td>
+          <td class="n">4,809-4,812 <small>16K</small></td>
+          <td class="n">77.9-78.0</td>
+          <td>2026.12.31.01's code; the 16K prompt: 2026.12.30.01's code <small>our test machine, <a
             href="https://github.com/rizagp/inferzero/blob/main/docs/before-after.md">before-after</a></small></td></tr>
-        <tr><td>Arc B580 12 GB, Windows <small>Q3_K_M</small></td>
-          <td class="n">3,198-3,201</td>
-          <td class="n">3,920-3,933 <small>16K</small></td>
-          <td class="n">81.8-82.0</td>
-          <td>2026.12.18.05 <small>StealthDrifter, <a
-            href="https://github.com/rizagp/inferzero/issues/123#issuecomment-7846847239">#123</a></small></td></tr>
-        <tr><td>Arc A770 16 GB, Linux <small>UD-IQ4_XS, a code text</small></td>
-          <td class="n">2,597-2,603</td>
-          <td class="n">–</td>
-          <td class="n">64.5-64.6</td>
-          <td>2026.12.25.01 <small>our test machine, <a
+        <tr><td>Arc A770 16 GB, Linux <small>UD-IQ4_XS, a real text; in a PCIe 4.0 x4 slot, 84 % of the experts on
+            the card</small></td>
+          <td class="n">3,050-3,056</td>
+          <td class="n">3,587-3,593 <small>16K</small></td>
+          <td class="n">63.9-65.6</td>
+          <td>2026.12.31.01's code; the 16K prompt: 2026.12.30.01's code <small>our test machine, <a
             href="https://github.com/rizagp/inferzero/blob/main/docs/before-after.md">before-after</a></small></td></tr>
-        <tr><td>Arc A770 16 GB, Windows <small>UD-IQ4_XS, 78 % of the experts on the card</small></td>
-          <td class="n">2,958</td>
-          <td class="n">–</td>
-          <td class="n">50.3</td>
-          <td>2026.12.14.02 <small>hansong80, <a
-            href="https://github.com/rizagp/inferzero/issues/125#issuecomment-7757953114">#125</a></small></td></tr>
-        <tr><td>Core Ultra 5 125H, Linux in a virtual machine <small>UD-Q3_K_XL</small></td>
-          <td class="n">759-767</td>
-          <td class="n">–</td>
-          <td class="n">20.8-21.4</td>
-          <td>2026.12.23.01, <code>ARC_BATCH</code> 64-256 <small>pyjabox, <a
-            href="https://github.com/rizagp/inferzero/issues/129#issuecomment-7985736052">#129</a></small></td></tr>
         <tr><td>Core Ultra 5 125H, Windows</td>
-          <td class="n">737-875 <small>8K</small></td>
+          <td class="n">784-795</td>
           <td class="n">590-679 <small>32K</small></td>
-          <td class="n">21.2-22.0 <small>36.0-39.7 with DFlash2 drafting</small></td>
-          <td>2026.12.13.02 <small>our laptop, <a
+          <td class="n">19.7-20.2 <small>21.2-22.0 on 13 December, 36.0-39.7 with DFlash2 drafting</small></td>
+          <td>Prefill 4K and generation: 2026.12.31.01's code; the rest: 2026.12.13.02 <small>our laptop, <a
             href="https://github.com/rizagp/inferzero/#results-at-a-glance">README</a></small></td></tr>
+        <tr><td>Core Ultra 5 245K, Linux <small>UD-IQ4_XS, a real text</small></td>
+          <td class="n">593</td>
+          <td class="n">–</td>
+          <td class="n">23.8</td>
+          <td>2026.12.31.01's code <small>our test machine, <a
+            href="https://github.com/rizagp/inferzero/blob/main/docs/before-after.md">before-after</a></small></td></tr>
       </tbody>
     </table></div>
     <p class="note">On the B70 a 262K-token prompt is read at 2,348 tok/s, and the answer after it written at
@@ -328,39 +304,29 @@
         <tr><td>Arc Pro B70, Linux <small>GSQ-RCO IQ3_S</small></td>
           <td class="n">3,025</td>
           <td class="n">34.5</td>
-          <td class="n">–</td>
+          <td class="n">58.9 <small>code; Q5_K_P, Windows, 2026.12.11.01, <a
+            href="https://github.com/rizagp/inferzero/issues/122#issuecomment-7615741448">#122</a></small></td>
           <td>2026.12.22.07 <small>hibagus, <a
             href="https://github.com/rizagp/inferzero/issues/122#issuecomment-7961356773">#122</a></small></td></tr>
-        <tr><td>Arc Pro B70, Windows <small>Q5_K_P</small></td>
-          <td class="n">2,940</td>
-          <td class="n">23.2-23.5</td>
-          <td class="n">58.9 <small>code, in a chat</small></td>
-          <td>2026.12.11.01 <small>WitcherWanderer, <a
-            href="https://github.com/rizagp/inferzero/issues/122#issuecomment-7615741448">#122</a></small></td></tr>
         <tr><td>Arc Pro B60, Linux <small>GSQ-RCO IQ3_S</small></td>
           <td class="n">2,017-2,019</td>
           <td class="n">24.9-25.1</td>
           <td class="n">–</td>
           <td>2026.12.16.05 <small>skipzx-lab, <a
             href="https://github.com/rizagp/inferzero/issues/121#issuecomment-7687123408">#121</a></small></td></tr>
-        <tr><td>Arc B580 12 GB, Linux <small>GSQ-RCO IQ3_S, 0.7 GiB of it in RAM</small></td>
-          <td class="n">2,142-2,145</td>
-          <td class="n">18.8</td>
-          <td class="n">–</td>
-          <td>2026.12.25.01 <small>our test machine, <a
+        <tr><td>Arc B580 12 GB, Linux <small>GSQ-RCO IQ3_S, part of it in RAM</small></td>
+          <td class="n">2,226-2,231</td>
+          <td class="n">19.0</td>
+          <td class="n">23.5 <small>MTP, 2026.12.30.01's code</small></td>
+          <td>2026.12.31.01's code <small>our test machine, <a
             href="https://github.com/rizagp/inferzero/blob/main/docs/before-after.md">before-after</a></small></td></tr>
         <tr><td>Arc A770 16 GB, Linux <small>GSQ-RCO IQ3_S</small></td>
-          <td class="n">1,909-1,923</td>
-          <td class="n">24.3</td>
-          <td class="n">–</td>
-          <td>2026.12.25.01 <small>our test machine, <a
+          <td class="n">1,967-1,995</td>
+          <td class="n">25.2</td>
+          <td class="n">48.4 <small>code; Windows, 2026.12.20.02, lact-lab, <a
+            href="https://github.com/rizagp/inferzero/issues/125#issuecomment-7669031179">#125</a></small></td>
+          <td>2026.12.31.01's code <small>our test machine, <a
             href="https://github.com/rizagp/inferzero/blob/main/docs/before-after.md">before-after</a></small></td></tr>
-        <tr><td>Arc A770 16 GB, Windows</td>
-          <td class="n">1,974</td>
-          <td class="n">23.6</td>
-          <td class="n">48.4 <small>code; 2026.12.20.02</small></td>
-          <td>2026.12.13.02 <small>lact-lab, <a
-            href="https://github.com/rizagp/inferzero/issues/125#issuecomment-7669031179">#125</a></small></td></tr>
         <tr><td>Arc Pro B50 16 GB, Linux</td>
           <td class="n">1,089-1,093</td>
           <td class="n">13.7</td>
@@ -379,6 +345,12 @@
           <td class="n">14.0-14.2</td>
           <td>2026.12.13.02 <small>our laptop, <a
             href="https://github.com/rizagp/inferzero/#results-at-a-glance">README</a></small></td></tr>
+        <tr><td>Core Ultra 5 245K, Linux <small>GSQ-RCO IQ3_S</small></td>
+          <td class="n">82</td>
+          <td class="n">4.0</td>
+          <td class="n">–</td>
+          <td>2026.12.31.01's code <small>our test machine, <a
+            href="https://github.com/rizagp/inferzero/blob/main/docs/before-after.md">before-after</a></small></td></tr>
       </tbody>
     </table></div>
     <p class="note">On the B70 a 32K prompt is read at 2,577 tok/s and a 262K one at 1,046; generation after them is
@@ -399,42 +371,24 @@
           <td class="n">64.6-64.8</td>
           <td>2026.12.18.05 <small>WitcherWanderer, <a
             href="https://github.com/rizagp/inferzero/issues/122#issuecomment-7832605916">#122</a></small></td></tr>
-        <tr><td>Arc Pro B70, Linux <small>UD-Q4_K_XL</small></td>
-          <td class="n">2,611</td>
-          <td class="n">2,675</td>
-          <td class="n">64.3</td>
-          <td>2026.12.18.05 <small>Chief-Parrott, <a
-            href="https://github.com/rizagp/inferzero/issues/122#issuecomment-7833322360">#122</a></small></td></tr>
         <tr><td>Arc Pro B60, Linux <small>GSQ-RCO IQ3_S</small></td>
           <td class="n">2,048-2,049</td>
           <td class="n">1,941-1,942</td>
           <td class="n">52.9-53.1</td>
           <td>2026.12.18.05 <small>skipzx-lab, <a
             href="https://github.com/rizagp/inferzero/issues/121#issuecomment-7833243628">#121</a></small></td></tr>
-        <tr><td>Arc B580 12 GB, Linux <small>UD-IQ4_XS, a code text</small></td>
-          <td class="n">1,361-1,362</td>
+        <tr><td>Arc B580 12 GB, Linux <small>UD-IQ4_XS, a real text</small></td>
+          <td class="n">1,468</td>
           <td class="n">–</td>
-          <td class="n">40.3-40.4</td>
-          <td>2026.12.25.01 <small>our test machine, <a
+          <td class="n">43.7 <small>46.6 after a 2K prompt</small></td>
+          <td>2026.12.31.01's code <small>our test machine, <a
             href="https://github.com/rizagp/inferzero/blob/main/docs/before-after.md">before-after</a></small></td></tr>
-        <tr><td>Arc B580 12 GB, Windows <small>GSQ-RCO IQ3_S, 72 % of the experts on the card</small></td>
-          <td class="n">1,609</td>
-          <td class="n">1,551</td>
-          <td class="n">45.5</td>
-          <td>2026.12.18.06 <small>CNBFTSDE, <a
-            href="https://github.com/rizagp/inferzero/issues/123#issuecomment-7843040995">#123</a></small></td></tr>
-        <tr><td>Arc A770 16 GB, Linux <small>UD-IQ4_XS, a code text</small></td>
-          <td class="n">1,282-1,289</td>
+        <tr><td>Arc A770 16 GB, Linux <small>UD-IQ4_XS, a real text</small></td>
+          <td class="n">1,321-1,324</td>
           <td class="n">–</td>
-          <td class="n">37.2</td>
-          <td>2026.12.25.01 <small>our test machine, <a
+          <td class="n">40.0</td>
+          <td>2026.12.31.01's code <small>our test machine, <a
             href="https://github.com/rizagp/inferzero/blob/main/docs/before-after.md">before-after</a></small></td></tr>
-        <tr><td>Arc A770 16 GB, Linux <small>GSQ-RCO IQ3_S, PCIe 3.0</small></td>
-          <td class="n">1,450</td>
-          <td class="n">–</td>
-          <td class="n">44.5</td>
-          <td>2026.12.18.05 <small>skipzx-lab, <a
-            href="https://github.com/rizagp/inferzero/issues/125#issuecomment-7833639027">#125</a></small></td></tr>
         <tr><td>Arc 140T (Core Ultra 9 285H), Linux <small>UD-Q4_K_XL</small></td>
           <td class="n">338</td>
           <td class="n">–</td>
@@ -461,23 +415,17 @@
           <td class="n">71.6</td>
           <td>2026.12.22.04 <small>Chief-Parrott, <a
             href="https://github.com/rizagp/inferzero/issues/122#issuecomment-7937919553">#122</a></small></td></tr>
-        <tr><td>Arc Pro B70, Linux <small>UD-Q5_K_XL</small></td>
-          <td class="n">1,629-1,630</td>
-          <td class="n">22.2</td>
-          <td class="n">60.9</td>
-          <td>2026.12.22.04 <small>Chief-Parrott, <a
-            href="https://github.com/rizagp/inferzero/issues/122#issuecomment-7937919553">#122</a></small></td></tr>
         <tr><td>Arc B580 12 GB, Linux <small>GSQ-RCO IQ3_S</small></td>
-          <td class="n">1,311-1,313</td>
-          <td class="n">27.2-27.4</td>
+          <td class="n">1,336-1,337</td>
+          <td class="n">28.9</td>
           <td class="n">–</td>
-          <td>2026.12.25.01 <small>our test machine, <a
+          <td>2026.12.31.01's code <small>our test machine, <a
             href="https://github.com/rizagp/inferzero/blob/main/docs/before-after.md">before-after</a></small></td></tr>
         <tr><td>Arc A770 16 GB, Linux <small>GSQ-RCO IQ3_S</small></td>
-          <td class="n">1,084-1,094</td>
-          <td class="n">23.9</td>
+          <td class="n">1,080-1,082</td>
+          <td class="n">25.2</td>
           <td class="n">–</td>
-          <td>2026.12.25.01 <small>our test machine, <a
+          <td>2026.12.31.01's code <small>our test machine, <a
             href="https://github.com/rizagp/inferzero/blob/main/docs/before-after.md">before-after</a></small></td></tr>
       </tbody>
     </table></div>
@@ -535,15 +483,42 @@
         who</th></tr></thead>
       <tbody>
         <tr><td>Arc B580 12 GB, Linux <small>i1-IQ4_XS</small></td>
-          <td class="n">1,362</td>
-          <td class="n">51.3</td>
-          <td>2026.12.25.01 <small>our test machine, <a
+          <td class="n">1,357-1,358</td>
+          <td class="n">56.5</td>
+          <td>2026.12.31.01's code <small>our test machine, <a
             href="https://github.com/rizagp/inferzero/blob/main/docs/before-after.md">before-after</a></small></td></tr>
         <tr><td>Arc A770 16 GB, Linux <small>i1-IQ4_XS</small></td>
-          <td class="n">807-808</td>
-          <td class="n">33.8</td>
-          <td>2026.12.25.01 <small>our test machine, <a
+          <td class="n">804</td>
+          <td class="n">36.8</td>
+          <td>2026.12.31.01's code <small>our test machine, <a
             href="https://github.com/rizagp/inferzero/blob/main/docs/before-after.md">before-after</a></small></td></tr>
+      </tbody>
+    </table></div>
+  </div>
+</section>
+<section id="s-nemochonk">
+  <div class="wrap">
+    <h2>NemoChonk Nano 95B-A7B</h2>
+    <p class="setup">Mixture of experts, new. Without a drafter, in its default mode.</p>
+    <div class="tbl"><table>
+      <thead><tr><th>Setup, file</th><th class="n">Prefill</th><th class="n">Generation</th><th>Release,
+        who</th></tr></thead>
+      <tbody>
+        <tr><td>Arc Pro B60, Linux <small>GSQ-RCO IQ3_S, half of the experts on the card</small></td>
+          <td class="n">882-883 <small>8K</small></td>
+          <td class="n">43.0</td>
+          <td>main, 12-29 <small>Andr010-lang, <a
+            href="https://github.com/rizagp/inferzero/issues/283#issuecomment-8198643235">#283</a></small></td></tr>
+        <tr><td>2 × Arc Pro B60, Linux <small>the same file, split by tensors</small></td>
+          <td class="n">1,000-1,001 <small>8K</small></td>
+          <td class="n">42.2</td>
+          <td>main, 12-29 <small>Andr010-lang, <a
+            href="https://github.com/rizagp/inferzero/issues/283#issuecomment-8198643235">#283</a></small></td></tr>
+        <tr><td>Arc Pro B60 and 4 × Pro B50, Linux <small>UD-Q4_K_XL, Fast, split by layers</small></td>
+          <td class="n">784-791 <small>2K</small></td>
+          <td class="n">26.8-26.9</td>
+          <td>2026.12.30.01's code <small>catduckgnaf, <a
+            href="https://github.com/rizagp/inferzero/pull/356">#356</a></small></td></tr>
       </tbody>
     </table></div>
   </div>
@@ -551,30 +526,60 @@
 <section id="s-small">
   <div class="wrap">
     <h2>Smaller models</h2>
-    <p class="setup">Dense.</p>
+    <p class="setup">Dense. Spark-X2.6 and Nanbeige4.3 are new in 2026.12.31.01.</p>
     <div class="tbl"><table>
       <thead><tr><th>Model, card</th><th class="n">Prefill 4K</th><th class="n">Generation</th><th>Release,
         who</th></tr></thead>
       <tbody>
         <tr><td>Qwen3.5 9B UD-Q4_K_XL <small>Arc B580 12 GB, Linux</small></td>
-          <td class="n">7,024-7,037</td>
-          <td class="n">58.0</td>
-          <td>2026.12.25.01 <small>our test machine, <a
+          <td class="n">7,278-7,283</td>
+          <td class="n">63.7</td>
+          <td>2026.12.31.01's code <small>our test machine, <a
             href="https://github.com/rizagp/inferzero/blob/main/docs/before-after.md">before-after</a></small></td></tr>
         <tr><td>Qwen3.5 9B UD-Q4_K_XL <small>Arc A770 16 GB, Linux</small></td>
-          <td class="n">5,423-5,442</td>
-          <td class="n">55.5-55.6</td>
-          <td>2026.12.25.01 <small>our test machine, <a
+          <td class="n">5,681-5,699</td>
+          <td class="n">58.8</td>
+          <td>2026.12.31.01's code <small>our test machine, <a
+            href="https://github.com/rizagp/inferzero/blob/main/docs/before-after.md">before-after</a></small></td></tr>
+        <tr><td>Qwen3.5 9B UD-Q4_K_XL <small>Core Ultra 5 245K, Linux</small></td>
+          <td class="n">352</td>
+          <td class="n">12.3</td>
+          <td>2026.12.31.01's code <small>our test machine, <a
             href="https://github.com/rizagp/inferzero/blob/main/docs/before-after.md">before-after</a></small></td></tr>
         <tr><td>Qwen3.5 4B UD-Q4_K_XL <small>Arc B580 12 GB, Linux</small></td>
-          <td class="n">10,925-10,968</td>
-          <td class="n">101.5</td>
-          <td>2026.12.25.01 <small>our test machine, <a
+          <td class="n">11,506-11,526</td>
+          <td class="n">108.8</td>
+          <td>2026.12.31.01's code <small>our test machine, <a
             href="https://github.com/rizagp/inferzero/blob/main/docs/before-after.md">before-after</a></small></td></tr>
         <tr><td>Qwen3.5 4B UD-Q4_K_XL <small>Arc A770 16 GB, Linux</small></td>
-          <td class="n">8,140-8,204</td>
-          <td class="n">89.4-89.6</td>
-          <td>2026.12.25.01 <small>our test machine, <a
+          <td class="n">8,816-8,823</td>
+          <td class="n">94.8</td>
+          <td>2026.12.31.01's code <small>our test machine, <a
+            href="https://github.com/rizagp/inferzero/blob/main/docs/before-after.md">before-after</a></small></td></tr>
+        <tr><td>Qwen3.5 4B UD-Q4_K_XL <small>Core Ultra 5 245K, Linux</small></td>
+          <td class="n">622</td>
+          <td class="n">20.1</td>
+          <td>2026.12.31.01's code <small>our test machine, <a
+            href="https://github.com/rizagp/inferzero/blob/main/docs/before-after.md">before-after</a></small></td></tr>
+        <tr><td>Spark-X2.6 4B Q4_K_M <small>Arc B580 12 GB, Linux</small></td>
+          <td class="n">8,370-8,373</td>
+          <td class="n">105.1</td>
+          <td>2026.12.31.01's code <small>our test machine, <a
+            href="https://github.com/rizagp/inferzero/blob/main/docs/before-after.md">before-after</a></small></td></tr>
+        <tr><td>Spark-X2.6 4B Q4_K_M <small>Arc A770 16 GB, Linux</small></td>
+          <td class="n">7,829-7,862</td>
+          <td class="n">82.1</td>
+          <td>2026.12.31.01's code <small>our test machine, <a
+            href="https://github.com/rizagp/inferzero/blob/main/docs/before-after.md">before-after</a></small></td></tr>
+        <tr><td>Nanbeige4.3 3B Q6_K <small>Arc B580 12 GB, Linux</small></td>
+          <td class="n">5,816-5,823</td>
+          <td class="n">56.4</td>
+          <td>2026.12.31.01's code <small>our test machine, <a
+            href="https://github.com/rizagp/inferzero/blob/main/docs/before-after.md">before-after</a></small></td></tr>
+        <tr><td>Nanbeige4.3 3B Q6_K <small>Arc A770 16 GB, Linux</small></td>
+          <td class="n">4,424-4,425</td>
+          <td class="n">52.9</td>
+          <td>2026.12.31.01's code <small>our test machine, <a
             href="https://github.com/rizagp/inferzero/blob/main/docs/before-after.md">before-after</a></small></td></tr>
       </tbody>
     </table></div>
@@ -635,7 +640,8 @@
           <td class="n">Balanced 1,526-1,536 / 66.6; Fast 2,056-2,078 / 76.3</td>
           <td>2026.12.13.02 <small>Andr010-lang, <a
             href="https://github.com/rizagp/inferzero/issues/123#issuecomment-7672182289">#123</a></small></td></tr>
-        <tr><td>2 × Arc Pro B50, Linux <small>Gemma 4 31B, by layers; on one card part of it in RAM</small></td>
+        <tr><td>2 × Arc Pro B50, Linux <small>Gemma 4 31B, by layers, releases up to 2026.12.25.01; on one card part
+          of it in RAM</small></td>
           <td class="n">– / 1.1</td>
           <td class="n">154-155 / 9.7-9.9 <small>22.6 with its drafter</small></td>
           <td>2026.12.24.01 <small>catduckgnaf, <a
@@ -645,11 +651,21 @@
           <td class="n">3,122 / 64.9 <small>by layers 2,864-2,872 / 71.3-71.6</small></td>
           <td>2026.12.09.09 <small>zchef2k, <a
             href="https://github.com/rizagp/inferzero/issues/131#issuecomment-7561520661">#131</a></small></td></tr>
-        <tr><td>2 × Arc A770, Linux <small>Qwen4 UD-Q4_K_M</small></td>
-          <td class="n">704 / 38.6</td>
-          <td class="n">1,219 / 41.8</td>
-          <td>2026.12.09.09 <small>zchef2k, <a
-            href="https://github.com/rizagp/inferzero/issues/131#issuecomment-7561520661">#131</a></small></td></tr>
+        <tr><td>2 × Arc A770, Windows <small>Qwen4 UD-IQ4_XS, by layers; larger than one card</small></td>
+          <td class="n">563 / 36.2-37.2</td>
+          <td class="n">1,023 / 48.2-48.3 <small>by tensors 1,216 / 22.7</small></td>
+          <td>2026.12.17.01 <small>hansong80, <a
+            href="https://github.com/rizagp/inferzero/issues/125#issuecomment-8153079316">#125</a></small></td></tr>
+        <tr><td>2 × Arc A770, Linux <small>Qwen4 UD-Q4_K_M, Fast, by layers, a 16K prompt</small></td>
+          <td class="n">–</td>
+          <td class="n">2,909-2,928 / 58.6-59.1 <small>prefill 4,245-4,256 with <code>ARC_PP_PIPE=1</code></small></td>
+          <td>2026.12.28.01 <small>zchef2k, <a
+            href="https://github.com/rizagp/inferzero/issues/125#issuecomment-8170041909">#125</a></small></td></tr>
+        <tr><td>2 × Arc Pro B60, Linux <small>NemoChonk GSQ-RCO IQ3_S, Fast, by layers, a 16K prompt</small></td>
+          <td class="n">–</td>
+          <td class="n">1,514-1,522 / – <small>prefill 2,364-2,375 with <code>ARC_PP_PIPE=1</code></small></td>
+          <td>2026.12.28.01 <small>Andr010-lang, <a
+            href="https://github.com/rizagp/inferzero/issues/283#issuecomment-8154759193">#283</a></small></td></tr>
         <tr><td>4 × Arc Pro B60, Windows <small>Qwen4 UD-IQ4_XS</small></td>
           <td class="n">471 / 45.5</td>
           <td class="n">872 / 51.4-51.5</td>

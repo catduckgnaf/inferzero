@@ -478,7 +478,7 @@
     XwRole(const XwRole&) = delete;
     XwRole& operator=(const XwRole&) = delete;
   };
-  // ARC_GEMM_XW_PTR=1 (2026-11-21, opt-in; the kernel-loop audit, docs/xe2-tuning.md 16): the local-memory forms'
+  // ARC_GEMM_XW_PTR=1 (2026-11-21, opt-in; the kernel-loop audit, docs/tuning.md 9): the local-memory forms'
   // copy with its addresses set once before the loop (gemm_xw8.cl -DXW_PTR). ocloc dg2-g10, the big tile's K loop:
   // 410 -> 184 instructions for its 33 DPAS (12.4 -> 5.6 each), no spill: the loop was bound by issuing them. The
   // same words to the same places: bit for bit, as the start check confirms

@@ -12,7 +12,8 @@
 ## Accuracy
 
 <!-- Same results expected: `runz --dump-logits` before / after and the hashes.
-     Numbers move: KL against the f32 reference (mean, max, top-token share), CONTRIBUTING.md section 2. -->
+     Numbers move: KL against the f32 reference (mean, max, top-token share), and
+     tests/test_tool_choice.sh for a model that calls tools, CONTRIBUTING.md section 2. -->
 
 ## Speed
 

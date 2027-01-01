@@ -27,7 +27,7 @@ foreach ($k in $RestartDefaults.Keys) {
 }
 $others = "Action Model Port Slots Gpus MainGpu Npu Mode ModeDefault Whisper WhisperDevice Asr WhisperMaxMinutes",
   "AsrSlots App NoMic Title Quiet Preset LogDir Add Remove DryRun Json Follow Lines Check Opt NoOpt DefaultOpt",
-  "PlanGpus PlanModels PlanCards Defaults" -join " " -split " "
+  "PlanGpus PlanModels PlanCards Defaults Exact" -join " " -split " "
 Check "options neither kept nor named here (add a new one to RestartDefaults, or to this list)" `
   (@($ps.Keys | Where-Object { -not $RestartDefaults.Contains($_) -and $_ -notin $others }) -join " ") ""
 foreach ($k in $RestartModelOnly) { Check "$k (one model's) is kept at all" $RestartDefaults.Contains($k) $true }

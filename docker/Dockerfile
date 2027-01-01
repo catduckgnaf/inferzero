@@ -22,8 +22,9 @@ RUN set -e; apt-get update; apt-get install -y --no-install-recommends ca-certif
     printf 'Types: deb\nURIs: https://ppa.launchpadcontent.net/kobuk-team/intel-graphics/ubuntu\nSuites: %s\nComponents: main\nSigned-By: /etc/apt/keyrings/kobuk-team.asc\n' \
       "$VERSION_CODENAME" > /etc/apt/sources.list.d/kobuk-team.sources; \
     apt-get update && apt-get install -y --no-install-recommends \
-      intel-opencl-icd libze-intel-gpu1 libze1 ocl-icd-libopencl1 libgomp1 ffmpeg \
+      intel-opencl-icd libze-intel-gpu1 libze1 ocl-icd-libopencl1 libgomp1 ffmpeg pciutils \
  && rm -rf /var/lib/apt/lists/*
+# (pciutils: lspci, by which the launcher knows the GPUs)
 # (ffmpeg: every image the server reads on Linux (src/image.h: decoded to a PPM on a pipe), and its audio and video
 #  files (src/audio.h: M4A / MP3 / FLAC / Opus and video read, MP3 / AAC written). #104: a 27B on a B60 in this image,
 #  an opencode client's request with an image failed with "ffmpeg missing"; the image had none)

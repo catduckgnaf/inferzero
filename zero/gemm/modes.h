@@ -15,6 +15,7 @@ enum class ModeKind : int {
   NemoChonk,  // residual streams with small matrices
   NemotronH,  // one mixer a layer
   Qwen35Moe,  // Qwen3.6 35B-A3B and the other files of its architecture
+  Nanbeige,   // Nanbeige4.3, its 22 layers run twice
   Other,      // one form for every mode so far
 };
 struct ModeModel {
@@ -23,12 +24,14 @@ struct ModeModel {
   bool hc_lin = false;     // NemoChonk
   bool one_mixer = false;  // Nemotron-H
   bool qwen35moe = false;  // the GGUF architecture of Qwen3.6 35B-A3B
+  bool nanbeige = false;   // Nanbeige4.3
 };
 inline ModeKind mode_kind(const ModeModel& m) {
   return m.one_mixer ? ModeKind::NemotronH
          : m.hc      ? (m.qwen4 ? ModeKind::Qwen4 : ModeKind::FlashNext)
          : m.hc_lin    ? ModeKind::NemoChonk
          : m.qwen35moe ? ModeKind::Qwen35Moe
+         : m.nanbeige  ? ModeKind::Nanbeige
                        : ModeKind::Other;
 }
 
@@ -38,12 +41,20 @@ enum class KvForm : int {
                // tokens in f16 as well
   F16,         // f16 rows and float scores
 };
+// The matrices whose prompt products may run in H8, where the GPU kind has it (ARC_H8_PARTS: the same numbers)
+enum class H8Parts : int {
+  All,     // every one it takes
+  NoDown,  // not the FFN's down product
+  GateUp,  // the FFN's gate and up products only
+};
 struct ModeForm {
   int runs;        // the mode whose form this is
   KvForm kv;
   bool two_pass;   // every product twice, the second on what int8 rounded off; the small rows as the file has them
   bool one_scale;  // the prompt's experts with one weight scale a column, where the GPU kind's defaults have it
   bool h8_dense = false;  // a one-pass prompt's larger dense products in H8 (h8_dense.h), likewise
+  H8Parts h8 = H8Parts::All;
+  bool head_two_pass = false;  // the output head alone on two passes, in a form with one pass for the rest
 };
 
 inline ModeForm mode_form(ModeKind k, int mode) {
@@ -61,6 +72,18 @@ inline ModeForm mode_form(ModeKind k, int mode) {
   constexpr ModeForm kQwen35Moe[3] = {{2, KvForm::Own, false, false, true},
                                       {1, KvForm::Own, false, false, false},
                                       {2, KvForm::Own, false, false, true}};
+  // Nanbeige4.3, q and K rotated before int8 (ARC_KV_V8R=2) in every mode. Q6_K, 2,048 positions, prose / code, the top
+  // token without near-ties; prompts of 4,096 tokens there and back (2026-12-25, a B580 and an A770; the other GPU
+  // kinds take the same rows unmeasured; docs/design-three-modes.md has the forms not taken):
+  //  2: all in H8, one pass: KL 0.0107 / 0.0130, 97.2 / 97.3 % on the B580, 0.0114 / 0.0114, 96.7 / 97.8 % on the A770;
+  //     3,941 and 4,351-4,378 tok/s, as fast as without the rotation (3,948, 4,340-4,382)
+  //  1: two passes, which leave H8 off: 0.0078, 98.7 % on code (2,048), 0.0091, 99.4 % on prose (480), both read before
+  //     the rotation. No one-pass form measured reaches 98 % on prose: H8 but for the FFN's down 96.8 %, on gate and up
+  //     only 97.4 %. The int8 cache stays: f16 rows cannot be saved or batched
+  //  0: 2's form: without the rotation it is less exact and no faster
+  constexpr ModeForm kNanbeige[3] = {{2, KvForm::Own, false, false},
+                                     {1, KvForm::Own, true, false},
+                                     {2, KvForm::Own, false, false}};
   constexpr ModeForm kOther = {2, KvForm::Own, false, false};
   const int i = mode < 0 || mode > 2 ? 2 : mode;
   switch (k) {
@@ -69,6 +92,7 @@ inline ModeForm mode_form(ModeKind k, int mode) {
     case ModeKind::NemoChonk: return kNemoChonk[i];
     case ModeKind::NemotronH: return kNemotronH;
     case ModeKind::Qwen35Moe: return kQwen35Moe[i];
+    case ModeKind::Nanbeige: return kNanbeige[i];
     default: return kOther;
   }
 }
@@ -82,5 +106,12 @@ inline const char* mode_states(ModeKind k, int mode) {
   const ModeForm f = mode_form(k, mode);
   return f.kv == KvForm::Int8Blocks ? "-kv8" : f.runs == 1 ? "-precise" : "";
 }
+
+// Whether Flash Next takes the forms that were Qwen4's alone (Engine::q4_forms). env: ARC_FN_QWEN4, -1 unset, 0 off, 1
+// on in every mode; kind: the GPU kind's default (GpuDefaults::fn_qwen4), for the two-pass modes only: in the fast mode
+// their H8 products cost half again the KL (docs/design-three-modes.md)
+inline bool fn_takes_qwen4(int env, bool kind, const ModeForm& f) { return env >= 0 ? env != 0 : kind && f.two_pass; }
+// (... and what their saved states' folder name ends in, after the mode's)
+constexpr const char* kFnQwen4States = "-q4";
 
 }  // namespace gemm

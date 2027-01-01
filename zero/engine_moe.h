@@ -399,6 +399,7 @@
       //  layer queued its hits only after ensure, the misses' table and the checks: Andr010's B580 had the GPU idle
       //  8.86 ms a token after XCPU's routing reads, 1.93 without. The same kernels on the same rows: bit for bit)
       if (nh > 0 && (ng > 0 || !xmiss.empty())) {
+        xc_->hits_launch(L.il, xt_hit_h_);  // (what shrink() keeps if one of these launches runs out of memory)
         write_lists();
         gap_end(0);  // (the hits' kernels before the misses' reads, or the CPU's)
         experts("moe_gateup", ep, gemm::Route::ExpertSmall, [&] { mm_expert_small_gu(L, ex_for(nh), T, Mp, xt_hit_, xtab_l); });
@@ -465,6 +466,7 @@
             throw;
           }
         }
+        xc_->gpu_row(L.il, xt_tab_->ptr);  // (shrink() corrects it too, if a launch below runs out of memory)
         xtab_l = xt_tab_;
       } else if (xs_tab == 2) {
         zrt::sync();

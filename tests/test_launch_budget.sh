@@ -4,11 +4,13 @@
 # activation bytes a token and a chunk, and the host's us a token must not grow. Then the features: a picture, a
 # drafter's step, a split's card and the rest of the budget file's @run lines, one launch count each.
 #   bash tests/test_launch_budget.sh [--budget FILE] [--timeout S] [--host-runs N] [--allow-none] [--write]
-#                                    [--feature KEY[,KEY]] [model ...]
+#                                    [--feature KEY[,KEY]] [--ctx N] [model ...]
 # The runs, as the .ps1's:
 #   a token  ARC_LAUNCH_STATS=1 runz --bench-pp 512 --n 32: "launches: N per token", the activation bytes, the host
 #            time ("host X ms appending + Y ms setting arguments per token"), the lowest of --host-runs runs (3)
 #   a chunk  runz --bench-pp 512 --n 1 --prof: the launches of the profile's table
+# --ctx N: a model's two runs above with that context, not the automatic one, which on an iGPU takes most of the RAM
+# (the features keep their own).
 # Each run under `timeout` (--timeout, 1200 s; a hung kernel's run is killed and counted as an error). The GPU: the
 # one ZE_AFFINITY_MASK picks, as for any run (on a box with several, ZE_AFFINITY_MASK=N bash tests/...). A row is a
 # model file and a card, "NAME 0xID" as runz prints them ("kernels compiled by ... (NAME, driver D, PCI id 0xID)").
@@ -39,6 +41,7 @@ HOST_RUNS=3
 ALLOW_NONE=0
 WRITE=0
 FEATURES=""
+CTX=()
 MODELS=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -46,6 +49,9 @@ while [ $# -gt 0 ]; do
     --timeout) TIMEOUT_S="$2"; shift ;;
     --host-runs) HOST_RUNS="$2"; shift ;;
     --feature) FEATURES="$FEATURES,$2"; shift ;;
+    --ctx)
+      [[ "${2:-}" =~ ^[1-9][0-9]*$ ]] || { echo "launch_budget: --ctx takes a number of tokens" >&2; exit 2; }
+      CTX=(--ctx "$2"); shift ;;
     --allow-none) ALLOW_NONE=1 ;;
     --write) WRITE=1 ;;
     -h|--help) sed -n '2,/^set /{/^#/p;}' "${BASH_SOURCE[0]}"; exit 0 ;;
@@ -147,7 +153,7 @@ base=("${MODELS[@]}")
 wanted base || base=()
 for m in ${base[@]+"${base[@]}"}; do
   name=$(basename "$m")
-  run_runz stats "$m" --bench-pp 512 --n 32
+  run_runz stats "$m" --bench-pp 512 --n 32 ${CTX[@]+"${CTX[@]}"}
   c1=$CODE
   o1=$OUT
   card=$(card_of)
@@ -157,7 +163,7 @@ for m in ${base[@]+"${base[@]}"}; do
   hostus=$(host_us)
   host_all="$hostus"
   for ((k = 2; k <= HOST_RUNS && c1 == 0; k++)); do
-    run_runz stats "$m" --bench-pp 512 --n 32
+    run_runz stats "$m" --bench-pp 512 --n 32 ${CTX[@]+"${CTX[@]}"}
     if [ "$CODE" -ne 0 ]; then c1=$CODE; break; fi
     tk=$(one 'launches: \K\d+(?= per token)')
     if [ "${tk:--1}" != "${tok:--1}" ]; then
@@ -169,7 +175,7 @@ for m in ${base[@]+"${base[@]}"}; do
     if [ "$h" -ge 0 ] && { [ "$hostus" -lt 0 ] || [ "$h" -lt "$hostus" ]; }; then hostus=$h; fi
   done
   OUT=$o1
-  run_runz plain "$m" --bench-pp 512 --n 1 --prof
+  run_runz plain "$m" --bench-pp 512 --n 1 --prof ${CTX[@]+"${CTX[@]}"}
   c2=$CODE
   # (the kernel table's rows only: a row with a '|' after its name lists launches of that table again, by weight type)
   chunk=$(grep -aoP '^[^|]*\(\K\d+(?= launches\))' <<< "$OUT" | awk '{ s += $1 } END { print s + 0 }')

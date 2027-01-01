@@ -4,9 +4,9 @@
 #                                     (and %USERPROFILE%\.inferzero\models), listed by its full name; Enter keeps the
 #                                     running one. Waits until the server is ready.
 #   zero-server start -Model 27b       the same without asking: a shortcut (27b 35b 35b-s 35b-mtp qwen4 inkling
-#                                     glimmer nemotron flash 9b 4b, with -mtp / -vision / -std / -nodf
-#                                     / -df for a variant), a model id, part of a model's name (e.g. swift) or a path
-#                                     to a .gguf file
+#                                     glimmer nemotron nb3b spark flash 9b 4b, with -mtp / -vision / -std
+#                                     / -nodf / -df for a variant), a model id, part of a model's name (e.g. swift) or a
+#                                     path to a .gguf file
 #        [-SessionCacheGb N]          save conversations to disk when switching (N GB, all models together; default 8, 0 = off)
 #        [-Vision on|off]             image / audio encoders (default on; off: no mmproj, more context)
 #        [-Ctx N|auto] [-Chunk N] [-NoMtp]  context (default: auto, the largest that fits the GPU memory),
@@ -113,12 +113,14 @@ param(
   [string]$PlanGpus = "",
   [string]$PlanModels = "",
   [string]$PlanCards = "",
-  [switch]$Defaults       # restart: every option back to its default but those given now (scripts\restart-options.ps1)
+  [switch]$Defaults,      # restart: every option back to its default but those given now (scripts\restart-options.ps1)
+  [switch]$Exact          # start: the options given and no others; a server running with others is restarted
 )
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "modes.ps1")
 . (Join-Path $PSScriptRoot "restart-options.ps1")
 if ($Defaults -and $Action -ne "restart") { throw "-Defaults is for zero-server restart" }
+if ($Exact -and $Action -ne "start") { throw "-Exact is for zero-server start" }
 if ($PlanGpus) { $DryRun = $true; $Gpus = 1; $PSBoundParameters["Gpus"] = 1 }  # (each choice says its own cards)
 # (an option this script does not have went to $args and was ignored: "-Whispr on" started the server without
 #  speech. Now it stops, with the option meant: one dash or two, any case, the closest name)
@@ -155,6 +157,10 @@ if ($rest.Count) {
 }
 $root = Split-Path $PSScriptRoot -Parent
 . (Join-Path $PSScriptRoot "app-dir.ps1")
+# (the launcher window reads this script's output from a file, as UTF-8)
+if ($env:INFERZERO_UTF8_OUTPUT -eq "1") {
+  try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false } catch {}
+}
 $stateDir = Get-AppDir  # (%USERPROFILE%\.inferzero; renamed from arcinfer once)
 # the meeting recorder: bin\zero_recorder.exe, or arc_recorder.exe from a build before the rename (2026-11-10)
 function Get-RecorderExe {
@@ -376,7 +382,9 @@ $savedLogDir = if (Test-Path -LiteralPath $logDirFile) { "$(Get-Content -Encodin
 $logsDir = if ($LogDir) { $LogDir } elseif ($env:ARC_LOG_DIR) { Abs-Dir $env:ARC_LOG_DIR } elseif ($savedLogDir) { $savedLogDir } else { Join-Path $stateDir "logs" }
 $log = Join-Path $logsDir "server.log"
 $stateFile = Join-Path $stateDir "server.json"
-$base = "http://127.0.0.1:$Port"
+# (the running server's own address first; the new one's once it is started)
+$h = Get-StateHost (Read-ServerState $stateFile) $Port
+$base = "http://$(Get-UrlHost $(if ($h) { $h } else { $ListenHost })):$Port"
 # saved conversations (server --session-cache-gb, default 8 GB)
 $sessDir = if ($SessionDir) { $SessionDir } else { Join-Path $stateDir "zero\sessions" }  # (status / clear-cache: -SessionDir's folder)
 
@@ -437,7 +445,7 @@ function Stop-One($p) {
     }
     Say $lost
   } else {
-    try { $null = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:$Port/sessions/save" -TimeoutSec 60 }
+    try { $null = Invoke-RestMethod -Method Post -Uri "$base/sessions/save" -TimeoutSec 60 }
     catch { Say $lost }
   }
   Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
@@ -445,25 +453,28 @@ function Stop-One($p) {
 
 function Stop-Arc {
   $stopped = $false
-  if (Test-Path $stateFile) {
-    $st = Get-Content -Encoding UTF8 $stateFile -Raw | ConvertFrom-Json
+  if (Test-Path -LiteralPath $stateFile) {
+    $st = Read-ServerState $stateFile  # (a file that cannot be read: removed, the server found by its port below)
     # (only the server of this port: -Port 8091 left the 8090 one, which the state file describes, running)
-    if (-not $st.port -or "$($st.port)" -eq "$Port") {
-      $p = Get-Process -Id $st.pid -ErrorAction SilentlyContinue
+    if (-not $st -or -not $st.port -or "$($st.port)" -eq "$Port") {
+      $p = $(if ($st -and $st.pid) { Get-Process -Id $st.pid -ErrorAction SilentlyContinue })
       if ($p -and $p.ProcessName -eq "serverz") { Stop-One $p; $stopped = $true }
-      Remove-Item $stateFile -Force
+      # (gone already: the start that waited for this server saw it end and removed the file first. As an error it
+      #  ended this function before the wait below, and the next server started beside the old one's memory; #123)
+      Remove-Item -LiteralPath $stateFile -Force -ErrorAction SilentlyContinue
     }
   }
   # a server started by hand on the same port
   Get-CimInstance Win32_Process -Filter "Name = 'serverz.exe'" |
-    Where-Object { $_.ExecutablePath -like "$root\bin\serverz.exe" -and $_.CommandLine -match "--port\s+$Port\b" } |
+    Where-Object { $_.ExecutablePath -ieq "$root\bin\serverz.exe" -and $_.CommandLine -match "--port\s+$Port\b" } |
     ForEach-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue } |
     ForEach-Object { Stop-One $_; $stopped = $true }
   # A new server that allocates its GPU memory while Windows is still releasing the old one's can run at half speed
   # for its whole life (measured: Qwen3.6 35B on inferzero 26.4 -> 11.9 tok/s when started at once, normal with
   # 5 s in between): the process ends first, then a short pause.
   if ($stopped) {
-    Get-Process -Name server, serverz -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$root\bin\server*.exe" } |
+    Get-Process -Name server, serverz -ErrorAction SilentlyContinue |
+      Where-Object { $_.Path -and (Split-Path $_.Path) -ieq "$root\bin" } |
       Wait-Process -Timeout 20 -ErrorAction SilentlyContinue
     Start-Sleep -Seconds 5
     Say "inferzero server stopped."
@@ -475,7 +486,7 @@ function Stop-Arc {
 function Get-Models {
   # (Windows PowerShell: unroll the array)
   $all = $(if ($PlanModels -and (Test-Path -LiteralPath $PlanModels)) {
-    Get-Content -Encoding UTF8 -LiteralPath $PlanModels -Raw } else { & $exe --list-models })
+    Get-Content -Encoding UTF8 -LiteralPath $PlanModels -Raw } else { Invoke-Utf8 { & $exe --list-models } })
   $all = @($all | ConvertFrom-Json | ForEach-Object { $_ })
   foreach ($m in $all) { $m | Add-Member ctx 0 -Force }  # (only -Ctx sets a fixed context here)
   return $all
@@ -499,8 +510,7 @@ function Sync-PiModels {
     } catch {}
   }
   $md = ""  # (the server's --mode: what every model without a mode in its id loads in)
-  if ($id -and (Test-Path $stateFile)) {
-    $s = Get-Content -Encoding UTF8 $stateFile -Raw | ConvertFrom-Json
+  if ($id -and ($s = Read-ServerState $stateFile)) {
     if (-not $s.port -or "$($s.port)" -eq "$Port") { $md = Get-FlagsMode (Get-StateFlags $s) }
   }
   try { $ids = @(Update-PiModels $exe $base $id $n $sr $ng $md) }
@@ -555,7 +565,7 @@ clients. Options take one dash or two, any case.
   zero-server logs [-Follow]        the server's log                    zero-server doctor    a check to paste into a bug report
   zero-server model-dirs [-Add D] [-Remove D]   the folders searched for models (with the Hugging Face cache)
   zero-server version [-Check]      this package, and whether a newer one is out
-  zero-server pull <keys>           download models: 4b 9b 35b 27b qwen4 inkling glimmer nemotron flash
+  zero-server pull <keys>           download models: 4b 9b 35b 27b qwen4 inkling glimmer nemotron nb3b spark flash
                                     asr whisper (pull alone lists them)
   zero-server presets               the saved presets;  save-preset -Preset <name> [options] saves one
   zero-server clear-cache           delete saved conversations;  record / record-stop / record-status: meetings
@@ -572,7 +582,8 @@ Common options for start / restart:
   -Slots <N>         conversations at once          -Host 0.0.0.0   reachable from other computers
   -Gpus <N>          one model split over N GPUs (Qwen3.5 / 3.6 / 3.8, Qwen4, Flash Next, Inkling 2, DeepSeek-V4.1,
                      Muse Glimmer, NemoChonk, Nemotron-H)
-  -Mode fast|balanced|precise   speed against accuracy (Qwen4, Flash Next; NemoChonk: fast or precise)
+  -Mode fast|balanced|precise   speed against accuracy (Qwen4, Flash Next; NemoChonk: fast or precise;
+                     Nanbeige4.3: balanced or precise)
   -DryRun           check the options, print the server's command line and a GPU memory estimate; start nothing
 
 More: zero-server help options (every option) | help writing (values, paths) | help errors (what a message means)
@@ -586,6 +597,7 @@ values and paths, WHEN IT FAILS what an error means.
   zero-server start [options]     start, or switch to another model; waits until ready. Also brings Pi's model
                                  list up to date (a model deleted from the Hugging Face cache leaves it, a new
                                  one appears), even when the server is already running.
+  -Exact                         start: the running server is kept only if it runs with just the options given now
   zero-server restart [options]   restart with the options the running server was started with; those given now win.
                                  -Defaults: only those given now. With another -Model, the options chosen for one
                                  model stay behind (context, chunk, drafter, images, files, id), and with -Preset
@@ -611,7 +623,7 @@ values and paths, WHEN IT FAILS what an error means.
                                  port, other serverz / runz processes: a report to paste into a GitHub issue
   zero-server version [-Check]    this package's version and commit; -Check asks GitHub for the latest release
   zero-server pull <key,key>      download models of the catalog into the Hugging Face cache (no Python):
-                                 4b 9b 35b 27b qwen4 inkling glimmer nemotron flash asr whisper;
+                                 4b 9b 35b 27b qwen4 inkling glimmer nemotron nb3b spark flash asr whisper;
                                  pull alone lists them (also get)
   zero-server pack -Model <m>     an inferzero package of a MoE model (its experts in a file of their own, in
                                  %USERPROFILE%\.inferzero\zero\models; inferzero reads it, other programs do not); its
@@ -623,7 +635,7 @@ values and paths, WHEN IT FAILS what an error means.
   zero-server help [options|writing|errors|all]   help (also --help, -h)
 
 Options for start / restart:
-  -Model <shortcut|text|path>    27b 35b 35b-s 35b-mtp qwen4 inkling glimmer nemotron flash 9b 4b;
+  -Model <shortcut|text|path>    27b 35b 35b-s 35b-mtp qwen4 inkling glimmer nemotron nb3b spark flash 9b 4b;
                                  a variant with -mtp (MTP, no images),
                                  -vision (images, no MTP) or -std (neither), e.g. 9b-std, 27b-std; a model id
                                  (as in Pi's /model), part of a model's name (e.g. swift) or a .gguf path.
@@ -634,8 +646,8 @@ Options for start / restart:
   -Preset <name>                 the options saved with save-preset (options on the command line win)
   -Drafter auto|mtp|dflash|dspark|off|<folder>|<file>   which drafter speculative decoding uses: auto (the
                                  model's best), mtp (the MTP block only = the -nodf id), dflash
-                                 (DFlash2 only = -df), dspark (Inkling 2's DSpark drafter; Inkling 2 takes it with
-                                 auto too), off (= -NoMtp), a DFlash2 drafter's folder (= -DFlash <folder>) or a
+                                 (DFlash2 only = -df), dspark (Inkling 2's or Spark-X2.6's DSpark drafter, which
+                                 auto takes too), off (= -NoMtp), a DFlash2 drafter's folder (= -DFlash <folder>) or a
                                  DSpark drafter's .gguf (= -DSpark <file>)
   -DryRun                        check everything, print the serverz.exe command line and a GPU memory estimate
                                  (with -Json as JSON), and start or stop nothing
@@ -728,13 +740,13 @@ Options for start / restart:
                                  model.safetensors), e.g. for a fine-tuned variant the model list does not
                                  pair with one; off: no drafter. It stays with the server: a model
                                  picked inside it (Pi's /model) uses it too, until the next start
-  -DSpark <file>|off             Inkling 2's DSpark drafter (serverz --dspark), e.g. unsloth's
-                                 dspark-Inkling-2-Mini-Q8_0.gguf. Not given: an Inkling 2 model takes the
+  -DSpark <file>|off             Inkling 2's or Spark-X2.6's DSpark drafter (serverz --dspark / --dflash),
+                                 e.g. unsloth's dspark-Inkling-2-Mini-Q8_0.gguf. Not given: an Inkling 2 model takes the
                                  dspark-*.gguf next to it or in its Hugging
                                  Face repository (any snapshot), else one for the same model in the cache; none
                                  found: no drafting. It drafts greedy requests (temperature 0) only, 3 drafts a
-                                 step; the text is the same as without it. off (or -NoMtp): no drafter. Other
-                                 models never get it
+                                 step; the text is the same as without it. off (or -NoMtp): no drafter. Spark-X2.6:
+                                 found beside the model. Other models never get one
   -ThinkBudget <N>              default reasoning budget in tokens (default 8192; requests can override it)
   -ImageMinTokens / -ImageMaxTokens <N>  tokens per image (defaults: Qwen 256..2048)
   -BudgetGb <GB>                 keep decoded weights resident when the model and its decoded copy fit in GB: faster
@@ -840,7 +852,8 @@ Everything (Pi launcher, server options, files): zero-pi --help
 
 # ---- the commands that start nothing: list, logs, doctor, version, pull, presets, save-preset
 function Out-Json($o) { ConvertTo-Json -InputObject $o -Depth 8 }
-function Get-ModelsListed { @(& $exe --list-models | ConvertFrom-Json | ForEach-Object { $_ }) }  # (with the auto context)
+# (with the auto context)
+function Get-ModelsListed { @(Invoke-Utf8 { & $exe --list-models } | ConvertFrom-Json | ForEach-Object { $_ }) }
 function Get-Version {
   $pb = Join-Path $root "bin\PREBUILT.txt"
   $v = [ordered]@{ version = ""; commit = ""; built = ""; prebuilt = (Test-Path $pb); folder = $root }
@@ -883,7 +896,7 @@ switch ($Action) {
   #  (every part; in the Hugging Face cache the blob it links to as well) once its package is complete.
   { $_ -in "pack", "remove-original" } {
     if (-not $Model) { throw "${Action}: -Model <id, name or .gguf file> of a MoE model" }
-    if (-not (Test-Path $exe)) { throw "$exe not found (setup.cmd builds it)" }
+    if (-not (Test-Path -LiteralPath $exe)) { throw "$exe not found (setup.cmd builds it)" }
     $pkgRoot = Join-Path $stateDir "zero\models"
     $src = $null
     $all = @()
@@ -921,7 +934,7 @@ switch ($Action) {
     $servers = @(Get-CimInstance Win32_Process -Filter "Name='serverz.exe'" -ErrorAction SilentlyContinue |
                  Where-Object { "$($_.CommandLine)" -notmatch '\s--(list-models|pack)(\s|$)' })
     if ($servers.Count) {
-      $cur = if (Test-Path $stateFile) { try { Get-Content -Encoding UTF8 $stateFile -Raw | ConvertFrom-Json } catch { $null } } else { $null }
+      $cur = Read-ServerState $stateFile
       $run = Get-Running
       if ($all.Count -eq 0) { $all = Get-ModelsListed }
       $ids = @($all | Where-Object { Same-Path $_.path $src } | ForEach-Object { $_.alias })
@@ -1039,7 +1052,10 @@ switch ($Action) {
     return
   }
   { $_ -in "list", "ls" } {
-    if (-not (Test-Path $exe)) { throw "$exe not found: unpack the ready package from https://github.com/rizagp/inferzero/releases (or build it: setup.cmd)" }
+    if (-not (Test-Path -LiteralPath $exe)) {
+      throw ("$exe not found: unpack the ready package from https://github.com/rizagp/inferzero/releases " +
+        "(or build it: setup.cmd)")
+    }
     $all = Get-ModelsListed
     if ($Json) { Out-Json $all; return }
     $run = Get-Running
@@ -1258,7 +1274,13 @@ switch ($Action) {
       } catch {}
     }
     $procs = @(Get-CimInstance Win32_Process -Filter "Name = 'serverz.exe' OR Name = 'runz.exe' OR Name = 'llama-server.exe' OR Name = 'ollama.exe'" -ErrorAction SilentlyContinue)
-    foreach ($p in $procs) { Add-Check "process" $(if ($p.Name -eq "serverz.exe") { "info" } else { "warn" }) "$($p.Name) pid $($p.ProcessId): $($p.CommandLine)" }
+    foreach ($p in $procs) {
+      # (the report is for an issue: only our own programs' command lines, without the user's folder)
+      $cl = $(if ($p.Name -in "serverz.exe", "runz.exe") {
+          ": " + "$($p.CommandLine)".Replace($env:USERPROFILE, "%USERPROFILE%") })
+      Add-Check "process" $(if ($p.Name -eq "serverz.exe") { "info" } else { "warn" }) `
+        "$($p.Name) pid $($p.ProcessId)$cl"
+    }
     if ($procs.Count -gt 1) { Add-Check "process" "warn" "$($procs.Count) GPU programs run at once: they share the GPU memory (a cause of device-lost errors)" }
     $onPath = [bool](Get-Command zero-server -ErrorAction SilentlyContinue)
     Add-Check "commands" $(if ($onPath) { "ok" } else { "info" }) $(if ($onPath) { "zero-server is on PATH" } else { "zero-server is not on PATH: run it as $root\zero-server.cmd (setup offers to add the folder)" })
@@ -1284,7 +1306,7 @@ switch ($Action) {
     if ($Json) {
       $o = [ordered]@{ running = [bool]$id; base = $base; port = $Port; model = $id; props = $null; state = $null }
       if ($id) { try { $o.props = Invoke-RestMethod "$base/props" -TimeoutSec 2 } catch {} }
-      if ($id -and (Test-Path $stateFile)) { try { $o.state = Get-Content -Encoding UTF8 $stateFile -Raw | ConvertFrom-Json } catch {} }
+      if ($id) { $o.state = Read-ServerState $stateFile }
       $files = @(Get-ChildItem $sessDir -Recurse -Filter *.arcs -ErrorAction SilentlyContinue)
       $o.saved_conversations = [ordered]@{ count = $files.Count; bytes = [double](($files | Measure-Object Length -Sum).Sum); folder = $sessDir }
       Out-Json $o
@@ -1296,12 +1318,13 @@ switch ($Action) {
       if ($p.driver_warning) { Write-Host "  WARNING: $($p.driver_warning)" -ForegroundColor Yellow }  # (2026-11-20)
       if (Test-Path $lastFile) { Say ("  " + (Get-Content -Encoding UTF8 $lastFile -Raw).Trim()) }  # (also after switching in Pi)
       Say ("  " + ($p | ConvertTo-Json -Compress -Depth 3))
-      if ((Test-Path $stateFile) -and (Get-StateFlags (Get-Content -Encoding UTF8 $stateFile -Raw | ConvertFrom-Json)) -match "--npu on") {
+      $sj = Read-ServerState $stateFile
+      if ($sj -and (Get-StateFlags $sj) -match "--npu on") {
         Say "  NPU: on (-Npu on; kept when the model changes and on a restart, off after stop)"
       }
       $rm = Get-RunningMode
       if ($rm) { Say "  mode: $rm (-Mode fast|balanced|precise, or the web UI's model menu)" }
-      if ((Test-Path $stateFile) -and ($c = (Get-Content -Encoding UTF8 $stateFile -Raw | ConvertFrom-Json).cmd)) { Say "  command: $c" }
+      if ($sj -and ($c = $sj.cmd)) { Say "  command: $c" }
     } else { Say "inferzero server is not running." }
     $files = @(Get-ChildItem $sessDir -Recurse -Filter *.arcs -ErrorAction SilentlyContinue)
     Say ("Saved conversations: {0} ({1:N1} GiB) in {2}" -f $files.Count, (($files | Measure-Object Length -Sum).Sum / 1GB), $sessDir)
@@ -1339,12 +1362,16 @@ switch ($Action) {
 }
 
 # ---- start / restart
-if (-not (Test-Path $exe)) { throw "$exe not found: build it with .\build.ps1 zero\serverz.cpp (or run setup)" }
+if (-not (Test-Path -LiteralPath $exe)) {
+  throw "$exe not found: build it with .\build.ps1 zero\serverz.cpp (or run setup)"
+}
 $running = Get-Running
-$st = if ($running -and (Test-Path $stateFile)) { Get-Content -Encoding UTF8 $stateFile -Raw | ConvertFrom-Json } else { $null }
-# (-Defaults: the slots, GPUs, NPU, mode and speech to text kept below are not either)
-if ($Defaults) {
-  if (-not $Mode) { $modeOwn = $true }
+$st = if ($running) { Read-ServerState $stateFile } else { $null }
+if ($st -and $st.port -and "$($st.port)" -ne "$Port") { $st = $null }  # (another port's server: nothing of it is kept)
+$stExtra = "$($st.extra)"  # (what it runs with, for the comparison below)
+# (-Defaults, -Exact: the slots, GPUs, NPU, mode and speech to text kept below are not either)
+if ($Defaults -or $Exact) {
+  if ($Defaults -and -not $Mode) { $modeOwn = $true }
   if ($st) {
     foreach ($k in "extra", "whisper", "asr") { if ($st.PSObject.Properties[$k]) { $st.$k = "" } }
   }
@@ -1383,8 +1410,8 @@ if ($Model -eq "none" -or (-not $Model -and $Action -eq "restart" -and $running 
     $m = Pick-Model $models $(if ($st) { $st.path } else { $null }) $running
     if (-not $m) { Say "Keeping $running."; return }
   }
-} elseif (Test-Path $Model -PathType Leaf) {
-  $full = (Resolve-Path $Model).Path
+} elseif (Test-Path -LiteralPath $Model -PathType Leaf) {
+  $full = (Resolve-Path -LiteralPath $Model).Path
   $m = $models | Where-Object { Same-Path $_.path $full } | Select-Object -First 1
   if (-not $m) {
     # (a file the list does not have: --mtp as before, except an Inkling 2 file by its name, whose engine refuses
@@ -1448,7 +1475,20 @@ if (($Vision -eq "off" -and $m.vision) -or ($NoMtp -and $m.mtp) -or ($Vision -eq
 # Inkling 2: its DSpark drafter is its only one (no MTP block, no DFlash2); -Drafter mtp / dflash ask for what it has not
 $isInk = $m -ne $none -and (Test-InklingArch $m.arch)
 if ($isInk -and $drafterPick -in "mtp", "dflash") { throw "-Drafter ${drafterPick}: $($m.alias) is Inkling 2, which drafts with its DSpark drafter only: -Drafter dspark, auto or off" }
-if ($drafterPick -eq "dspark" -and $m -ne $none -and -not $isInk) { throw "-Drafter dspark: the DSpark drafter is Inkling 2's; $($m.alias) is not Inkling 2 (-Drafter auto, mtp, dflash or off)" }
+# Spark-X2.6: its drafter is a DSpark one too, in a GGUF of the DFlash2 kind: the server finds it beside the model and
+# takes a file with --dflash, so -Drafter dspark is its -Drafter dflash
+$isSpark = $m -ne $none -and "$($m.arch)" -eq "spark2_5"
+if ($isSpark -and $drafterPick -eq "dspark") {
+  if (-not $m.mtp) {
+    throw ("-Drafter dspark: no DSpark drafter was found for $($m.alias); put its .gguf beside the model, " +
+           "or give its file: -DSpark <file>")
+  }
+  $drafterPick = "dflash"
+}
+if ($drafterPick -eq "dspark" -and $m -ne $none -and -not $isInk) {
+  throw ("-Drafter dspark: $($m.alias) has no DSpark drafter; Inkling 2 and Spark-X2.6 have " +
+         "(-Drafter auto, mtp, dflash or off)")
+}
 # -Drafter mtp / dflash / auto: the variant of the same file (and the same images / MTP choice) with that drafter
 if ($drafterPick -and $drafterPick -ne "dspark" -and $m -ne $none -and $m.mtp) {
   $v = $models | Where-Object { $_.supported -and (Same-Path $_.path $m.path) -and [bool]$_.vision -eq [bool]$m.vision -and $_.mtp -and "$($_.draft)" -eq $drafterPick } | Select-Object -First 1
@@ -1575,7 +1615,8 @@ elseif ($DFlash) {
 }
 # -DSpark <file>|off: Inkling 2's DSpark drafter (serverz --dspark FILE; it drafts greedy requests, temperature 0). Not
 # given, an Inkling 2 model takes the dspark-*.gguf found next to it or in its Hugging Face repository (scripts\dspark.ps1),
-# as models with an MTP block get --mtp; -NoMtp / -Drafter off / -DSpark off: none. Never passed for another model
+# as models with an MTP block get --mtp; -NoMtp / -Drafter off / -DSpark off: none. Spark-X2.6's
+# goes as --dflash; never for another model
 # (issue #119). On a split (-Gpus 2 or more) Inkling 2 does not run (the engine refuses it), as it is
 $dspPath = ""
 $dspOff = "$DSpark".Trim().ToLower() -in "off", "no", "none", "0", "false"
@@ -1584,13 +1625,16 @@ if ($DSpark -and -not $dspOff) {
   $dsf = "$DSpark".Trim().Trim('"')
   if (-not (Test-Path -LiteralPath $dsf -PathType Leaf) -or $dsf -notmatch '(?i)\.gguf$') { throw "-DSpark: no .gguf file $dsf (give the drafter's file, e.g. ...\dspark-Inkling-2-Mini-Q8_0.gguf)" }
   # (a model the list knows that is not Inkling 2: refused; a file the list does not know: passed, serverz warns)
-  if ($m -ne $none -and "$($m.arch)" -and -not $isInk) { throw "-DSpark: the DSpark drafter is Inkling 2's; $($m.alias) is not Inkling 2" }
+  if ($m -ne $none -and "$($m.arch)" -and -not $isInk -and -not $isSpark) {
+    throw "-DSpark: $($m.alias) takes no DSpark drafter; Inkling 2 and Spark-X2.6 do"
+  }
   if ($m -ne $none) { $dspPath = (Resolve-Path -LiteralPath $dsf).Path }
 } elseif ($isInk -and -not $dspOff -and -not $NoMtp) {
   $dspPath = Find-DSpark $m.path
   if (-not $dspPath -and $drafterPick -eq "dspark") { throw "-Drafter dspark: no DSpark drafter (dspark-*.gguf) was found for $($m.alias); give its file: -DSpark <file>" }
 } elseif ($drafterPick -eq "dspark" -and ($dspOff -or $NoMtp)) { throw "-Drafter dspark with -DSpark off or -NoMtp: choose one" }
-if ($dspPath) { $extra += @("--dspark", "`"$dspPath`"") }
+if ($dspPath) { $extra += @($(if ($isSpark) { "--dflash" } else { "--dspark" }), "`"$dspPath`"") }
+elseif ($isSpark -and $dspOff -and -not $DFlash) { $extra += "--no-dflash" }
 # -DriverReserveGb N: GPU memory left to the driver (default 0.5 GiB; kept with the server like the others)
 if ($DriverReserveGb -ge 0) {
   if ($DriverReserveGb -gt 8) { throw "-DriverReserveGb: 0 to 8 GiB (got $DriverReserveGb)" }
@@ -1609,6 +1653,8 @@ if (($Whisper -and $Whisper -ne "off") -or ($Asr -and $Asr -ne "off")) {
   if ($WhisperMaxMinutes -gt 0) { $extra += @("--whisper-max-minutes", $WhisperMaxMinutes) }
   if ($AsrSlots -gt 1) { $extra += @("--asr-slots", $AsrSlots) }
 }
+# (a value in quotes; a \ at its end is doubled, which would take the closing quote with it)
+function Quote-Arg($x) { '"' + (([string]$x).Replace('"', '') -replace '(\\+)$', '$1$1') + '"' }
 if ($ImageMinTokens -gt 0) { $extra += @("--image-min-tokens", $ImageMinTokens) }
 if ($ImageMaxTokens -gt 0) { $extra += @("--image-max-tokens", $ImageMaxTokens) }
 if ($BudgetGb -ge 0) { $extra += @("--budget", $BudgetGb.ToString([Globalization.CultureInfo]::InvariantCulture)) }  # (0 too: none kept, the launchers' Off)
@@ -1618,7 +1664,7 @@ if ($NoPrefixCache) { $extra += "--no-prefix-cache" }
 if ($PrefixCacheGb -ge 0) { $extra += @("--prefix-cache-gb", $PrefixCacheGb) }
 if ($NoSwap) { $extra += "--no-swap" }
 if ($ListenHost) { $extra += @("--host", $ListenHost) }
-if ($SessionDir) { $extra += @("--session-dir", "`"$SessionDir`"") }
+if ($SessionDir) { $extra += @("--session-dir", (Quote-Arg $SessionDir)) }
 if ($NoStream) { $extra += "--no-stream" }  # (in the key: a running server with the SSD cache is restarted without it)
 # (serverz options the launchers had no field for, the launcher spec A1, 2026-11-22: experts, files, logging)
 if ($ExpertRamGb -ge 0) { $extra += @("--expert-ram-gb", $ExpertRamGb.ToString([Globalization.CultureInfo]::InvariantCulture)) }
@@ -1664,30 +1710,38 @@ $extraGiven = @("MtpDrafts", "DFlash", "DSpark", "DriverReserveGb", "ThinkBudget
   "Asr", "AsrSlots",
   "WhisperMaxMinutes", "Opt", "NoOpt", "DefaultOpt", "ExpertRamGb", "ExpertCacheGb", "ExpertCachePct", "MtpModel",
   "Mmproj", "Alias", "NoWebTools", "NoTerminal", "NoWebui",
-  "LogFile", "LogVerbosity" | Where-Object { $PSBoundParameters.ContainsKey($_) }).Count -gt 0
+  "LogFile", "LogVerbosity" | Where-Object { $PSBoundParameters.ContainsKey($_) }).Count -gt 0 -or ($Exact -and $st)
 # the running server is kept unless an option given now differs from what it runs with (empty / 0 = not given)
 # (the mode is the running model's own, whichever way it was chosen, also in the web UI: serverz says it for the models
 #  that have modes, so another model is not restarted for one)
 # (its modes too from the server: a file outside the model folders is not in the list)
 $re = Get-RunningEntry
 $runMode = "$($re.mode)"
-$same = ($running -eq $m.alias -or ($runMode -and $running -eq "$($m.alias)-$runMode")) -and
+# (-Alias: the running server under that id, of the same file)
+$idWant = $(if ($Alias) { $Alias } else { $m.alias })
+$same = ($running -eq $idWant -or ($runMode -and $running -eq "$idWant-$runMode")) -and
+  (-not $Alias -or ($st -and (Same-Path $st.path $m.path))) -and
   (-not $modeAsked -or -not $runMode -or $runMode -eq $modeAsked -or
     ($modeAsked -eq "balanced" -and @($re.modes | ForEach-Object { $_.mode }) -notcontains "balanced" -and
       $runMode -eq "precise")) -and
-  (-not $Ctx -or ($st -and "$($st.ctx)" -eq $ctxArg)) -and
-  ($Chunk -eq 0 -or ($st -and "$($st.chunk)" -eq "$Chunk")) -and (-not $PSBoundParameters.ContainsKey("SessionCacheGb") -or ($st -and "$($st.sess)" -eq "$SessionCacheGb")) -and
-  (-not $extraGiven -or ($st -and "$(if ($st.extra) { $st.extra } else { '|think 8192' })" -eq $extraKey)) -and
+  ((-not $Ctx -and -not ($Exact -and $st)) -or ($st -and "$($st.ctx)" -eq $ctxArg)) -and
+  (($Chunk -eq 0 -and -not ($Exact -and $st)) -or
+    ($st -and "$($st.chunk)" -eq $(if ($Chunk -gt 0) { "$Chunk" } else { "default" }))) -and
+  (-not ($PSBoundParameters.ContainsKey("SessionCacheGb") -or ($Exact -and $st)) -or
+    ($st -and "$($st.sess)" -eq "$SessionCacheGb")) -and
+  (-not $extraGiven -or ($st -and "$(if ($stExtra) { $stExtra } else { '|think 8192' })" -eq $extraKey)) -and
   (-not $st -or "$(if ($st.engine) { $st.engine } else { 'opencl' })" -eq $Engine)
 # (Inkling 2: its drafter on or off is one model id either way, so the running server's own --dspark is compared too:
 #  a server started with -Drafter off is restarted by a start with the drafter, and the other way round)
-if ($same -and $isInk) { $same = $st -and $(if ($dspPath) { "$($st.extra)".Contains("--dspark `"$dspPath`"") } else { "$($st.extra)" -notmatch '--dspark ' }) }
+if ($same -and $isInk) {
+  $same = $st -and $(if ($dspPath) { $stExtra.Contains("--dspark `"$dspPath`"") }
+                     else { $stExtra -notmatch '--dspark ' })
+}
 # (the variant's setting; -NoMtp picked the variant without it. -NoMtp counts here too: a file outside the list has no
 #  variant without the MTP block, and its own entry says mtp, so --mtp was passed anyway)
 $useMtp = [bool]$m.mtp -and -not $NoMtp
 # (Start-Process joins its arguments with spaces and quotes none: every value that can hold a space is quoted here,
 #  as the model's path already was; an alias or a drafter path with a space split in two, audit 2026-11-12 #13)
-function Quote-Arg($x) { '"' + ([string]$x).Replace('"', '') + '"' }
 $srvArgs = @("-m", (Quote-Arg $m.path), "--port", $Port, "--ctx", $ctxArg, "--alias", (Quote-Arg $(if ($Alias) { $Alias } else { $m.alias })), "--think-budget", $ThinkBudget) + $extra
 if ($useMtp) { $srvArgs += "--mtp" }
 $draftArg = $(if ($script:draftPick) { $script:draftPick } else { "$($m.draft)" })
@@ -1882,7 +1936,9 @@ if ($m -ne $none) { Set-Content $lastFile $m.path -Encoding utf8 }  # (none: the
   extra = $extraKey; whisper = $(if ($Whisper -and $Whisper -ne "off") { "$Whisper" } else { "" })
   asr = $(if ($Asr -and ($Asr -ne "off" -or ($Whisper -and $Whisper -ne "off"))) { "$Asr" } else { "" })
   port = $Port; cmd = $srvCmd; started = (Get-Date).ToString("s") } |
-  ConvertTo-Json | Set-Content $stateFile -Encoding utf8
+  ConvertTo-Json | Set-Content -LiteralPath "$stateFile.new" -Encoding utf8
+Move-Item -LiteralPath "$stateFile.new" -Destination $stateFile -Force  # (whole or not at all)
+$base = "http://$(Get-UrlHost $ListenHost):$Port"
 
 $t0 = Get-Date
 # the server's "progress: P % <step>" lines (src/load_progress.h) as a progress bar while it loads
@@ -1950,7 +2006,7 @@ if ($m -eq $none) {
 Say ("Ready after {0:N0} s: {1}, context {2:N0} ({3})" -f ((Get-Date) - $t0).TotalSeconds, $m.alias, $nctx,
   $(if ($NoWebui) { "API only: $base/v1" } else { "web UI $base/" }))
 Say "  engine: $(Engine-Text $Engine ([bool]$m.moe))"
-if ($true) {
+& {
   # the engine's own lines: the expert cache (MoE) or that the model has no experts to stream
   # (the log's prefix, docs/logging.md: "2026-11-12 14:13:05.123 I ", or "I " without the time)
   $pre = '^(?:(?:\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3} )?[EWID] )?'

@@ -1,0 +1,44 @@
+# The questions of tests/test_tool_choice.sh, one a line:
+#   TOOL WANTED|REQUEST|TOOL:DESCRIPTION:ARGUMENT,ARGUMENT|...   (the tools offered, in this order)
+# Each names everything its tool needs, so one call is the right answer; the others offered are near it: a look-up
+# first, a manual, a neighbour. No "|" in a request, no ":" or "|" in a description. The first is issue #344's.
+run_job|Launch job 42 limited to host-a.|search_logs:Search logs for a host:host,query|run_job:Run a job:id,limit|lookup_doc:Look up docs for a module:module
+restart_service|Restart nginx on web-3.|get_status:Get the status of a service:service,host|restart_service:Restart a service on a host:service,host|read_manual:Read the manual page of a service:service
+send_email|Send an email to dana@example.com saying that the review moved to 3 pm.|search_mail:Search the mailbox:query|send_email:Send an email:to,body|list_events:List calendar events of a day:date
+create_ticket|Open a ticket titled "Printer jammed" with the text "The printer on floor 2 is jammed."|find_tickets:Search existing tickets:query|create_ticket:Create a ticket:title,body|get_policy:Read the ticket policy:topic
+read_file|Show me the contents of src/main.c.|list_dir:List a folder:path|read_file:Read a file:path|grep:Search text in files:pattern,path
+grep|Find every use of parse_header in the src folder.|list_dir:List a folder:path|read_file:Read a file:path|grep:Search text in files:pattern,path
+get_weather|What is the weather in Oslo right now?|search_web:Search the web:query|get_weather:Current weather of a city:city|get_time:Current time in a city:city
+convert|Convert 250 US dollars to yen.|get_rate_history:Past exchange rates:from,to,date|convert:Convert an amount between currencies:amount,from,to|search_web:Search the web:query
+delete_branch|Delete the branch old-ui in the repo shop.|list_branches:List the branches of a repo:repo|delete_branch:Delete a branch:repo,branch|open_docs:Open the documentation of a command:command
+scale_up|Scale the api deployment to 5 replicas.|describe:Describe a deployment:name|scale_up:Set the replicas of a deployment:name,replicas|explain:Explain a resource type:kind
+add_event|Put lunch with Omar on my calendar for Friday at noon.|list_events:List calendar events of a day:date|add_event:Add a calendar event:title,time|find_person:Find a person:name
+run_query|Run select count(*) from orders on the sales database.|list_tables:List the tables of a database:database|run_query:Run an SQL query:database,sql|describe_table:Describe a table:database,table
+translate|Translate "good morning" into Finnish.|detect_language:Detect the language of a text:text|translate:Translate a text:text,language|dictionary:Look a word up in a dictionary:word
+run_tests|Run the tests in tests/test_api.py.|read_file:Read a file:path|run_tests:Run a test file:path|lookup_doc:Look up docs for a module:module
+set_thermostat|Set the living room to 21 degrees.|get_temperature:Read the temperature of a room:room|set_thermostat:Set the temperature of a room:room,degrees|get_manual:Open the manual of a device:device
+block_ip|Block 203.0.113.9 on the edge firewall.|search_logs:Search logs for a host:host,query|block_ip:Block an address on a firewall:address,firewall|lookup_doc:Look up docs for a module:module
+search_logs|Look for "timeout" in the logs of host db-2.|search_logs:Search logs for a host:host,query|run_job:Run a job:id,limit|lookup_doc:Look up docs for a module:module
+lookup_doc|Open the docs of the module requests.|search_logs:Search logs for a host:host,query|run_job:Run a job:id,limit|lookup_doc:Look up docs for a module:module
+get_status|Is postgres running on db-1?|get_status:Get the status of a service:service,host|restart_service:Restart a service on a host:service,host|read_manual:Read the manual page of a service:service
+list_dir|What files are in the folder docs?|list_dir:List a folder:path|read_file:Read a file:path|grep:Search text in files:pattern,path
+write_file|Write the word done into the new file status.txt.|read_file:Read a file:path|write_file:Write a new file:path,content|append_file:Add text to the end of a file:path,content
+append_file|Add the line "- buy milk" to the end of todo.md.|read_file:Read a file:path|write_file:Write a new file:path,content|append_file:Add text to the end of a file:path,content
+move_file|Rename report.txt to report-old.txt.|copy_file:Copy a file:from,to|move_file:Move or rename a file:from,to|delete_file:Delete a file:path
+copy_file|Make a copy of config.json named config.bak.json.|copy_file:Copy a file:from,to|move_file:Move or rename a file:from,to|delete_file:Delete a file:path
+get_time|What time is it in Tokyo?|search_web:Search the web:query|get_weather:Current weather of a city:city|get_time:Current time in a city:city
+search_web|Search the web for reviews of the film Metropolis.|search_web:Search the web:query|open_page:Open a web page:url|save_note:Save a note:text
+open_page|Open https://example.com/news and tell me what it says.|search_web:Search the web:query|open_page:Open a web page:url|save_note:Save a note:text
+save_note|Save a note: the spare key is under the blue pot.|find_notes:Search the saved notes:query|save_note:Save a note:text|delete_note:Delete a note:id
+find_notes|Which of my notes mention the spare key?|find_notes:Search the saved notes:query|save_note:Save a note:text|delete_note:Delete a note:id
+set_timer|Set a timer for 12 minutes.|set_timer:Start a timer:minutes|set_alarm:Set an alarm:time|list_timers:List the running timers:filter
+set_alarm|Wake me up at 6:30 tomorrow.|set_timer:Start a timer:minutes|set_alarm:Set an alarm:time|list_timers:List the running timers:filter
+play_song|Play Clair de Lune by Debussy.|search_music:Search the music library:query|play_song:Play a song:title,artist|get_lyrics:Show the lyrics of a song:title,artist
+get_lyrics|Show me the lyrics of Yesterday by The Beatles.|search_music:Search the music library:query|play_song:Play a song:title,artist|get_lyrics:Show the lyrics of a song:title,artist
+track_parcel|Where is my parcel 7731-A?|track_parcel:Track a parcel:number|list_orders:List past orders:year|contact_support:Write to customer support:message
+cancel_order|Cancel order 5512.|get_order:Show an order:id|cancel_order:Cancel an order:id|get_refund_policy:Read the refund policy:country
+get_order|Show me order 5512.|get_order:Show an order:id|cancel_order:Cancel an order:id|get_refund_policy:Read the refund policy:country
+merge_pr|Merge pull request 88 of the repo shop.|get_pr:Show a pull request:repo,number|merge_pr:Merge a pull request:repo,number|read_guide:Read the contribution guide of a repo:repo
+deploy|Deploy version 2.4.1 of billing to staging.|list_versions:List the versions of a service:service|deploy:Deploy a version of a service:service,version,environment|read_runbook:Read the runbook of a service:service
+lights_off|Turn off the lights in the kitchen.|get_lights:Show which lights are on in a room:room|lights_on:Turn on the lights of a room:room|lights_off:Turn off the lights of a room:room
+calculate|What is 48,713 times 9,226? Use a tool.|calculate:Work out an arithmetic expression:expression|search_web:Search the web:query|plot:Draw the graph of a function:function

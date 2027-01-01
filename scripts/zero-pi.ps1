@@ -6,7 +6,7 @@
 #   zero-pi                          the running / last model (the first time: choose from the list)
 #   zero-pi --pick                   choose from the list
 #   zero-pi 35b  /  zero-pi -Model swift   a shortcut (27b 35b 35b-s 35b-m 35b-mtp qwen4 inkling glimmer nemotron
-#                                   flash 9b 4b, with -mtp / -vision / -std / -nodf / -df for a variant)
+#                                   nb3b spark flash 9b 4b, with -mtp / -vision / -std / -nodf / -df for a variant)
 #                                   or part of a model's name
 #   zero-pi -c  /  zero-pi -r         continue the last Pi session in this folder / choose one (Pi's options)
 #   zero-pi --think off              no reasoning (fastest answers); also minimal / low (default) / medium / high /
@@ -21,7 +21,7 @@
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "modes.ps1")
 $shortcuts = @("27b", "35b", "35b-s", "35b-m", "35b-mtp", "qwen4", "inkling", "glimmer", "nemotron",
-  "flash", "9b", "4b")
+  "nb3b", "spark", "flash", "9b", "4b")
 # (a shortcut with a variant suffix: 27b-std, 9b-vision, 35b-mtp-std, ...; an option variant last: flash-fast,
 #  27b-precise-prompt (scripts/options.tsv's variant column))
 function Test-Shortcut([string]$s) {
@@ -93,7 +93,7 @@ MODEL
                                  by full name (e.g. ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF); Enter keeps the
                                  model that is already running. Image projectors (mmproj-*) and drafters
                                  (mtp-*) next to a model are loaded with it, not listed.
-  27b 35b 35b-s 35b-m 35b-mtp qwen4 inkling glimmer nemotron flash 9b 4b
+  27b 35b 35b-s 35b-m 35b-mtp qwen4 inkling glimmer nemotron nb3b spark flash 9b 4b
                                  shortcuts, as the first argument: Qwen3.8 27B; Qwen3.6 35B-A3B (35b: UD-IQ4_XS
                                  from Unsloth's MTP repository, or UD-Q3_K_M / the GSQ file when that is the one
                                  downloaded; 35b-m: the same as 35b; 35b-s: UD-Q3_K_S, longer context; 35b-mtp:
@@ -159,8 +159,9 @@ LAUNCHER OPTIONS
                                  (Qwen3.8 27B +15 %; other models stay off). Kept when you switch
                                  models (/model, zero-pi on another model) and on a restart; off after zero-server stop
   --mode <name>, -Mode           speed against accuracy, for the models with more than one mode (Qwen4 and Flash Next;
-                                 NemoChonk: fast or precise). Kept when you switch models and on a restart; /model
-                                 changes it for one model (its id with -fast or -precise)
+                                 NemoChonk: fast or precise; Nanbeige4.3: balanced or precise). Kept when you switch
+                                 models and on a restart; /model changes it for one
+                                 model (its id with -fast or -precise)
                                    fast      about 1.7x the prompt speed, less exact on code and tables
                                    balanced  the default: nearly as exact as precise, faster, with less memory
                                    precise   the closest to full precision; no saved conversations
@@ -213,8 +214,8 @@ SERVER COMMANDS (zero-server)
   zero-server list                the models on this PC (id, shortcut, size, auto context); -Json for scripts
   zero-server logs [-Follow]      the server's log      zero-server doctor   a check to paste into a GitHub issue
   zero-server version [-Check]    this package, and whether a newer one is out
-  zero-server pull <keys>         download models (4b 9b 35b 27b qwen4 inkling glimmer nemotron flash asr whisper;
-                                  pull alone lists them)
+  zero-server pull <keys>         download models (4b 9b 35b 27b qwen4 inkling glimmer nemotron nb3b spark flash asr
+                                  whisper; pull alone lists them)
   zero-server presets             saved option sets; save-preset -Preset <name> [options]; start -Preset <name>
   zero-server start ... -DryRun   check the options, print the serverz.exe command and a GPU memory estimate
   zero-server help [options|writing|errors|all]   its own help; its options:
@@ -256,7 +257,8 @@ bin\serverz.exe --help all)
   --slots <N>                    hold N conversations at once, taking turns step by step
   --gpus <N>                     one model split over N GPUs (Qwen3.5 / 3.6 / 3.8, Qwen4, Flash Next, Inkling 2,
                                  DeepSeek-V4.1)
-  --mode fast|balanced|precise   speed against accuracy (Qwen4, Flash Next; NemoChonk: fast or precise)
+  --mode fast|balanced|precise   speed against accuracy (Qwen4, Flash Next; NemoChonk: fast or precise;
+                                 Nanbeige4.3: balanced or precise)
   --npu on|off|force             the NPU next to the GPU for prompt chunks (on: 27B; force: all)
   --whisper auto|on|<dir>|off    speech to text (Whisper large-v3; turbo when large-v3 is not cached; <dir>: the
                                  folder that holds model.bin)

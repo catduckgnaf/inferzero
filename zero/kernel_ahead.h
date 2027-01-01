@@ -59,7 +59,8 @@ static int ahead_threads() {
 void compile_ahead() {
   if (ahead_on_ || opt.dry || cl_.cache_dir.empty()) return;
   ahead_on_ = true;
-  ahead_stamp_ = ahead_stamp();
+  // (kernel_trim: a release whose default differs compiles other programs from the same files)
+  ahead_stamp_ = ahead_stamp() + (kernel_trim() ? "trim" : "");
   std::string stamp;
   {
     std::ifstream f(ahead_path(), std::ios::binary);
@@ -113,7 +114,7 @@ void compile_ahead() {
         bool have = true;
         {
           std::lock_guard<std::mutex> l(mu);
-          src = kernel_source(r.which, r.defs, r.name.c_str(), opts);
+          src = kernel_source(r.which, r.defs, r.name.c_str(), opts, kernel_trim());
           opts = r.raw.empty() ? ClRt::build_opts(opts, false) : r.raw;
           path = cl_.bin_path(src, opts);
           have = !taken.insert(path.string()).second;

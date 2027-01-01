@@ -1,4 +1,4 @@
-// The switches and their defaults per GPU kind, and the presets (docs/xe2-tuning.md): every kind's measured choices,
+// The switches and their defaults per GPU kind, and the presets (docs/tuning.md): every kind's measured choices,
 // each in a section of its own:
 // - GPUs with XMX (Xe2 / Xe3: Arc B580, Pro B60 / B70 / B65, and the iGPUs with it: Lunar Lake, Panther Lake, Arrow
 //   Lake H): the xe2_ switches, on for every GPU that offers XMX (discrete cards, one or the multi-GPU shards, and
@@ -125,7 +125,8 @@
   // Xe-LPG only (zrt::xe_lpg: Meteor Lake, Arrow Lake-S), not Xe-LP (Iris Xe, UHD: #76, #77), unmeasured there and its
   // compiler spills H8's rotation (ocloc 26.40 tgllp: h8r_act at HB=1024 350 scratch messages, none on mtl; the
   // Researcher's audit, 2026-11-26). ARC_H8=0: off; ARC_H8=1 still forces H8 anywhere
-  bool h8_model_ok() const { return gemm::h8_model_ok(accuracy_model()); }  // (no Qwen3 dense)
+  // (no Qwen3 dense, no Nanbeige4.3 on two passes)
+  bool h8_model_ok() const { return gemm::h8_run_ok(accuracy_model(), accuracy_env()); }
   bool h8_dp4a_ = false;
   bool h8_dp4a_wanted() const {
     if (getenv("ARC_H8")) return false;  // (=0 off; =1 H8 as before, which is the same path)
@@ -180,9 +181,9 @@
   //  2's prompt (#121). The same sums and rounding as on 8 lanes, so the same KL)
   // ARC_H8_DENSE=2: also on an 8-lane GPU without XMX, the DPAS emulated (tests; with ARC_GEMM_XW_LANES=16 the 16-lane
   //  tile). Unset: the GPU kind's default for Inkling 2 and Qwen4 (KindEntry::h8_dense: the B-series since 2026-12-18,
-  //  its fast mode only, as above; not Flash Next, not measured), for Inkling 2 alone (GpuDefaults::h8_dense_ink:
-  //  Alchemist too since 2026-12-18), else off. Qwen3.6 35B-A3B where Qwen4's fast mode has it, by its
-  //  modes (zero/gemm/modes.h: fast and balanced, not precise), since 2026-12-26
+  //  its fast mode only, as above; Flash Next where it takes Qwen4's forms, q4_forms), for Inkling 2 alone
+  //  (GpuDefaults::h8_dense_ink: Alchemist too since 2026-12-18), else off. Qwen3.6 35B-A3B where Qwen4's fast
+  //  mode has it, by its modes (zero/gemm/modes.h: fast and balanced, not precise), since 2026-12-26
   bool h8p_ = false;
   static int h8p_set() {
     static const int e = getenv("ARC_H8_DENSE") ? atoi(getenv("ARC_H8_DENSE")) : -1;
@@ -484,7 +485,7 @@
   bool attnx_check() {
     zrt::LaunchReal real_;  // (run for real under runz --spill-dry: zero/clrt.h)
     // one kv head, its q heads, 40 tokens at position 0 over a 48-slot cache: three tiles, the last one partial
-    const int hpg = hp.n_head / hp.n_head_kv, hd = hp.qwen3 ? hp.head_dim : 256, nh = hpg, M = 40, cap = 48;
+    const int hpg = hp.n_head / hp.n_head_kv, hd = attn_hd(), nh = hpg, M = 40, cap = 48;
     const int nbc = cap / 16, blk_u = 4 * hd, tpw = attn_tpw(), lsz = attn_lsz();
     // (with ARC_KV_V4R both forms are built with -DV4R and read the first half of vq as 4-bit blocks: the same random
     //  bytes on both sides, inside the buffer; the same for attnfx_check)
@@ -561,13 +562,13 @@
     // (an iGPU only where XMX passed its start-time checks, speed included (xmx_): one whose check kept DP4a runs the
     //  GPU's own defaults; audit 2026-11-17)
     const bool on = ap.fx < 0 ? ap.fx_kind && (!zrt::integrated() || xmx_) : ap.fx == 1;
-    const int hd = hp.qwen3 ? hp.head_dim : 256;
+    const int hd = attn_hd();
     const bool model = hd % 32 == 0 && hd <= 256 && !attn_q8_defs_.empty();
     if (cl_.sg8) return false;
     return on && cl_.xmx && model;
   }
   std::string attnfx_defs() const {
-    const int hd = hp.qwen3 ? hp.head_dim : 256, hpg = hp.n_head / hp.n_head_kv;
+    const int hd = attn_hd(), hpg = hp.n_head / hp.n_head_kv;
     // (the prefetch, its distance, the register file and the query's reads: the attention plan's since 2026-12-05,
     //  zero/gemm/attn_plan.h; the kind's entry or ARC_ATTN_PLAN's keys pf / pfd / grf / qre, or the switches below)
     const gemm::AttnPlan& ap = attn_plan();
@@ -592,7 +593,8 @@
     //  ARC_ATTN_FX_DEFS already names it)
     const bool qre = ap.fx_qre && extra.find("FX_QRE") == std::string::npos;
     return std::string(grf128 ? "" : "-cl-intel-256-GRF-per-thread ") + "-DHD=" + std::to_string(hd) + " -DHPG=" + std::to_string(hpg) +
-           " -DNT=" + std::to_string(fx_nt_) + " -DNH=" + std::to_string(fx_nh_) + pfd + (qre ? " -DFX_QRE" : "") + extra +
+           " -DNT=" + std::to_string(fx_nt_) + " -DNH=" + std::to_string(fx_nh_) + pfd + (qre ? " -DFX_QRE" : "") +
+           (attn_windowed() ? " -DFX_WIN" : "") + extra +
            v4r_opt();  // (ARC_KV_V4R: V's 4-bit blocks, as attn_q8's options say; the start check below reads them too)
   }
   const char* attnfx_which() const { return "attnfx"; }
@@ -664,14 +666,17 @@
   }
   // attn_fx against the current attn_q8 (attn_x or the DP4a form: bit-identical to each other) on random data: one KV
   // head and its q heads, two cases (40 tokens at 0 over a 48-slot cache; 45 tokens at 27 over 80 slots: a partial span,
-  // the causal edge inside a span, earlier keys). Returns the largest difference over the largest output value, or -1.
+  // the causal edge inside a span, earlier keys), with -DFX_WIN two with a window: in a ring of 128 slots written more
+  // than once, and in a cache that holds every key.
+  // Returns the largest difference over the largest output value, or -1.
   // qr > 0: attn_fxq against attn_q8 -DQSA, random masks of blocks of qr keys, and a third case over several mask words
   // (a chunk inside a longer prompt); the words past a row's last whole block hold ones, which neither may read as keys
   double attnfx_check(int qr = 0) {
     zrt::LaunchReal real_;  // (run for real under runz --spill-dry: attn_fxq's check comes at its first use)
     const zrt::OomThrows oom_;  // (no room for its small buffers on a full card: attn_q8 kept, not the process's end)
     const char* name = qr ? "attn_fxq" : attnfx_name();
-    const int hpg = hp.n_head / hp.n_head_kv, hd = hp.qwen3 ? hp.head_dim : 256, nh = hpg, tpw = attn_tpw(), lsz = attn_lsz();
+    const int hpg = hp.n_head / hp.n_head_kv, hd = attn_hd(), nh = hpg;
+    const int tpw = attn_tpw(), lsz = attn_lsz();
     const double tol = 2e-2;
     uint32_t seed = 4247;
     auto rnd = [&]() { seed = seed * 1664525u + 1013904223u; return seed; };
@@ -681,9 +686,11 @@
     cl_.soft_fail = true;
     double worst = 0;
     try {
-      const struct { int M, p0, cap; } cases[3] = {{40, 0, 48}, {45, 27, 80}, {45, 537, 640}};
-      for (int ci = 0; ci < (qr ? 3 : 2); ++ci) {
-        const auto& c = cases[ci];
+      struct Case { int M, p0, cap, win; };
+      std::vector<Case> cases = {{40, 0, 48, 0}, {45, 27, 80, 0}};
+      if (qr) cases.push_back({45, 537, 640, 0});
+      else if (attn_windowed()) cases.insert(cases.end(), {{45, 230, 128, 64}, {40, 97, 160, 33}});
+      for (const Case& c : cases) {
         const int nbc = c.cap / 16, blk_u = 4 * hd;
         std::vector<uint32_t> qi((size_t)c.M * nh * hd / 4), kq((size_t)nbc * blk_u), vq((size_t)nbc * blk_u);
         for (auto& v : qi) v = rnd();
@@ -709,7 +716,7 @@
           const cl_mem bo = mk(out.data(), out.size() * 4);
           cl_kernel k = x == 0 ? (qr ? qsa_q8_kernel(qr) : k_attn_q8_)
                         : qr ? kernel("attnfxq", attnfxq_defs(qr), name) : kernel(attnfx_which(), attnfx_defs(), name);
-          int cx = c.cap, nn = nh, p0 = c.p0, mm = c.M, win = 0, nlo = -1, nhi = -1;
+          int cx = c.cap, nn = nh, p0 = c.p0, mm = c.M, win = c.win, nlo = -1, nhi = -1;
           if (qr && x == 1) {
             set_args(k, 0, bq, bqs, bk, bks, bv, bvs, cx, nn, p0, mm, bo, bm, qmw);
           } else {
@@ -797,8 +804,9 @@
     }();
     return n;
   }
-  // The default is for the models whose KL was checked with it: the Qwen3.5 / 3.6 / 3.8 family and Qwen4. Flash Next,
-  // and any DeltaNet model added later, keeps gdn_recur until its KL is run. Not where ARC_GDN_CHUNK asks for another
+  // The default is for the models whose KL was checked with it: the Qwen3.5 / 3.6 / 3.8 family and Qwen4. Flash Next
+  // (but with ARC_FN_QWEN4=1; the kind that has it by default has no gdn_ahead), and any DeltaNet model added later,
+  // keeps gdn_recur until its KL is run. Not where ARC_GDN_CHUNK asks for another
   int gdn_ahead() const {
     const int env = gdn_ahead_env();
     if (env >= 0) return env;

@@ -19,8 +19,9 @@ int tile_cg_for(int N) const {
 }
 
 // A chunk's W8 tile: the 140T preset's forms where it takes the GEMM (p140_take), else the GPU's default; the tile's
-// tokens, column groups, split-K pieces, token tiles a work-group and the row sweep. act32: the activations in f32
-void plan_tile(const GpuWeight& w, int Mp, int acc, bool act32, gemm::TileParams& t) const {
+// tokens, column groups, split-K pieces, token tiles a work-group and the row sweep. act32: the activations in f32;
+// g128: 128 registers asked for this product (hc_down_grf128), taken on the DP4a tile only
+void plan_tile(const GpuWeight& w, int Mp, int acc, bool act32, gemm::TileParams& t, bool g128 = false) const {
   // (the 140T preset: XMX with 32 tokens, 2 column groups and 128 registers for H8R, 256 for the other layouts (p140_g128) where it takes the GEMM, else the DP4a
   //  default: 16 tokens, 256 registers, one column group)
   const bool pt = p140_take(w, Mp);
@@ -31,10 +32,9 @@ void plan_tile(const GpuWeight& w, int Mp, int acc, bool act32, gemm::TileParams
   static const bool cg_set = getenv("ARC_GEMM_CG") != nullptr, tm_set = getenv("ARC_GEMM_TM") != nullptr;
   const int cg_def = gd.tile_cg > 0 && (w.N / 16) % gd.tile_cg == 0 ? gd.tile_cg : 1;
   t.cg = pt ? 2 : p140_ ? 1 : cg_set ? tile_cg_for(w.N) : cg_def;
-  // (the kind's tokens for f32 activations, gemm::GpuDefaults::tile_tm_act32, where the chunk is a whole number of
-  //  such tiles; else tile_tm)
-  const int tm_a32 = act32 && gd.tile_tm_act32 > 0 && Mp % gd.tile_tm_act32 == 0 ? gd.tile_tm_act32 : gd.tile_tm;
-  t.tm = pt ? 32 : p140_ ? 16 : tm_set ? gemm_tm() : tm_a32;
+  t.g128 = g128 && t.form != 1 && !gemm_on_xmx(w.gemm_qtype, t.form);
+  const int tm_kind = gemm::tile_tokens(gd, Mp, act32, t.g128);
+  t.tm = pt ? 32 : p140_ ? 16 : tm_set ? gemm_tm() : tm_kind;
   static const int rg_env = getenv("ARC_GEMM_RG") ? std::max(1, atoi(getenv("ARC_GEMM_RG"))) : 0;
   static const bool wgy_set = getenv("ARC_GEMM_WGY") != nullptr;
   static const int wgy_env = wgy_set ? atoi(getenv("ARC_GEMM_WGY")) : 0;
@@ -51,6 +51,8 @@ void plan_tile(const GpuWeight& w, int Mp, int acc, bool act32, gemm::TileParams
   const int nsb = w.K / 256;
   t.splits = acc != 2 && w.K > 8192 && sk_sb > 0 ? (nsb + sk_sb - 1) / sk_sb : 1;
   t.rgroup = rg_env > 0 ? rg_env : gd.tile_rgroup;
+  // (the wide 8-lane XMX tile where it passed its check for this layout: w8_wide.h)
+  if (!pt && w8x_shape(w.gemm_qtype, act32, w.N, w.K, Mp, t)) t.g128 = false;
   t.wgy = 1;
   if (t.tm > 0 && Mp % t.tm == 0)  // (a shape the tile does not cover: mm_tile throws before any launch)
     while (t.wgy < wgy_max && (Mp / t.tm) % (t.wgy * 2) == 0) t.wgy *= 2;
@@ -87,6 +89,26 @@ bool hc_down_grf128() const {
   static const int env = getenv("ARC_HC_DOWN_GRF") ? atoi(getenv("ARC_HC_DOWN_GRF")) : 0;
   return env == 128 || env == 256 ? env == 128 : gemm_defaults().hc_down_grf128;
 }
+// A tile's kernel and grid for a product of Mp tokens and N columns. xmx: gemm_kernel's, for the default form
+gemm::TileLaunch tile_launch(int qtype, bool act32, const gemm::TileParams& t, int Mp, int N, int xmx = -1) {
+  gemm::TileLaunch L;
+  const size_t rows = Mp / t.tm / t.wgy;
+  L.gws[1] = L.lws[1] = (size_t)t.wgy;
+  if (t.form == 2) {  // (8 lanes, two column sub-groups of t.cg groups each a work-group)
+    L.k = w8x_kernel(qtype, act32, t.tm, t.cg);
+    L.gws[0] = 8 * (size_t)(N / (16 * t.cg)) * rows, L.lws[0] = 16;
+    return L;
+  }
+  const bool f0 = t.form == 0;
+  // (the plan's tokens passed on: the default form's kernel was built with gemm_tm()'s until 2026-12-20, the same 16
+  //  (or ARC_GEMM_TM's) unless the kind's tile_tm_act32 chose another, the same build)
+  L.k = t.g128        ? gemm_kernel(qtype, act32, 0, f0 ? 1 : t.cg, f0 ? 16 : t.tm, 1, "-DKEEP_GRF128 ")
+        : t.form == 1 ? gemm_kernel(qtype, act32, 1, 2, 32, p140_g128(qtype))
+        : f0          ? gemm_kernel(qtype, act32, 0, 1, 16, 0)
+                      : gemm_kernel(qtype, act32, xmx, t.cg, t.tm);
+  L.gws[0] = (size_t)N * rows, L.lws[0] = 16 * (size_t)t.cg;
+  return L;
+}
 // a prompt chunk's GEMM on the weight's W8 form (gemm.cl, gemm_x8.cl; gemm_x16.cl where x16_ takes it), the form
 // decoded into the role's staging buffers unless resident
 // (t: the plan's values, plan_tile in zero/gemm/layer.h)
@@ -100,31 +122,24 @@ void mm_tile(const char* name, const GpuWeight& w, const gemm::TileParams& t, in
     const GemmRouteScope rx(*this, gemm::Route::X16);
     if (x16_matmul(name, w, wq, wh, Mp, C, ldc, c_off, a, act32)) return;
   }
-  const int cg = t.cg, tm = t.tm;
-  const bool f0 = t.form == 0;
-  const bool dn128 = hc_down_grf128() && !strcmp(name, "hc_down") && t.form != 1 && !gemm_on_xmx(w.gemm_qtype, t.form);
-  // (the plan's tokens passed on: the default form's kernel was built with gemm_tm()'s until 2026-12-20, the same 16
-  //  (or ARC_GEMM_TM's) unless the kind's tile_tm_act32 chose another, the same build)
-  cl_kernel k = dn128 ? gemm_kernel(w.gemm_qtype, act32, 0, f0 ? 1 : cg, f0 ? 16 : tm, 1, "-DKEEP_GRF128 ")
-                : t.form == 1 ? gemm_kernel(w.gemm_qtype, act32, 1, 2, 32, p140_g128(w.gemm_qtype))
-                : t.form == 0 ? gemm_kernel(w.gemm_qtype, act32, 0, 1, 16, 0)
-                : gemm_kernel(w.gemm_qtype, act32, -1, cg, tm);
+  const int tm = t.tm;
+  const bool on_xmx = t.form == 2 || gemm_on_xmx(w.gemm_qtype, t.form);
   int M = Mp, N = w.N, K = w.K;
   // (the grid covers whole 16-column groups and tm-token tiles: other shapes would leave rows or columns out)
   if (Mp % tm || N % 16 || K % 256)
     throw std::runtime_error(std::string("gemm ") + name + ": shape " + std::to_string(Mp) + " x " + std::to_string(N) + " x " +
                              std::to_string(K) + " is not a multiple of " + std::to_string(tm) + " x 16 x 256");
   const int nsb = K / 256, splits = t.splits, rgroup = t.rgroup, wgy = t.wgy;
-  size_t gws[2] = {(size_t)N * (Mp / tm / wgy), (size_t)wgy}, lws[2] = {16 * (size_t)cg, (size_t)wgy};
+  const gemm::TileLaunch L = tile_launch(w.gemm_qtype, act32, t, Mp, N);
   for (int sp = 0; sp < splits; ++sp) {
     int s0 = nsb * sp / splits, s1 = nsb * (sp + 1) / splits, ac = sp == 0 ? a : 1;
-    set_args(k, 0, wq, wh, aq_, asc_, absum_, C, M, N, K, ldc, c_off, ac, rgroup, s0, s1);
+    set_args(L.k, 0, wq, wh, aq_, asc_, absum_, C, M, N, K, ldc, c_off, ac, rgroup, s0, s1);
     launch_bytes(gemm_bytes((uint64_t)(s1 - s0) * 256, N, Mp, w8_hdr_bytes(w.gemm_qtype), ac),
-                 2ull * Mp * N * (uint64_t)(s1 - s0) * 256, gemm_on_xmx(w.gemm_qtype, t.form));
+                 2ull * Mp * N * (uint64_t)(s1 - s0) * 256, on_xmx);
     if (kit_rec_) {  // (runz --kernel-kit: this product's other tile forms, zero/kernel_kit.h; nothing else changes)
       const int qt = w.gemm_qtype;
       kit_more_ = [this, qt, act32, Mp, N, wgy] { return kit_tile_forms(qt, act32, Mp, N, wgy); };
     }
-    run(name, k, 2, gws, lws);
+    run(name, L.k, 2, L.gws, L.lws);
   }
 }

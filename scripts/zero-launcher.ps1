@@ -149,7 +149,8 @@ $serverLog = Join-Path $serverLogDir "server.log"
 $presetDir = Join-Path $stateDir "presets"
 $updateFile = Join-Path $stateDir "update-check.json"
 $shell = (Get-Process -Id $PID).Path  # the PowerShell running this window (pwsh or powershell)
-function Base { "http://127.0.0.1:$([int]$portBox.Value)" }
+$script:srvHost = "127.0.0.1"  # (the running server's address, from server.json: Update-Status)
+function Base { "http://$($script:srvHost):$([int]$portBox.Value)" }
 function GiB($b) { if ($null -eq $b) { return "-" }; "{0:N2} GiB" -f ([double]$b / 1GB) }
 
 # ---- colours: Windows 11's light / dark palettes, the accent colour from the Windows setting
@@ -527,7 +528,7 @@ $tips = New-Object System.Windows.Forms.ToolTip; $tips.AutoPopDelay = 30000
 Set-Splash "Reading the options..." 45
 . (Join-Path $PSScriptRoot "launcher-switches.ps1")
 $script:catalog = @(Read-OptionCatalog (Join-Path $PSScriptRoot "options.tsv"))
-$optJson = Join-Path $env:USERPROFILE ".inferzero\options.json"
+$optJson = Join-Path $stateDir "options.json"
 function Read-OptChoice {
   $c = @{}
   if (Test-Path -LiteralPath $optJson) { try { (Get-Content -Encoding UTF8 -LiteralPath $optJson -Raw | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $c[$_.Name] = "$($_.Value)" } } catch {} }
@@ -813,18 +814,23 @@ $netWarn = New-Label ""
 $netWarn.ForeColor = $Pal.warn; $netWarn.Visible = $false
 [void]$netPanel.Controls.Add($netWarn)
 function Update-NetWarn {
-  if (-not $netChk.Checked) { $netWarn.Visible = $false; return }
+  # (Network on, or an address other computers reach typed as the listen address)
+  $one = $(if ($netChk.Checked) { "" } else { "$($hostBox.Text)".Trim() })
+  $local = $one -in "", "localhost", "::1", "[::1]" -or $one -like "127.*"
+  if (-not $netChk.Checked -and $local) { $netWarn.Visible = $false; return }
   $ips = @()
-  try {
+  if ($one -and $one -notin "0.0.0.0", "::", "[::]") { $ips = @("http://$($one):$([int]$portBox.Value)") }
+  else { try {
     $ips = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Stop | Where-Object {
         $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" -and $_.PrefixOrigin -ne "WellKnown" } |
       ForEach-Object { "http://$($_.IPAddress):$([int]$portBox.Value)" })
-  } catch {}
+  } catch {} }
   $where = if ($ips.Count) { "other computers: " + ($ips -join ", ") } else { "other computers: this computer's network address" }
   $netWarn.Text = "$where. No password: anyone on this network can use it."
   $netWarn.Visible = $true
 }
 $netChk.Add_CheckedChanged({ Update-NetWarn })
+$hostBox.Add_TextChanged({ Update-NetWarn })
 $portBox.Add_ValueChanged({ Update-NetWarn })
 function Show-Advanced([bool]$on) {
   $opt.SuspendLayout(); foreach ($r in $script:advRows) { $r[0].Visible = $on; $r[1].Visible = $on }
@@ -957,7 +963,9 @@ function Get-SwState {
   if ($g) { foreach ($e in $g.entries) { if ($e.opts) { $words += @($e.opts.PSObject.Properties | Where-Object { $_.Value -eq $true } | ForEach-Object { $_.Name }) } } }
   $ch = @{}; foreach ($k in $script:optChoice.Keys) { $ch[$k] = $script:optChoice[$k] }
   $gp = $(if ($script:over.ContainsKey("gpus")) { [int]$script:over["gpus"] } else { 1 })
-  return @{ words = @($words | Select-Object -Unique); pc = $script:pcKinds; gpus = $gp; drafting = [bool]($g -and $g.draft -ne "off"); choice = $ch }
+  return @{ words = @($words | Select-Object -Unique); pc = $script:pcKinds; gpus = $gp
+    drafting = [bool]($g -and $g.draft -ne "off")
+    mode = $script:modeSel; choice = $ch }
 }
 $draftTip = "Drafting: small, fast guesses of the next tokens, each checked by the model itself, so the text stays the same and comes faster."
 # a choose-one group's buttons: built again when its choices change, else only their state (the keyboard focus stays)
@@ -1464,7 +1472,9 @@ $pollPs = [powershell]::Create(); $pollPs.Runspace = $pollRs
       try {
         $d = @((Invoke-RestMethod "$b/v1/models" -TimeoutSec 2).data)
         $l = @($d | Where-Object { $_.loaded -eq $true })
-        $id = if ($l.Count) { $l[0].id } elseif ($d.Count) { $d[0].id } else { $null }
+        # (a list whose entries say "loaded", none of them: speech to text alone)
+        $id = if ($l.Count) { $l[0].id } elseif (@($d | Where-Object { $null -ne $_.loaded }).Count) { "none" }
+              elseif ($d.Count) { $d[0].id } else { $null }
         try { $p = Invoke-RestMethod "$b/props" -TimeoutSec 2 } catch {}
       } catch {}
       if ($b -eq $sync.base) { $sync.id = $id; $sync.props = $p; $sync.n++ }
@@ -1477,13 +1487,20 @@ $null = $pollPs.BeginInvoke()
 function Update-Status {
   $id = $script:sync.id; $p = $script:sync.props; $busyAct = $script:actProc -and -not $script:actProc.HasExited
   $script:running = $id; $script:props = $p
-  $st = $null
-  if (Test-Path $stateFile) { try { $st = Get-Content -Encoding UTF8 $stateFile -Raw | ConvertFrom-Json } catch {} }
+  $st = Read-ServerState $stateFile
+  $h = Get-StateHost $st ([int]$portBox.Value)
+  if ($h -ne $script:srvHostRaw) {  # (a server on one address of this PC answers only there)
+    $script:srvHostRaw = $h; $script:srvHost = Get-UrlHost $h
+    $script:sync.base = Base; $script:sync.poke = $true
+  }
+  $idText = $(if ($id -eq "none") { "speech to text only" } else { $id })
   if ($id) {
     $up = ""
-    if ($st -and $st.started) { try { $up = "  |  up {0:hh\:mm\:ss}" -f ((Get-Date) - [datetime]$st.started) } catch {} }
+    if ($st -and $st.started) { try { $ts = (Get-Date) - [datetime]$st.started
+        $up = "  |  up {0:00}:{1:mm\:ss}" -f [math]::Floor($ts.TotalHours), $ts } catch {} }
     $busy = if ($p -and $p.stats.busy) { "  |  answering" } else { "" }
-    $status.Text = ("On  -  {0}  |  context {1:N0}  |  {2}{3}{4}" -f $id, $(if ($p) { $p.n_ctx } else { 0 }), (Base), $up, $busy)
+    $status.Text = "On  -  {0}  |  context {1:N0}  |  {2}{3}{4}" -f $idText,
+      $(if ($p) { $p.n_ctx } else { 0 }), (Base), $up, $busy
     $status.ForeColor = $Pal.ok
     # (an Intel graphics driver older than the oldest measured right: serverz's /props driver_warning, 2026-11-20)
     if ($p -and $p.driver_warning) {
@@ -1512,10 +1529,14 @@ function Update-Status {
       "`r`nAPI for other apps: $(Base)/v1 (OpenAI), $(Base)/v1/messages (Anthropic), $(Base) (Ollama); any API key; model: $id" } else { "" })
   if ($runLbl.Text -ne $runTxt) { $runLbl.Text = $runTxt; $runLbl.Visible = [bool]$id; Fit-Rows }
   $webBtn.Enabled = -not $apiOnlyRun
-  $stopBtn.Enabled = [bool]$id -and -not $busyAct
+  # (also while a start waits for the server, and for one that runs but does not answer)
+  $own = $st -and $st.pid -and "$($st.port)" -eq "$([int]$portBox.Value)" -and
+    (Get-Process -Id $st.pid -ErrorAction SilentlyContinue).ProcessName -eq "serverz"
+  $canStop = $(if ($busyAct) { $script:actWhat -eq "start" } else { [bool]$id -or $own })
+  $stopBtn.Enabled = $canStop
   Update-StartButton
   $script:speechItem.Enabled = -not $busyAct
-  Update-Tray $id $busyAct
+  Update-Tray $id $busyAct $canStop
   # monitoring text
   if ($id -and $p) {
     $L = New-Object System.Collections.Generic.List[string]
@@ -1605,7 +1626,10 @@ $logIssue.Add_Click({
   } catch { $msg.Text = "Could not copy the log: $($_.Exception.Message)" }
 })
 $logOpen.Add_Click({ if (Test-Path $serverLog) { Start-Process notepad.exe -ArgumentList "`"$serverLog`"" } })
-$logFolder.Add_Click({ Start-Process explorer.exe -ArgumentList "`"$stateDir`"" })
+$logFolder.Add_Click({
+    $f = $(if (Test-Path -LiteralPath $serverLogDir) { $serverLogDir } else { $stateDir })
+    Start-Process explorer.exe -ArgumentList "`"$f`""
+  })
 
 # ---- model list
 # no bin\serverz.exe (a git clone, which has no exes): the list stays empty, so say why in the panels people look at,
@@ -1646,6 +1670,7 @@ function Start-List {
   Remove-Item $script:listOut -ErrorAction SilentlyContinue
   $script:listProc = Start-Process -FilePath $script:exe -ArgumentList "--list-models" -WindowStyle Hidden -PassThru `
     -RedirectStandardOutput $script:listOut -RedirectStandardError (Join-Path $env:TEMP "zero-launcher-models.err")
+  $null = $script:listProc.Handle  # (5.1: no ExitCode without it)
 }
 # the PC's RAM in bytes, read once (0: unknown)
 $script:ramBytes = -1.0
@@ -1730,6 +1755,7 @@ function Show-List {
 }
 
 # ---- start / stop through zero-server.ps1 (a separate process: the server outlives this window)
+$env:INFERZERO_UTF8_OUTPUT = "1"  # (zero-server.ps1: its output is read here from files, as UTF-8)
 function Start-Action([string[]]$argList) {
   if ($script:actProc -and -not $script:actProc.HasExited) { return }
   Remove-Item $script:actOut, $script:actErr -ErrorAction SilentlyContinue
@@ -1741,6 +1767,19 @@ function Start-Action([string[]]$argList) {
   $null = $script:actProc.Handle  # (Windows PowerShell 5.1: without the handle taken now, ExitCode is $null once it exits)
   $bar.Visible = $false
   Update-Status
+}
+# Stop: a start still waiting for its server ends first (that process only; the server itself is zero-server stop's)
+function Stop-Server {
+  if ($script:actProc -and -not $script:actProc.HasExited) {
+    if ($script:actWhat -ne "start") { return }
+    try {
+      Stop-Process -Id $script:actProc.Id -Force -ErrorAction Stop
+      $null = $script:actProc.WaitForExit(5000)
+    } catch {}
+    $script:actProc = $null; $loadBar.Visible = $false
+  }
+  $msg.Text = "Stopping the server..."
+  Start-Action @("stop")
 }
 # other zero-server commands in the background (record, doctor, version -Check): $done gets the exit code and the output
 function Start-Job2([string[]]$argList, [scriptblock]$done) {
@@ -1864,7 +1903,7 @@ function Get-StartArgs([switch]$Speech, [switch]$ForPlan) {
   }
   $gw = $(if ($Speech -or $ForPlan) { "" } else { Get-GpuStartReason })
   if ($gw) { Show-Bar "$gw." "warn"; return $null }
-  $a = @("start", "-Model", $m.alias)
+  $a = @("start", "-Model", (Format-ArgValue $m.alias))
   if (-not $Speech -and (Get-ModelModes).Count) {
     if ($script:modeSel) { $a += @("-Mode", $script:modeSel) }
     elseif (-not $ForPlan) { Show-Bar "Choose a mode: Fast, Balanced or Precise." "warn"; return $null }
@@ -1893,7 +1932,12 @@ function Get-StartArgs([switch]$Speech, [switch]$ForPlan) {
           $a += @("-Ctx", $v)
         } elseif ($v -eq "auto") { $a += @("-Ctx", "auto") }
       }
-      "chunk" { if ("$v" -match '^\d+$') { $a += @("-Chunk", $v) } }  # (auto: none, the server chooses: a MoE model's 8,192 where it costs nothing, --mtp's smaller ones)
+      "chunk" {
+        if ("$v" -match '^\d+$') { $a += @("-Chunk", $v) }
+        elseif ("$v".Trim() -notin "", "auto", "automatic") {
+          Show-Bar "Prompt chunk: a number of tokens, or auto." "warn"; return $null
+        }
+      }  # (auto: none, the server chooses: a MoE model's 8,192 where it costs nothing, --mtp's smaller ones)
       "drafts" { if ($m.mtp) { $a += @("-MtpDrafts", $v) } }
       "think" { $a += @("-ThinkBudget", [int]$v) }
       "img_min" { if ($m.vision) { $a += @("-ImageMinTokens", [int]$v) } }
@@ -1906,20 +1950,21 @@ function Get-StartArgs([switch]$Speech, [switch]$ForPlan) {
         elseif ($bv -notin "", "auto", "automatic") { Show-Bar "Decoded weights kept: automatic, off, or a number of GB." "warn"; return $null }
       }
       "prompt_cache" { $a += @("-SessionCacheGb", [int]$v) }  # (0 = off)
-      "prompt_cache_dir" { if ($v) { $a += @("-SessionDir", "`"$v`"") } }
+      "prompt_cache_dir" { if ($v) { $a += @("-SessionDir", (Format-ArgValue $v)) } }
       "prefix_cache" { $a += @("-PrefixCacheGb", [int]$v) }
       "no_prefix" { if ($v) { $a += "-NoPrefixCache" } }
       "no_swap" { if ($v) { $a += "-NoSwap" } }
       "network" { if ($v) { $a += @("-ListenHost", "0.0.0.0") } }
-      "host" { if ($v -and -not ($a -contains "-ListenHost")) { $a += @("-ListenHost", "$v") } }  # (Network on wins: 0.0.0.0)
+      # (Network on wins: 0.0.0.0)
+      "host" { if ($v -and $a -notcontains "-ListenHost") { $a += @("-ListenHost", (Format-ArgValue $v)) } }
       "expert_ram" { if ($m.moe) { $a += @("-ExpertRamGb", ([double]$v).ToString([Globalization.CultureInfo]::InvariantCulture)) } }
       "expert_cache" { if ($m.moe -and [double]$v -gt 0) { $a += @("-ExpertCacheGb", ([double]$v).ToString([Globalization.CultureInfo]::InvariantCulture)) } }
       "driver_reserve" { $a += @("-DriverReserveGb", ([double]$v).ToString([Globalization.CultureInfo]::InvariantCulture)) }
       "asr_slots" { $a += @("-AsrSlots", [int]$v) }
-      "mtp_model" { if ($v) { $a += @("-MtpModel", "`"$v`"") } }
-      "mmproj" { if ($v) { $a += @("-Mmproj", "`"$v`"") } }
-      "alias" { if ($v) { $a += @("-Alias", "$v") } }
-      "log_file" { if ($v) { $a += @("-LogFile", "`"$v`"") } }
+      "mtp_model" { if ($v) { $a += @("-MtpModel", (Format-ArgValue $v)) } }
+      "mmproj" { if ($v) { $a += @("-Mmproj", (Format-ArgValue $v)) } }
+      "alias" { if ($v) { $a += @("-Alias", (Format-ArgValue $v)) } }
+      "log_file" { if ($v) { $a += @("-LogFile", (Format-ArgValue $v)) } }
       "log_v" { $a += @("-LogVerbosity", "$v") }
       "no_web" { if ($v) { $a += "-NoWebTools" } }
       "no_term" { if ($v) { $a += "-NoTerminal" } }
@@ -1930,13 +1975,18 @@ function Get-StartArgs([switch]$Speech, [switch]$ForPlan) {
       "gpus" { $a += @("-Gpus", [int]$v) }  # (1 too: a running split server goes back to one GPU)
       "gpu_order" {
         if ("$v".Trim()) {
-          if ("$v".Trim() -notmatch '^\d+(,\d+)*$') { Show-Bar "GPU order: the cards by number, GPU 0 first (e.g. 1,0), or empty." "warn"; return $null }
+          if ("$v".Trim() -notmatch '^\d+(,\d+)*$') {
+            Show-Bar "GPU order: the cards by number, the main one first (e.g. 1,0), or empty." "warn"; return $null
+          }
           $a += @("-GpuOrder", "$v".Trim())
         }
       }
       "tensor_split" {
         if ("$v".Trim() -and $script:optChoice["split_layer"] -eq "on") {
-          if ("$v".Trim() -notmatch '^[0-9.]+(,[0-9.]+)+$') { Show-Bar "Layer shares: one number per GPU, GPU 0 first (e.g. 3,1), or empty." "warn"; return $null }
+          if ("$v".Trim() -notmatch '^[0-9.]+(,[0-9.]+)+$') {
+            Show-Bar "Layer shares: one number per GPU, the main one first (e.g. 3,1), or empty." "warn"
+            return $null
+          }
           $a += @("-TensorSplit", "$v".Trim())
           if ($ForPlan) { $a += "-SplitLayer" }
         }
@@ -1944,8 +1994,8 @@ function Get-StartArgs([switch]$Speech, [switch]$ForPlan) {
       "npu" { $a += @("-Npu", $v) }  # (off too: a running server's on is kept otherwise)
       "no_stream" { if ($v -and $m.moe) { $a += "-NoStream" } }
       "preserve_think" { if ($v) { $a += "-PreserveThinking" } }
-      "whisper" { if ($v) { $a += @("-Whisper", $(if ($v -in "auto", "off") { $v } else { "`"$v`"" })) } }
-      "asr" { if ($v) { $a += @("-Asr", $(if ($v -in "auto", "off") { $v } else { "`"$v`"" })) } }
+      "whisper" { if ($v) { $a += @("-Whisper", (Format-ArgValue $v)) } }
+      "asr" { if ($v) { $a += @("-Asr", (Format-ArgValue $v)) } }
       "whisper_device" { $a += @("-WhisperDevice", $v) }
       "whisper_max" { $a += @("-WhisperMaxMinutes", [int]$v) }
     }
@@ -1953,10 +2003,10 @@ function Get-StartArgs([switch]$Speech, [switch]$ForPlan) {
   foreach ($k in $script:extraArgs.Keys) {
     # (one already given by a field above, -ListenHost by Network or -Drafter by Drafting: the field's, once;
     #  PowerShell refuses a parameter given twice, the launcher spec A5)
-    if ($a -contains "-$k" -or ($ForPlan -and $k -in "Gpus", "GpuOrder", "MainGpu")) { continue }
+    if ($a -contains "-$k") { continue }
     if ($k -eq "DSpark" -and $g -and $g.draft -eq "off") { continue }  # (a preset's drafter file, Drafting switched off)
     $v = $script:extraArgs[$k]
-    if ($v -is [bool]) { if ($v) { $a += "-$k" } } else { $a += @("-$k", $(if ("$v" -match '[\s\\/]') { "`"$v`"" } else { "$v" })) }
+    if ($v -is [bool]) { if ($v) { $a += "-$k" } } else { $a += @("-$k", (Format-ArgValue $v)) }
   }
   # (the switches whose choice differs from the one zero-server keeps in options.json: on / off / back to the
   #  default; a value option has its own field)
@@ -1990,8 +2040,9 @@ function Start-Selected([switch]$Speech) {
   if ($null -eq $a) { return }
   if (-not $Speech) { Save-CurrentGpus }
   $wh = if ((Get-Field "whisper") -notin "", "off") { " and Whisper" } else { "" }
-  $msg.Text = if ($Speech) { "Starting speech to text only (Qwen3-ASR$wh)..." } else { "Starting $($a[2])... (loading takes 5-40 s; 35B up to 1-3 min)" }
-  Start-Action $a
+  $msg.Text = if ($Speech) { "Starting speech to text only (Qwen3-ASR$wh)..." }
+              else { "Starting $(Read-ArgValue $a[2])... (loading takes 5-40 s; 35B up to 1-3 min)" }
+  Start-Action ($a + "-Exact")  # (what is set here and nothing else: an option put back to its default too)
 }
 # issue #6: the command line that starts the server the way Start would (selected model, options as set), copied to
 # the clipboard, for a script or shortcut of one's own. It works from cmd and PowerShell alike, wherever it is run.
@@ -2035,21 +2086,30 @@ function Apply-Preset([string]$name) {
   $pp = Join-Path $presetDir "$name.json"
   try { $o = Get-Content -Encoding UTF8 -LiteralPath $pp -Raw | ConvertFrom-Json } catch { Show-Bar "Preset '$name' could not be read: $($_.Exception.Message)" "error" -Details $pp; return }
   $script:over = @{}; $script:extraArgs = [ordered]@{}
-  $model = $null; $unknown = @()
+  $script:optChoice = Read-OptChoice  # (the switches kept, then the preset's, as zero-server -Preset)
+  $model = $null; $unknown = @(); $mainGpu = ""
   foreach ($p in $o.PSObject.Properties) {
     $k = $p.Name; $v = $p.Value
     if ($k -eq "Model") { $model = "$v"; continue }
     if ($k -eq "ListenHost") { if ("$v" -eq "0.0.0.0") { $script:over["network"] = $true } else { $script:over["host"] = "$v" }; continue }
     if ($k -in "Mode", "Precise", "NoPrecise", "Fast", "FasterPrecise", "PreciseF16") { continue }  # (below)
+    # (the cards as zero-server takes them: a list or -MainGpu is the order and the count here)
+    if ($k -eq "Gpus" -and ($v -is [array] -or "$v" -match ",")) {
+      $cards = @($v | ForEach-Object { "$_" -split "," } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+      $script:over["gpu_order"] = $cards -join ","; $script:over["gpus"] = [double]$cards.Count
+      continue
+    }
+    if ($k -eq "MainGpu") { $mainGpu = "$v".Trim(); continue }
+    if ($k -eq "SplitLayer") { if ($v) { $script:optChoice["split_layer"] = "on" }; continue }
     $fk = $null; foreach ($pk in $paramToField.Keys) { if ($pk -eq $k) { $fk = $paramToField[$pk] } }
     if ($fk) {
       $c = $fields[$fk]
       $script:over[$fk] = switch ($c.GetType().Name) { "NumericUpDown" { [double]$v } "CheckBox" { [bool]$v } default { "$v" } }
-    } elseif ($k -in "DFlash", "Drafter", "DSpark") { $script:extraArgs[$k] = $v }
+    } elseif ($k -in "DFlash", "Drafter", "DSpark", "ExpertCachePct") { $script:extraArgs[$k] = $v }
     elseif ($k -in "Opt", "NoOpt", "DefaultOpt") {
       # (a preset's switches by id, as zero-server takes them: -Opt id or id=value, -NoOpt id, -DefaultOpt id; they
       #  were dropped as unknown, the launcher spec A5, 2026-11-22)
-      foreach ($e in @($v)) {
+      foreach ($e in @($v | ForEach-Object { "$_" -split "," } | ForEach-Object { $_.Trim() } | Where-Object { $_ })) {
         $id, $val = "$e" -split '=', 2
         if ($id -in $OldModeOpts) { continue }  # (Get-PresetMode, below)
         if (-not (Get-SwRow $script:catalog $id)) { $unknown += "$k $e"; continue }
@@ -2059,6 +2119,11 @@ function Apply-Preset([string]$name) {
       }
     }
     else { $unknown += $k }
+  }
+  if ($mainGpu) {
+    $cards = @($mainGpu) + @("$($script:over['gpu_order'])" -split "," | Where-Object { $_ -and $_ -ne $mainGpu })
+    $script:over["gpu_order"] = $cards -join ","
+    if ($script:over["gpus"] -lt $cards.Count) { $script:over["gpus"] = [double]$cards.Count }
   }
   $script:presetName = $name
   if ($model) {
@@ -2132,8 +2197,20 @@ $presetSave.Add_Click({
     $o = [ordered]@{}
     for ($i = 1; $i -lt $a.Count; $i++) {
       $k = "$($a[$i])".TrimStart("-")
-      if ($i + 1 -lt $a.Count -and "$($a[$i + 1])" -notmatch '^-[A-Za-z]') { $o[$k] = "$($a[$i + 1])".Trim('"'); $i++ } else { $o[$k] = $true }
+      if ($i + 1 -lt $a.Count -and "$($a[$i + 1])" -notmatch '^-[A-Za-z]') {
+        $o[$k] = Read-ArgValue "$($a[$i + 1])"; $i++
+      } else { $o[$k] = $true }
     }
+    # (every switch that is not at its default, also those options.json has already: Start passes only the difference)
+    foreach ($k in "Opt", "NoOpt", "DefaultOpt") { $o.Remove($k) }
+    $on = @(); $off = @()
+    foreach ($c in $script:catalog) {
+      $v = "$($script:optChoice[$c.id])"
+      if (-not $v -or (Test-SwValue $c) -or (Get-SwReason $script:catalog $c (Get-SwState))) { continue }
+      if ($v -eq "off") { $off += $c.id } else { $on += $(if ($v -eq "on") { $c.id } else { "$($c.id)=$v" }) }
+    }
+    if ($on.Count) { $o["Opt"] = $on -join "," }
+    if ($off.Count) { $o["NoOpt"] = $off -join "," }
     if ($script:over.ContainsKey("port")) { $o["Port"] = [int]$portBox.Value }
     $pp = Join-Path $presetDir "$name.json"
     if ((Test-Path -LiteralPath $pp) -and $name -ne $script:presetName) {
@@ -2293,7 +2370,7 @@ function Show-Window { $form.Show(); $form.WindowState = "Normal"; $form.Activat
 $tray.Add_DoubleClick({ Show-Window })
 $trayShow.Add_Click({ Show-Window })
 $trayWeb.Add_Click({ Start-Process "$(Base)/" })
-$trayStop.Add_Click({ $msg.Text = "Stopping the server..."; Start-Action @("stop") })
+$trayStop.Add_Click({ Stop-Server })
 $trayQuit.Add_Click({ $form.Close() })
 $trayStart.Add_Click({
     $r = $null
@@ -2304,8 +2381,8 @@ $trayStart.Add_Click({
     Start-Selected
   })
 $script:trayWas = $null
-function Update-Tray($id, $busy) {
-  $key = "$id|$busy"
+function Update-Tray($id, $busy, $canStop) {
+  $key = "$id|$busy|$canStop"
   if ($key -eq $script:trayWas) { return }
   $script:trayWas = $key
   $tray.Icon = if ($id) { $iconOn } else { $iconOff }
@@ -2313,7 +2390,7 @@ function Update-Tray($id, $busy) {
   $t = if ($id) { "inferzero: $id" } elseif ($busy) { "inferzero: loading..." } else { "inferzero: off" }
   $tray.Text = $t.Substring(0, [math]::Min(63, $t.Length))
   $trayState.Text = $t
-  $trayStop.Enabled = [bool]$id -and -not $busy
+  $trayStop.Enabled = $canStop
   $trayStart.Enabled = -not $busy
 }
 function Update-TrayMenu {
@@ -2413,9 +2490,11 @@ $grid.Add_CellDoubleClick({ param($s, $e) if ($e.RowIndex -ge 0) { Start-Selecte
 $grid.Add_SelectionChanged({ if ($script:listing) { return }; Apply-Auto; Refresh-Model; Show-Detail; Fill-Defaults
   Request-GpuPlan; Update-StartButton })
 $stopBtn.Add_Click({
-    if ([System.Windows.Forms.MessageBox]::Show("Stop the server ($($script:running))? Its GPU memory is freed.", "inferzero", "YesNo") -eq "Yes") {
-      $msg.Text = "Stopping the server..."
-      Start-Action @("stop")
+    $what = "the server"
+    if ($script:running -and $script:running -ne "none") { $what += " ($($script:running))" }
+    if ([System.Windows.Forms.MessageBox]::Show("Stop ${what}? Its GPU memory is freed.", "inferzero",
+        "YesNo") -eq "Yes") {
+      Stop-Server
     }
   })
 
@@ -2512,9 +2591,13 @@ $script:lastTickError = ""
 $timer.Add_Tick({
     try {
       if ($script:listProc -and $script:listProc.HasExited) {
+        $code = $script:listProc.ExitCode
         $script:listProc = $null
         try {
-          $script:models = @(Get-Content -Encoding UTF8 $script:listOut -Raw | ConvertFrom-Json | ForEach-Object { $_ })
+          $raw = "$(Get-Content -Encoding UTF8 $script:listOut -Raw)"
+          # (not "no models")
+          if ($code -or -not $raw.Trim()) { throw "serverz --list-models ended with exit code $code" }
+          $script:models = @($raw | ConvertFrom-Json | ForEach-Object { $_ })
           Show-List
         } catch { Show-Bar "Could not read the model list: $($_.Exception.Message)" "error" -Details (Get-Content -Encoding UTF8 (Join-Path $env:TEMP "zero-launcher-models.err") -Raw -ErrorAction SilentlyContinue) }
       }

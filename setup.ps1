@@ -1,8 +1,8 @@
 # inferzero setup: everything needed on this laptop, in one command. Safe to run again: done steps are skipped.
 #
 #   setup                        check the requirements, build, choose models to download, connect Pi
-#   setup -Models 27b,4b         download these without asking (27b 35b 35b-gsq qwen4 inkling glimmer nemotron
-#                                flash 9b 4b whisper asr, all, none)
+#   setup -Models 27b,4b         download these without asking (27b 35b 35b-gsq qwen4 inkling glimmer nemotron nb3b
+#                                spark flash 9b 4b whisper asr, all, none)
 #   setup -Tests                 also build the test tools and run the regression tests (needs the 4B model)
 #   setup -NoPi                  leave Pi alone
 #   setup -Yes                   do not ask (the downloads of the models given with -Models)
@@ -28,8 +28,8 @@ setup: everything inferzero needs on this laptop, in one command. Safe to run ag
 
 USAGE
   setup                          check, build, ask which models to download, connect Pi
-  setup -Models 27b,4b           download these without asking: 27b 35b 35b-gsq qwen4 inkling glimmer nemotron
-                                 flash 9b 4b, whisper asr (speech to text), or all / none
+  setup -Models 27b,4b           download these without asking: 27b 35b 35b-gsq qwen4 inkling glimmer nemotron nb3b
+                                 spark flash 9b 4b, whisper asr (speech to text), or all / none
   setup -Tests                   also build the test tools and run the regression tests (needs the 4B model)
   setup -NoPi                    leave Pi alone
   setup -Yes                     do not ask: downloads go ahead (with -Models: those models;
@@ -63,6 +63,8 @@ MODELS
   inkling  Inkling 2 Mini (Unsloth UD-IQ4_XS; text only) + its DSpark drafter  16.2 GB (~31 GB of disk with its expert file)
   glimmer  Muse Glimmer 1.5 30B (Unsloth UD-IQ4_XS, new) + its DFlash2 drafter + image encoder  20.7 GB
   nemotron Nemotron Cascade 3 30B-A3B (mradermacher i1-IQ4_XS, new; text only)  18.0 GB (~35 GB of disk with experts)
+  nb3b     Nanbeige4.3 3B (Xylolabs Q6_K, new; drafter)    4.4 GB
+  spark    Spark-X2.6 4B (XHToken Q4_K_M, new; drafter)    4.8 GB
   9b   Qwen3.5 9B (Unsloth UD-Q4_K_XL, MTP)                6.1 GB
   4b   Qwen3.5 4B (Unsloth UD-Q4_K_XL, MTP)                3.0 GB
   whisper  Whisper large-v3 (faster-whisper): transcripts with words' times, live text   3.1 GB
@@ -213,7 +215,8 @@ $gsq35 = Join-Path $modelDir "Qwen3.6-35B-A3B-GSQ2-arc.gguf"
 $catalog = @($ArcModels) + @([pscustomobject]@{ key = "35b-gsq"; name = "Qwen3.6 35B-A3B 2-bit GSQ (converted)"
     repo = "ISTA-DASLab/Qwen3.6-35B-A3B-2Bit-GSQ"; gb = 12.6; files = @() })
 $ErrorActionPreference = "Continue"
-$listed = @(& (Join-Path $bin "serverz.exe") --list-models 2>$null | ConvertFrom-Json | ForEach-Object { $_ })
+$listed = @(Invoke-Utf8 { & (Join-Path $bin "serverz.exe") --list-models 2>$null } |
+    ConvertFrom-Json | ForEach-Object { $_ })
 $ErrorActionPreference = "Stop"
 # (in the Hugging Face cache, or anywhere the server finds the same file: a package in .inferzero\zero\models, a
 #  folder of model-dirs.txt; before, a 35B kept as a package was offered for download again)
@@ -237,7 +240,7 @@ if ($Models) {
     foreach ($k in $Models) {
       Test-Removed $k
       if (-not ($catalog | Where-Object { $_.key -eq $k })) {
-        Bad "unknown model '$k'" ("use 27b 35b 35b-gsq qwen4 inkling glimmer nemotron flash 9b 4b " +
+        Bad "unknown model '$k'" ("use 27b 35b 35b-gsq qwen4 inkling glimmer nemotron nb3b spark flash 9b 4b " +
           "whisper asr, all or none")
       }
     }
@@ -249,7 +252,7 @@ if ($Models) {
   foreach ($k in $want) {
     Test-Removed $k
     if (-not ($catalog | Where-Object { $_.key -eq $k })) {
-      Bad "unknown model '$k'" "use 27b 35b 35b-gsq qwen4 inkling glimmer nemotron flash 9b 4b whisper asr"
+      Bad "unknown model '$k'" "use 27b 35b 35b-gsq qwen4 inkling glimmer nemotron nb3b spark flash 9b 4b whisper asr"
     }
   }
 }
@@ -300,7 +303,8 @@ if ($todo) {
 }
 # what the server finds, with each model's context for the current GPU memory (computed in seconds, remembered)
 $ErrorActionPreference = "Continue"
-$found = @(& (Join-Path $bin "serverz.exe") --list-models 2>$null | ConvertFrom-Json | ForEach-Object { $_ }) | Where-Object { $_.supported }
+$found = @(Invoke-Utf8 { & (Join-Path $bin "serverz.exe") --list-models 2>$null } |
+    ConvertFrom-Json | ForEach-Object { $_ }) | Where-Object { $_.supported }
 $ErrorActionPreference = "Stop"
 if ($found) {
   Write-Host "  The server finds:"
@@ -343,7 +347,7 @@ else {
     [string[]]$tools = @("tools\tok_test.cpp", "tools\chat_render.cpp", "tools\ref_forward.cpp", "tools\tool_stream_test.cpp",
                          "tests\test_http.cpp", "tests\test_api_compat.cpp", "tests\test_xcache_pools.cpp",
                          "tests\test_xram_plan.cpp", "tests\test_prompt_plan.cpp", "tests\test_draft_guard.cpp",
-                         "tests\test_tp_rules.cpp",
+                         "tests\test_chats_pace.cpp", "tests\test_tp_rules.cpp",
                          "tests\test_hang_probe.cpp", "tests\test_sampler.cpp", "tests\test_logits_scan.cpp",
                          "tests\test_find_dir.cpp", "tests\test_app_dir.cpp", "tests\test_mtp_generation.cpp",
                          "tests\test_chat_input.cpp",

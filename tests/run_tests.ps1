@@ -196,13 +196,17 @@ Unit "The models' modes: old switches, saved options, presets, kept choices" (Ge
 Unit "zero-server restart: the options it takes over, and the ones it leaves" (Get-Command powershell).Source @(
   "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
   "tests\test_restart_options.ps1") "test_restart_options: all passed"
+Unit "zero-server stop: its state file already gone, the wait for the old server still done" (
+  Get-Command powershell).Source @(
+  "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+  "tests\test_server_stop.ps1") "test_server_stop: all passed"
 Unit "Inkling 2's DSpark drafter: found next to the model, passed by zero-server (dry runs)" (Get-Command powershell).Source @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tests\test_dspark.ps1") "test_dspark: all passed"
 Unit "The list of ARC_* switches the programs read is current (src/arc_switches.h)" (Get-Command powershell).Source @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tests\test_switch_list.ps1") "is current"
 Unit "Every kernel has a route in docs/routes.md (the migration leaves none behind)" (Get-Command powershell).Source @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tests\test_route_table.ps1") " 0 problem\(s\)"
 Unit "Every switch has a kind and a fate in scripts/switches.tsv (the registry's first step)" (Get-Command powershell).Source @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tests\test_switch_registry.ps1") "is current"
 if (Test-Path .\bin\serverz.exe) {
-  $o = Run-Exe .\bin\serverz.exe @("--mode", "balanced", "--help")
-  Check "serverz accepts --mode, --help lists it" ($script:exitCode -eq 0 -and
+  $o = Run-Exe .\bin\serverz.exe @("--mode", "balanced", "--help", "all")
+  Check "serverz accepts --mode, --help all lists it" ($script:exitCode -eq 0 -and
       $o -match '--mode fast\|balanced\|precise')
   $o = Run-Exe .\bin\serverz.exe @("--faster-precise")
   Check "serverz --faster-precise: refused, with its new name" ($script:exitCode -ne 0 -and $o -match '--mode balanced')
@@ -238,6 +242,7 @@ if (Test-Path .\bin\test_audio.exe) { Unit "audio: streamed resampling, WAV, MP4
 Unit "expert cache pools" .\bin\test_xcache_pools.exe @() "ALL OK"
 Unit "the RAM tier's free space: merged, no slivers, slots (#133)" .\bin\test_tier_free.exe @() "ALL OK"
 Unit "drafting off only while it loses (#122's numbers)" .\bin\test_draft_guard.exe @() "ALL OK"
+Unit "several chats: drafting or plain steps, the faster kept" .\bin\test_chats_pace.exe @() "ALL OK"
 Unit "a long prompt's calls, checkpoints and retries" .\bin\test_prompt_plan.exe @() "ALL OK"
 Unit "the data folder under a name outside the code page (#131)" .\bin\test_app_dir.exe @() "test_app_dir: all passed"
 Unit "a cached kernel file without its kernel (#125)" .\bin\test_kcache.exe @() "ALL OK"
@@ -248,10 +253,12 @@ Unit "a card's PCIe link, and the number a GPU order gives it" .\bin\test_pcie_l
 Unit "experts in ordinary RAM (#131)" .\bin\test_plain_tier.exe @() "ALL OK"
 Unit "the RAM tier's room and its runtime guard (PR #100's numbers)" .\bin\test_xram_plan.exe @() "ALL OK"
 Unit "the tensor split's rules by block kind (zero/mgpu/tp_rules.h)" .\bin\test_tp_rules.exe @() "ALL OK"
+Unit "what a layer split lends out for a pass (zero/mgpu/lend_rules.h)" .\bin\test_lend_rules.exe @() "ALL OK"
 Unit "the hang marker's probe decision (#114: Linux discrete cards only)" .\bin\test_hang_probe.exe @() "ALL OK"
 Unit "a split's GPU order from the host links: ranking and cache (#113)" .\bin\test_gpu_order.exe @() "ALL OK"
 Unit "an iGPU's share: the total and available RAM caps (#127)" .\bin\test_igpu_share.exe @() "ALL OK"
 Unit "the kernels a source defines, attributes included" .\bin\test_kernel_names.exe @() "ALL OK"
+Unit "a kernel built without the others of its files (ARC_KERNEL_TRIM)" .\bin\test_kernel_trim.exe @() "ALL OK"
 Unit "the steps of a token that wait for each other" .\bin\test_dep_steps.exe @() "ALL OK"
 Unit "the memory check before an image or audio encoder is loaded" .\bin\test_encoder_room.exe @() "ALL OK"
 $env:ARC_GPU_WAIT_S = "0"
@@ -260,6 +267,7 @@ Remove-Item Env:ARC_GPU_WAIT_S
 Unit "when a remembered --ctx auto row is used again" .\bin\test_ctx_row.exe @() "ALL OK"
 Unit "the expert types decode + GEMM takes, two-pass models unchanged (#122)" .\bin\test_expert_types.exe @() "ALL OK"
 Unit "the shared GEMM layer's GPU kinds by device ID (DG1, the 140T, Lunar Lake)" .\bin\test_gemm_kind.exe @() "ALL OK"
+Unit "the memory ranges after expert copies" .\bin\test_fence_ranges.exe @() "ALL OK"
 Unit "the shared GEMM layer's per-kind defaults against the trait rules they replaced" .\bin\test_gemm_params.exe @() "ALL OK"
 Unit "the accuracy classes: only a test switch gives a two-pass model one pass" .\bin\test_accuracy.exe @() "ALL OK"
 Unit "the MoE models' dense products in H8: the rule by model and by shape" .\bin\test_h8_dense.exe @() "ALL OK"
@@ -277,6 +285,12 @@ if (Test-Path .\bin\test_sampler.exe) { Unit "sampler" .\bin\test_sampler.exe @(
 if (Test-Path .\bin\test_logits_scan.exe) { Unit "logits rows in AVX2" .\bin\test_logits_scan.exe @() "ALL OK" }
 if (Test-Path .\bin\test_mtp_generation.exe) {
   Unit "runz's MTP generation loop" .\bin\test_mtp_generation.exe @() "test_mtp_generation: all passed"
+}
+if (Test-Path .\bin\test_nanbeige.exe) {
+  Unit "Nanbeige4.3 SPM tokenizer and chat template" .\bin\test_nanbeige.exe @() "test_nanbeige: all passed"
+}
+if (Test-Path .\bin\test_spark.exe) {
+  Unit "Spark-X's split, chat template and tool calls" .\bin\test_spark.exe @() "test_spark: all passed"
 }
 if (Test-Path .\bin\test_mtp_vocab_tier.exe) {
   Unit "MTP vocab tier fallback" .\bin\test_mtp_vocab_tier.exe @() "test_mtp_vocab_tier: all passed"
@@ -319,6 +333,153 @@ elseif (Test-Path .\bin\test_route.exe) { Unit "MoE routing kernels (zero)" .\bi
 if ($SkipGpu) { Skip "Inkling 2's prompt attention kernels (zero)" "-SkipGpu" }
 elseif (Test-Path .\bin\test_ink_attn.exe) {
   Unit "Inkling 2's prompt attention kernels (zero)" .\bin\test_ink_attn.exe @() "ALL OK"
+}
+# Nanbeige4.3 on a small model of random weights (tools/make_tiny_nanbeige.cpp), in each of its forms: the int8
+# attention (q and K rotated or not) or the float one (ARC_NB_FLOAT=1), one int8 pass a product or two (ARC_NB_Q2=1),
+# with H8 (on part of the matrices, the head on two passes), with every product on its own; one GPU,
+# then two shards on it. Each form: the prompt's and the decode's KL vs the f32 reference, slots, snapshots
+if ($SkipGpu) { Skip "Nanbeige4.3 on a small model, every form" "-SkipGpu" }
+elseif (-not (Test-Path .\bin\make_tiny_nanbeige.exe) -or -not (Test-Path .\bin\ref_forward.exe)) {
+  Skip "Nanbeige4.3 on a small model, every form" "bin\make_tiny_nanbeige.exe or bin\ref_forward.exe not built"
+} else {
+  $tiny = Join-Path $env:TEMP ("inferzero_nanbeige_{0}.gguf" -f $PID)
+  $tref = "$tiny.ref"
+  $tids = (@(1..96 | ForEach-Object { 3 + ($_ * 37) % 480 }) -join ",")
+  try {
+    Run-Exe .\bin\make_tiny_nanbeige.exe @($tiny) | Out-Null
+    Make-Ref $tiny $tids $tref
+    # (the stacked products and the merge that quantizes: the logits of every step bit for bit those without them; then
+    #  with v of another type than q and k, which stays a product of its own)
+    Run-Exe .\bin\make_tiny_nanbeige.exe @("$tiny.v", "--tensor-type", "attn_v=Q6_K") | Out-Null
+    # (without H8, where the stacks run in every product and the wide tile runs: ARC_H8=0, ARC_140T=0 for that preset)
+    $env:ARC_140T = "0"
+    $env:ARC_H8 = "0"
+    # (then with H8, whose prompt products read views of the stacks that the decoded tokens run whole)
+    foreach ($c in @(@($tiny, "0"), @("$tiny.v", "0"), @($tiny, "1"), @("$tiny.v", "1"))) {
+      $m = $c[0]
+      $env:ARC_H8 = $c[1]
+      foreach ($v in @("0", "1")) {
+        $env:ARC_DENSE_FOLD = $v
+        Run-Exe .\bin\runz.exe @($m, "--tokens", $tids, "--n", "8", "--dump-logits", "$tiny.l$v") | Out-Null
+      }
+      Remove-Item Env:ARC_DENSE_FOLD
+      $same = (Test-Path "$tiny.l0") -and (Test-Path "$tiny.l1") -and
+        (Get-FileHash "$tiny.l0").Hash -eq (Get-FileHash "$tiny.l1").Hash
+      $what = $(if ($m -eq $tiny) { "one type" } else { "v of another type" }) + $(if ($c[1] -eq "1") { ", H8" })
+      Check "tiny Nanbeige4.3, ${what}: fewer launches a layer, bit for bit" $same "ARC_DENSE_FOLD=0 and 1"
+      Remove-Item -LiteralPath "$tiny.l0", "$tiny.l1" -Force -ErrorAction SilentlyContinue
+    }
+    $env:ARC_H8 = "0"
+    # (the wide 8-lane XMX prompt tile, its DPAS emulated: the DP4a tile's logits bit for bit, in each weight layout.
+    #  A GPU with 16-lane sub-groups never takes it: the same logits there too)
+    foreach ($q in @("Q8_0", "Q6_K", "Q4_K", "IQ3_S")) {
+      Run-Exe .\bin\make_tiny_nanbeige.exe @("$tiny.v", "--mats-type", $q) | Out-Null
+      $env:ARC_XMX_TRY = "2"
+      $said = ""
+      foreach ($v in @("0", "1")) {
+        $env:ARC_GEMM_W8X = $v
+        $said = Run-Exe .\bin\runz.exe @("$tiny.v", "--tokens", $tids, "--n", "8", "--dump-logits", "$tiny.l$v")
+      }
+      Remove-Item Env:ARC_GEMM_W8X, Env:ARC_XMX_TRY
+      $same = (Test-Path "$tiny.l0") -and (Test-Path "$tiny.l1") -and
+        (Get-FileHash "$tiny.l0").Hash -eq (Get-FileHash "$tiny.l1").Hash
+      Check "tiny Nanbeige4.3, ${q}: the wide 8-lane XMX prompt tile, bit for bit" `
+        ($same -and $said -notmatch "prompt tile \(ARC_GEMM_W8X\):") "ARC_GEMM_W8X=0 and 1"
+      Remove-Item -LiteralPath "$tiny.l0", "$tiny.l1" -Force -ErrorAction SilentlyContinue
+    }
+    foreach ($f in @(@("the default", @{}), @("no H8", @{ ARC_140T = "0"; ARC_H8 = "0" }),
+                     @("no rotation", @{ ARC_KV_V8R = "0" }), @("H8", @{ ARC_H8 = "1" }),
+                     @("the precise mode", @{ ARC_FN_PRECISE = "1" }),
+                     @("H8 on gate and up, the head on two passes",
+                       @{ ARC_H8 = "1"; ARC_H8_PARTS = "2"; ARC_HEAD_Q2 = "1" }),
+                     @("H8 but for down", @{ ARC_H8 = "1"; ARC_H8_PARTS = "1" }),
+                     @("products apart", @{ ARC_140T = "0"; ARC_H8 = "0"; ARC_DENSE_FOLD = "0" }),
+                     @("float attention", @{ ARC_NB_FLOAT = "1" }),
+                     @("two passes", @{ ARC_NB_Q2 = "1" }),
+                     @("float attention, two passes", @{ ARC_NB_FLOAT = "1"; ARC_NB_Q2 = "1" }))) {
+      Remove-Item Env:ARC_NB_FLOAT, Env:ARC_NB_Q2, Env:ARC_KV_V8R, Env:ARC_H8, Env:ARC_DENSE_FOLD, Env:ARC_140T, `
+        Env:ARC_FN_PRECISE, Env:ARC_H8_PARTS, Env:ARC_HEAD_Q2 `
+        -ErrorAction SilentlyContinue
+      foreach ($e in $f[1].GetEnumerator()) { Set-Item "Env:$($e.Key)" $e.Value }
+      foreach ($g in @(1, 2)) {
+        $sp = @(); $at = ""
+        if ($g -eq 2) { $sp = @("--gpus", "2"); $env:ARC_TP_SIM = "1"; $at = ", two shards" }
+        $o = Run-Exe .\bin\runz.exe (@($tiny, "--tokens", $tids, "--n", "4", "--kl-ref", $tref) + $sp)
+        $kl = Get-KL $o
+        Check "tiny Nanbeige4.3, $($f[0])${at}: KL, prompt" ($null -ne $kl -and $kl -lt 0.015) "KL = $kl"
+        if ($g -eq 1) {
+          $o = Run-Exe .\bin\runz.exe @($tiny, "--tokens", $tids, "--n", "4", "--kl-ref", $tref, "--kl-decode")
+          $kl = Get-KL $o
+          Check "tiny Nanbeige4.3, $($f[0]): KL, token by token" ($null -ne $kl -and $kl -lt 0.015) "KL = $kl"
+        }
+        $o = Run-Exe .\bin\runz.exe (@($tiny, "--tokens", $tids, "--n", "9", "--slots-check") + $sp)
+        Check "tiny Nanbeige4.3, $($f[0])${at}: slots, a slot's memory counted" `
+          ($o -match "slots check: passed" -and $o -match "slot bytes: \d+ real, \d+ counted: OK") `
+          ([regex]::Match($o, "slot bytes: [^,]*, [^:]*: \w+").Value)
+        $o = Run-Exe .\bin\runz.exe (@($tiny, "--tokens", $tids, "--snap-test") + $sp)
+        Check "tiny Nanbeige4.3, $($f[0])${at}: snapshots bit for bit" `
+          ($script:exitCode -eq 0 -and $o -match "bit-identical" -and $o -notmatch "DIFFER|FAILED")
+        Remove-Item Env:ARC_TP_SIM -ErrorAction SilentlyContinue
+      }
+    }
+  } finally {
+    Remove-Item Env:ARC_NB_FLOAT, Env:ARC_NB_Q2, Env:ARC_KV_V8R, Env:ARC_H8, Env:ARC_DENSE_FOLD, Env:ARC_TP_SIM, `
+      Env:ARC_GEMM_W8X, Env:ARC_XMX_TRY, Env:ARC_140T, Env:ARC_FN_PRECISE, Env:ARC_H8_PARTS, `
+      Env:ARC_HEAD_Q2 -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $tiny, $tref, "$tiny.v", "$tiny.l0", "$tiny.l1" -Force -ErrorAction SilentlyContinue
+  }
+}
+# Spark-X2.6 on a small model of random weights (tools/make_tiny_spark.cpp; its window 64 keys, the prompt 160): the
+# folds of up to 8 rows bit for bit, where the heads' gates have a type of their own and where they have q / k / v's,
+# without H8 and with it; then the KL vs the f32 reference, slots, snapshots, on one GPU and on two shards
+if ($SkipGpu) { Skip "Spark-X2.6 on a small model" "-SkipGpu" }
+elseif (-not (Test-Path .\bin\make_tiny_spark.exe) -or -not (Test-Path .\bin\ref_forward.exe)) {
+  Skip "Spark-X2.6 on a small model" "bin\make_tiny_spark.exe or bin\ref_forward.exe not built"
+} else {
+  $tiny = Join-Path $env:TEMP ("inferzero_spark_{0}.gguf" -f $PID)
+  $tref = "$tiny.ref"
+  $tids = (@(1..160 | ForEach-Object { 3 + ($_ * 37) % 480 }) -join ",")
+  try {
+    Run-Exe .\bin\make_tiny_spark.exe @($tiny) | Out-Null
+    Run-Exe .\bin\make_tiny_spark.exe @("$tiny.g", "--mats-type", "Q6_K") | Out-Null
+    Make-Ref $tiny $tids $tref
+    $env:ARC_140T = "0"
+    foreach ($c in @(@($tiny, "0"), @("$tiny.g", "0"), @($tiny, "1"), @("$tiny.g", "1"))) {
+      $env:ARC_H8 = $c[1]
+      foreach ($v in @("0", "1")) {
+        $env:ARC_DENSE_FOLD = $v
+        Run-Exe .\bin\runz.exe @($c[0], "--tokens", $tids, "--n", "8", "--dump-logits", "$tiny.l$v") | Out-Null
+      }
+      Remove-Item Env:ARC_DENSE_FOLD
+      $same = (Test-Path "$tiny.l0") -and (Test-Path "$tiny.l1") -and
+        (Get-FileHash "$tiny.l0").Hash -eq (Get-FileHash "$tiny.l1").Hash
+      $what = $(if ($c[0] -eq $tiny) { "gates apart" } else { "gates with q / k / v" }) +
+        $(if ($c[1] -eq "1") { ", H8" })
+      Check "tiny Spark-X2.6, ${what}: fewer launches a token, bit for bit" $same "ARC_DENSE_FOLD=0 and 1"
+      Remove-Item -LiteralPath "$tiny.l0", "$tiny.l1" -Force -ErrorAction SilentlyContinue
+    }
+    Remove-Item Env:ARC_140T, Env:ARC_H8
+    foreach ($g in @(1, 2)) {
+      $sp = @(); $at = ""
+      if ($g -eq 2) { $sp = @("--gpus", "2"); $env:ARC_TP_SIM = "1"; $at = ", two shards" }
+      foreach ($d in @(@("prompt"), @("token by token", "--kl-decode"))) {
+        $more = @($d | Select-Object -Skip 1)
+        $o = Run-Exe .\bin\runz.exe (@($tiny, "--tokens", $tids, "--n", "4", "--kl-ref", $tref) + $more + $sp)
+        $kl = Get-KL $o
+        Check "tiny Spark-X2.6${at}: KL, $($d[0])" ($null -ne $kl -and $kl -lt 0.015) "KL = $kl"
+      }
+      $o = Run-Exe .\bin\runz.exe (@($tiny, "--tokens", $tids, "--n", "9", "--slots-check") + $sp)
+      Check "tiny Spark-X2.6${at}: slots, a slot's memory counted" `
+        ($o -match "slots check: passed" -and $o -match "slot bytes: \d+ real, \d+ counted: OK") `
+        ([regex]::Match($o, "slot bytes: [^,]*, [^:]*: \w+").Value)
+      $o = Run-Exe .\bin\runz.exe (@($tiny, "--tokens", $tids, "--snap-test") + $sp)
+      Check "tiny Spark-X2.6${at}: snapshots bit for bit" `
+        ($script:exitCode -eq 0 -and $o -match "bit-identical" -and $o -notmatch "DIFFER|FAILED")
+    }
+  } finally {
+    Remove-Item Env:ARC_H8, Env:ARC_DENSE_FOLD, Env:ARC_TP_SIM, Env:ARC_140T -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $tiny, $tref, "$tiny.g", "$tiny.l0", "$tiny.l1" -Force -ErrorAction SilentlyContinue
+  }
 }
 # the spill budget (docs/spills.md): runz --spill-scan of each model in tests\spill_budget.txt found in the HF cache, on
 # this GPU; a new spilling form or one that spills more is listed, not failed (-AllowNone: a card

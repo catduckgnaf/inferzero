@@ -11,8 +11,9 @@
 #   ./zero-launcher.sh --options          the speed and accuracy options (scripts/options.tsv) and what is chosen
 #   ./zero-launcher.sh --opt copy_draft --no-opt xcpu --opt budget=12 --model 27b   choose some (kept for later starts)
 # Options: --port N (8090), --host H (127.0.0.1), --ctx N (a context of N tokens; default auto, the largest that fits),
-# --gpus N, --mtp (with --model FILE), --dspark auto|off|FILE (with --model inkling or an Inkling 2 .gguf: its DSpark
-# drafter; auto, the default: the dspark-*.gguf next to it or in its Hugging Face repository; --no-dspark = off),
+# --gpus N, --mtp (with --model FILE), --dspark auto|off|FILE (with --model inkling or an Inkling 2 .gguf, FILE and off
+# with Spark-X2.6 too: its DSpark drafter; auto, the default: the dspark-*.gguf next to it or in its Hugging Face
+# repository; --no-dspark = off),
 # --budget auto|off|N (the decoded weights kept to make prompts faster: auto, the default, as many as fit; off: none,
 # less memory and slower prompts; N GiB), --gpu-order a,b (the card to use, e.g. 1, or a split's, GPU 0 first;
 # default: measured),
@@ -40,28 +41,37 @@ ROOT=$(cd "$(dirname "$SELF")" && pwd)
 SERVERZ="$ROOT/bin/serverz"
 
 # ---- the catalog: key|name|repo|GB|disk GB|RAM GB|mtp|files (space-separated)|drafter repo|drafter file|extra repo|extra file|extra into|words
-# (words: the model's, as serverz --list-models "opts" gives them (dense moe moe_std qsa flashnext mtp h8;
+# (words: the model's, as serverz --list-models "opts" gives them (dense moe moe_std qsa flashnext qwen4 mtp h8;
 #  by_layers is m_words'), vision and
-#  dspark (Inkling 2's drafter), dflash (a DFlash2 GGUF in the model's repository and no MTP block: Muse Glimmer),
+#  dspark (Inkling 2's drafter), dflash (a DFlash2 / DSpark GGUF beside the model, no MTP block: Glimmer, Spark-X2.6),
 #  for the switches; df=NAME: a DFlash2 drafter for it is a cache repository whose name holds NAME and DFlash)
 CATALOG=(
 "4b|Qwen3.5 4B (fastest; MTP, reads images)|unsloth/Qwen3.5-4B-MTP-GGUF|3.7||16|1|Qwen3.5-4B-UD-Q4_K_XL.gguf mmproj-F16.gguf||||||dense mtp h8 vision"
 "9b|Qwen3.5 9B (MTP, reads images)|unsloth/Qwen3.5-9B-MTP-GGUF|7.1||16|1|Qwen3.5-9B-UD-Q4_K_XL.gguf mmproj-F16.gguf||||||dense mtp h8 vision"
 "35b|Qwen3.6 35B-A3B (fast mixture of experts; MTP, reads images)|unsloth/Qwen3.6-35B-A3B-MTP-GGUF|19.1||32|1|Qwen3.6-35B-A3B-UD-IQ4_XS.gguf mmproj-F16.gguf||||||moe moe_std mtp vision df=Qwen3.6-35B"
 "27b|Qwen3.8 27B (best answers, slowest; MTP, reads images)|ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF|13.1||32|1|Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf mmproj-Qwen3.8-27B-BF16.gguf||||||dense mtp h8 vision df=Qwen3.8-27B"
-"qwen4|Qwen4 35B-A3B (experimental; MTP, reads images)|unsloth/Qwen4-35B-A3B-GGUF|32.9|51|32|1|UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf mmproj-BF16.gguf||||||moe qsa flashnext mtp vision"
+"qwen4|Qwen4 35B-A3B (experimental; MTP, reads images)|unsloth/Qwen4-35B-A3B-GGUF|32.9|51|32|1|"\
+"UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf "\
+"mmproj-BF16.gguf||||||moe qsa flashnext qwen4 mtp vision"
 "inkling|Inkling 2 Mini (mixture of experts; text only; drafter)|unsloth/Inkling-2-Mini-GGUF|16.2|31|32|0|Inkling-2-Mini-UD-IQ4_XS.gguf dspark-Inkling-2-Mini-Q8_0.gguf||||||moe dspark"
 "glimmer|Muse Glimmer 1.5 30B (new; drafter, reads images)|unsloth/Muse-Glimmer-1.5-30B-GGUF|20.7||32|1|"\
 "Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf "\
 "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf"\
 "||||||dense dflash vision"
+"nb3b|Nanbeige4.3 3B (small and new; text only; drafter)|Xylolabs/Nanbeige4.3-3B-GGUF|4.4||16|1|"\
+"Nanbeige4.3-3B-Q6_K.gguf Nanbeige4.3-3B-Dflash2-Q8_0.gguf"\
+"|Nanbeige/Nanbeige4.3-3B-Dflash2-GGUF|Nanbeige4.3-3B-Dflash2-Q8_0.gguf||||dense dflash"
+"spark|Spark-X2.6 4B (small and new; text only; drafter)|XHToken/Spark-X2.6-4B-GGUF|4.8||16|1|"\
+"Spark-X2.6-4B-Q4_K_M.gguf Spark-X2.6-4B-DSpark.gguf|XHToken/Spark-X2.6-4B-DSpark-GGUF|Spark-X2.6-4B-DSpark.gguf"\
+"||||dense dflash"
 "nemotron|Nemotron Cascade 3 30B-A3B (new; mixture of experts; text only)|"\
 "mradermacher/Nemotron-Labs-Cascade-3-30B-A3B-i1-GGUF|18.0|35|32|0|"\
 "Nemotron-Labs-Cascade-3-30B-A3B.i1-IQ4_XS.gguf||||||moe"
 "flash|Qwen3.8 Flash Next (512 experts on the SSD; reads images)|ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF|84.5|141|32|0|IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf mmproj-Qwen3.8-Flash-Next-f16.gguf|||bartowski/Qwen3.8-Flash-Next-GGUF|mmproj-Qwen3.8-Flash-Next-f16.gguf|IQ3_S|moe qsa flashnext vision df=Qwen3.8-Flash-Next"
 )
-# the cache variables the server and the downloader read (a systemd unit gets them too); never HF_TOKEN
-CACHE_ENV=(HF_HUB_CACHE HF_HOME XDG_CACHE_HOME HF_TOKEN_PATH)
+# the variables the server and the downloader read: the caches, our own folders, the GPUs the driver shows (a systemd
+# unit gets them too); never HF_TOKEN
+CACHE_ENV=(HF_HUB_CACHE HF_HOME XDG_CACHE_HOME HF_TOKEN_PATH ARC_DATA_DIR ARC_MODEL_DIRS ZE_AFFINITY_MASK)
 
 say() { printf '%s\n' "$*"; }
 err() { printf '%s\n' "$*" >&2; }
@@ -100,7 +110,7 @@ snapshots() {  # the repository's snapshot folders: the one refs/main points at 
 
 has_file() {  # snapshot, path: there, or (a file copied in from another repository) by its name anywhere inside
   [ -f "$1/$2" ] && return 0
-  [ -n "$(find "$1" -name "$(basename "$2")" -type f -print -quit 2>/dev/null)" ]
+  [ -n "$(find -L "$1" -name "$(basename "$2")" -type f -print -quit 2>/dev/null)" ]
 }
 
 model_path() {  # the first file of a downloaded catalog model (a snapshot that holds all its files), or nothing
@@ -140,6 +150,8 @@ run_check() {
   have_lib libze_loader.so.1; _c $? "Level Zero loader (libze_loader.so.1; sudo apt install libze1)"
   have_lib libOpenCL.so.1; _c $? "OpenCL ICD loader (libOpenCL.so.1; sudo apt install ocl-icd-libopencl1)"
   have_lib libgomp.so.1; _c $? "GNU OpenMP runtime (libgomp.so.1; sudo apt install libgomp1)"
+  command -v curl >/dev/null
+  _c $? "curl (downloads, and the line that says the server is ready; sudo apt install curl)"
   ls /etc/OpenCL/vendors/ 2>/dev/null | grep -qi intel
   _c $? "Intel's OpenCL driver (/etc/OpenCL/vendors/intel*.icd; sudo apt install intel-opencl-icd libze-intel-gpu1, or Intel's packages for Battlemage cards: docs/linux-port.md)"
   for n in /dev/dri/renderD*; do [ -e "$n" ] && nodes+=("$n"); done
@@ -180,15 +192,20 @@ print_check() { local rc=0; run_check || rc=1; printf '%s\n' "${CHECK_LINES[@]}"
 # size and, for large (LFS) files, its SHA-256 from the repository's own headers, checked before it takes its name
 hf_token() {
   if [ -n "${HF_TOKEN:-}" ]; then printf '%s' "$HF_TOKEN"; return; fi
-  local f="${HF_HOME:-$HOME/.cache/huggingface}/token"
+  local c=$HOME/.cache f
+  [ "${XDG_CACHE_HOME:0:1}" != / ] || c=$XDG_CACHE_HOME
+  f=${HF_TOKEN_PATH:-${HF_HOME:-$c/huggingface}/token}
   [ -f "$f" ] && tr -d '[:space:]' < "$f"
+}
+# curl with the token, if there is one, as a header read from a file descriptor
+hf_curl() {
+  local tok; tok=$(hf_token)
+  if [ -n "$tok" ]; then curl -H @<(printf 'Authorization: Bearer %s\n' "$tok") "$@"; else curl "$@"; fi
 }
 # hf_head REPO REV FILE: the headers of the file's first answer (not followed), lower-cased names
 hf_head() {
-  local tok a=(-sS -I --max-time 60 --noproxy '' -A 'inferzero-launcher')
-  tok=$(hf_token)
-  [ -n "$tok" ] && a+=(-H "Authorization: Bearer $tok")
-  curl "${a[@]}" "https://huggingface.co/$1/resolve/$2/$3" 2>/dev/null | tr -d '\r' | sed 's/^\([^:]*\):/\L\1:/'
+  local a=(-sS -I --max-time 60 --noproxy '' -A 'inferzero-launcher')
+  hf_curl "${a[@]}" "https://huggingface.co/$1/resolve/$2/$3" 2>/dev/null | tr -d '\r' | sed 's/^\([^:]*\):/\L\1:/'
 }
 hdr() { sed -n "s/^$1: *//p" | head -1 | tr -d '"'; }
 
@@ -200,10 +217,8 @@ safe_rel() {  # a repository path that stays inside the snapshot (no .., no abso
 # hf_moved REPO REV FILE: where the repository keeps FILE now, if it is not at its path but exactly one file there has
 # its name (Unsloth moved Muse Glimmer's drafter into a folder, #287); nothing otherwise
 hf_moved() {
-  local tok a=(-sS --fail --max-time 60 -A 'inferzero-launcher') hits
-  tok=$(hf_token)
-  [ -n "$tok" ] && a+=(-H "Authorization: Bearer $tok")
-  hits=$(curl "${a[@]}" "https://huggingface.co/api/models/$1/tree/$2?recursive=true" 2>/dev/null |
+  local a=(-sS --fail --max-time 60 -A 'inferzero-launcher') hits
+  hits=$(hf_curl "${a[@]}" "https://huggingface.co/api/models/$1/tree/$2?recursive=true" 2>/dev/null |
     grep -oE '"path": *"[^"]*"' | sed 's/^"path": *"//; s/"$//' |
     awk -v n="${3##*/}" '{ l = $0; sub(/.*\//, "", l) } l == n')
   [ -n "$hits" ] && [ "$(printf '%s\n' "$hits" | wc -l)" -eq 1 ] && safe_rel "$hits" && printf '%s' "$hits"
@@ -212,7 +227,7 @@ hf_moved() {
 # hf_get REPO FILE...: downloads into the cache; prints the snapshot folder on the last line
 hf_get() {
   local repo=$1; shift
-  local h commit f size sha snap dst part have tok need=0 free
+  local h commit f size sha snap dst part have need=0 free
   h=$(hf_head "$repo" main "$1")
   commit=$(printf '%s\n' "$h" | hdr x-repo-commit)
   if [ -z "$commit" ]; then
@@ -241,7 +256,7 @@ hf_get() {
     [ -n "$size" ] || { err "$repo has no file $f"; return 1; }
     SIZE[$f]=$size; SHA[$f]=$sha
     dst="$snap/$f"; have=0
-    if [ -f "$dst" ]; then have=$(stat -c %s "$dst"); elif [ -f "$dst.part" ]; then have=$(stat -c %s "$dst.part"); fi
+    if [ -f "$dst" ]; then have=$(stat -Lc %s "$dst"); elif [ -f "$dst.part" ]; then have=$(stat -c %s "$dst.part"); fi
     [ "$have" -lt "$size" ] && need=$((need + size - have))
   done
   free=$(df -PB1 "$snap" 2>/dev/null | awk 'NR == 2 { print $4 }')
@@ -250,11 +265,10 @@ hf_get() {
     return 1
   fi
   [ "$need" -gt 0 ] && awk -v n="$need" -v f="${free:-0}" 'BEGIN { printf "    %.1f GB to download (%.1f GB free)\n", n / 1e9, f / 1e9 }' >&2
-  tok=$(hf_token)
   for f in "$@"; do
     dst="$snap/$f"; part="$dst.part"; size=${SIZE[$f]}
     mkdir -p "$(dirname "$dst")"
-    if [ -f "$dst" ] && [ "$(stat -c %s "$dst")" = "$size" ]; then err "    $f is there"; continue; fi
+    if [ -f "$dst" ] && [ "$(stat -Lc %s "$dst")" = "$size" ]; then err "    $f is there"; continue; fi
     # (one download of a file at a time: a second one writing the same .part appended its bytes to the first's, a
     #  16.67 GB file grew to 17.8 GB and was downloaded again from nothing, 2026-11-21. flock on <file>.part.lock,
     #  let go when the process ends, however it ends; without flock, no lock)
@@ -280,8 +294,7 @@ hf_get() {
         a=(-L --fail --speed-limit 1 --speed-time 120 --progress-bar -A 'inferzero-launcher' -o "$part")
         [ "$have" -gt 0 ] && a+=(-C "$have")
         [[ "${ARC_HF_RATE:-}" =~ ^[0-9]+[KkMmGg]?$ ]] && a+=(--limit-rate "$ARC_HF_RATE")
-        [ -n "$tok" ] && a+=(-H "Authorization: Bearer $tok")
-        code=0; curl "${a[@]}" "https://huggingface.co/$repo/resolve/$commit/${AT[$f]}" || code=$?
+        code=0; hf_curl "${a[@]}" "https://huggingface.co/$repo/resolve/$commit/${AT[$f]}" || code=$?
         [ "$code" -eq 0 ] && break
         # (22: --fail's HTTP error, such as a 401 / 404: trying again does not help)
         { [ "$code" -eq 22 ] || [ "$try" -eq 6 ]; } && break
@@ -317,7 +330,9 @@ download() {  # KEY YES
   dr=$(m_field "$key" 8); df=$(m_field "$key" 9); xr=$(m_field "$key" 10); xf=$(m_field "$key" 11); xi=$(m_field "$key" 12)
   command -v curl >/dev/null || { err "curl not found (sudo apt install curl)"; return 1; }
   if [ "$yes" != 1 ]; then
-    local ans; read -r -p "Download $name (~$gb GB) into $(hub_dir)? [y/N] " ans || return 1
+    local ans disk; disk=$(m_field "$key" 4)
+    [ -z "$disk" ] || say "with the expert file the first start writes it takes about $disk GB of disk in all"
+    read -r -p "Download $name (~$gb GB) into $(hub_dir)? [y/N] " ans || return 1
     [ "${ans,,}" = y ] || return 1
   fi
   own=()
@@ -354,9 +369,12 @@ port_busy() {  # HOST PORT: something already answers there (another server woul
 # same output or KL ...) and the choices in options.json, the same file zero-server.ps1 keeps on Windows
 # ({"copy_draft": "on", "xcpu": "off", "budget": "12"}; an option not in it keeps the engine's default). An env option
 # goes into the server's environment, a flag onto its command line; --install-service writes both into the unit
+# (both folders absolute: serverz runs in the package folder)
+case "${ARC_DATA_DIR:-/}" in /*) ;; *) export ARC_DATA_DIR="$PWD/$ARC_DATA_DIR";; esac
 STATE_DIR=${ARC_DATA_DIR:-$HOME/.inferzero}
 # (the server's log: <logs folder>/server.log, earlier runs next to it (src/server_log.h); --log-dir or ARC_LOG_DIR)
 LOG_DIR=${ARC_LOG_DIR:-}
+case "${LOG_DIR:-/}" in /*) ;; *) LOG_DIR="$PWD/$LOG_DIR";; esac
 logs_dir() { printf '%s' "${LOG_DIR:-$STATE_DIR/logs}"; }
 OPT_TSV="$ROOT/scripts/options.tsv"
 declare -A OPTC=()
@@ -367,13 +385,21 @@ opt_col() {  # ID COLUMN: that option's field, by the header's column name
   awk -F'\t' -v id="$1" -v col="$2" 'NR == 1 { for (i = 1; i <= NF; i++) if ($i == col) c = i; next }
     $1 == id { if (c) print $c; exit }' "$OPT_TSV" | tr -d '\r'
 }
-opt_load() {  # options.json into OPTC (a flat object of strings: split on commas and braces, then "key": "value")
+# options.json into OPTC (a flat object of strings or bare numbers and words: split on commas and braces, then
+# "key": "value")
+opt_load() {
   OPTC=()
   local f="$STATE_DIR/options.json" k v
   [ -f "$f" ] || return 0
   while IFS=$'\t' read -r k v; do
     [ -n "$k" ] && OPTC[$k]=$v
-  done < <(tr ',{}' '\n\n\n' < "$f" | sed -n 's/^[[:space:]]*"\([^"\\]*\)"[[:space:]]*:[[:space:]]*"\([^"\\]*\)"[[:space:]]*$/\1\t\2/p')
+  # (a line: "key": "value" or "key": value)
+  done < <(tr ',{}' '\n\n\n' < "$f" | sed -nE \
+    's/^[[:space:]]*"([^"\\]*)"[[:space:]]*:[[:space:]]*("([^"\\]*)"|([A-Za-z0-9.+-]+))[[:space:]]*$/\1\t\3\4/p')
+  # (cut short or edited wrongly: what can be read counts, and the next change writes the file anew)
+  if [ "$(tr -d '[:space:]' < "$f" | tail -c 1)" != "}" ] && cp -f "$f" "$f.bad" 2>/dev/null; then
+    err "zero-launcher: $f is not complete: some choices may be missing (a copy is kept: $f.bad)"
+  fi
 }
 opt_save() {  # OPTC to options.json (atomic: a stopped write never leaves half a file)
   local f="$STATE_DIR/options.json" tmp k first=1
@@ -404,10 +430,16 @@ opt_effect() {  # the choices as OPT_ENV (NAME=value), OPT_FLAGS (serverz argume
   OPT_ENV=(); OPT_FLAGS=(); OPT_WORDS=()
   local id c kind name on off title v
   for id in $(printf '%s\n' "${!OPTC[@]}" | sort); do
+    # (--budget N, off or auto, or the menu's: the saved one is not used)
+    [ "$id" = budget ] && { [ -n "${BUDGET:-}" ] || [ "${BUDGET_AUTO:-0}" = 1 ]; } && ! extra_has --budget && continue
     opt_known "$id" || continue  # (a choice for an option no longer in the catalog: left out)
     # (a catalog model's start: an option that does not apply to it is left out, as the menu greys it; the
     #  Researcher's review of df7379c)
-    if [ "${SW_SKIP:-0}" = 1 ] && [ -n "${CT_title[$id]+x}" ] && [ -n "$(sw_reason "$id")" ]; then continue; fi
+    if [ "${SW_SKIP:-0}" = 1 ] && [ -n "${CT_title[$id]+x}" ]; then
+      sw_reason_v "$id"
+      # (lspci's guess of the PC does not take out what this command line asks for: cli_check only warned)
+      if [ -n "$SW_WHY" ] && ! { [ "$SW_KIND" = pc ] && [[ " ${CLI_ON[*]} " == *" $id "* ]]; }; then continue; fi
+    fi
     c=${OPTC[$id]}; kind=$(opt_col "$id" kind); name=$(opt_col "$id" name)
     on=$(opt_col "$id" on); off=$(opt_col "$id" off); title=$(opt_col "$id" title)
     if [ "$c" = off ]; then
@@ -445,7 +477,10 @@ opt_menu() {  # the menu's options screen: a number to change, Enter to go back
     read -r -p $'\noption number to change (Enter: back): ' s || return 0
     [ -z "$s" ] && return 0
     mapfile -t ids < <(opt_ids)
-    if ! [[ "$s" =~ ^[0-9]+$ ]] || [ "$s" -lt 1 ] || [ "$s" -gt ${#ids[@]} ]; then say "no option \"$s\""; continue; fi
+    [[ "$s" =~ ^[0-9]{1,4}$ ]] && s=$((10#$s))
+    if ! [[ "$s" =~ ^[0-9]{1,4}$ ]] || [ "$s" -lt 1 ] || [ "$s" -gt ${#ids[@]} ]; then
+      say "no option \"$s\""; continue
+    fi
     id=${ids[$((s - 1))]}; on=$(opt_col "$id" on)
     if [[ "$on" == "<"* ]]; then
       read -r -p "$id: a value ($on), off, or Enter for the default: " c || return 0
@@ -464,10 +499,10 @@ opt_menu() {  # the menu's options screen: a number to change, Enter to go back
 # The state: SW_WORDS (the model's words: dense moe moe_std qsa flashnext mtp h8 by_layers), SW_PC (this PC's:
 # b-series alchemist
 # igpu-140t igpu-xe2 igpu-xe-lpg igpu-xe-lp multi-gpu; empty: not known, nothing greyed for the PC), SW_GPUS, SW_DRAFTING (1 when
-# Drafting is on) and the choices in OPTC
+# Drafting is on), SW_MODE (fast / balanced / precise; empty: not chosen) and the choices in OPTC
 declare -A CT_title=() CT_applies=() CT_relates=() CT_default=() CT_on=() CT_off=() CT_variant=() CT_tip=() CT_output=() CT_cost=()
 CT_IDS=()
-SW_WORDS=""; SW_PC=""; SW_GPUS=1; SW_DRAFTING=0; SW_KIND=""
+SW_WORDS=""; SW_PC=""; SW_GPUS=1; SW_DRAFTING=0; SW_MODE=""; SW_KIND=""
 cat_load() {  # the catalog into CT_* (one awk for the whole file, not one per field)
   CT_IDS=()
   [ -f "$OPT_TSV" ] || return 1
@@ -499,20 +534,7 @@ sw_list_a() {  # ARRAY LIST: sw_list's items into the array named ARRAY, without
   return 0
 }
 sw_has() { case " $1 " in *" $2 "*) return 0;; esac; return 1; }  # LIST WORD
-sw_or() {  # words joined "a, b or c"
-  local n=$# i=0 out="" w
-  for w in "$@"; do
-    i=$((i + 1))
-    if [ $i -eq 1 ]; then out=$w; elif [ $i -eq $n ]; then out+=" or $w"; else out+=", $w"; fi
-  done
-  printf '%s' "$out"
-}
-sw_mword() { case "$1" in dense) printf 'dense models';; moe) printf 'MoE models';; moe_std) printf 'standard MoE models';; qsa) printf 'QSA models';; flashnext) printf 'Flash Next';;
-  mtp) printf 'models with MTP';; h8) printf 'dense Qwen3.5 / 3.8 models';;
-    by_layers) printf 'models other than DeepSeek';; esac; }
-sw_pword() { case "$1" in b-series) printf 'Arc B-series';; alchemist) printf 'Arc A-series';; igpu-140t) printf 'Arc 140T';;
-  igpu-xe2) printf 'Lunar Lake / Panther Lake';; igpu-xe-lpg) printf 'Meteor Lake / Arrow Lake-S';; igpu-xe-lp) printf 'Iris Xe / UHD';; esac; }
-sw_title() { case "$1" in mtp) printf 'Drafting';; gpus2) printf '2 or more GPUs';; *) printf '%s' "${CT_title[$1]:-$1}";; esac; }
+sw_title() { sw_title_v "$1"; printf '%s' "$SW_T"; }
 sw_value() { [[ "${CT_on[$1]}" == "<"* ]]; }  # (a value option, such as budget: not a switch)
 sw_default() {  # on / off, or auto when the engine picks it by the PC or the model
   local d=${CT_default[$1]}
@@ -522,7 +544,8 @@ sw_default() {  # on / off, or auto when the engine picks it by the PC or the mo
 }
 sw_on_v() {  # ID: sw_on's answer in SW_ONV, without a subshell
   SW_ONV=""
-  case "$1" in mtp) SW_ONV=$SW_DRAFTING; return;; gpus2) [ "$SW_GPUS" -ge 2 ] && SW_ONV=1 || SW_ONV=0; return;; esac
+  case "$1" in mtp) SW_ONV=$SW_DRAFTING; return;; gpus2) [ "$SW_GPUS" -ge 2 ] && SW_ONV=1 || SW_ONV=0; return;;
+    fast) case "$SW_MODE" in fast) SW_ONV=1;; '') ;; *) SW_ONV=0;; esac; return;; esac  # (no mode chosen yet: neither)
   if [ -n "${OPTC[$1]+x}" ]; then [ "${OPTC[$1]}" = off ] && SW_ONV=0 || SW_ONV=1; return; fi
   local d=${CT_default[$1]}
   if [[ "$d" =~ ^off([^a-z]|$) ]]; then SW_ONV=0
@@ -548,8 +571,10 @@ sw_names_v() {  # KIND WORD...: the words' names joined "a, b or c" in SW_NAMES,
   for w in "$@"; do
     i=$((i + 1))
     if [ "$kind" = m ]; then
-      case "$w" in dense) nm='dense models';; moe) nm='MoE models';; moe_std) nm='standard MoE models';; qsa) nm='QSA models';; flashnext) nm='Flash Next';;
-        mtp) nm='models with MTP';; h8) nm='dense Qwen3.5 / 3.8 models';; by_layers) nm='models other than DeepSeek';;
+      case "$w" in dense) nm='dense models';; moe) nm='MoE models';;
+        moe_std) nm='standard MoE models';; qsa) nm='QSA models';;
+        flashnext) nm='Flash Next';; qwen4) nm='Qwen4';; mtp) nm='models with MTP';;
+        h8) nm='dense Qwen3.5 / 3.8 models';; by_layers) nm='models other than DeepSeek';;
           *) nm=$w;; esac
     else
       case "$w" in b-series) nm='Arc B-series';; alchemist) nm='Arc A-series';; igpu-140t) nm='Arc 140T';;
@@ -559,13 +584,18 @@ sw_names_v() {  # KIND WORD...: the words' names joined "a, b or c" in SW_NAMES,
   done
   SW_NAMES=$out
 }
-sw_title_v() { case "$1" in mtp) SW_T='Drafting';; gpus2) SW_T='2 or more GPUs';; *) SW_T=${CT_title[$1]:-$1};; esac; }
+sw_title_v() {
+  case "$1" in
+    mtp) SW_T='Drafting';; gpus2) SW_T='2 or more GPUs';; fast) SW_T='the Fast mode';;
+    *) SW_T=${CT_title[$1]:-$1};;
+  esac
+}
 sw_reason_v() {  # ID: sw_reason's reason in SW_WHY (empty: it applies) and its rule in SW_KIND, in this shell
   local id=$1 ap=() mw=() pw=() rel=() w e t multi=0 any
   SW_KIND=""; SW_WHY=""
   sw_list_a ap "${CT_applies[$id]}"
   for w in "${ap[@]}"; do
-    case "$w" in dense|moe|moe_std|qsa|flashnext|mtp|h8|by_layers) mw+=("$w");;
+    case "$w" in dense|moe|moe_std|qsa|flashnext|qwen4|mtp|h8|by_layers) mw+=("$w");;
       b-series|alchemist|igpu-140t|igpu-xe2|igpu-xe-lpg|igpu-xe-lp) pw+=("$w");; multi-gpu) multi=1;; esac
   done
   if [ ${#mw[@]} -gt 0 ]; then
@@ -653,6 +683,7 @@ sw_pc_kinds() {  # this PC's words, from the PCI IDs and names of its Intel GPUs
       [[ "$id" == 7d* ]] && k+=" igpu-xe-lpg" || k+=" igpu-xe-lp"  #  above gets no kind, as before; the Researcher's review)
     fi
   done <<< "$names"
+  SW_NDISC=$discrete  # (sw_discrete)
   [ $discrete -gt 1 ] && k+=" multi-gpu"
   # (multi-same: those cards all of one PCI device ID, the only ones tensor parallel takes together)
   #  (the discrete cards' IDs as the loop found them, by ID or by name: an unnamed "Device [8086:e211]" counts too)
@@ -684,6 +715,10 @@ is_inkling() {  # FILE: an Inkling 2 GGUF (by its name, or general.architecture 
   case "${1##*/}" in [Ii][Nn][Kk][Ll][Ii][Nn][Gg]*) return 0;; esac
   LC_ALL=C head -c 65536 "$1" 2>/dev/null | LC_ALL=C grep -aqE 'general\.architecture.{12}inkling2'
 }
+is_spark() {  # FILE: a Spark-X2.6 GGUF (by its name, or general.architecture in its header)
+  case "${1##*/}" in [Ss]park-[Xx]*) return 0;; esac
+  LC_ALL=C head -c 65536 "$1" 2>/dev/null | LC_ALL=C grep -aqE 'general\.architecture.{12}spark2_5'
+}
 dspark_family() {  # NAME: the model a drafter is for (dspark-Inkling-2-Mini-Q8_0.gguf -> Inkling-2-Mini)
   local s=${1##*/}; s=${s%.[Gg][Gg][Uu][Ff]}; s=${s#[Dd][Ss][Pp][Aa][Rr][Kk]-}
   printf '%s' "$s" | sed -E 's/-(UD-)?([Ii]?[Qq][0-9].*|[Bb][Ff]16.*|[Ff]16.*|[Ff]32.*|MXFP4.*|NVFP4.*)$//'
@@ -692,8 +727,10 @@ dspark_in() {  # DIR DEPTH: the first dspark-*.gguf in DIR (files or the cache's
   [ -d "$1" ] || return 1
   find "$1" -maxdepth "$2" -iname 'dspark-*.gguf' \( -type f -o -type l \) 2>/dev/null | LC_ALL=C sort | head -n 1 | grep .
 }
-dspark_pick() {  # MODEL FILE: DSPARK_FILE from --dspark (auto, off or a file); MTP off for Inkling 2
-  DSPARK_FILE=""
+# DSPARK_FILE from --dspark (auto, off or a file) and the server's option for it; MTP off for Inkling 2. Spark-X2.6's
+# DSpark drafter is a GGUF of the DFlash2 kind: serverz finds it beside the model with --mtp, a file goes in as --dflash
+dspark_pick() {  # MODEL FILE
+  DSPARK_FILE=""; DSPARK_OPT=--dspark
   if is_inkling "$1"; then
     # (Inkling 2 has no MTP block, and its engine refuses --mtp: it drafts with its DSpark drafter)
     [ "$MTP" = 1 ] && { say "note: Inkling 2 has no MTP block: --mtp left out (it drafts with its DSpark drafter)"; MTP=0; }
@@ -703,8 +740,14 @@ dspark_pick() {  # MODEL FILE: DSPARK_FILE from --dspark (auto, off or a file); 
             else DSPARK_FILE=""; say "no DSpark drafter (dspark-*.gguf) next to the model: no drafting (--dspark FILE gives one)"; fi;;
       *) DSPARK_FILE=$DSPARK;;
     esac
+  elif is_spark "$1"; then
+    case "$DSPARK" in
+      off) MTP=0;;
+      auto) ;;
+      *) DSPARK_FILE=$DSPARK; DSPARK_OPT=--dflash;;
+    esac
   elif [ "$DSPARK" != auto ] && [ "$DSPARK" != off ]; then
-    err "zero-launcher: --dspark: the DSpark drafter is Inkling 2's; $1 is not Inkling 2"; return 1
+    err "zero-launcher: --dspark: Inkling 2 and Spark-X2.6 have a DSpark drafter; $1 has none"; return 1
   fi
   return 0
 }
@@ -760,9 +803,16 @@ tui_cache() {
 # shellcheck source=scripts/launcher-gpus.sh
 if [ -f "$ROOT/scripts/launcher-gpus.sh" ]; then . "$ROOT/scripts/launcher-gpus.sh"
 else GL_N=0; gl_list() { return 1; }; gl_ready() { return 0; }; gl_tick_plan() { return 1; }; fi
-tui_cut_v() { local s=$1 n=$2; if [ ${#s} -le "$n" ]; then printf -v TUI_CUT '%-*s' "$n" "$s"; else TUI_CUT="${s:0:$((n - 1))}~"; fi; }  # (tui_cut into TUI_CUT)
+# TEXT WIDTH: padded or cut, into TUI_CUT
+tui_cut_v() {
+  local s=$1 n=$2
+  if [ ${#s} -le "$n" ]; then printf -v TUI_CUT '%-*s' "$n" "$s"; else TUI_CUT="${s:0:$((n - 1))}~"; fi
+}
 # the modes of a model that has more than one (serverz --mode, docs/design-three-modes.md); none is chosen for the user
-m_modes() { sw_has "${TUI_WORDS[$1]-$(m_words "$1")}" flashnext && printf 'fast balanced precise'; }  # KEY
+m_modes() {  # KEY
+  if [ "$1" = nb3b ]; then printf 'balanced precise'; return 0; fi  # (Nanbeige4.3: its fast mode is the balanced one)
+  sw_has "${TUI_WORDS[$1]-$(m_words "$1")}" flashnext && printf 'fast balanced precise'
+}
 mode_text() {  # MODE: what it is
   case "$1" in
     fast) printf 'the fastest; less exact, most of all on code and tables';;
@@ -790,15 +840,15 @@ mode_pick() {  # KEY
   MODE=${TUI_MODE[$1]:-}
   if [ -n "$MODE" ]; then say "mode: $MODE, as chosen before (--mode changes it)"; return 0; fi
   if [ "$YES" = 1 ] || ! [ -t 0 ] || ! [ -t 1 ]; then
-    say "mode: the model's default (--mode fast, balanced or precise)"; return 0
+    say "mode: the model's default (--mode ${ms// /, })"; return 0
   fi
   say ""; say "Mode, speed against accuracy:"
   for s in $ms; do printf '  %-9s %s\n' "$s" "$(mode_text "$s")"; done
   while :; do
     read -r -p "Which one? " s || return 130
     s=${s,,}
-    case "$s" in f|fast) MODE=fast;; b|balanced) MODE=balanced;; p|precise) MODE=precise;;
-      *) say "fast, balanced or precise"; continue;; esac
+    case "$s" in f|fast) MODE=fast;; b|balanced) MODE=balanced;; p|precise) MODE=precise;; *) MODE="";; esac
+    [[ -n "$MODE" && " $ms " == *" $MODE "* ]] || { MODE=""; say "one of: ${ms// /, }"; continue; }
     TUI_MODE[$1]=$MODE; tui_mem_save; return 0
   done
 }
@@ -822,6 +872,7 @@ tui_state() {  # KEY: SW_* for that model with its Drafting
   if [ "$GL_N" -ge 2 ]; then gl_load "$k"; GPUS=${#GL_SEL[@]}; fi
   if [ -n "${TUI_WORDS[$k]+x}" ]; then SW_WORDS=${TUI_WORDS[$k]}; else SW_WORDS=$(m_words "$k"); fi; SW_GPUS=$GPUS; [ "$SW_GPUS" -ge 1 ] 2>/dev/null || SW_GPUS=1
   [ "${TUI_DRAFT[$k]:-${TUI_DDEF[$k]-$(tui_draft_default "$k")}}" = off ] && SW_DRAFTING=0 || SW_DRAFTING=1
+  SW_MODE=${MODE:-${TUI_MODE[$k]:-}}
   # (the reasons against a split; the layer split's as for two cards of the list, whatever is ticked)
   if [ "$GL_N" -ge 2 ]; then
     local g=$SW_GPUS p=$SW_PC; [ "$SW_GPUS" -ge 2 ] || SW_GPUS=2
@@ -831,7 +882,6 @@ tui_state() {  # KEY: SW_* for that model with its Drafting
     gl_reasons "$SW_WHY"; gl_split
   fi
 }
-tui_cut() { local s=$1 n=$2; [ ${#s} -le "$n" ] && printf '%-*s' "$n" "$s" || printf '%s~' "${s:0:$((n - 1))}"; }
 tui_wrap() { printf '%s\n' "$1" | fold -s -w "${2:-78}" | sed 's/^/ /'; }  # TEXT [WIDTH]
 tui_items() {  # KEY: the right pane's items: the summary and Advanced; open, every option (the ones that do not apply folded)
   local k=$1 id why
@@ -863,8 +913,7 @@ tui_items() {  # KEY: the right pane's items: the summary and Advanced; open, ev
   [ $TUI_NA -gt 0 ] && TUI_ITEMS+=(na)
   return 0
 }
-tui_item_line() { tui_item_line_v "$@"; printf '%s' "$TUI_LINE"; }  # KEY ITEM: its line in the right pane (44 columns)
-tui_item_line_v() {  # KEY ITEM: tui_item_line's line in TUI_LINE, without a subshell (the draw's rows, #81)
+tui_item_line_v() {  # KEY ITEM: its line in the right pane, in TUI_LINE (no subshell: the draw's rows, #81)
   local k=$1 it=$2 why c d w out="" l
   case "$it" in
     mode)
@@ -898,10 +947,10 @@ tui_item_line_v() {  # KEY ITEM: tui_item_line's line in TUI_LINE, without a sub
     s_gpu) if [ "$GL_N" -ge 2 ]; then gl_sum; TUI_LINE=$GL_ROW
       elif [ "${GPUS:-0}" -gt 1 ]; then TUI_LINE="GPUs: the model split over $GPUS"
       else TUI_LINE="GPU: ${TUI_GPU:-the Intel GPU}"; fi;;
-    s_mem) case "${BUDGET:-}" in
+    s_mem) tui_budget_v; case "$TUI_B" in
              off) TUI_LINE='Decoded weights kept: off (less memory)';;
              '') TUI_LINE='Decoded weights kept: as many as fit';;
-             *) TUI_LINE="Decoded weights kept: up to $BUDGET GiB";;
+             *) TUI_LINE="Decoded weights kept: up to $TUI_B GiB";;
            esac;;
     s_pick)
       d=${TUI_DRAFT[$k]:-${TUI_DDEF[$k]-$(tui_draft_default "$k")}}
@@ -912,7 +961,7 @@ tui_item_line_v() {  # KEY ITEM: tui_item_line's line in TUI_LINE, without a sub
     ctx) TUI_LINE="Context  ${CTX:-Automatic}"; [ "${CTX:-auto}" != auto ] || TUI_LINE="Context  Automatic"
       if [ "${CTX:-auto}" = auto ] && [ "$GL_N" -ge 2 ]; then gl_sum
       [ -z "$GL_CTX" ] || TUI_LINE+=": $GL_CTX tokens, the largest that fits"; fi;;
-    budget) TUI_LINE="Decoded weights kept  ${BUDGET:-auto}";;
+    budget) tui_budget_v; TUI_LINE="Decoded weights kept  ${TUI_B:-auto}";;
     api) [ "${API_ONLY:-0}" = 1 ] && TUI_LINE='[x] API only (no web UI)' || TUI_LINE='[ ] API only (no web UI)';;
     gpus) if [ "${TUI_NDISC:-0}" -lt 2 ]; then TUI_LINE='[-] GPUs  needs 2 or more GPUs'; else TUI_LINE="GPUs  $([ "${GPUS:-0}" -gt 1 ] && printf '%s' "$GPUS" || printf 1) of $TUI_NDISC"; fi;;
     # (the a key itself only in the keys line at the bottom: it was in both places, #81, d-dorok)
@@ -973,6 +1022,11 @@ tui_tip() {  # KEY ITEM: the focused item's tip, for the lines under the lists
     *) printf '%s: %s %s' "${CT_title[$2]}" "${CT_tip[$2]}" "$(sw_tipline "$2")";;
   esac
 }
+# the decoded weights kept as this start has them, in TUI_B: the menu's or --budget's, else the saved one
+tui_budget_v() {
+  TUI_B=${BUDGET:-}
+  [ -n "$TUI_B" ] || [ "${BUDGET_AUTO:-0}" = 1 ] || TUI_B=${OPTC[budget]:-}
+}
 tui_changed() {  # KEY: what was changed from the defaults
   local k=$1 x=() id c
   local dd=${TUI_DDEF[$k]-$(tui_draft_default "$k")}  # (cached: #81)
@@ -986,7 +1040,7 @@ tui_changed() {  # KEY: what was changed from the defaults
     elif [ "$c" = off ]; then x+=("${CT_title[$id]}: off"); else x+=("${CT_title[$id]}"); fi
   done
   [ -n "${CTX:-}" ] && [ "$CTX" != auto ] && x+=("Context: $CTX")
-  [ -n "${BUDGET:-}" ] && x+=("Decoded weights kept: $BUDGET")
+  tui_budget_v; [ -n "$TUI_B" ] && x+=("Decoded weights kept: $TUI_B")
   [ "${API_ONLY:-0}" = 1 ] && x+=("API only")
   [ -n "${CHUNK:-}" ] && x+=("Prompt chunk: $CHUNK")
   [ "$GL_N" -lt 2 ] && [ "${GPUS:-0}" -gt 1 ] && x+=("$GPUS GPUs")
@@ -1004,7 +1058,7 @@ tui_changed_item() {  # KEY ITEM: 0 when the item differs from its default
     img) [ "${TUI_IMG[$k]:-1}" = 0 ];;
     attn) [ -n "${OPTC[qsa]+x}" ];;
     ctx) [ -n "${CTX:-}" ] && [ "$CTX" != auto ];;
-    budget) [ -n "${BUDGET:-}" ];;
+    budget) tui_budget_v; [ -n "$TUI_B" ];;
     api) [ "${API_ONLY:-0}" = 1 ];;
     gpus) [ "${GPUS:-0}" -gt 1 ];;
     chunk) [ -n "${CHUNK:-}" ];;
@@ -1022,7 +1076,6 @@ tui_keys_line() {  # WIDTH: the keys, set apart: bold where the terminal has it,
   elif [ "$w" -ge 57 ]; then printf ' %s\n %s\n' "$k1" "$k2"
   else printf ' %s\n %s\n %s\n' "$b[$ud]$n move  $b[Tab]$n panes" "$b[Space]$n switch  $b[Enter]$n start" "$b[?]$n help  $b[q]$n quit$a  * changed"; fi
 }
-tui_keys_n() { if [ "$1" -ge 107 ]; then echo 1; elif [ "$1" -ge 57 ]; then echo 2; else echo 3; fi; }  # WIDTH: its lines
 # (after a toggle the list is filtered again: an option whose reason changed comes or goes, and the focus by index
 #  landed on another option, so the next Space switched that one; #81, d-dorok. The focus follows the item's id)
 tui_keep_focus() {  # ID
@@ -1045,7 +1098,8 @@ tui_draw() {
   local W=${TUI_W:-80} H=${TUI_H:-24}
   [ "$W" -lt 40 ] && W=40  # (no upper cap: the whole terminal, #81)
   local stack=0; [ "$W" -lt 80 ] && stack=1
-  local nk=${#TUI_KEYS[@]} ni=${#TUI_ITEMS[@]} keyl=1; [ "$W" -lt 107 ] && keyl=2; [ "$W" -lt 57 ] && keyl=3  # (tui_keys_n)
+  local nk=${#TUI_KEYS[@]} ni=${#TUI_ITEMS[@]} keyl=1  # (tui_keys_line's lines)
+  [ "$W" -lt 107 ] && keyl=2; [ "$W" -lt 57 ] && keyl=3
   # (the rule, the model's fields and every row without a subshell: #81 again, d-dorok on f4cd5f7)
   if [ "${TUI_SEP_W:-}" != "$W" ]; then printf -v TUI_SEP '%*s' $((W - 2)) ''; TUI_SEP=" ${TUI_SEP// /-}"; TUI_SEP_W=$W; fi
   local sep=$TUI_SEP gb=${TUI_GB[$k]-$(m_field "$k" 3)}
@@ -1134,8 +1188,12 @@ tui_toggle() {  # the focused item: Space
   local k=${TUI_KEYS[$TUI_SEL]} it=${TUI_ITEMS[$TUI_FOC]} c d w nx="" first="" take=0
   case "$it" in
     mode)
-      case "${MODE:-${TUI_MODE[$k]:-}}" in fast) TUI_MODE[$k]=balanced;; balanced) TUI_MODE[$k]=precise;;
-        *) TUI_MODE[$k]=fast;; esac
+      for w in $(m_modes "$k"); do  # (the one after the chosen, else the first)
+        [ -n "$first" ] || first=$w
+        [ "$take" = 1 ] && { nx=$w; break; }
+        [ "${MODE:-${TUI_MODE[$k]:-}}" = "$w" ] && take=1
+      done
+      TUI_MODE[$k]=${nx:-$first}
       MODE="";;  # (--mode of the command line was the first choice; the menu's counts from here)
     draft)
       c=$(tui_draft_choices "$k"); d=${TUI_DRAFT[$k]:-$(tui_draft_default "$k")}
@@ -1152,7 +1210,7 @@ tui_toggle() {  # the focused item: Space
     chunk) case "${CHUNK:-}" in '') CHUNK=512;; 512) CHUNK=1024;; 1024) CHUNK=2048;; 2048) CHUNK=4096;;
       4096) CHUNK=8192;; 8192) CHUNK=16384;; *) CHUNK="";; esac;;
     ctx) case "${CTX:-}" in ''|auto) CTX=32768;; 32768) CTX=65536;; 65536) CTX=131072;; 131072) CTX=262144;; 262144) CTX=524288;; *) CTX="";; esac;;
-    budget) case "${BUDGET:-}" in '') BUDGET=off;; *) BUDGET="";; esac;;
+    budget) tui_budget_v; if [ "$TUI_B" != off ]; then BUDGET=off; else BUDGET=""; BUDGET_AUTO=1; fi;;
     api) [ "${API_ONLY:-0}" = 1 ] && API_ONLY=0 || API_ONLY=1;;
     gpus) [ "${TUI_NDISC:-0}" -ge 2 ] || return 0; if [ "${GPUS:-0}" -ge "$TUI_NDISC" ]; then GPUS=1; elif [ "${GPUS:-0}" -le 1 ]; then GPUS=2; else GPUS=$((GPUS + 1)); fi;;
     *)
@@ -1175,7 +1233,7 @@ tui_help() {
   say "                 * next to an option: changed from its default; * next to a model: downloaded"
   say "   a             show or hide the options that do not apply"
   say "   enter         start the server with the selected model (downloads it first if needed)"
-  say "   r             reset the switches to the defaults"
+  say "   r             reset the options and the GPUs to the defaults (the Mode stays)"
   say "   c             check the system"
   say "   q             quit"
   say ""; say " The switches are kept in $STATE_DIR/options.json, the same choices as zero-server on Windows;"
@@ -1184,7 +1242,7 @@ tui_help() {
   IFS= read -rsn1 _ || true
 }
 tui() {  # returns 0 after the server ran or on q; the key to start is in TUI_START
-  local key rest saved
+  local key rest saved c
   TUI_KEYS=(); local e; for e in "${CATALOG[@]}"; do TUI_KEYS+=("${e%%|*}"); done
   TUI_SEL=0; TUI_FOC=0; TUI_PANE=models; TUI_SHOWNA=0; TUI_START=""; TUI_ADV=0
   local lp; lp=$(cat "$STATE_DIR/launcher-last" 2>/dev/null)
@@ -1225,9 +1283,15 @@ tui() {  # returns 0 after the server ran or on q; the key to start is in TUI_ST
     [ $rc -ne 0 ] && break  # (the end of the input)
     need=1
     if [ "$key" = $'\e' ]; then
-      IFS= read -rsn2 -t 0.05 rest; rc=$?
-      [ $rc -gt 128 ] && { IFS= read -rsn2 -t 0.05 rest; rc=$?; }  # (a resize inside the escape sequence: once more)
-      [ $rc -eq 0 ] || rest=""
+      # (the whole sequence, up to its letter or ~: Ctrl+Up is ESC [ 1 ; 5 A, and its 5 and A were taken as keys)
+      rest=""; c=""
+      IFS= read -rsn1 -t 0.05 c || IFS= read -rsn1 -t 0.05 c || c=""  # (a resize inside the sequence: once more)
+      rest=$c
+      if [ "$c" = "[" ] || [ "$c" = O ]; then
+        while [ ${#rest} -lt 12 ] && { IFS= read -rsn1 -t 0.05 c || IFS= read -rsn1 -t 0.05 c; }; do
+          rest+=$c; [[ "$c" == [A-Za-z~] ]] && break
+        done
+      fi
       key="ESC$rest"
     fi
     case "$key" in
@@ -1243,7 +1307,8 @@ tui() {  # returns 0 after the server ran or on q; the key to start is in TUI_ST
       a|A) local fid=${TUI_ITEMS[$TUI_FOC]:-}; TUI_NA_SET=1; [ "$TUI_SHOWNA" = 1 ] && TUI_SHOWNA=0 || TUI_SHOWNA=1
            [ "$TUI_PANE" = opts ] && tui_keep_focus "$fid";;
       r|R) local k=${TUI_KEYS[$TUI_SEL]} id; unset "TUI_DRAFT[$k]" "TUI_IMG[$k]"
-           for id in "${CT_IDS[@]}"; do sw_value "$id" || unset "OPTC[$id]"; done; CTX=""; CHUNK=""; opt_save
+           for id in "${CT_IDS[@]}"; do unset "OPTC[$id]"; done; CTX=""; CHUNK=""; BUDGET=""; BUDGET_AUTO=0
+           API_ONLY=0; GPUS=0; [ "$GL_N" -lt 2 ] || { gl_from_order "" 1; GL_SPLIT=tensor; }; opt_save
            tui_mem_save; GL_DUE=1;;
       '?') tui_help; printf '\033[H\033[J';;
       c|C) printf '\033[H\033[J'; print_check; say ""; say " Press a key to go back."; IFS= read -rsn1 _ || true; printf '\033[H\033[J';;
@@ -1299,7 +1364,7 @@ cli_check() {  # KEY
   local k=$1 id why bad=0
   [ ${#CLI_ON[@]} -gt 0 ] && [ ${#CT_IDS[@]} -gt 0 ] || return 0
   SW_WORDS=$(m_words "$k"); SW_GPUS=${GPUS:-1}; [ "$SW_GPUS" -ge 1 ] 2>/dev/null || SW_GPUS=1
-  SW_DRAFTING=$(m_field "$k" 6)
+  SW_DRAFTING=$(m_field "$k" 6); SW_MODE=$MODE
   for id in "${CLI_ON[@]}"; do
     [ -n "${CT_title[$id]+x}" ] || continue
     why=$(sw_reason "$id")
@@ -1335,8 +1400,8 @@ server_cmd() {  # PATH MTP: fills CMD (the menu's Drafting and Images: SEL_DRAFT
     both) CMD+=(--mtp);;
     *) [ "$2" = 1 ] && CMD+=(--mtp);;
   esac
-  # (Inkling 2's DSpark drafter, dspark_pick's DSPARK_FILE; one after -- wins)
-  [ -n "${DSPARK_FILE:-}" ] && ! extra_has --dspark && CMD+=(--dspark "$DSPARK_FILE")
+  # (the DSpark drafter, dspark_pick's DSPARK_FILE; one after -- wins)
+  [ -n "${DSPARK_FILE:-}" ] && ! extra_has "$DSPARK_OPT" && CMD+=("$DSPARK_OPT" "$DSPARK_FILE")
   [ "${SEL_IMG:-1}" = 0 ] && CMD+=(--no-mmproj)
   [ -n "$HOST" ] && CMD+=(--host "$HOST")
   [ -n "${MODE:-}" ] && ! extra_has --mode && CMD+=(--mode "$MODE")
@@ -1344,11 +1409,9 @@ server_cmd() {  # PATH MTP: fills CMD (the menu's Drafting and Images: SEL_DRAFT
   [ "${GPUS:-0}" -gt 1 ] && CMD+=(--gpus "$GPUS")
   opt_effect
   # (--budget / the menu's Decoded weights kept: off is --budget 0 (none kept, just in time), N a budget; it takes the
-  #  place of an options.json budget, as zero-server -BudgetGb; one after -- wins over both. The launcher pass, 2026-12-03)
+  #  place of an options.json budget, opt_effect, as zero-server -BudgetGb; one after -- wins over both. The launcher
+  #  pass, 2026-12-03)
   if [ -n "${BUDGET:-}" ] && ! extra_has --budget; then
-    local f=() i
-    for ((i = 0; i < ${#OPT_FLAGS[@]}; i++)); do [ "${OPT_FLAGS[$i]}" = --budget ] && { i=$((i + 1)); continue; }; f+=("${OPT_FLAGS[$i]}"); done
-    OPT_FLAGS=("${f[@]}")
     [ "$BUDGET" = off ] && CMD+=(--budget 0) || CMD+=(--budget "$BUDGET")
   fi
   # (--gpu-order a,b: ARC_GPU_ORDER for the server, the card of a one-GPU server or a split's order, #120)
@@ -1360,6 +1423,10 @@ server_cmd() {  # PATH MTP: fills CMD (the menu's Drafting and Images: SEL_DRAFT
 run_server() {
   local host=${HOST:-127.0.0.1} shown url pid opened=0 rc
   case "$host" in 0.0.0.0) shown=127.0.0.1;; ::) shown=::1;; *) shown=$host;; esac
+  # (a name: the server answers only to its address, so that is what is asked and shown)
+  if [ "$shown" != localhost ] && [[ "$shown" == *[!0-9a-fA-F:.]* ]]; then
+    pid=$(getent ahosts "$shown" 2>/dev/null | awk 'NR == 1 { print $1 }'); shown=${pid:-$shown}
+  fi
   case "$shown" in *:*) url="http://[$shown]:$PORT/";; *) url="http://$shown:$PORT/";; esac
   if port_busy "$host" "$PORT"; then say "port $PORT is in use (another server?): stop it, or choose another with --port"; return 4; fi  # (4, as zero-server: not 1, which Docker restarts in a loop)
   exposed "$HOST" && say "note: --host $HOST makes the server reachable from your network; it has no password of its own"
@@ -1446,7 +1513,8 @@ install_service() {
   name=$(basename "$unit" .service)
   for c in "${CMD[@]}"; do
     case "$c" in *"$nl"*|*"$cr"*) say "--install-service: a path, option or cache environment value holds a line break"; return 1;; esac
-    exec_line+="$(sq "$c") "
+    # (the program's own path: systemd expands no $ in it, so it is not doubled there)
+    if [ -z "$exec_line" ]; then exec_line="$(sq "$c" 0) "; else exec_line+="$(sq "$c") "; fi
   done
   for k in "${CACHE_ENV[@]}"; do
     v=${!k:-}
@@ -1462,9 +1530,15 @@ install_service() {
   { [ -e "$unit" ] || [ -L "$unit" ]; } && existed=1
   tmp=$(mktemp "$d/.inferzero-XXXXXX") || return 1
   # (KillMode=control-group, the default: the server's children (terminal tool, MCP servers) end with it;
-  #  WorkingDirectory: the package, where the server finds its kernels and web UI)
-  printf '[Unit]\nDescription=inferzero server\nAfter=network.target\n\n[Service]\nWorkingDirectory=%s\n%sExecStart=%s\nRestart=on-failure\nRestartSec=5\nRestartPreventExitStatus=3 4\n\n[Install]\nWantedBy=default.target\n' \
-    "$(sq "$ROOT")" "$env_lines" "${exec_line% }" > "$tmp"
+  #  WorkingDirectory: the package, where the server finds its kernels and web UI; without quotes, which systemd
+  #  does not take off there: with them it refused the whole unit. StartLimit: a server that cannot run, its port
+  #  taken for one, is not loaded again for ever)
+  { printf '[Unit]\nDescription=inferzero server\nAfter=network.target\n'
+    printf 'StartLimitIntervalSec=900\nStartLimitBurst=5\n\n'
+    printf '[Service]\nWorkingDirectory=%s\n%sExecStart=%s\nRestart=on-failure\nRestartSec=5\n' \
+      "${ROOT//%/%%}" "$env_lines" "${exec_line% }"
+    printf 'RestartPreventExitStatus=3 4\n\n[Install]\nWantedBy=default.target\n'
+  } > "$tmp"
   if [ "$REPLACE_SERVICE" = 1 ]; then
     mv -fT "$tmp" "$unit" || { rm -f "$tmp"; return 1; }  # (replaces a symlink itself, never writes through it)
   elif ! ln "$tmp" "$unit" 2>/dev/null; then  # (an atomic create that never replaces a file)
@@ -1485,11 +1559,9 @@ install_service() {
   say "(to keep it running while logged out: sudo loginctl enable-linger \$USER)"
 }
 
-# the discrete Arc cards (lspci), for best-setups.tsv's Gpus=all and gpus2same
-sw_discrete() {
-  lspci 2>/dev/null | grep -Ei 'vga|display|3d' | grep -i intel | grep -Evi 'B3[0-9]0|140V|130V|140T|Lunar|Panther|Arrow Lake|Meteor' |
-    grep -Eci 'DG2|Alchemist|A[0-9]{3}[^0-9]|Battlemage|BMG|B[0-9]{2,3}[^0-9]' || true
-}
+# the discrete Arc cards, for best-setups.tsv's Gpus=all and gpus2same: counted as sw_pc_kinds finds them, by PCI ID
+# first (a card lspci has no name for counts too)
+sw_discrete() { local SW_NDISC=0; sw_pc_kinds >/dev/null; printf '%s\n' "$SW_NDISC"; }
 # "Automatic (best measured)" (the launcher spec B, 2026-11-22): scripts/best-setups.tsv's rows for this PC and the
 # model KEY, each on a setting not chosen already (--opt / --gpus / the menu's Drafting); --no-auto: none. A row's
 # needs this launcher cannot tell (notfit: the server's memory plan) leave the row out, as the engine's default
@@ -1518,13 +1590,30 @@ best_auto() {
       k=${s%%=*}; v=${s#*=}
       case "$k" in
         Opt) if opt_known "$v" && [ -z "${OPTC[$v]+x}" ]; then OPTC[$v]=on; say "best measured: $why ($v)"; fi;;
-        Gpus) if [ "${GPUS:-0}" = 0 ] && [ "${n:-0}" -ge 2 ]; then GPUS=$([ "$v" = all ] && printf '%s' "$n" || printf '%s' "$v"); say "best measured: $why (--gpus $GPUS)"; fi;;
+        Gpus)
+          if [ "${GPUS:-0}" = 0 ] && [ -z "${GPU_ORDER:-}" ] && [ "${n:-0}" -ge 2 ]; then
+            if [ "$v" = all ]; then GPUS=$n; else GPUS=$v; fi
+            say "best measured: $why (--gpus $GPUS)"
+          fi;;
         NoMtp) if [ -z "${SEL_DRAFT:-}" ]; then SEL_DRAFT=off; say "best measured: $why (no drafting)"; fi;;
       esac
     done
   done < "$f"
 }
 
+# the Drafting and Images kept for the model in the menu, for a start outside it (as mode_pick's Mode); --mtp and
+# --dspark on the command line win
+saved_picks() {  # KEY
+  local d=${TUI_DRAFT[$1]:-}
+  if [ -z "${SEL_DRAFT:-}" ] && [ -n "$d" ] && [ "${MTP:-0}" != 1 ] && [ "$DSPARK" = auto ]; then
+    SEL_DRAFT=$d; say "drafting: $(tui_draft_label "$d"), as chosen before (the menu changes it)"
+    case " $(tui_draft_choices "$1") " in *" both "*) ;; *) [ "$d" = mtp ] && SEL_DRAFT=both;; esac  # (as tui's)
+  fi
+  if [ -z "${SEL_IMG:-}" ] && [ "${TUI_IMG[$1]:-1}" = 0 ]; then
+    SEL_IMG=0; say "images: off, as chosen before (the menu changes it)"
+  fi
+  return 0
+}
 start_key() {  # KEY: download if needed, then the server or the unit
   local key=$1 path why
   if [ "$INSTALL_SERVICE" = 1 ]; then  # (refused before any download, not after several GB of it)
@@ -1532,14 +1621,17 @@ start_key() {  # KEY: download if needed, then the server or the unit
     service_unit >/dev/null || return 1
   fi
   mode_pick "$key" || return $?  # (asked before the download too)
+  saved_picks "$key"
   path=$(model_path "$key") || { download "$key" "$YES" || return 1; path=$(model_path "$key") || return 1; }
+  # (the GPUs chosen before a download: kept again under the path the model has now)
+  [ "${GL_N:-0}" -lt 2 ] || [ "${GL_KEY:-}" != "$key" ] || gl_save "$key"
   best_auto "$key"  # (scripts/best-setups.tsv; --no-auto: none)
   [ "${SEL_DRAFT:-}" = off ] && DSPARK=off
   dspark_pick "$path" || return 1
   # (the switches' state for this model: options that do not apply to it are not passed, opt_effect)
   SW_WORDS=$(m_words "$key"); SW_GPUS=${GPUS:-1}; [ "$SW_GPUS" -ge 1 ] 2>/dev/null || SW_GPUS=1
   case "${SEL_DRAFT:-}" in off) SW_DRAFTING=0;; '') SW_DRAFTING=$(m_field "$key" 6);; *) SW_DRAFTING=1;; esac
-  SW_SKIP=1
+  SW_MODE=$MODE; SW_SKIP=1
   server_cmd "$path" "$(m_field "$key" 6)"
   SW_SKIP=0
   if [ "$INSTALL_SERVICE" = 1 ]; then install_service; else run_server; fi
@@ -1575,7 +1667,10 @@ menu() {
     o) opt_menu; menu; return $?;;
     q|'') return 0;;
   esac
-  if ! [[ "$s" =~ ^[0-9]+$ ]] || [ "$s" -lt 1 ] || [ "$s" -gt ${#keys[@]} ]; then say "no model \"$s\""; return 2; fi
+  [[ "$s" =~ ^[0-9]{1,4}$ ]] && s=$((10#$s))
+  if ! [[ "$s" =~ ^[0-9]{1,4}$ ]] || [ "$s" -lt 1 ] || [ "$s" -gt ${#keys[@]} ]; then
+    say "no model \"$s\""; return 2
+  fi
   if [ "${GPUS:-0}" = 0 ] && [ -z "${GPU_ORDER:-}" ] && gl_list; then gl_ask "${keys[$((s - 1))]}" || return $?; fi
   start_key "${keys[$((s - 1))]}"
 }
@@ -1590,12 +1685,17 @@ model_dirs() {  # ADD REMOVE
     [ -d "$add" ] || { err "zero-launcher: not a folder: $add"; return 2; }
     add=$(cd "$add" && pwd -P)
     if sed 's/^\xEF\xBB\xBF//; s/[[:space:]]*$//' "$f" | grep -Fxq -- "$add"; then say "already listed: $add"
-    else printf '%s\n' "$add" >> "$f"; say "added: $add"; fi
+    else
+      [ -z "$(tail -c 1 "$f")" ] || printf '\n' >> "$f"  # (a file edited by hand, its last line without an end)
+      printf '%s\n' "$add" >> "$f"; say "added: $add"
+    fi
   fi
   if [ -n "$rm" ]; then
-    rm=${rm%/}
+    rm=${rm%/}; d=$rm
+    [ ! -d "$rm" ] || d=$(cd "$rm" && pwd -P)  # (as --add-model-dir wrote it)
     tmp=$(mktemp "$STATE_DIR/.model-dirs-XXXXXX") || return 1
-    sed 's/^\xEF\xBB\xBF//' "$f" | awk -v r="$rm" '{ t = $0; sub(/[[:space:]]+$/, "", t); sub(/\/$/, "", t); if (t != r) print }' > "$tmp"
+    sed 's/^\xEF\xBB\xBF//' "$f" | R=$rm D=$d awk '{ t = $0; sub(/[[:space:]]+$/, "", t); sub(/\/$/, "", t)
+      if (t != ENVIRON["R"] && t != ENVIRON["D"]) print }' > "$tmp"
     if cmp -s "$tmp" "$f"; then rm -f "$tmp"; say "not listed: $rm"; else mv -f "$tmp" "$f"; say "removed: $rm"; fi
   fi
   say "model folders ($f), searched with the Hugging Face cache and $STATE_DIR/models:"
@@ -1648,18 +1748,24 @@ gpu_pick() {  # MAIN_GPU, GPU_LIST, GPUS -> GPUS (the list's count) and GPU_ORDE
   [ -z "$GPU_LIST" ] || GPUS=${#order[@]}
   local IFS=,; GPU_ORDER="${order[*]}"
 }
-usage() { sed -n '2,32p' "$SELF" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,/^# the server.s options\.$/p' "$SELF" | sed 's/^# \{0,1\}//'; }
 
 main() {
   local mode="" arg_model="" arg_dl="" md_add="" md_rm=""
   PORT=8090; HOST=""; GPUS=0; NO_BROWSER=0; API_ONLY=0; YES=0; MTP=0; INSTALL_SERVICE=0; SERVICE_NAME=inferzero
   THINK=8192; SESS_GB=8; CHUNK=""; CTX=""; NO_AUTO=0  # (as zero-server's defaults on Windows: the launcher spec A2 / A3, 2026-11-22)
   MODE=""
-  REPLACE_SERVICE=0; EXTRA=(); DSPARK=auto; DSPARK_FILE=""; BUDGET=""; GPU_ORDER=""; MAIN_GPU=""; GPU_LIST=""
+  REPLACE_SERVICE=0; EXTRA=(); DSPARK=auto; DSPARK_FILE=""; BUDGET=""; BUDGET_AUTO=0
+  GPU_ORDER=""; MAIN_GPU=""; GPU_LIST=""
   local opt_args=() a no_saved=0
   opt_load
   cat_load; SW_PC=$(sw_pc_kinds)
   while [ $# -gt 0 ]; do
+    case "$1" in  # (a value left out: said, not the menu opened or the default taken)
+      --model|--download|--port|--host|--gpus|--think-budget|--session-cache-gb|--chunk|--ctx|-c|--budget|--gpu-order|\
+      --log-dir|--add-model-dir|--remove-model-dir|--service-name)
+        [ -n "${2:-}" ] || { err "zero-launcher: $1 needs a value (--help)"; return 2; };;
+    esac
     case "$1" in
       --options) mode=options;;
       --opt|--no-opt|--default-opt) [ $# -ge 2 ] || { err "zero-launcher: $1 needs an option id (--options lists them)"; return 2; }
@@ -1683,7 +1789,7 @@ main() {
       --session-cache-gb) SESS_GB=${2:-}; shift;;
       --chunk) CHUNK=${2:-}; shift;;
       --ctx|-c) CTX=${2:-}; shift;;
-      --budget) BUDGET=${2:-}; shift; [ "$BUDGET" = auto ] && BUDGET="";;
+      --budget) BUDGET=${2:-}; shift; BUDGET_AUTO=0; [ "$BUDGET" = auto ] && { BUDGET=""; BUDGET_AUTO=1; };;
       --gpu-order) GPU_ORDER=${2:-}; shift;;
       --main-gpu) MAIN_GPU=${2:-x}; shift;;  # (a missing value is "x": refused by gpu_pick)
       --log-dir) LOG_DIR=${2:-}; shift; case "$LOG_DIR" in ''|/*) ;; *) LOG_DIR="$PWD/$LOG_DIR";; esac;;  # (absolute: serverz runs in the package folder)
@@ -1773,19 +1879,22 @@ main() {
   fi
   printf '%s\n' "${CHECK_LINES[@]}" | grep '^  note  ' | sed 's/^  note  /note: /' || true
   if [ -n "$arg_model" ]; then
-    tui_mem_load  # (the mode kept for the model)
+    [ "$no_saved" = 1 ] || tui_mem_load  # (the Mode, Drafting and Images kept for the model)
     if m_known "$arg_model"; then
       case "$DSPARK" in auto|off) ;; *) sw_has "$(m_words "$arg_model")" dspark || { err "zero-launcher: --dspark: the DSpark drafter is Inkling 2's; $arg_model is not Inkling 2"; return 2; };; esac
       start_key "$arg_model"; return $?
     fi
     [ -f "$arg_model" ] || { err "zero-launcher: --model: no catalog model or file \"$arg_model\" (--list shows the keys)"; return 2; }
     dspark_pick "$arg_model" || return 2
-    server_cmd "$(readlink -f "$arg_model")" "$MTP"
+    # (absolute, but not readlink -f: a Hugging Face cache's link would lead into blobs/, away from the other parts,
+    #  the projector and the drafter beside it)
+    case "$arg_model" in /*) ;; *) arg_model="$PWD/$arg_model";; esac
+    server_cmd "$arg_model" "$MTP"
     if [ "$INSTALL_SERVICE" = 1 ]; then install_service; else run_server; fi
     return $?
   fi
   [ "$INSTALL_SERVICE" = 1 ] && { err "zero-launcher: --install-service needs --model"; return 2; }
-  if tui_ok && [ ${#CT_IDS[@]} -gt 0 ]; then tui; else tui_mem_load; menu; fi
+  if tui_ok && [ ${#CT_IDS[@]} -gt 0 ]; then tui; else [ "$no_saved" = 1 ] || tui_mem_load; menu; fi
 }
 
 # (sourced by tests/test_zero_launcher.sh for its functions; run as a program otherwise)

@@ -52,7 +52,9 @@ function Stop-Tree([int]$id) {
 
 function Show-Downloads {
   $hub = Get-HfHub
-  $drive = Get-PSDrive ((Split-Path $hub -Qualifier).TrimEnd(":")) -ErrorAction SilentlyContinue
+  # (a cache on a network share has no drive letter: no free-space line then)
+  $drive = $null
+  try { $drive = Get-PSDrive ((Split-Path $hub -Qualifier -ErrorAction Stop).TrimEnd(":")) -ErrorAction Stop } catch {}
   $W = 760
   $d = New-Object System.Windows.Forms.Form
   $d.Text = "Download models"
@@ -81,7 +83,6 @@ function Show-Downloads {
   }
   [void](Lbl ("Models from the list. Free disk space: " + $(if ($drive) { "{0:N0} GB on {1}:" -f ($drive.Free / 1GB), $drive.Name } else { "?" })) $false 0)
   $cat = New-List 190
-  $items = @()  # what each row of a list stands for
   foreach ($m in $ArcModels) {
     $have = Test-ArcHave $m $hub
     [void]$cat.Items.Add(("{0}  ({1:N1} GB){2}" -f $m.name, $m.gb, $(if ($have) { "  - already here" } else { "" })))
@@ -295,7 +296,9 @@ function Show-Downloads {
       $st.retryAt = $null  # (also during the wait after a cut connection: no further try)
       $st.paused = $true
       $pause.Text = "Continue"
-      $info.Text = "Paused: {0:N2} of {1:N2} GB. Continue goes on where it stopped (also after closing this window: Download again)." -f ([math]::Max(0, (Bytes-Now) - $st.base) / 1e9), ($st.total / 1e9)
+      $info.Text = ("Paused: {0:N2} of {1:N2} GB. Continue goes on where it stopped " +
+        "(also after closing this window: Download again).") -f
+        ([math]::Max([double]0, (Bytes-Now) - $st.base) / 1e9), ($st.total / 1e9)
     })
   # (a new limit while a download runs: stopped and started again with it, the .part files kept)
   $speed.Add_SelectedIndexChanged({ if ($st.proc -and -not $st.proc.HasExited) { Stop-Run; $t.Stop(); Read-Log; Start-Run } })

@@ -16,7 +16,7 @@
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icon.png">
-<link rel="stylesheet" href="style.css?v=2026122601">
+<link rel="stylesheet" href="style.css?v=2026122901">
 </head>
 <body>
 <a class="skip" href="#main">Skip to the content</a>
@@ -45,7 +45,7 @@
   <p class="lead">Installing takes about five minutes, plus the model's download. Nothing is installed into Windows itself: removing inferzero is deleting its folders. Check <a href="index.html#need">what you need</a> first.</p>
   <nav class="jump" aria-label="On this page">
     <a href="#install">Install</a><a href="#modes">Modes</a><a href="#trouble">Troubleshooting</a><a
-      href="#docker">Docker, Unraid and Nix</a><a href="#uninstall">Uninstall</a><a href="#apps">From your own apps</a>
+      href="#docker">Docker</a><a href="#uninstall">Uninstall</a><a href="#apps">From your own apps</a>
   </nav>
 </div>
 
@@ -91,11 +91,11 @@
     <div class="card" style="margin-top:16px" id="modes">
       <h3>Fast, Balanced or Precise</h3>
       <p>Qwen4 35B-A3B and Qwen3.8 Flash Next can run in three modes. The launcher asks which one you want, once for
-        each model, and the web UI's model menu changes it later.</p>
+        each model, and the web UI's model menu changes it later. NemoChonk has two, Fast and Precise.</p>
       <ul>
-        <li><b>Fast</b> reads prompts about 1.7 times as fast. Less exact on code and tables.</li>
-        <li><b>Balanced</b> is nearly as exact as Precise, faster, and takes less memory. Pi uses it by default. Its
-          accuracy on Flash Next is not measured yet.</li>
+        <li><b>Fast</b> reads prompts 1.3 to 2 times as fast as Balanced, by the GPU. Less exact on code and
+          tables.</li>
+        <li><b>Balanced</b>, the default, is nearly as exact as Precise, faster, and takes less memory.</li>
         <li><b>Precise</b> is the closest to the full-precision model, and the slowest.</li>
       </ul>
       <p>On the command line: <code>--mode fast</code>, <code>--mode balanced</code> or <code>--mode precise</code>
@@ -123,7 +123,7 @@
           -</code>).</li>
       </ul>
     </div>
-    <h3 class="sub" id="docker">Docker, Unraid and Nix</h3>
+    <h3 class="sub" id="docker">Docker</h3>
     <div class="steps">
       <div class="card">
         <h3>Docker (Linux)</h3>
@@ -140,17 +140,6 @@ docker compose logs -f</pre>
           Dockerfile could take the kit instead of the server package; 2026.12.21.03 fixed it (<a
           href="https://github.com/rizagp/inferzero/issues/248">#248</a>), so build the image from that release or a
           newer one.</p>
-      </div>
-      <div class="card">
-        <h3>Unraid</h3>
-        <p>Use the Docker files above: <code>compose.yaml</code> ran on Unraid with an Arc B580 (tenken, <a href="https://github.com/rizagp/inferzero/issues/40">#40</a>) and with Arc Pro B50s (catduckgnaf, <a href="https://github.com/rizagp/inferzero/issues/124">#124</a>). If the GPU runtime cannot start in the container, <code>compose.yaml</code> has a comment with the two settings a B580 owner on Unraid needed.</p>
-        <p class="note">For several GPUs on Unraid, see <a href="multi-gpu.html#p2pdma">P2PDMA</a>: Unraid's stock kernel lacks it.</p>
-      </div>
-      <div class="card" id="nix">
-        <h3>Nix and NixOS</h3>
-        <p>A community flake kept by That1LinuxGuy, not by this project: <a href="https://github.com/That1LinuxGuy/inferzero-nix">inferzero-nix</a>. It builds inferzero from this repository's source and installs the server, <code>runz</code>, the kernels and the chat page (x86_64 Linux):</p>
-<pre>nix run github:That1LinuxGuy/inferzero-nix -- --help</pre>
-        <p class="note">Its README shows how to add it to your own flake for a lasting install. It follows our source through its <code>flake.lock</code>, so it can trail the latest release by a little. The terminal menu (<code>zero-launcher.sh</code>) is not part of it: start <code>serverz</code> with a model yourself. We don't test it here; results and problems go to its repository (<a href="https://github.com/rizagp/inferzero/pull/85">#85</a>).</p>
       </div>
     </div>
     <h3 class="sub" id="uninstall">Uninstall cleanly</h3>
@@ -192,7 +181,7 @@ docker compose logs -f</pre>
 
 <footer>
   <div class="wrap">
-    <div>inferzero · Apache 2.0 · <span class="mono">release 2026.12.28.01</span><br>An independent project, not made or
+    <div>inferzero · Apache 2.0 · <span class="mono">release 2026.12.31.02</span><br>An independent project, not made or
       endorsed by Intel. Intel and Arc are trademarks of Intel Corporation or its subsidiaries.</div>
     <div><a href="https://github.com/rizagp/inferzero">GitHub</a> · <a href="https://github.com/rizagp/inferzero/releases">Releases</a> · <a href="https://github.com/rizagp/inferzero/blob/main/USAGE.md">Usage guide</a> · <a href="https://github.com/rizagp/inferzero/blob/main/CHANGELOG.md">Changelog</a> · <a href="help.html#sponsor">Sponsor</a></div>
   </div>

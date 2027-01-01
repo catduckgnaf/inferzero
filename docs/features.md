@@ -3,8 +3,8 @@
 A tour of what inferzero does well, what each feature is for, how to use it, and what it measured. The numbers
 come from [before-after.md](before-after.md) (how each was measured) and the [CHANGELOG](../CHANGELOG.md); the
 test laptop is a Core Ultra 5 125H (Arc iGPU, no XMX) with 32 GB of RAM; numbers from other GPUs name the card and
-come from their owners' runs. The step-by-step guide is [USAGE.md](../USAGE.md). Speed by date:
-[speed-progress.md](speed-progress.md).
+come from their owners' runs. The step-by-step guide is [USAGE.md](../USAGE.md). Every change
+with its numbers: [before-after.md](before-after.md); tuning: [tuning.md](tuning.md).
 
 ## 1. Fast prompts on an iGPU
 
@@ -83,7 +83,8 @@ DFlash2, and the text is identical to plain decoding.
   server finds one next to the model or in a `dflash` folder beside it. A drafter that cannot be
   read logs one line and the model runs without it. The drafter's own attention is split over the keys and its
   16-row products run as 8-row GEMVs (after 2026.12.21.03): on the laptop Qwen3.6 35B-A3B drafts +48 % faster and the
-  27B +7 % on code, flat on prose (`ARC_DFL_ATTN=0` / `ARC_DFL_GEMV=0` bring the old forms back).
+  27B +7 % on code, flat on prose (`ARC_DFL_GEMV=0` brings the products' old form back). Since 2026-12-30 its attention
+  is the shared float attention's, faster again on an A770.
 - **Drafts from the common tokens**: with `--mtp`, the drafts read only the output head's 65,536 most common tokens
   on the B-series and Core Ultra 100 iGPUs (2026.12.19.01; the verification still checks the whole vocabulary): on a
   Pro B70 Qwen4 fast +9.6 % on a code prompt (#122), on the laptop +17 % on code and +11 % on a story.
@@ -272,13 +273,13 @@ several.
   (Alchemist: A770 / A750 / A580 / A380, on the Arc 140T's preset since 2026-11-16) and the Data Center GPU Max
   (its own defaults since 2026-11-21). The engine tells eight GPU kinds apart by their PCI ID, each with defaults of
   its own (`zero/gemm/kind.h`); XMX for the prompt GEMMs after a start-up check, and scripts that measure each
-  setting ([xe2-tuning.md](xe2-tuning.md)). Users measured the 27B's 4K prompt at 2,972 tok/s on a Pro B70
+  setting ([tuning.md](tuning.md)). Users measured the 27B's 4K prompt at 2,972 tok/s on a Pro B70
   (2026-11-18), 1,984.6-1,991.8 on a Pro B60 on Linux (2026-11-22), 1,772-1,774 on an A770 on Linux (2026-11-23) and
   2,910 on one stack of a Data Center GPU Max 1550 (2026-11-21); a Pro B60 runs Qwen4 35B-A3B's precise 4K prompt at
   1,110 tok/s (2026-12-08). **Inkling 2 Mini** reads a 4K / 16K prompt at 2,527 / 2,567 tok/s on a Pro B70 and 1,818 /
   1,732 on a Pro B60 since its attention runs on XMX (2026-12-18). README, "Discrete Arc GPUs", has more.
 - **Defaults per GPU kind from the owners' runs** (since 2026.12.11.02; each turns off with `=0`, the switches in
-  [xe2-tuning.md](xe2-tuning.md)):
+  [tuning.md](tuning.md)):
   - the B-series: the lean expert tile, the H8 XMX tile for Inkling 2's and Qwen4's fast-mode dense products and the
     Q8_0 experts' fast path (2026.12.18.05, a Pro B70, #122: Qwen4 fast 4K +7.7 %, +5.4-5.6 % and +15.8 % on Q8_0
     files; the fast mode's KL 0.0148 -> 0.0182, inside its limit), four more bit-for-bit ones in 2026.12.19.05

@@ -1177,8 +1177,10 @@ __kernel void h8r_decode(__global const uchar* raw, int N, int K, __global const
 #define ONE_TOPQ 127.0f
 #elif QT == IQ2_XXS || QT == IQ2_XS || QT == IQ2_S
 #define ONE_TOPQ 43.0f
-#elif QT == IQ3_XXS || QT == IQ3_S
+#elif QT == IQ3_XXS
 #define ONE_TOPQ 62.0f
+#elif QT == IQ3_S
+#define ONE_TOPQ 15.0f  // (its d comes without the factor of 1/4 that IQ3_XXS has)
 #endif
 #ifndef ONE_GL
 #define ONE_GL GL  // (columns a group: the tile's sub-group, 8 on 8-lane XMX)
@@ -2727,6 +2729,103 @@ inline void vb3x_dec(uint4 v, __local const uint* kt, uint* w, float* d, int* sc
 }
 #endif
 
+// -DGV_Q6F (ARC_GEMV_Q6_FIRST, GpuDefaults::gemv_q6_first; 2026-12-31): Q6_K's one-token sums at 2-4 rows a
+// sub-group with the step's weights of every row read before the first of them is used. vblock's compiled loop
+// waits for a row's reads before it starts the next row's (ocloc 26.40, bmg-g21), so a thread has one row's bytes
+// under way at any number of rows. A B580's Nanbeige4.3 at 3 rows: -13 % from the order alone; at 2 rows the order
+// alone gave 0 to -3 %, with the shared reads below -13 to -14 %. In vblock two lanes load each 32 bytes of low
+// bits and four each 32 bytes of high bits: 1,088 bytes asked for 420 used. At 2 and 4 rows a lane here takes one
+// row of each pair and the two 32-value blocks that share its low bits (ib0 and ib0 + 2): 1,152 bytes asked for a
+// pair's 840. Each block keeps a sum of its own, and the sums go back to vblock's lanes before the reduction: the
+// same terms in the same order, bit-identical. 3 rows: vblock's lanes, the reads alone moved
+#if defined(GV_Q6F) && QT == Q6_K
+#if defined(Q2F) || defined(SPLITK) || GROWS < 2
+#error "GV_Q6F: one pass, no split-K, 2 rows or more"
+#endif
+#define Q6_L(v, sh) (((v) >> (sh)) & 0x0F0F0F0Fu)
+#define Q6_H(v, sh) ((((v) >> (sh)) & 0x03030303u) << 4)
+inline float q6_term(uint8 a, float sa, uint8 L, uint8 H, uint lsh, uint hsh, uint sw, uint dw) {
+  const uint8 w = Q6_L(L, lsh) | Q6_H(H, hsh);
+  int lo = dot_4x8packed_ss_int(a.s0, sub32_bytes(w.s0));
+  lo += dot_4x8packed_ss_int(a.s1, sub32_bytes(w.s1));
+  lo += dot_4x8packed_ss_int(a.s2, sub32_bytes(w.s2));
+  lo += dot_4x8packed_ss_int(a.s3, sub32_bytes(w.s3));
+  int hi = dot_4x8packed_ss_int(a.s4, sub32_bytes(w.s4));
+  hi += dot_4x8packed_ss_int(a.s5, sub32_bytes(w.s5));
+  hi += dot_4x8packed_ss_int(a.s6, sub32_bytes(w.s6));
+  hi += dot_4x8packed_ss_int(a.s7, sub32_bytes(w.s7));
+  const int sc0 = (char)(sw & 0xFFu), sc1 = (char)((sw >> 8) & 0xFFu);
+  return sa * f16(dw) * (float)(IMUL16(sc0) * lo + IMUL16(sc1) * hi);
+}
+#if GROWS % 2 == 0
+#define Q6_PAIRS (GROWS / 2)
+inline void q6_sums(__global const uchar* raw, int N, int nsb, int r0, __global const char* aq,
+                    __global const float* asc, int M, int lane, float* acc) {
+  const int ri = lane >> 3, hs = (lane >> 2) & 1, nn = (lane >> 1) & 1, q = lane & 1, ib0 = 4 * nn + q;
+  const uint h0 = 2 * q, s16 = 16 * q;
+  float t0[Q6_PAIRS], t1[Q6_PAIRS];
+#pragma unroll
+  for (int k = 0; k < Q6_PAIRS; ++k) t0[k] = t1[k] = 0.0f;
+  for (int sp = 0; sp < nsb; sp += 2) {
+    const bool has = sp + hs < nsb;
+    const int s = has ? sp + hs : sp, b0 = (sp + hs) * 8 + ib0, b1 = b0 + 2;
+    uint8 L[Q6_PAIRS], H[Q6_PAIRS];
+    uint2 S[Q6_PAIRS];
+    uint D[Q6_PAIRS];
+#pragma unroll
+    for (int k = 0; k < Q6_PAIRS; ++k) {
+      __global const uchar* p = raw + ((size_t)min(r0 + 2 * k + ri, N - 1) * nsb + s) * BBP;
+      L[k] = vload8(0, (__global const uint*)(p + 64 * nn + 32 * q));
+      H[k] = vload8(0, (__global const uint*)(p + 128 + 32 * nn));
+      S[k] = vload2(0, (__global const uint*)(p + 192 + 8 * nn));
+      D[k] = *(__global const ushort*)(p + 208);
+    }
+    const uint8 a0 = has ? vload8(0, (__global const uint*)(aq + 32 * b0)) : (uint8)0;
+    const uint8 a1 = has ? vload8(0, (__global const uint*)(aq + 32 * b1)) : (uint8)0;
+    const float sa0 = has ? asc[(size_t)b0 * M] : 0.0f, sa1 = has ? asc[(size_t)b1 * M] : 0.0f;
+#pragma unroll
+    for (int k = 0; k < Q6_PAIRS; ++k) {
+      t0[k] += q6_term(a0, sa0, L[k], H[k], 0, h0, S[k].x >> s16, D[k]);
+      t1[k] += q6_term(a1, sa1, L[k], H[k], 4, h0 + 4, S[k].y >> s16, D[k]);
+    }
+  }
+  // (back to vblock's lanes: lane hs * 8 + ib of row r)
+  const int ib = lane & 7, from = (lane >> 3) * 4 + (ib >> 2) * 2 + (ib & 1);
+#pragma unroll
+  for (int r = 0; r < GROWS; ++r) {
+    const float x0 = intel_sub_group_shuffle(t0[r >> 1], (r & 1) * 8 + from);
+    const float x1 = intel_sub_group_shuffle(t1[r >> 1], (r & 1) * 8 + from);
+    acc[r] = (ib & 2) ? x1 : x0;
+  }
+}
+#else
+inline void q6_sums(__global const uchar* raw, int N, int nsb, int r0, __global const char* aq,
+                    __global const float* asc, int M, int lane, float* acc) {
+  const int ib = lane & 7, hs = lane >> 3, nn = ib >> 2, qu = ib & 3;
+  const uint lsh = qu >= 2 ? 4 : 0, hsh = 2 * qu;
+  for (int sp = 0; sp < nsb; sp += 2) {
+    const int b = sp * 8 + lane;
+    const bool has = sp + hs < nsb;
+    const int s = has ? sp + hs : sp;
+    uint8 L[GROWS], H[GROWS];
+    uint S[GROWS], D[GROWS];
+#pragma unroll
+    for (int r = 0; r < GROWS; ++r) {
+      __global const uchar* p = raw + ((size_t)min(r0 + r, N - 1) * nsb + s) * BBP;
+      L[r] = vload8(0, (__global const uint*)(p + 64 * nn + 32 * (qu & 1)));
+      H[r] = vload8(0, (__global const uint*)(p + 128 + 32 * nn));
+      S[r] = *(__global const ushort*)(p + 192 + 2 * ib);
+      D[r] = *(__global const ushort*)(p + 208);
+    }
+    const uint8 a8 = has ? vload8(0, (__global const uint*)(aq + 32 * b)) : (uint8)0;
+    const float sa = has ? asc[(size_t)b * M] : 0.0f;
+#pragma unroll
+    for (int r = 0; r < GROWS; ++r) acc[r] += q6_term(a8, sa, L[r], H[r], lsh, hsh, S[r], D[r]);
+  }
+}
+#endif
+#endif
+
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void gemv_v(__global const uchar* raw, int N, int K, __global const uint* tabs, __global const char* aq,
                      __global const float* asc, __global const ushort* absum, int M, __global float* C, int c_off,
@@ -2753,6 +2852,9 @@ __kernel void gemv_v(__global const uchar* raw, int N, int K, __global const uin
 #pragma unroll
   for (int r = 0; r < GROWS; ++r) acc2[r] = 0.0f;
 #endif
+#if defined(GV_Q6F) && QT == Q6_K
+  q6_sums(raw, N, nsb, r0, aq, asc, M, lane, acc);
+#else
 #ifdef GV_RING
   // (the ring: the next GV_RING blocks in the order they are used; dl_r / dl_sp: the next one to read, GV_RING ahead)
   uint4 ring[GV_RING];
@@ -2835,6 +2937,7 @@ __kernel void gemv_v(__global const uchar* raw, int N, int K, __global const uin
 #endif
     }
   }
+#endif  // (GV_Q6F)
   AMAX_DECL
 #pragma unroll
   for (int r = 0; r < GROWS; ++r) {

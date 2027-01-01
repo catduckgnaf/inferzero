@@ -500,7 +500,7 @@ None: no `static const` initializer calls zrt::integrated(), xe_lpg(), cl_.xmx o
 | invariant | run(..., nullptr): suggestion shrunk until it divides; a given lws that does not divide -> -54 | clrt.h:1260-1280 | none | (last change) 54b9f26 2026-10-16 arcinfer: LLM inference for Intel Arc iGPUs (OpenCL and Lev... |
 | guard | spill warning once per name + opts (**finding 4**) | clrt.h:1753-1770 | none | (last change) 91bda53 2026-11-24 A register spill said by default (the user: "make sure no r... |
 | guard | cancel: between chunks; per layer only when !w8_resident; layer-major start and after each layer (TP barrier); never inside matmul or generation | engine.h:745-766, 806-862; engine_sessions.h:221-238 | none | 54b9f26 2026-10-16 arcinfer: LLM inference for Intel Arc iGPUs (OpenCL and Level Zero) |
-| guard | ARC_FAIL_PASS: the N-th verify / batched pass throws after writing its state | engine_slots.h:386-391; tools/server_load.h:431 | tests/fail_inject.ps1 | dd34489 2026-11-04 Kernel audit fixes, split files, lighter kernel launches |
+| guard | ARC_FAIL_PASS: the N-th verify / batched pass throws after writing its state; `pN`: a prompt's N-th layer | engine_slots.h:386-391; tools/server_load.h:431 | tests/fail_inject.ps1 | dd34489 2026-11-04 Kernel audit fixes, split files, lighter kernel launches |
 
 Not tested by any dedicated test: every logic_error / runtime_error shape refusal in matmul1 and h8_matmul.
 
@@ -830,7 +830,7 @@ this branch). Generation, the largest kernels:
 
 349 distinct `getenv("ARC_...")` names (2026-11-27). Each is listed with the function that reads it and the member it
 sets. It's classified by three existing lists: `scripts/options.tsv` (user-facing), `gpu_sweep`'s settings (tuned by
-contributors), and xe2-tuning.md's defaults per kind. A switch in none of the three is test-only or forgotten: a
+contributors), and tuning.md's defaults per kind. A switch in none of the three is test-only or forgotten: a
 candidate to retire, each checked. This is the seed of the switch registry (plan section 6).
 
 ### The code side (the Developer, 2026-11-28, read at main ebd3bb5)
@@ -843,7 +843,7 @@ failsafes. The columns: **Read in**, the first sites (file:line); **Sets**, the 
 the first site's code, where the default usually is; **Class**, from the three lists.
 
 - **By class:** 8 user-facing (`options.tsv`), 54 tuned by contributors (`gpu_sweep`), 42 a GPU kind's default
-  (xe2-tuning.md), **50 in none of the three**.
+  (tuning.md), **50 in none of the three**.
 - **The 50 in none:** 40 are named in a doc or the CHANGELOG (A/B and test switches with a measurement behind them).
   **10 are named nowhere outside the code**, the first candidates to retire or to list: `ARC_140T_MIN`, `ARC_DBG_MOE`,
   `ARC_G4_RG_GU`, `ARC_G4_RTILE`, `ARC_H8_E2E`, `ARC_MOE_ASCT`, `ARC_MOE_G`, `ARC_MOE_RG_MAX`, `ARC_MOE_RG_NY`,
@@ -1152,7 +1152,7 @@ the vision and audio encoders, Whisper) from their own runs. So most unseen kern
 - **A GPU kind's kernels, unseen on Xe-LPG** (decided by the kit): `gemm_x16.cl` 2, `gemm_x8.cl`, `gemm_xw.cl`,
   `gemm_xw8.cl`, `attn_fx` (XMX flash attention), `gdn_chunk_x` / `gdn_chunk_x8`, `h8_unwgl` (`ARC_GEMM_XW_WGL`),
   `gated_norm_h8r` / `attn_gate_h8r` (`ARC_H8_OUT`, Alchemist's default), `h8_act` / `h8_weights` (`ARC_H8_SB=1`,
-  per-256 H8; both switches are a kind's default in xe2-tuning.md).
+  per-256 H8; both switches are a kind's default in tuning.md).
 - **Reached by a switch or setup in a list, not by the laptop's defaults:** `attn_fa` (`--attn-f32`, and QSA's float
   path), `qsa_fa_combine` (QSA), `attn_ps` (long prompts where the per-GPU table `qwen_ps` turns it on),
   `attn_split` (decode rows of 128+ lanes: drafters, wide head groups), `gdn_chunk` (`ARC_GDN_CHUNK`, gpu_sweep),

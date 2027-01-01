@@ -1,10 +1,10 @@
 # inferzero
 
-**Fast local LLMs on an Intel laptop iGPU.** A from-scratch inference engine for **Intel integrated GPUs
-(Xe-LPG / Meteor Lake "Arc Graphics"; Xe2 / Xe3 such as Lunar Lake and Panther Lake's Arc B390 too)**, written in
+**Fast local LLMs on Intel GPUs.** A from-scratch inference engine for **the integrated graphics of Core Ultra laptops
+(Meteor Lake, Arrow Lake, Lunar Lake, Panther Lake) and for Arc cards (A-series and B-series)**, written in
 C++ on **Level Zero**. It loads GGUF files directly, serves an **OpenAI-, Anthropic- and Ollama-compatible API with
 a web UI** (web search and voice conversation included), and plugs into the [Pi](https://pi.dev) coding agent with
-one command. Built and tuned on a Core Ultra 5 125H with 32 GB of RAM: no discrete GPU, no XMX matrix engines.
+one command. It began on a Core Ultra 5 125H laptop with 32 GB of RAM.
 
 **[Download](https://github.com/rizagp/inferzero/releases/latest)** · [Features](docs/features.md) · [Usage guide](USAGE.md) · [Install and build](docs/install.md) · [Measured results](docs/before-after.md) · [Changelog](CHANGELOG.md) · **[Contribute](CONTRIBUTING.md)** · **[Support this project](#support-the-project)**
 
@@ -48,10 +48,10 @@ The whole tour, with how to use each feature: **[docs/features.md](docs/features
 
 You need:
 - Windows 11 (64-bit) and Intel's graphics driver;
-- an Intel Core Ultra with Arc integrated graphics;
+- an Intel Core Ultra with Arc integrated graphics, or an Arc card;
 - 16 GB of RAM for the 4B / 9B models, 32 GB for the 27B-35B ones and Inkling 2 Mini.
 
-Discrete Arc cards work too, experimentally: the B-series (Xe2: B580, B570, Pro B50 / B60 / B65 / B70), the
+Arc cards that run it: the B-series (Xe2: B580, B570, Pro B50 / B60 / B65 / B70), the
 A-series (Alchemist: A770, A750, A580, A380) and the Data Center GPU Max. Users run one to four of them in a PC, and
 one model can be split over several cards (`--gpus N`). See [Discrete GPUs](#discrete-arc-gpus-experimental).
 
@@ -61,16 +61,14 @@ runtime and nothing else (bash, curl): [docs/install.md](docs/install.md#linux).
 Arrow Lake iGPU should run on Linux's `xe` kernel driver, not the older `i915` it starts on by default: generation is
 much slower on `i915` (an A770 29-33 against 55 tok/s, an Arrow Lake iGPU 4.7 against 16.3 on our test machine, with
 a newer kernel and runtime in the same step); the same page says how to check and switch.
-A `Dockerfile`, a `compose.yaml` (run
-on Unraid with an Arc B580 and with Arc Pro B50s) and a Kubernetes file (not tested yet) are in [docker/](docker).
+A `Dockerfile`, a `compose.yaml` and a
+Kubernetes file (not tested yet) are in [docker/](docker).
 
 On Windows:
 
-1. Download `inferzero-<version>-win64.zip` (9 MB) from the
+1. Download `inferzero-<version>-win64.zip` (10 MB) from the
    **[latest release](https://github.com/rizagp/inferzero/releases/latest)** and unpack it anywhere.
 2. Double-click `zero-launcher.cmd` (Windows may ask once: "More info", "Run anyway").
-   Packages released before the rename (up to 2026.11.10.3) are named `arcinferzero-<version>-win64.zip` and start
-   with `arc-launcher.cmd`.
 3. Pick a model (the one that suits the laptop's RAM is ticked) and "Download and start": the web UI opens at
    `http://127.0.0.1:8090/`.
 
@@ -90,7 +88,9 @@ One setup per block: open the one you want. Speeds are in tokens a second. Every
 <details open>
 <summary><b>Core Ultra 5 125H laptop</b>: every model (2026-12-13, release 2026.12.13.02)</summary>
 
-32 GB LPDDR5x-6400 shared by the CPU and the iGPU, Windows 11. Not timed again on the releases since. Prompt (pp) with
+32 GB LPDDR5x-6400 shared by the CPU and the iGPU, Windows 11. A 4K prompt on 2026.12.31.01's code, not in this table:
+Qwen3.6 35B-A3B 784-795 tok/s with 19.7-20.2 generated after it, Qwen4 (GSQ-RCO IQ3_S, Fast) 622-670 and 20.1-20.3; on
+28 December Qwen3.5 9B 596-598 and 4B 1,094-1,099. Prompt (pp) with
 the wait for the first token in brackets; generation (tg) over 256 tokens, plain and with the model's drafters; KL
 against an f32 reference on 480 tokens (0 = identical; every model is held under 0.015). Every number marked * is from
 2026-11-09, not measured again. The others are the lowest and highest of 2 or more runs on 2026-12-13, with
@@ -123,7 +123,8 @@ about 60 % of that speed (74.8 tok/s at 3.5K); later speedups of that mode are n
 | Qwen3.8 27B, generation after that prompt | **3.7 tok/s** | 2.1 | 1.1 |
 | Perplexity, Qwen3.5 4B / 9B / 27B (lower is better) | **6.056 / 5.417 / 4.274** | 6.141 / 5.499 / 4.311 | 6.138 / 5.497 / 4.310 |
 
-On the Arc Pro B70 (December), inferzero is ahead on the 27B and behind on Qwen4 35B-A3B: see the results page.
+On an Arc Pro B70 under Windows, Qwen4 35B-A3B in Fast mode, both with MTP drafting (2026.12.13.02): code 153.2 tok/s
+against 123.8 with llama.cpp Vulkan, a story 93.7 against 65.9. inferzero has reached 187 on code there since.
 
 </details>
 
@@ -134,42 +135,43 @@ A 4,096-token prompt and generation, default settings, measured by each card's o
 
 | Card | Prompt 4K | Generation | Release |
 |---|---|---|---|
-| Arc Pro B70, Windows (Q5_K_P file, chipset x4 slot) | 2,940 | 23.2-23.5 | 2026.12.11.01 |
+| Arc Pro B70, Linux (GSQ-RCO IQ3_S) | 3,025 | 34.5 | 2026.12.22.07 |
 | Arc Pro B60, Linux | 2,017-2,019 | 24.9-25.1 | 2026.12.16.05 |
-| Arc B580 12 GB, Linux (part of the model in RAM) | 1,984-1,990 | 11.6 | 2026.12.09.07 |
-| Arc A770 16 GB, Windows | 1,974 | 23.6 | 2026.12.13.02 |
-| Arc A770 16 GB, Linux (PCIe 3.0) | 1,865-1,874 | 22.8 | 2026.12.12.02 |
+| Arc B580 12 GB, Linux (part of the model in RAM; our test machine) | 2,226-2,231 | 19.0; 23.5 with MTP | 2026.12.31.01's code; MTP: 2026.12.30.01's |
+| Arc A770 16 GB, Linux (our test machine) | 1,967-1,995 | 25.2 | 2026.12.31.01's code |
 | Arc Pro B50 16 GB, Linux | 1,089-1,093 | 13.7 | main, 12-09 |
 | Arc 140T (Core Ultra 9 285H), Linux | 399-405 | 5.3-5.4 | 2026.12.11 |
+| Core Ultra 5 245K, Linux (GSQ-RCO IQ3_S; our test machine) | 82 | 4.0 | 2026.12.31.01's code |
 
 </details>
 
 <details>
 <summary><b>Qwen4 35B-A3B on Arc cards</b> (December 2026, experimental)</summary>
 
-The default mode (Balanced; before 2026-12-22 Precise) / Fast (`--mode fast`). Generation after a 512-token prompt where the run gives it.
+The default mode (Balanced) / Fast (`--mode fast`). Generation after a 512-token prompt where the run gives it.
 
 | Card, file | Prompt 4K | Generation | Release |
 |---|---|---|---|
-| Arc B580 12 GB, Linux, UD-IQ4_XS (our test machine) | 2,862-2,864 / 3,896-3,926 | 57.6-59.5 / 64.6 | 2026.12.24.01 |
-| Arc A770 16 GB, Linux, UD-IQ4_XS (our test machine) | 1,296-1,301 / – | 42.6-49.6 / – | 2026.12.24.01 |
-| Arc Pro B70, Windows, UD-Q4_K_XL | 2,093-2,125 / 4,419-4,421 | 89.1-89.4 / 97.7-98.0 | 2026.12.18.07 |
-| Arc Pro B70, Windows, UD-IQ4_XS | – | 93.6 / 99.7-99.8 | 2026.12.11.01 |
-| Arc Pro B70, Linux, UD-IQ4_XS | 1,870 / 4,132-4,173 | 88.6 / – | 2026.12.21.02 |
-| Arc Pro B60, Linux, UD-IQ4_XS | 1,153-1,156 / – | – | main, 12-08 |
-| Arc Pro B60, Linux, GSQ-RCO Q2_K_XL | 1,042 / 2,964-2,978 | 66.0 / 81.7-81.8 | 2026.12.18.05 |
-| Arc B580 12 GB, Windows, GSQ-RCO IQ3_S | 1,386 / 2,722 | – / 74.4 | 2026.12.18.06 |
-| Arc Pro B50 16 GB, Linux, UD-IQ4_XS | 742 / 1,322-1,324 | 40.9-43.0 / 43.3-43.6 | 2026.12.15.01 |
-| Arc Pro B50 16 GB, Linux, UD-IQ2_XXS | 1,549-1,559 / 2,317-2,328 | 50.1-50.3 / 61.5-61.6 | 2026.12.25.01's defaults, before the release |
-| Arc A770 16 GB, Windows, UD-IQ4_XS | 900-904 / – | 36.7-36.9 / – | 2026.12.11.02 |
-| Arc B390 (Core Ultra X7 358H), Windows, UD-IQ3_XXS | 462-470 / – | 21.4 / – | 2026.12.05.02 |
-| Arc B390, Windows, UD-IQ4_XS | 616 / 1,043 | – | 2026.12.16.01; precise with .02's defaults |
-| Arc 140V (Core Ultra 7 258V), Windows, UD-IQ4_XS | 333.6 / 541.7 | 21.7-23.4 / 25.4-27.0 | 2026.12.20.01; precise with .02's defaults |
-| Arc 140T (Core Ultra 9 285H), Linux, UD-Q4_K_XL | 312.5-314.5 / 640-650 | 18.1 / 19.2 | 2026.12.20.02 |
-| Core Ultra 5 125H, Windows, UD-IQ4_XS | 228-291 / 508-518 | 16.8-17.7 / 16.9-19.4 | 2026.12.13.02 |
+| Arc Pro B70, Linux, UD-IQ4_XS | 2,318 / 4,810 | 89.0 / 117.8 | 2026.12.28.01 |
+| Arc Pro B60, Linux, UD-IQ4_XS | 2,715-2,735 / 3,662 | 74.3-75.3 / 84.0-84.5 | Balanced prompt: the code of 2026.12.28.01; the rest 2026.12.25.01's defaults, before the release |
+| Arc B580 12 GB, Linux, UD-IQ4_XS (our test machine) | 3,115-3,119 / 4,059-4,078 | 57.6-58.4 / 72.1-72.2 | Balanced: prompt 2026.12.30.01's code, generation 2026.12.25.01; Fast: 2026.12.31.01's code |
+| Arc A770 16 GB, Linux, UD-IQ4_XS (our test machine) | 1,449 / 1,890-1,891 | 42.9 / 56.7 | Balanced: prompt 2026.12.30.01's code, generation 2026.12.25.01; Fast: 2026.12.31.01's code |
+| Arc A770 16 GB, Linux, UD-IQ2_XXS (our test machine) | – / 3,397-3,401 | – / 76.7-76.9 | 2026.12.31.01's code |
+| Arc Pro B50 16 GB, Linux, UD-IQ2_XXS | 1,549-1,559 / 2,317-2,328 | 50.1-50.3 / 61.5-61.6 | 2026.12.25.01's code, before the release |
+| Arc B390, Linux, UD-IQ4_XS | – / 981 | – / 30.5 | 2026.12.20.01 |
+| Arc 140V (Core Ultra 7 258V), Linux, UD-IQ4_XS | 800-801 / 1,325 | 26.5 / 30.3 | 2026.12.28.01 |
+| Arc 130V (Core Ultra 5 228V), Windows, UD-IQ4_XS | 388 / 648-649 | 22.5 / 25.2 | 2026.12.22.05 |
+| Arc 140T (Core Ultra 9 285H), Linux, UD-Q4_K_XL | 540-541 / 847 | – / 19.4 | 2026.12.28.01; Balanced its code |
+| Core Ultra 5 125H, Windows, UD-IQ4_XS | – / 508-518 | – / 16.9-19.4 | 2026.12.13.02 |
+| Core Ultra 5 125H, Windows, GSQ-RCO IQ3_S | – / 622-670 | – / 20.1-20.3 | 2026.12.31.01's code |
+| Core Ultra 5 245K, Linux, UD-IQ4_XS (our test machine) | 217 (a 16K prompt) / 485 | – / 20.0 | Balanced: 2026.12.30.01's code; Fast: 2026.12.31.01's |
 
-The two rows of 2026.12.24.01 read a real code text, with room in the RAM for every expert the card does not hold; they
-are repeat passes, the first prompt after loading is slower. With little free RAM the A770 read 957-958.
+Our test machine's A770 sits in a PCIe 4.0 x4 slot, its B580 runs at x8. 31 % of UD-IQ4_XS's experts do not fit on the
+A770 and cross that slot, so one at x16 should read prompts faster (not measured); the smaller UD-IQ2_XXS fits.
+Our test machine's rows and the 140T's read a real code text; they are repeat passes, the first prompt after loading is
+slower. The B60's Balanced prompt was timed with the profiler on. With MTP drafting, in Fast mode on code: 187 tok/s on
+the B70, 125-135
+on a B60, 108 on a B580, 107 on an A770 and 86-94 on a B50, the last four with smaller model files.
 
 </details>
 
@@ -180,14 +182,11 @@ Plain generation, no drafting; the B-series rows read a real text.
 
 | Card, file | Prompt 4K / 16K | Generation | Release |
 |---|---|---|---|
-| Arc Pro B70, Linux, UD-Q4_K_XL | 2,527 / 2,567 | 64.3 | 2026.12.18.01 |
-| Arc Pro B60, Linux, GSQ-RCO IQ3_S | 1,818 / 1,732 | 55.4 | 2026.12.18.01; generation main, 12-15 |
-| Arc B580 12 GB, Windows, GSQ-RCO IQ3_S (66 % of the experts on the card) | 1,456 / 1,429 | 40.6-42.3 | 2026.12.18.01 |
-| Arc B580 12 GB, Linux, GSQ-RCO IQ3_S (68 % on the card) | 1,128 / 1,105 | – | 2026.12.18.01 |
-| Arc A770 16 GB, Linux, GSQ-RCO IQ3_S | 1,336 / – | 46.2 | 2026.12.17.01; generation main, 12-15 |
-
-The B-series rows ran the XMX attention (`ARC_ATTN_PLAN=tile=3`), a switch in 2026.12.18.01 and the default since
-2026.12.18.02.
+| Arc Pro B70, Windows, IQ4_NL | 2,689-2,691 / 2,806-2,807 | 64.6-64.8 | 2026.12.18.05 |
+| Arc Pro B60, Linux, GSQ-RCO IQ3_S | 2,048-2,049 / 1,941-1,942 | 52.9-53.1 | 2026.12.18.05 |
+| Arc B580 12 GB, Linux, UD-IQ4_XS (our test machine) | 1,468 / – | 43.7; 46.6 after a 2K prompt | 2026.12.31.01's code |
+| Arc A770 16 GB, Linux, UD-IQ4_XS (our test machine) | 1,321-1,324 / – | 40.0 | 2026.12.31.01's code |
+| Arc 140T (Core Ultra 9 285H), Linux, UD-Q4_K_XL | 338 / – | 13.2 | 2026.12.18.06 |
 
 </details>
 
@@ -198,9 +197,12 @@ The B-series rows ran the XMX attention (`ARC_ATTN_PLAN=tile=3`), a switch in 20
 |---|---|---|---|
 | 4 × Arc Pro B60, Windows, Qwen4 UD-IQ4_XS | 471 / 45.5 | 2 cards 702 / 48.7-49.1; 4 cards 872 / 51.4-51.5 | 2026.12.05.01 |
 | 2 × Arc A770, Linux, a 35B-A3B Q4_K_M | 2,096 / 69.7 | by tensors 3,122 / 64.9; by layers 2,864-2,872 / 71.3-71.6 | 2026.12.09.09 |
-| 2 × Arc A770, Linux, Qwen4 UD-Q4_K_M | 704 / 38.6 | by tensors 1,219 / 41.8 | 2026.12.09.09 |
+| 2 × Arc A770, Windows, Qwen4 UD-IQ4_XS (larger than one card) | 563 / 36.2-37.2 | by layers 1,023 / 48.2-48.3; by tensors 1,216 / 22.7 | 2026.12.17.01 |
+| 2 × Arc A770, Linux, Qwen4 UD-Q4_K_M, Fast, a 16K prompt | – | by layers 2,909-2,928 / 58.6-59.1; prompt 4,245-4,256 with `ARC_PP_PIPE=1` | 2026.12.28.01 |
+| 2 × Arc Pro B60, Linux, NemoChonk GSQ-RCO IQ3_S, Fast, a 16K prompt | – | by layers 1,514-1,522 / –; prompt 2,364-2,375 with `ARC_PP_PIPE=1` | 2026.12.28.01 |
+| Arc Pro B60 and 4 × Pro B50, Linux, NemoChonk UD-Q4_K_XL, Fast, a 2K prompt | – | by layers 784-791 / 26.8-26.9 | 2026.12.30.01's code |
 | 2 × Arc Pro B70, Linux, Qwen3.8 27B Q6_K_L | 2,770 / 20.3 | by tensors 3,329 / 35.0-35.1 | 2026.12.16.06 |
-| 2 × Arc Pro B70, Linux, Qwen3.6 35B-A3B UD-Q6_K | 2,001 / 111.5-115.5 | by tensors 4,630 / 137.2-138.2 | 2026.12.16.06 |
+| 2 × Arc Pro B70, Linux, Qwen3.6 35B-A3B UD-Q6_K | 5,230 / 116.1 (2026.12.18.05) | by tensors 4,630 / 137.2-138.2 | 2026.12.16.06 |
 | 2 × Arc Pro B70, Linux, Qwen4 UD-IQ4_XS | 1,992 / 88.0-88.6 | by tensors 2,591 / 89.2-90.0 | 2026.12.16.06 |
 
 On a slow link, split by layers (`--split layer`): two A770s, one in a PCIe 3.0 x4 slot, generate Qwen4 at 42.0 tok/s
@@ -221,6 +223,8 @@ How each number was measured, and every change with its before and after: **[doc
 | Inkling 2 | Mini (26B looped MoE, 128 experts; every quant type, NVFP4 UD files included) | text, images (`mmproj`, one GPU) | DSpark drafter (both file layouts) |
 | Muse Glimmer | 1.5 30B, a dense 28B | text, images (`mmproj`, one GPU or several) | DFlash2 (its `.gguf` drafter) |
 | Nemotron-H | Nemotron-Labs Cascade 3 30B-A3B: Mamba-2 and MoE layers, 128 experts | text | DFlash2 |
+| Spark-X2.6 (new) | 4B, dense, for agents; most layers see a window of 512 tokens | text | DSpark drafter |
+| Nanbeige4.3 (new) | 3B, dense, its 22 layers run twice; two modes: Balanced (the default), Precise | text | DFlash2 (its `.gguf` drafter) |
 | NemoChonk (new) | Nano 95B-A7B (Mistral 5 Nano Preview; unsloth's UD files), 512 experts; two modes: Fast, Precise | text | |
 | OCR | Xiaomi-OCR-0 | images, PDFs | |
 | Speech to text | Qwen3-ASR, Whisper large-v3 | audio, video | |
@@ -261,7 +265,7 @@ up, and new chat requests get a 503 at once, before anything streams (2026.12.20
 Glimmer and Nemotron-H split both ways, DeepSeek-V4.1 by tensors only. Images work on a split model (but
 Inkling 2's), and so does drafting with MTP, DFlash2 or the model's own drafter.
 
-How to measure on such a card, and every switch: [docs/xe2-tuning.md](docs/xe2-tuning.md). The split model and
+How to measure on such a card, and every switch: [docs/tuning.md](docs/tuning.md). The split model and
 its failsafes: [docs/multi-gpu.md](docs/multi-gpu.md).
 
 ## Documentation
@@ -277,10 +281,8 @@ its failsafes: [docs/multi-gpu.md](docs/multi-gpu.md).
 | [docs/models.md](docs/models.md) | supported architectures and weight types, notes on the results |
 | [docs/architecture.md](docs/architecture.md) | how it works, the source layout, how it is validated |
 | [docs/before-after.md](docs/before-after.md) | every speed and accuracy change with its numbers |
-| [docs/lessons-intel-arc-igpu.md](docs/lessons-intel-arc-igpu.md) | what made LLM inference fast on this iGPU, and what did not |
-| [docs/review.md](docs/review.md), [docs/speed-progress.md](docs/speed-progress.md) | results, the story of the build, speed by date |
+| [docs/tuning.md](docs/tuning.md) | every switch and its default per GPU kind, how to measure a GPU, what made inference fast and what did not |
 | [docs/npu-experiment.md](docs/npu-experiment.md), [docs/multi-gpu.md](docs/multi-gpu.md) | the NPU next to the GPU; one model over several GPUs |
-| [docs/xe2-tuning.md](docs/xe2-tuning.md) | discrete Arc B-series cards: what was measured, the switches, the scripts to run |
 | [docs/qwen3-asr.md](docs/qwen3-asr.md), [docs/whisper-native.md](docs/whisper-native.md) | speech to text, transcripts and meetings |
 | [CHANGELOG.md](CHANGELOG.md), [QUEUE.md](QUEUE.md) | what changed recently; open work and decisions |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | where the speed is still missing, how to measure your card, how to send code |

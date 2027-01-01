@@ -5,10 +5,11 @@
 # Windows PowerShell 5.1 and 7. ASCII only (Windows PowerShell 5.1 reads scripts without a BOM as ANSI).
 #
 # The state a rule looks at ($st, a hashtable):
-#   words     the model's words (serverz --list-models "opts": dense, moe, qsa, flashnext, mtp, h8) that are true
+#   words     the model's words (serverz --list-models "opts": dense, moe, qsa, flashnext, qwen4, mtp, h8) that are true
 #   pc        this PC's words (scripts\pc-kinds.ps1); empty: not known, and no option is greyed for the PC
 #   gpus      the GPUs the model is split over (1: one GPU)
 #   drafting  $true when Drafting is on (the --mtp of needs:mtp)
+#   mode      fast, balanced or precise (needs:fast); empty: not chosen yet
 #   choice    id -> "on" / "off" / a value: what was changed from the defaults (options.json)
 
 function Read-OptionCatalog([string]$path) {
@@ -23,7 +24,8 @@ function Read-OptionCatalog([string]$path) {
 }
 
 # the words in the lines people read
-$script:SwModelWords = [ordered]@{ dense = "dense models"; moe = "MoE models"; moe_std = "standard MoE models"; qsa = "QSA models"; flashnext = "Flash Next"
+$script:SwModelWords = [ordered]@{ dense = "dense models"; moe = "MoE models"; moe_std = "standard MoE models"
+  qsa = "QSA models"; flashnext = "Flash Next"; qwen4 = "Qwen4"
   mtp = "models with MTP"; h8 = "dense Qwen3.5 / 3.8 models"; by_layers = "models other than DeepSeek" }
 $script:SwPcWords = [ordered]@{ "b-series" = "Arc B-series"; "alchemist" = "Arc A-series"; "igpu-140t" = "Arc 140T"
   "igpu-xe2" = "Lunar Lake / Panther Lake"; "igpu-xe-lpg" = "Meteor Lake / Arrow Lake-S"; "igpu-xe-lp" = "Iris Xe / UHD" }
@@ -38,6 +40,7 @@ function Get-SwRow($cat, [string]$id) { @($cat | Where-Object { $_.id -eq $id })
 function Get-SwTitle($cat, [string]$id) {
   if ($id -eq "mtp") { return "Drafting" }
   if ($id -eq "gpus2") { return "2 or more GPUs" }
+  if ($id -eq "fast") { return "the Fast mode" }
   $r = Get-SwRow $cat $id
   if ($r) { return $r.title } else { return $id }
 }
@@ -69,6 +72,8 @@ function Get-SwChoices($o) {
 function Test-SwOn($cat, [string]$id, $st) {
   if ($id -eq "mtp") { return [bool]$st.drafting }
   if ($id -eq "gpus2") { return [int]$st.gpus -ge 2 }
+  # (no mode chosen yet: neither on nor off)
+  if ($id -eq "fast") { return $(if ($st.mode) { $st.mode -eq "fast" } else { $null }) }
   if ($st.choice -and $st.choice.ContainsKey($id)) { return $st.choice[$id] -ne "off" }
   $r = Get-SwRow $cat $id
   if (-not $r) { return $false }

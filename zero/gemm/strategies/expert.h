@@ -373,7 +373,8 @@ gemm::Plan plan_experts(const Layer& L, int T) {
                   expert_gu2_defs(x).c_str());
   // (prompt tiles: the activation scales transposed first, a token's 80 scales then one coalesced read instead of
   //  16 lanes in 16 rows; Flash Next 4K prompt: gate / up 8.6 -> 7.0 s with the scales left out entirely)
-  static const bool asct_on = !getenv("ARC_MOE_ASCT") || atoi(getenv("ARC_MOE_ASCT")) != 0;
+  static const int asct_e = getenv("ARC_MOE_ASCT") ? (atoi(getenv("ARC_MOE_ASCT")) != 0 ? 1 : 0) : -1;
+  const bool asct_on = asct_e >= 0 ? asct_e != 0 : (T > 8 || gd.moe_asct_small);
   x.asct = asct_on && tm > 1 && !q2f;
   // (the per-tile kernels' register file, ARC_MOE_GRF=256 (an A/B; read once: every MoE layer of every token). Gate /
   //  up: the fused two passes at 256 always (tiles of more than one slot). Down: two passes fused at 256, as gate / up;
@@ -611,6 +612,14 @@ static uint64_t prof_x_bytes(const ProfX& p, uint64_t N, uint64_t K, uint64_t wr
   return p.experts * N * wrow + p.slots * passes * (K + K / 32 * 4) + p.slots * N * 4 * (acc ? 2 : 1);
 }
 static uint64_t prof_x_ops(const ProfX& p, uint64_t N, uint64_t K, int passes = 1) { return 2ull * p.padded * N * K * passes; }
+// (a decode of the experts e0 .. e0 + G of matrix i, expert_b bytes each: its bytes, and its weight type and matrix.
+//  skip: only the experts with slots are decoded; where they are not known, no bytes)
+void prof_decode_x(const Layer& L, int i, int e0, int G, bool skip, uint64_t expert_b) {
+  if (!profile) return;
+  const ProfX p = skip ? prof_x(16, e0, e0 + G) : ProfX{true, (uint64_t)G};
+  if (p.known) launch_bytes(p.experts * expert_b);
+  launch_tag(L.ex_type[i], i == 2 ? "down" : i == 1 ? "up" : "gate");
+}
 
 // ARC_MOE_GU_SWQ=1 (opt-in, 2026-12-22): one token's shared-expert swiglu_quant in the routed experts' gate / up
 // launch, decode_moe.cl -DGU_SWQ: one more row of work-groups runs ops.cl's swiglu_sb (the same function, so the same
@@ -708,16 +717,18 @@ bool mm_expert_small_gu(const Layer& L, const gemm::ExpertParams& x, int T, int 
   // (--prof's bytes, one token over its whole tile list: its NU experts' gate and up rows, its int8 row and scales,
   //  the h rows written. A prompt's tiles and their experts are known on the GPU only: no figure there)
   // (2026-12-08: and its int8 operations, both passes where -DQ2F runs two; a prompt chunk's from prof_x, --prof only)
+  // (2026-12-30: experts without a gate, Nemotron-H's: up alone; both were counted)
   const int gp = x.q2f ? 2 : 1;
+  const uint64_t mats = hp.expert_gate() ? 2 : 1;
   if (T == 1 && tiles == mtiles_) {
-    launch_bytes((uint64_t)NU * (2ull * F * (E / 256) * gguf_sb_bytes(L.ex_type[0]) + (uint64_t)F * 4) + E + E / 32 * 4,
-                 2ull * NU * 2 * F * E * gp);
+    launch_bytes((uint64_t)NU * (mats * F * (E / 256) * gguf_sb_bytes(L.ex_type[0]) + (uint64_t)F * 4) + E + E / 32 * 4,
+                 2ull * NU * mats * F * E * gp);
   } else if (tiles == mtiles_) {
     const ProfX p = prof_x(tm);
     if (p.known)
-      launch_bytes(p.experts * 2ull * F * (E / 256) * gguf_sb_bytes(L.ex_type[0]) + p.slots * gp * (E + E / 32 * 4) +
+      launch_bytes(p.experts * mats * F * (E / 256) * gguf_sb_bytes(L.ex_type[0]) + p.slots * gp * (E + E / 32 * 4) +
                        p.slots * (uint64_t)F * 4,
-                   prof_x_ops(p, 2ull * F, E, gp));
+                   prof_x_ops(p, mats * F, E, gp));
   }
   launch_tag(L.ex_type[0], "gate + up");
   run("moe_gateup", k, 2, gws, lws);
@@ -1129,7 +1140,8 @@ void decode_w8_one(Layer& L, int i, int e0, int G, int N, int K, cl_mem wq, cl_m
     if (skip_e) set_args(k, 7, mtstart_, e0, N);
   }
   size_t gws[2] = {(size_t)NN, (size_t)nsb}, lws[2] = {lx, (size_t)nsb};
-  launch_tag(t, i == 2 ? "down" : i == 1 ? "up" : "gate");
+  // (--prof: the raw rows read, the int8 words, a scale a row and the 4-bit residual written)
+  prof_decode_x(L, i, e0, G, skip_e, (uint64_t)N * (nsb * (raw_padded_sb_bytes(t) + 256 + (res ? 128 : 0)) + 4));
   run("decode_w8", k, 2, gws, lws);
 }
 // gate then up (part 0) or the down projection (2) of a prompt chunk

@@ -2,6 +2,251 @@
 
 ## Unreleased
 
+- **Qwen4 in Balanced, the default mode, writes faster once a chat is longer than 2,048 tokens.** The attention of one
+  token read the newest keys, up to 128 kept in 16-bit floats, in a single piece for each group of heads. They are now
+  shared out 32 at a time, and the older keys are shared over the ones the token really looks at (that part by lact-lab,
+  #317). On a B580 this step takes 30 instead of 167 microseconds a layer, and the whole model writes 56.2 instead of
+  52.2 tokens/s with UD-IQ4_XS; on an A770 it takes 60 instead of 277, and the first 24 of the 40 layers run 12 %
+  faster. The answers stay about as exact (KL on the B580 0.0069 instead of 0.0073 on prose, 0.0078 instead of 0.0081 on
+  code; on the A770 0.0075 instead of 0.0076 and 0.0077 instead of 0.0072), though not the same bit for bit. On for
+  every GPU; the B580 and the A770 have been timed. Flash Next stays as it was until its accuracy with this is
+  measured (`ARC_ATTN_PLAN=rk=32` turns it on). Fast, Precise and servers with several chats at once are as they were.
+- **Qwen4 files with IQ3_S experts: more exact prompts.** Since 2026.12.24.01 the prompt's expert product rounded
+  IQ3_S weights about four times too coarsely (they used 31 of 127 steps). The rounding error's power falls to a 14th;
+  on a B580, Fast, the KL goes from 0.0186 to 0.0165 on prose and from 0.0191 to 0.0159 on code. The speed does not
+  change. Only prompt chunks of 1,280 tokens or more had it (2,048 on iGPUs without XMX), not shorter ones and not
+  generation. It concerns Qwen4 on the GPUs where one scale a row is the default: B580, B60, Pro B50, 140V / 130V,
+  B390 and iGPUs without XMX in every mode, the A-series and the 140T / 130T in Balanced and Precise. Also any model
+  with `ARC_MOE_ONE=1`.
+- **Nemotron on Arc cards: long prompts faster, the answers unchanged.** Not every layer of this model has experts, and
+  a prompt read a layer's missing experts ahead only when the very next layer had some. It now looks for the next layer
+  that has them. Nemotron Cascade 3 IQ4_XS on a B580, prompts of 4,096 tokens: the first after a load 843 -> 1,526
+  tok/s, later ones 1,355 -> 1,735; on an A770 610 -> 772 and 800 -> 810. NemoChonk on the B580: 295 -> 309 and
+  385 -> 397; on the A770 311 -> 337, but later prompts 359 -> 353. On for the A-series, the B-series and the
+  iGPUs with XMX (these not timed); `ARC_XPF_NEXT=0` turns it off.
+
+- **Windows: stopping a server while it still loads no longer ends in an error, and waits as it should.** The start that
+  waited for that server removed its state file first; the stop then failed on the missing file, before its wait for
+  the old server to end and its GPU memory to be freed (CNBFTSDE, #123). A server started right after could load beside
+  that memory. The log's line on the filled expert cache now also says how much of the time went into reading the SSD.
+
+## 2026-12-31: released as 2026.12.31.02
+
+- **Flash Next on Arc A-series cards: Balanced and Precise take Qwen4's prompt steps by default.** lact-lab measured
+  both on two A770s (#308): Precise reads a 3,584-token prompt at 98.65 tok/s instead of 97.50; Balanced gave 97.98
+  against 97.73, a mixed result, as Windows changed the memory it allowed during that series. On code the accuracy
+  stays far inside the limits (KL 0.0006 and 0.0004, the same first choice at 99.6 and 99.8 % of the positions). It
+  takes 0.14-0.17 GiB a card from the expert cache. Chats and system prompts saved before are processed again once.
+  Fast mode and every other GPU stay as they were. `ARC_FN_QWEN4=0` turns it off.
+- **Experimental: much faster prompts on an Arc A770 for expert models that do not fit the card, the answers unchanged;
+  opt-in, `ARC_XPF_CPU=1`.** While a prompt runs, the next layer's missing experts are copied to the card. The card's copy engine
+  slows the kernels that run beside it by 4 to 13 times; with the switch a CPU thread writes the experts instead. Qwen4
+  UD-IQ4_XS on an A770 in an x4 slot, a 4K prompt: balanced 1,386 -> 2,173 tok/s, fast 1,836 -> 2,879; 15,000 tokens:
+  1,612 -> 2,087 and 2,219 -> 3,052. The first prompt after a load is about as fast as before at 4K, 12-16 % faster at
+  15,000. Experts that still come from the SSD take the copy engine as before. Not timed in an x16 slot, on other cards
+  or on Windows, where the driver may decide differently: the log says who writes. Where the RAM cannot hold every
+  expert, the switch does nothing. A later form of it, not in this release, hung once in a prompt; the
+  cause is not known, so this one may hang too.
+- **Mixture-of-experts models on Arc A-series cards: a crash fixed that 2026.12.31.01 brought in.** With a model whose
+  experts do not all fit on the card, the program could end in the middle of a prompt with "Abort was called at 94 line
+  in file ... linear_stream.h". Seen on an A770 with NemoChonk, in the fourth prompt of 4,096 tokens. The step that
+  drops old bytes after experts are copied handed Intel's driver one entry an expert, for hundreds of them at once; it
+  now hands over one entry for each piece of the expert cache. The answers and the speed are unchanged. On
+  2026.12.31.01, `ARC_XFENCE=0` turns that step off.
+
+## 2026-12-31: released as 2026.12.31.01
+
+- **Mixture-of-experts models on Arc A-series cards: right logits with `ARC_XSPLIT=1`.** An expert copied to the card
+  while other experts were running could be read with a few of its old bytes, left in the GPU's caches. Seen on an
+  A770 with this switch, which is off there by default: the logits moved by up to 0.02 and the most likely tokens stayed
+  the same. Every discrete card now drops the old bytes. `ARC_XFENCE=0` turns it off.
+- **Arc 140T / 130T: one of Qwen4's prompt kernels no longer spills registers in fast mode, the answers unchanged.** The
+  mixers' down product ran with tiles too large for its register file since 25 December. An owner's 140T with the same
+  tile size: that kernel 378 -> 299 ms of a 4K prompt, the whole prompt 834.8 -> 847.5 tok/s.
+- **`--prof` counts the bytes of the experts' weight decoding** (`decode_w8`) in a prompt, for every launch and by
+  weight type and matrix; before, only the dense matrices' were known. Logging only.
+- **Faster generation with Q6_K weights on Arc B-series cards, the answers unchanged.** A GPU thread now asks for the
+  weights of all the rows it is working on at once, where it waited for one row after another, and no longer loads part
+  of them twice. On a B580, 256 tokens: Nanbeige4.3 3B Q6_K 50.6 -> 58.0 tok/s and Qwen3.6 35B UD-IQ4_XS (its output
+  head) 80.4 -> 81.7 after a prompt of 2,048, Qwen3.5 9B UD-Q4_K_XL (Q6_K output head and some layers) 60.2 -> 63.7
+  after 4,096. Also on for the other B-series cards, the Arc 140V / 130V and the B390, not timed there.
+  `ARC_GEMV_Q6_FIRST=0` turns it off.
+- **Fixed: when the GPU had no memory left, an answer could go on with the wrong expert's weights, or the GPU could be
+  lost.** Both needed an expert model that does not fit the card, so that only part of its experts are cached, and a
+  launch that found no GPU memory, for example because another program had taken it. The cache then gives a piece back.
+  That piece could hold experts the layer was about to read (the wrong weights), and a layer that had just read missing
+  experts kept their old addresses in the memory given back (a lost GPU: the program stops). The experts are now kept
+  and the addresses corrected. Nothing changes where no launch runs out of memory.
+- **Faster generation on Arc B-series cards, the answers unchanged.** For one token a matrix's rows are now
+  shared out so that every GPU thread gets work once, where a last, part-filled round was left before. On a B580, 256
+  tokens after a prompt of 2,048: Nanbeige4.3 3B Q6_K 47.4 -> 50.7 tok/s, Qwen3.5 9B 59.0 -> 60.4, Qwen3.6 35B 81.4 ->
+  82.0, Qwen4 61.4 -> 61.6. On a Pro B70 (measured by hibagus) 68.4 -> 73.2, 83.0 ->
+  83.5, 139.4 -> 140.1 and 98.3 -> 98.6. Models whose matrices already fill the threads stay as they were. Also on for
+  the B60, B570 and B50, the Arc 140V / 130V and the B390, not timed there. `ARC_GEMV_ROUND=0` turns it off.
+- **Drafting with DFlash2 is faster on Alchemist cards, the answers unchanged.** The drafter's attention now runs on the
+  kernels the other models' generation uses. On an A770, 256 tokens of code and of a story: Spark-X2.6 145 -> 156 and
+  81 -> 86 tok/s, Qwen3.6 35B 140 -> 147 and 83 -> 90, Qwen3.5 9B 107 -> 111 and 52 -> 55, Qwen3.8 27B 62 -> 65 and
+  37 -> 38, Muse Glimmer 44 -> 45 and 25 -> 26; Qwen4 the same to +1 %. A B580 gains only on Qwen4 (3 to 4 %). There
+  the 35B's drafting takes 2.7 % longer a pass, and Spark-X2.6's and the 35B's code came out 0.8 % slower, with one or
+  two drafts fewer accepted; over all texts the accepted drafts are the same. It takes no more GPU memory, but for about
+  1 MB with prompt chunks of 1,024 tokens or less on Qwen4. On a Core Ultra 5 245K's iGPU, 128 tokens
+  of code: Nanbeige4.3 18.1 -> 19.1 tok/s, Qwen3.5 9B 18.3 -> 20.0. On for every GPU; the iGPUs with XMX (140T, 140V,
+  B390) are not measured yet. The old kernels are gone, and the switches `ARC_DFL_ATTN` and `ARC_DFL_ATTN_P` with them.
+- **`serverz --help all` prints its `--fit` lines right**: "75 % of the most context" came out as "75" and a stray
+  number.
+- **Nanbeige4.3 reads prompts faster on Arc B-series cards:** its prompt attention runs on XMX by default. On a B580 a
+  prompt of 4,096 tokens went from about 3,900 to 5,800 tok/s and one of 32,768 from 848 to 1,934.
+  `ARC_ATTN_FX=0` turns it off.
+- **Nanbeige4.3 has two modes, balanced (its default) and precise** (`--mode`), in both with each head's queries and
+  keys rotated before they are rounded to 8 bits (`ARC_KV_V8R=0`: off). The default runs its prompt products in H8
+  (one scale a row) on every GPU whose dense models do. Q6_K, 2,048 tokens of prose / code: KL 0.0107 / 0.0126 with
+  96.8 / 97.2 % the same top token on a B580, 0.0114 / 0.0114 with 96.7 / 97.8 % on an A770. The rotation costs no
+  prompt speed. The precise mode (`--mode precise`) runs every product twice, without H8, with much slower prompts:
+  KL 0.0021 / 0.0043 with 99.3 / 99.3 % on the B580, 0.0020 / 0.0033 with 99.4 / 99.1 % on the A770. Its cache stays in
+  8 bits, so conversations can be saved. `--mode fast` runs balanced: nothing faster is known. Other cards take the
+  same modes; only the B580 and the A770 are measured.
+- **Two switches for the forms between:** `ARC_H8_PARTS` chooses the matrices H8 runs on (`0` all, `1` not the FFN's
+  down, `2` the FFN's gate and up only), `ARC_HEAD_Q2=1` gives the output head alone two int8 passes. Unset, a model's
+  mode decides.
+- **Fewer kernel launches in Nanbeige4.3**: q / k / v and gate / up are one product each, and the attention's merge
+  also quantizes its output. By the code's count 10 launches a layer instead of 14 for a token, with H8 or without
+  it, and 10 instead of 13 for a prompt chunk without H8. The weights are stored once either way, and the values are
+  the same bit for bit. Generation is 2.7 % faster on a B580 (45.5 -> 46.7 tok/s) and 2.1 % on an A770 (53.4 -> 54.6),
+  prompts as before. `ARC_DENSE_FOLD=0` turns it off.
+- **Fewer kernel launches in Spark-X2.6's generation**: by the code's count 11 a layer instead of 13 for a token, 10
+  where the attention's gates have the type of q / k / v (Q6_K, Q8_0). Gate and up are one product, and the attention's
+  merge also gates and quantizes its output. The same switch, `ARC_DENSE_FOLD`; its gain is not timed apart.
+- **A wide XMX kernel for prompts without H8 on Alchemist cards** (`gemm_w8x`, `ARC_GEMM_W8X`): Nanbeige4.3's prompt
+  products there were on DP4a, because the older 8-lane XMX kernel was slower. The new one takes every weight layout but
+  Q4_1's and Q5_1's and gives DP4a's results bit for bit. At start Alchemist cards time it against DP4a, each layout
+  apart, and use it only where it is faster: on an A770 it came out even (3.3-3.4 ms both for one product, 3.1 against
+  2.7 in one layout), so DP4a stays there. The Arc 140T and 130T use it by architecture, not timed. By default it is
+  for Nanbeige's products off H8 only (its precise mode, `ARC_140T=0`); `1` tries it with any model, `16` a tile of
+  another shape, `0` turns it off.
+- **Nanbeige4.3 3B runs (chaples55, #250).** A small dense model whose 22 layers run twice, with its own chat format,
+  thinking and tool calls. It runs on the engine's shared attention and layers, in every weight type, on one GPU or
+  split over several. Text only. Its DFlash2 drafter drafts up to 7 tokens a step with `--mtp`, found next to the model
+  or given with `--dflash FILE`. The launchers offer the Q6_K file with the drafter (`nb3b`, 4.4 GB).
+- **Spark-X2.6 4B runs (#95).** A small dense model for agents: three of four layers see a window of 512 tokens, the
+  rest the whole context. Thinking at two strengths, tool calls, every weight type, one GPU or several. Text only. Its
+  DSpark drafter drafts up to 7 tokens a step with `--mtp`, found next to the model or given with `--dflash FILE`. The
+  launchers offer the Q4_K_M file with the drafter (`spark`, 4.8 GB). With the drafter a B580 writes code at 223 tok/s
+  (Q4_K_M; 101 without it) and prose at 123, an A770 140 (75) and 83 (75), the same text. The drafter's weights are kept
+  in 4 bits, faster than in 8 and 0.25 GiB smaller (`ARC_DFL_Q4=0`: 8 bits).
+- **An error inside a prompt no longer ends the server because of the DFlash2 drafter.** After an error that the engine
+  reports itself (a full context, no memory for a buffer, a card of a split model that gives no answer) the drafter was
+  still given its part of the prompt; a second error there ended the program. That step is left out now after an error,
+  and a stopped prompt still hands over the part it has read. A driver error ends the program as before. Found by
+  reading the code, then shown with two errors made on purpose: the old server ended, the new one answers on (by
+  lact-lab, #362).
+- **After an error inside a prompt the conversation starts over.** The recurrent states of the layers that had run were
+  already moved on, and the next request of that conversation could go on from them and give another answer (seen with
+  an error made on purpose). Now its prompt is read again from the start.
+- **Several GPUs with `--split layer`: the large dense products of an answer computed by all the cards at once**
+  (`ARC_HYBRID=1`, off by default; by catduckgnaf, #360, issue #341). On a Pro B60 and four Pro B50s: NemoChonk
+  UD-Q4_K_XL 30.8 -> 49.2 tokens/s, a dense 9B in Q8_0 27.3 -> 44.4, a Qwen4 35B with MTP 91.9 -> 98.1; on two
+  Pro B70s NemoChonk 53.5 -> 65.9 (measured by Chief-Parrott) and Qwen3.8 27B 36.1 -> 44.6 (by hibagus). The same
+  results bit for bit, compared at load. The slices are held twice (0.75 to 7 GiB in all there), so it needs free GPU
+  memory; not in Precise mode, not with experts read from RAM or the SSD, and not with cards on different drivers (an
+  A-series beside a B-series card may be): it is then left out, and the load says so.
+
+## 2026-12-30: released as 2026.12.30.01
+
+- **NemoChonk UD-Q4_K_XL generates about 4 % faster** on four Pro B50s and a B60 (25.8 -> 26.9 tokens/s), the same results
+  bit for bit: four products of a layer in one. On for B-series cards and the iGPUs with 16-lane XMX, with files that
+  hold those four matrices in one type (by catduckgnaf, #356).
+- **MoE models with 2-8 chats at once, or with a drafter: the experts' gate / up 0.7-1.5 % faster** on B-series cards
+  and the iGPUs with 16-lane XMX, the same results bit for bit (by catduckgnaf, #357; measured on a Pro B60).
+- **Fixed: NemoChonk on an Arc A770 or A750 read the wrong earlier tokens when writing answers in long chats.** Without a
+  drafter, the queries of its trained sparse attention were left over from the prompt instead of being computed for each
+  new token. Other cards and other models are not affected.
+- **DeepSeek-V4.1 and Inkling 2: a stopped prompt could leave a wrong state behind.** Where the weights are decoded just
+  in time, a prompt stopped halfway starts over from its first token, but the server kept the states saved before it. A
+  later chat could go on from one of those in place of its own. After a step that failed, on any model with recurrent
+  states, the one saved at the system prompt's end stayed in the same way. Both are dropped now. Found by reading the
+  code; nobody has reported it.
+- **Long prompts skip work that nothing reads.** A prompt is read in chunks, and only the last chunk's result matters;
+  in the chunks before it, the last layer now ends once the caches later tokens need are written. A 16K prompt is
+  1.6-2.2 % faster: Qwen4 2,925 -> 2,978 tokens/s on a B580, 1,628 -> 1,655 on an A770, 213 -> 217 on a 245K's iGPU;
+  Qwen3.6 35B 4,714 -> 4,810 and 3,515 -> 3,590. The answers are the same. A prompt that fits in one chunk is as fast as
+  before. This holds for every model but Inkling 2, without a drafter (cndjonno's idea, first written and measured for
+  Qwen4, #350). `ARC_LAST_STOP=0` turns it off.
+- **Qwen4 on an Arc Pro B70: 4K prompts 0.2-0.5 % faster**, the same results bit for bit: the mixers' norm in one loop, as
+  on the other B-series cards since 25 December (measured by hibagus, #122).
+- **Several cards, `--split layer`: long prompts in a server with several slots can go in larger steps.** With
+  `ARC_PP_PIPE=1`, `ARC_PP_PIPE_SEG=16` read a 60K prompt in about 17 % less time on five Arc Pro cards; a short request
+  sent meanwhile waited up to 12.7 s in place of 7.2 s. Off by default (catduckgnaf, #355).
+- **Files that hold chat markup or tool calls come back as they were.** An agent that copied or edited text such as
+  `<|im_start|>` wrote an invisible character into it: the server put one there so that a file cannot pose as a chat
+  turn, and the model copied it. That protection stays, but the model now reads the text exactly as written. It also
+  covers what the model itself quotes in later turns, in its answers and its calls' arguments. And a Qwen or Nemotron
+  call whose text quotes a whole tool call (a file about tool calls) is no longer cut at the quoted call's end.
+- **A model that does not fit on its card is faster with a drafter and with several chats.** For the layers kept in RAM
+  the CPU now computes a drafted step, or the steps of 2 to 4 chats, as it already did for one token; before, the GPU
+  read them over PCIe. Qwen3.8 27B on a B580: 15.3 -> 23.5 tokens/s with its MTP drafter, 14.1 -> 26.4 for two chats
+  together, 26.6 -> 43.0 for four. One chat without a drafter is as before. The scores now agree with those of one
+  token at a time; before, they were up to 0.73 apart in these cases.
+- **The first start of a model is much shorter: by about 40 % for Qwen3.8 27B, by about 75 % for Qwen4.** Each kernel
+  is now compiled without the other kernels of its files. From an empty kernel cache, on an A770 and a B580: the 27B
+  83 -> 52 s and 113 -> 68 s, Qwen4 254 -> 55 s and 245 -> 62 s. The first start after an update, which compiles on
+  several threads: the 27B 21 -> 15 s and 28 -> 19 s, Qwen4 55 -> 21 s and 50 -> 19 s. The kernel cache is less than
+  half as large. The answers are the same and the speed within 0.2 %, but for the 27B's prompts on an A770: 0.7 %
+  faster. The kernels compile once more after this update. `ARC_KERNEL_TRIM=0` turns it off.
+- **The launchers have an option for a more careful Fast mode** ("More careful Fast prompts", `ARC_HC_W8_ONE=0`; off
+  unless picked). Fast normally computes one step of Qwen4's prompts in a single pass on the A-series, the Arc 140T /
+  130T and Meteor Lake / Arrow Lake-S. With the option it takes two, and prompts are about 5 % slower: an A770 2,759 ->
+  2,609 tokens/s (zchef2k, #344). In 480 tool requests it picked the right tool 413 times instead of 402, which is within
+  chance. It can be chosen with Qwen4 in Fast mode on those GPUs.
+- **Launchers: fixes from an audit of both.** Windows:
+  - Start now runs the server with the options set in the window and no others: an option put back to its default, the
+    network one included, restarts a server that still has it (`zero-server start -Exact`).
+  - Stop works while a model loads, and for a server that no longer answers.
+  - Model folders and files with accents, brackets, spaces or a `\` at the end work; so do an install folder with
+    brackets, a model cache on a network share, and `ARC_DATA_DIR` for every file of the launcher.
+  - A server that listens on one address of the PC is found there. A listen address typed by hand shows the same note as
+    the Network box.
+  - Presets keep every switch, the cards, the main card and the split. A server name of one's own no longer restarts the
+    server at every Start.
+  - A damaged `server.json`, a failed model scan and a download that stopped are told as such. The report of `zero-server
+    doctor` holds less about other programs.
+- **Linux launcher, same audit:** the systemd unit is accepted by systemd and gives up after five failed starts; saved
+  Drafting and Images choices apply on the next start; `--gpu-order` with one card no longer splits; numbers in a
+  hand-written `options.json` count, and a damaged one is kept as `.bad`; model folders reached through a link are read;
+  the size is said before a download. In Docker, a port in use is no longer taken for a GPU hang.
+- **`ARC_PP_PIPE=1` (opt-in, layer split) also speeds up long prompts of MoE models whose experts do not all fit on the
+  cards** (lact-lab, #340). Two A770s, 16K to 24K tokens: Flash Next 223 -> 273 and 238 -> 300 tokens/s, Qwen4 with a
+  4 GB expert cache 1,107 -> 1,312 and 1,096 -> 1,377; a B580 with an A770, Qwen4, 16K: 1,640 -> 1,820. The same
+  answers. A prompt that is stopped takes longer to end than without the switch.
+- **Inkling 2 Mini generates 12 % faster on a Core Ultra 5 245K's iGPU, and up to 0.7 % faster on the A-series and the
+  B-series.** Its attention for one token reserves only the shared local memory it uses. After 2,048 tokens: the 245K
+  11.6 -> 13.0 tokens/s, a B580 46.3 -> 46.6, an A770 39.8 -> 39.9. The answers are the same. Every GPU uses it.
+- **Fixed: a wrong "DIFFERS ... (please report)" line at the first prompt of Flash Next on the A-series.** The mixers'
+  one-launch down projection was tried there and always refused, as its last bits differ on rows that wide. It is no
+  longer tried. Speed and answers are as before: the two launches ran either way.
+- **MoE models: a part of the expert cache that lands in system memory is given back at load** (discrete cards). On a
+  nearly full card the driver can place a piece of the cache in the PC's memory without saying so: 1.00 of 16.85 GiB on a
+  Pro B60 with NemoChonk (#283). Its experts were then read over PCIe at every use, and the load only warned. Where the
+  cache's size is automatic, the load now frees such pieces and goes on with the smaller cache, and says so. A size
+  given with `--expert-cache-gb` stays as it is, with the warning. Not timed yet.
+- **Several conversations at once answer faster with a drafter loaded** (`--slots`). The server measures whether they
+  write more by drafting in turns or by sharing one plain pass, and takes the faster; it did only the first before.
+  Qwen3.6 35B with MTP, tokens/s of all chats together: four prose chats 103 -> 157 on a B580 and 94 -> 144 on an
+  A770, three 105 -> 148 and 96 -> 125; code is as fast as before within 2 %, four chats on the B580 5 % faster.
+  Qwen3.5 4B with MTP on a Core Ultra 5 125H, four chats: code 39 -> 55, prose 29 -> 55. Each answer is the same as when
+  its conversation runs alone.
+  Qwen4 and Flash Next with a drafter, models with the float attention and weights kept in system RAM take the shared
+  pass too. catduckgnaf's shared pass (PR #324), and their earlier branch for Qwen4
+  (PR #268), led here.
+- **Fixed: a lost GPU with a DFlash2 drafter on a layer split and two or more chats.** The first step for several chats
+  read the output norm on every card, but only the last card holds it, so an earlier card read address 0 and the driver
+  reset it (`device lost`), often in the server's warm-up. Only the last card does that step now. One GPU, a tensor split
+  and a single chat were never affected. Found and fixed by catduckgnaf on a Pro B60 and four Pro B50s (#343).
+- **Muse Glimmer generates 1.7 % faster on the A-series.** One token's query, key, value and gate products start side by
+  side, as on the other dense models. An A770, IQ3_S: 24.78 -> 25.19 tokens/s. The answers are the same. Nemotron's
+  attention does the same, with no gain to be told; other GPUs are unchanged.
+- **Inkling 2 Mini generates about 4 % faster on the A-series and the B-series.** Its small steps between the matrix
+  products wait less often. An A770: 40.0 -> 41.7 tokens/s; a B580: 45.3 -> 47.2; a 245K's iGPU: 11.4 -> 11.6. The
+  answers are the same. The iGPUs with XMX use it too, without a timing there yet.
 - **Generation is faster on models with 8-bit (Q8_0) or IQ4_NL weights outside their experts.** A token reads those
   weights straight into registers, no longer through shared local memory. Qwen3.6 35B UD-IQ4_XS: an A770 62.9 -> 65.8
   tokens/s, a B580 70.7 -> 71.8, a 245K's iGPU 22.7 -> 23.8. Nemotron-Labs Cascade 3 i1-IQ4_XS: 29.6 -> 31.0, 42.7 ->
@@ -22,6 +267,8 @@
   same. Precise and the Arc 140T and 130T use it too, without a timing there yet.
 - **The first start after an update is shorter**, by up to 15 seconds on a Core Ultra 125H laptop. The small kernels that
   pick the next token no longer compile the engine's whole set of general kernels with them. The answers do not change.
+- **One tuning page.** `docs/tuning.md` holds the defaults per GPU, every switch, how to measure a GPU and what we learned.
+  It replaces four pages: the lessons, the Xe2 tuning notes, the speed log and the review.
 
 ## 2026-12-28: released as 2026.12.28.01
 
@@ -167,7 +414,8 @@
   mode: a 4K prompt on a Core Ultra 5 245K from about 150 to 185-210 tokens/s in the balanced and precise modes, and
   from 390 to 430 in the fast one (UD-IQ2_XXS). `ARC_MOE_ONE=0` turns it off.
 - **Qwen4 with its drafter (`--mtp`) writes about 10 % faster on Intel iGPUs without XMX** in the balanced and precise
-  modes, the same text: on a Core Ultra 5 245K from about 18 to 20 tokens/s. `ARC_GEMV_MT_Q2F=0` turns it off. Its fast
+  modes, the same text: on a Core Ultra 5 245K from about 18 to 20 tokens/s (drafted from the full output head; with the
+  packages' word list drafts cost less). `ARC_GEMV_MT_Q2F=0` turns it off. Its fast
   mode also reads a 4K prompt 2 to 4 % faster there, as accurate as before (`ARC_HC_W8_ONE=0` turns that off).
 - **Weights in Q1_0 (one bit a value) load, a MoE's experts included.** ISTA-DASLab's DeepSeek-V4.1-Flash-1214 GSQ-RCO
   IQ1_S has 52 expert matrices of this type and stopped with "unsupported ggml type 41" (reported by manoreken2, #131).
@@ -218,7 +466,7 @@
   9B, whose automatic context on 16 GB with drafting goes from 94,208 to 81,920 tokens (`ARC_MTP_VOCAB=0` turns it
   off). Without drafting, Qwen4 UD-IQ2_XXS takes 1.2 GiB less there and its automatic context goes from 36,864 to
   61,440. Each switch, and the value that turns it off:
-  [docs/xe2-tuning.md](docs/xe2-tuning.md#the-igpus-with-xmx-take-the-cards-forms-2026-12-26). In every mode Qwen4's
+  [docs/xe2-tuning.md](docs/tuning.md). In every mode Qwen4's
   text can differ from the last release's: its experts and larger products take the forms whose KL was measured on the
   cards.
 - **Qwen4's faster prompts on every Alchemist card, not on the A770 alone.** In the default and precise modes the A750,
@@ -275,13 +523,16 @@
 - **A GGUF whose tensors overlap is refused with the reason**, instead of answering nonsense. llama.cpp's
   `llama-gguf-split --merge` cuts Unsloth's MXFP8 tables short, which garbled a merged DeepSeek-V4.1-Flash-1214 (found by
   manoreken2, #131). Load the first of the original parts: no merging is needed.
+- **DFlash2 drafts faster on Alchemist (A770):** the drafter's attention no longer overflows its registers. Qwen4
+  UD-IQ2_XXS on an A770 (Linux): 107-113 to 116 tok/s on long text, 100 to 104 on code, the same answers.
 - **The three modes (`ARC_FN_PRECISE`) come from one table** (`zero/gemm/modes.h`), the first step towards having them on
   every model (`docs/design-three-modes.md`). No model runs differently yet. A model that has one form for all modes says
   so at load when another one is asked for (`--mode fast` on a Qwen3.8 27B, for example).
 - **Generation with a drafter is faster on the A770 and the B580, the same text:** Qwen4 35B with DFlash2 on an A770
   (Linux) 84 to 103 tok/s on code and 85 to 110 after a long prompt with UD-IQ2_XXS, 56 to 64 and 42 to 53 with
   UD-IQ4_XS; on prose 50 to 62 and 44 to 55, still below generation without a drafter there. On a B580 UD-IQ2_XXS code
-  goes from 93 to 115 tok/s and prose from 64 to 81, still under plain generation there (86). A check of the drafts
+  goes from 93 to 115 tok/s and prose from 64 to 81, still under plain generation there (86; the B580 drafted from the
+  full output head in this test, so with the packages' word list drafts cost less). A check of the drafts
   now shares its attention and its expert routing between the rows it checks (every GPU, MTP too), and DFlash2 finds
   its candidates on the GPU, in one int8 pass. On Alchemist and the B-series Qwen4's DFlash2 also stops drafting
   sooner. `ARC_DFL_P=0.3` brings the longer drafts back.
@@ -11142,7 +11393,7 @@ b3da0bf by default; f16 fallback equal to f32; the server's wait fault, OOM fall
 - `serverz --act256` (as in `runz`): one activation scale per 256 values; less accurate (35B: KL 0.009-0.026 against
   the default), a switch to measure, not a default.
 - `bench\gemm_sweep.ps1` sweeps `GRF`, `CG` and `ACT` too; new `bench\decode_try.ps1` (generation plain, MTP,
-  DFlash2, GEMV switches); what to run on a B-series card: [docs/xe2-tuning.md](docs/xe2-tuning.md).
+  DFlash2, GEMV switches); what to run on a B-series card: [docs/xe2-tuning.md](docs/tuning.md).
 
 ## 2026-11-01 (evening): XMX check at 32 tokens per sub-group
 

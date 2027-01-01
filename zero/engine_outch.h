@@ -91,7 +91,9 @@
       outch_col(L.ab, {a, b});
       if (L.qz.raw) outch_col(L.qz, L.qz_ab ? std::vector<std::string>{q, z, a, b} : std::vector<std::string>{q, z});
       const std::string wq = p + "attn_q.weight", wk = p + "attn_k.weight", wv = p + "attn_v.weight";
-      outch_col(L.wq, L.wk.N ? std::vector<std::string>{wq} : std::vector<std::string>{wq, wk, wv});
+      outch_col(L.wq, L.wk.N   ? std::vector<std::string>{wq}
+                      : L.wv.N ? std::vector<std::string>{wq, wk}
+                               : std::vector<std::string>{wq, wk, wv});
       outch_col(L.wk, {wk});
       outch_col(L.wv, {wv});
       const std::string g = p + "ffn_gate.weight", u = p + "ffn_up.weight";

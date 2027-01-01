@@ -43,7 +43,7 @@
     const bool no_calls = body["tool_choice"].str() == "none";
     const int no_call_tok = input.no_call_tok, no_call_tok2 = input.no_call_tok2;
     // tool_choice "required" / a named function: the answer starts with a tool call (to that function)
-    std::string force_tool;
+    std::string force_tool, force_only;  // (force_only: the tool every call of the answer goes to)
     bool force_tool_on = false;
     {
       const Json& tc = body["tool_choice"];
@@ -60,8 +60,12 @@
       if (!ink_ && !glim_ && offered.is_array() && offered.size() && (tc.str() == "required" || !fname.empty() ||
                                               !tc["function"]["name"].str(tc["name"].str()).empty())) {
         force_tool_on = true;
+        // (Spark-X's name ends where the next tag starts, so the forced text cannot end it: the constraint knows this
+        //  tool only, else "get" went on as "get_all")
+        if (spark_) force_only = fname;
         force_tool = ds41_ ? std::string(deepseek::kNlCalls) + "\n" + deepseek::kInvoke +
                                    (fname.empty() ? std::string() : fname + "\">\n")
+                     : spark_ ? "<tool_call>" + fname
                      : chonk_ ? nemochonk::kCalls + (fname.empty() ? std::string() : fname + nemochonk::kArgs)
                             : "<tool_call>\n<function=" + (fname.empty() ? std::string() : fname + ">\n");
       }
@@ -91,7 +95,8 @@
       if (input.constrain_tools && offered.is_array() && offered.size() && !no_calls && !(e && std::string(e) == "0")) {
         if (chonk_) tcc = std::make_unique<tcon::NemoCall>(offered);
         // Inkling 2, DeepSeek and Muse Glimmer have no tool constraint yet.
-        else if (!ink_ && !ds41_ && !glim_) tcc = std::make_unique<tcon::QwenCall>(offered);
+        else if (!ink_ && !ds41_ && !glim_) tcc = std::make_unique<tcon::QwenCall>(offered, call_tags());
+        if (tcc && !force_only.empty()) tcc->only(force_only);
         if (tcc && tcc->empty()) tcc.reset();
       }
       // (a tool's parameters keep what cannot be enforced, format "uri" and the like, since harnesses send them: not
@@ -259,7 +264,7 @@
     }
     if (!ink_ && !ds41_ && !chonk_ && im_start_ >= 0)
       for (size_t i = gen_cut; i-- > 0;) {
-        if (P[i] != im_start_ || i + 1 >= P.size() || tok_.piece(P[i + 1]) != "user") continue;
+        if (P[i] != im_start_ || !turn_is(P, i, true)) continue;
         std::string head;
         for (size_t k = i + 2; k < std::min(P.size(), i + 8); ++k) head += tok_.piece(P[k]);
         if (head.rfind("\n<tool_response>", 0) == 0) continue;
@@ -454,7 +459,7 @@
           lost_.add(P, segment_to);
           LOG_DBG("prompt checkpoints after the cancel:%s\n", ckpts_at().c_str());
         }
-        if (eng_.pos < (int)done) cached_.clear();
+        if (eng_.pos < (int)done) cached_.clear(), wipe_bound();  // (the engine started over)
         else cached_.insert(cached_.end(), P.begin() + done, P.begin() + eng_.pos);
         done = eng_.pos;
         gone = true;
@@ -502,7 +507,7 @@
         }
       }
     }
-    auto feed = [&](size_t upto) {
+    auto feed_part = [&](size_t upto) {
       if (inline_media && done < upto) {
         eng_.set_media(P.data(), P.size(), &media_rows, ink_ || glim_ ? nullptr : &media_pos);
         struct Clear { Engine& e; ~Clear() { e.clear_media(); } } clear{eng_};
@@ -542,6 +547,16 @@
       }
       eng_.rope_shift = shift_at(done);
       return true;
+    };
+    // (an error inside a call: the layers that ran have moved their recurrent states on while the position may still be
+    //  the call's start, so the next request would go on from there on wrong states: this conversation starts over)
+    auto feed = [&](size_t upto) {
+      try {
+        return feed_part(upto);
+      } catch (const std::exception&) {
+        drop_conversation(my_slot);
+        throw;
+      }
     };
     bool ok = true;  // the prompt was processed up to where the stage aimed
     if (sys_cut > done && sys_cut < gen_cut) {
@@ -619,7 +634,7 @@
     else if (glim_) parser_p = std::make_unique<glimmer::OutputParser>(co.enable_thinking ? "" : "user", tools);
     else if (chonk_) parser_p = std::make_unique<nemochonk::OutputParser>();
     else if (ds41_) parser_p = std::make_unique<deepseek::OutputParser>(co.enable_thinking);
-    else parser_p = std::make_unique<chat::OutputParser>(co.enable_thinking, tools);
+    else parser_p = std::make_unique<chat::OutputParser>(co.enable_thinking, tools, call_tags());
     chat::OutputParserBase& parser = *parser_p;
     std::vector<int> gen;
     std::string text, dr, dc;
@@ -727,12 +742,13 @@
       d0.set("content", "");
       rs.sse_event(chunk(id, created, d0, Json()).dump());
     }
-    // (Qwen4, DeepSeek-V4.1: "</think>" alone, as their formats write a closed reasoning: no newlines around it)
+    // (Qwen4, DeepSeek-V4.1, Spark-X: "</think>" alone, as their formats write a closed reasoning, no newlines)
     // (Muse Glimmer: the reasoning message ended, one to the user opened)
     const std::vector<int> close_think = tok_.encode(ink_ ? "<|end_message|><|message_model|><|content_text|>"
                                                      : glim_ ? "<|eom|><|start|>assistant to=user<|message|>"
                                                      : chonk_ ? nemochonk::kThinkEnd
-                                                     : q4_ || ds41_ || nemo_ ? "</think>" : "\n</think>\n\n", true);
+                                                     : q4_ || ds41_ || nemo_ || spark_ ? "</think>"
+                                                     : "\n</think>\n\n", true, true);
     bool in_think = co.enable_thinking;
     int think_n = 0;
     std::vector<int> forced;  // tokens to emit instead of sampling (budget-forced end of reasoning)
@@ -814,6 +830,7 @@
         s.turn_cv_.notify_all();  // (a prompt that gives way to the steps: none left, yield_to_steps)
       }
     } gen_leave{*this};
+    size_t pace_g0 = 0;  // (tokens written at the last step: pace_step)
     for (int i = 0; i < max_tokens; ++i) {
       int t;
       // (every token the reasoning used, line breaks included. Sparing tokens of spaces / line breaks alone (against a
@@ -841,7 +858,7 @@
         const bool answering = tclose != std::string::npos;
         if (answering && force_tool_on) {
           force_tool_on = false;
-          forced = tok_.encode(force_tool, true);
+          forced = tok_.encode(force_tool, true, true);
         }
         if (!forced.empty()) {
           t = forced.front();
@@ -864,6 +881,7 @@
           auto call_ok = [&](int tok) {
             const std::string pc = tok_.piece(tok);
             bool ok = !pc.empty() && (!tok_.is_special(tok) || tcc->special_ok(pc)) && step.ok(pc);
+            if (!ok && std::find(stop_ids_.begin(), stop_ids_.end(), tok) != stop_ids_.end()) ok = tcc->may_stop(call);
             if (first && !ok) { ++n_tool_fixed; refused = tok; }
             first = false;
             return ok;
@@ -994,7 +1012,7 @@
       if (in_think && !ink_ && !ds41_ && !glim_ && forced.empty() &&
           std::find(stop_ids_.begin(), stop_ids_.end(), t) != stop_ids_.end() &&
           text.find(think_close_) == std::string::npos && !(chonk_ && text.empty()) &&
-          (force_tool_on || chat::calls_at_end(text, tools, true) == std::string::npos)) {
+          (force_tool_on || chat::calls_at_end(text, tools, true, call_tags()) == std::string::npos)) {
         LOG_INF("[%s] the model ended inside its reasoning: closed, the answer goes on\n", id.c_str());
         forced = close_think;
         t = forced.front();
@@ -1073,7 +1091,7 @@
           const size_t o = text.find(tcc->open(), from);
           if (o != std::string::npos) call_from = o + strlen(tcc->open());
         }
-        if (call_from != std::string::npos && text.find(tcc->close(), std::max(from, call_from)) != std::string::npos)
+        if (call_from != std::string::npos && tcc->closed(text, call_from, from) != std::string::npos)
           call_from = std::string::npos;
       }
       bool hit_stop = false;
@@ -1107,17 +1125,21 @@
       const clk::time_point dg_t1 = clk::now();  // (the last step's tokens are out: its end, before any wait for turns)
       take_turns(lock, my_slot);  // (--slots; the drafts are settled here)
       eng_.cancel = nullptr;      // (another request's prompt may have set its own)
+      if (eng_.has_mtp || eng_.copy_on()) pace_step(gen.size() - pace_g0);
+      pace_g0 = gen.size();
       GenStep st;
       st.slot = my_slot;
       st.tok = t;
-      st.max_drafts = spec && (int)cached_.size() + 4 < eng_.ctx && i + 1 < max_tokens ? std::min(eng_.opt.mtp_drafts, max_tokens - i - 1) : 0;
+      const bool drafts_now = spec && may_draft() && (int)cached_.size() + 4 < eng_.ctx && i + 1 < max_tokens;
+      st.max_drafts = drafts_now ? std::min(eng_.opt.mtp_drafts, max_tokens - i - 1) : 0;
       DraftGuard& dg = slots_[my_slot].dg;
       if (spec) {  // (the last step measured to now; drafting off for this step while it loses: DraftGuard)
         if (dg_have) {
           const int ch = dg.add(dg_drafted, std::chrono::duration<double, std::milli>(dg_t1 - dg_t0).count(), gen.size() - dg_g0);
           if (ch == 1)
             LOG_INF("[%s] slot %d: drafting off (%.1f ms a token drafted, %.1f plain); tried again in %d steps "
-                    "(ARC_MTP_AUTO=0: always drafts)\n", id.c_str(), my_slot, dg.d_per(), dg.p_per(), dg.plain_left);
+                    "(set ARC_MTP_AUTO=0 to always draft)\n",
+                    id.c_str(), my_slot, dg.d_per(), dg.p_per(), dg.plain_left);
           if (ch == 2) LOG_INF("[%s] slot %d: drafting on again (%.1f ms a token plain)\n", id.c_str(), my_slot, dg.p_per());
         }
         dg_have = false;

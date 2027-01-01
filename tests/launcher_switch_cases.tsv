@@ -37,3 +37,8 @@ moe;mtp	b-series	1	1	-	kv_split	needs 2 or more GPUs
 moe;mtp	b-series;multi-gpu	3	1	-	kv_split	-
 moe;mtp	b-series;multi-gpu	3	1	split_layer=on	kv_split	not with Multi-GPU by layers
 dense;mtp;h8	b-series;multi-gpu	3	1	-	kv_split	for MoE models only
+moe;qsa;flashnext;qwen4;mtp	alchemist	1	1	mode=fast	fast_two_pass	-
+moe;qsa;flashnext;qwen4;mtp	alchemist	1	1	mode=balanced	fast_two_pass	turn the Fast mode on first
+moe;qsa;flashnext;qwen4;mtp	alchemist	1	1	-	fast_two_pass	-
+moe;qsa;flashnext;qwen4;mtp	b-series	1	1	mode=fast	fast_two_pass	needs Arc A-series, Arc 140T or Meteor Lake / Arrow Lake-S
+moe;qsa;flashnext	alchemist	1	0	mode=fast	fast_two_pass	for Qwen4 only

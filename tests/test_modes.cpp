@@ -6,6 +6,7 @@
 #include "../zero/gemm/modes.h"
 #include <cstdio>
 #include <cstring>
+#include <string>
 
 using namespace gemm;
 
@@ -42,6 +43,7 @@ int main() {
       {"NemoChonk", {false, false, true, false}, ModeKind::NemoChonk},
       {"Nemotron-H", {false, false, false, true}, ModeKind::NemotronH},
       {"Qwen3.6 35B-A3B", {false, false, false, false, true}, ModeKind::Qwen35Moe},
+      {"Nanbeige4.3", {false, false, false, false, false, true}, ModeKind::Nanbeige},
       {"the other models", {}, ModeKind::Other},
   };
   auto check = [&](bool ok, const char* model, const char* what, int env, int more) {
@@ -54,16 +56,28 @@ int main() {
     check(mode_kind(t.m) == t.k, t.name, "its kind", -1, 0);
     for (int env = -1; env <= kOwn; ++env)
       for (int s = 0; s < 2; ++s)
-        check(before(t.m, env, s != 0) == now(t.m, env, s != 0), t.name, "differs from before",
-              env, s);
+        if (t.k != ModeKind::Nanbeige || env != 1)  // (its two passes came with the table: checked below)
+          check(before(t.m, env, s != 0) == now(t.m, env, s != 0), t.name, "differs from before",
+                env, s);
     for (int mode = 0; mode <= 2; ++mode) {
       // (the mode a row names has the same form: a substitute is never itself one)
       const ModeForm f = mode_form(t.k, mode), r = mode_form(t.k, f.runs);
       check(r.runs == f.runs && r.kv == f.kv && r.two_pass == f.two_pass && r.one_scale == f.one_scale &&
-                r.h8_dense == f.h8_dense,
+                r.h8_dense == f.h8_dense && r.h8 == f.h8 && r.head_two_pass == f.head_two_pass,
             t.name, "the row it names is another form", mode, f.runs);
     }
     check(mode_form(t.k, kModeDefault).runs == kModeDefault, t.name, "its default is a substitute", -1, 0);
+  }
+  // (H8 on part of the matrices and the head alone on two passes: switches so far, no row takes them)
+  for (const auto& t : models)
+    for (int mode = 0; mode <= 2; ++mode) {
+      const ModeForm f = mode_form(t.k, mode);
+      check(f.h8 == H8Parts::All && !f.head_two_pass, t.name, "H8's parts, the head", mode, 0);
+    }
+  // (Nanbeige4.3: one pass by default, two in its precise mode only; the int8 cache in both, for its saved states)
+  for (int mode = 0; mode <= 2; ++mode) {
+    const ModeForm f = mode_form(ModeKind::Nanbeige, mode);
+    check(f.two_pass == (mode == 1) && f.kv == KvForm::Own, "Nanbeige4.3", "its passes, its cache", mode, 0);
   }
   // (Nemotron-H on one pass: KL 0.0405, so never in modes 1 and 2; its class is OnePass, the table asks for two)
   for (int mode = 1; mode <= 2; ++mode)
@@ -85,6 +99,20 @@ int main() {
   check(!strcmp(mode_states(ModeKind::Qwen4, 2), "-kv8") && !*mode_states(ModeKind::Qwen4, 0) &&
             !*mode_states(ModeKind::Qwen35Moe, 2) && !*mode_states(ModeKind::Other, 2),
         "all", "a folder name of the releases before changed", -1, 0);
+  // (Flash Next with Qwen4's forms: the switch in every mode and on every kind; unset, the kind's default in the two
+  //  two-pass modes, never in fast)
+  for (int mode = 0; mode <= 2; ++mode)
+    for (int kind = 0; kind < 2; ++kind) {
+      const ModeForm f = mode_form(ModeKind::FlashNext, mode);
+      check(!fn_takes_qwen4(0, kind != 0, f), "Flash Next", "ARC_FN_QWEN4=0 leaves Qwen4's forms on", mode, kind);
+      check(fn_takes_qwen4(1, kind != 0, f), "Flash Next", "ARC_FN_QWEN4=1 does not take them", mode, kind);
+      check(fn_takes_qwen4(-1, kind != 0, f) == (kind != 0 && mode != 0), "Flash Next", "their default", mode, kind);
+    }
+  // (... whose states are in a folder no mode of Flash Next has without them)
+  for (int a = 0; a <= 2; ++a)
+    for (int b = 0; b <= 2; ++b)
+      check(std::string(mode_states(ModeKind::FlashNext, a)) + kFnQwen4States != mode_states(ModeKind::FlashNext, b),
+            "Flash Next", "states with and without Qwen4's forms share a folder", a, b);
   // (the model whose class asks for two passes, Qwen3 dense, is "other": no mode lowers it)
   check(accuracy_of(AccuracyModel{true}) == Accuracy::TwoPass, "Qwen3 dense", "its class", -1, 0);
   printf("test_modes: %d cases, %d failed\n%s\n", cases, fails, fails ? "FAILED" : "ALL OK");

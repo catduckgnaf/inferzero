@@ -42,6 +42,8 @@
     if (a == "deepseek41") return load_hparams_ds41();
     if (a == "inkling2" || a == "inkling2_loop") return load_hparams_inkling();  // (zero/engine_inkling.h)
     if (a == "muse-glimmer") return load_hparams_glimmer();  // (zero/engine_glimmer.h)
+    if (a == "nanbeige") return load_hparams_nanbeige();  // (zero/engine_nanbeige.h)
+    if (a == "spark2_5") return load_hparams_spark();     // (zero/engine_spark.h)
     if (a == "nemochonk") return load_hparams_nemochonk();  // (zero/engine_nemochonk.h)
     if (a == "nemotron_h_moe") return load_hparams_nemotron();  // (zero/engine_nemotron.h)
     if (a != "qwen35" && a != "qwen35moe" && a != "qwen4exp") throw std::runtime_error("unsupported architecture: " + a);
@@ -306,10 +308,17 @@
   // dense, DeepSeek-V4.1 or Inkling 2, whose caches are their own. Every program builds the same choice (the
   // switch read once, the rest from the model), the shards of a split model included. With it unset every build option
   // and buffer is as before
-  bool kv_v4r() const {
+  // Nor a model whose layers keep K / V in a ring (Spark-X, Muse Glimmer): the window copy follows the position
+  static bool kv_v4r_env() {
     static const bool on = getenv("ARC_KV_V4R") && atoi(getenv("ARC_KV_V4R")) != 0;
-    return on && opt.attn_int8 && !hp.qwen3 && !hp.ds41 && !hp.inkling &&
-           hp.head_dim == 256 && !kv8_precise_on();
+    return on;
+  }
+  bool ring_layers() const {
+    return std::any_of(hp.attn_layers.begin(), hp.attn_layers.end(), [](const gemm::AttnLayer& a) { return a.ring; });
+  }
+  bool kv_v4r() const {
+    return kv_v4r_env() && opt.attn_int8 && !float_attn_model() && !hp.ds41 && !hp.inkling &&
+           hp.head_dim == 256 && !kv8_precise_on() && !ring_layers();
   }
   std::string v4r_opt() const { return kv_v4r() ? " -DV4R" + v4w_opt() : ""; }
   // ARC_KV_V8R (KL-checked): the int8 cache's rows rotated per head as V4R's, kept in int8, so the memory is the same
@@ -317,7 +326,9 @@
   // RoPE (-DQK8R, attn_prep alone: q . K does not change), =3 both, =0 none. Every V reader stays as it is. For the
   // shared int8 attention at heads of 64, 128 or 256 dims. The cache then has one scale a row in Qwen4's and Flash
   // Next's balanced mode too, which without it keeps four (kv8_sb): the form the XMX prompt attentions read. Unset:
-  // the kind's in Qwen4's balanced mode (gemm::GpuDefaults::kv8r: the GPUs with XMX), 0 elsewhere
+  // the kind's in Qwen4's balanced mode (gemm::GpuDefaults::kv8r: the GPUs with XMX), 2 for Nanbeige4.3 on every GPU
+  // (the user, 2026-12-25; an A770, Q6_K, 2,048 positions of code, H8 on: KL 0.0209 -> 0.0114, 97.0 -> 97.8 % the same
+  // top token; V rotated as well gained nothing), 0 elsewhere
   static int kv8r_env() {
     static const int v = getenv("ARC_KV_V8R") ? atoi(getenv("ARC_KV_V8R")) : -1;
     return v >= 0 && v <= 3 ? v : -1;
@@ -331,7 +342,10 @@
     return nullptr;
   }
   int kv8r() const {
-    const int want = kv8r_env() >= 0 ? kv8r_env() : hp.qwen4 && kv8_precise_on() ? gemm_defaults().kv8r : 0;
+    const int want = kv8r_env() >= 0                 ? kv8r_env()
+                     : hp.arch == "nanbeige"          ? 2
+                     : hp.qwen4 && kv8_precise_on() ? gemm_defaults().kv8r
+                                                    : 0;
     return want && !kv8r_refused() ? want : 0;
   }
   std::string kv8r_prep_opt() const {
@@ -545,20 +559,48 @@
     return t && w8_mins_on() ? defs + " -DPMIN" : defs;
   }
   cl_kernel kernel(const std::string& which, const std::string& defs0, const char* name) {
-    const std::string defs = pmin_defs(defs0);
+    // (the fused FFN's activation, -DFFN_GELU: every prompt GEMM of the model, its start checks' too; ARC_FFN_GELU)
+    const bool ffn = which == "gemm" || which == "x16" || which == "x8" || which == "xw" || which == "xw8" ||
+                     which == "w8x";
+    const std::string defs = pmin_defs(ffn && ffn_gelu_fused() ? defs0 + " -DFFN_GELU" : defs0);
     const std::string key = which + defs + "|" + name;
     auto it = kcache_.find(key);
     if (it != kcache_.end()) return it->second;
     std::string opts;
-    auto p = cl_.build(kernel_source(which, defs, name, opts), opts);
-    progs_.push_back(p);
-    cl_kernel k = cl_.kernel(p, name);
+    cl_kernel k = kernel_trim() ? kernel_trimmed(which, defs, name, opts) : nullptr;
+    if (!k) {
+      auto p = cl_.build(kernel_source(which, defs, name, opts, false), opts);
+      progs_.push_back(p);
+      k = cl_.kernel(p, name);
+    }
     if (zrt::kit) kit_meta_[k] = {which, defs, name};  // (runz --kernel-kit: its other forms built from these)
     ahead_note(which, defs, name, opts, k->opts);  // (the list a start after an update compiles, zero/kernel_ahead.h)
     return kcache_[key] = k;
   }
-  // The source and the build options (opts) of a kernel: its file, read when first used, and what goes in front of it
-  std::string kernel_source(const std::string& which, const std::string& defs, const char* name, std::string& opts) {
+  // The kernel from its files without their other kernels (kernel_trim); nullptr where that does not build: the caller
+  // takes the whole files, whose build says what is wrong if they fail too
+  cl_kernel kernel_trimmed(const std::string& which, const std::string& defs, const char* name, std::string& opts) {
+    const std::string src = kernel_source(which, defs, name, opts, true);
+    struct Soft {
+      bool& f;
+      bool was;
+      ~Soft() { f = was; }
+    } soft{cl_.soft_fail, cl_.soft_fail};
+    cl_.soft_fail = true;
+    try {
+      auto p = cl_.build(src, opts);
+      progs_.push_back(p);
+      return cl_.kernel(p, name);
+    } catch (const std::exception& e) {
+      LOG_WRN("inferzero: kernel %s did not build without the other kernels of its files (%s): built with them\n", name,
+              e.what());
+      return nullptr;
+    }
+  }
+  // The source and the build options (opts) of a kernel: its file, read when first used, and what goes in front of it;
+  // trim: without the other kernels
+  std::string kernel_source(const std::string& which, const std::string& defs, const char* name, std::string& opts,
+                            bool trim) {
     if (which == "asr" && asr_src_.empty()) {  // (the Qwen3-ASR encoder's kernels, zero/kernels/asr.cl: read when first used)
       asr_src_ = read_file(opt.kernel_dir + "/asr.cl");
       if (asr_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/asr.cl");
@@ -603,6 +645,11 @@
       if (t.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/gemm/tile.h.cl");
       return t + "\n";
     };
+    if (which == "w8x" && w8x_src_.empty()) {  // (the wide W8 tile on 8-lane XMX: gemm/strategies/w8_wide.h)
+      w8x_src_ = read_file(opt.kernel_dir + "/gemm_w8x.cl");
+      if (w8x_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/gemm_w8x.cl");
+      w8x_src_ = tile_src() + w8x_src_;
+    }
     if (which == "gdnx" && gdnx_src_.empty()) {  // (the chunked DeltaNet on XMX, zero/gemm/switches.h)
       gdnx_src_ = read_file(opt.kernel_dir + "/gdn_x.cl");
       if (gdnx_src_.empty()) throw std::runtime_error("kernel file not found: " + opt.kernel_dir + "/gdn_x.cl");
@@ -668,7 +715,7 @@
                              : which == "attnfx16" ? attnfx16_src_ : which == "vitx" ? vitx_src_
                              : which == "inkx" ? inkx_src_ : which == "inkx8" ? inkx8_src_
                              : which == "xw" ? xw_src_ : which == "xw8" ? xw8_src_
-                             : which == "mxw8" ? mxw8_src_ : which == "one" ? one_src_
+                             : which == "mxw8" ? mxw8_src_ : which == "w8x" ? w8x_src_ : which == "one" ? one_src_
                              : which == "gdna" ? gdna_src_ : which == "hcx" ? hcx_src_
                              : which == "f32x" ? f32x_src_
                              : ops_.for_kernel(name);
@@ -691,13 +738,21 @@
     //  in front, as bench/pp_kit_moe.h builds it; its own cache key, defs holding -DTILE_EMU)
     const bool temu = (which == "gemm" || which == "gemmw8i") && defs.find("-DTILE_EMU") != std::string::npos;
     opts = "-cl-std=CL3.0 -cl-mad-enable " + defs + q2d + (cl_.sg8 ? "" : " -DNO_SG8");
-    return rot     ? rot_src_ + "\n" + src
-           : gconv ? gdn_conv_src() + "\n" + src
-           : gswq  ? swq_src() + "\n" + src
-           : mrt   ? mroute_src() + "\n" + src
-           : temu  ? tile_src() + src
-                   : src;
+    const std::string whole = rot     ? rot_src_ + "\n" + src
+                              : gconv ? gdn_conv_src() + "\n" + src
+                              : gswq  ? swq_src() + "\n" + src
+                              : mrt   ? mroute_src() + "\n" + src
+                              : temu  ? tile_src() + src
+                                      : src;
+    return trim ? trimmer_.keep(whole, name) : whole;
   }
+  // ARC_KERNEL_TRIM=1 / 0, else the kind's (gemm::GpuDefaults::kernel_trim): a kernel's program without the other
+  // kernels of its files, so the compiler makes the one that is used (src/kernel_trim.h)
+  bool kernel_trim() const {
+    static const int env = getenv("ARC_KERNEL_TRIM") ? (atoi(getenv("ARC_KERNEL_TRIM")) != 0 ? 1 : 0) : -1;
+    return env >= 0 ? env == 1 : gemm_defaults().kernel_trim;
+  }
+  ktrim::Trimmer trimmer_;
   // (experiments: ARC_GEMM_DEFS adds build options, ARC_GEMM_TM sets the tokens per sub-group)
   static const std::string& gemm_extra() {
     // (inside a lambda: MSVC 19.51 leaves a static std::string empty when it is copy-initialized from a ?: whose
@@ -728,7 +783,7 @@
     return t == 2 ? " -DTP=8" : t == 3 ? " -DTP=8 -DDBG_NOBCAST" : " -DXMX -DTP=8";
   }
   // The 140T preset's XMX form (gemm_x8.cl, 32 tokens, 2 column groups): its register file per layout, 1 = 128, 0 =
-  // 256. 128 only for H8R (111), the layout its 2026-11-08 sweep measured at 128 (docs/xe2-tuning.md: the other
+  // 256. 128 only for H8R (111), the layout its 2026-11-08 sweep measured at 128 (docs/tuning.md: the other
   // layouts spilled there at 32 tokens). ocloc 26.40 arl-h / dg2-g10, 2026-12-09, scratch messages at 128 / 256: 111
   // 0 / 0; 110 297 / 0; 100-103 133-677 / 0, with or without -DACT32, the same or fewer instructions at 256 (a 140T's
   // driver 26.44 printed the same forms spilling 1,568-9,984 bytes a thread: tof06, #127). Bit for bit either way
@@ -1095,6 +1150,7 @@
     if (!opt.dry) x16_init();  // (the f16 XMX prompt GEMM: zero/gemm/switches.h)
     // (the H8R GEMM with wider XMX tiles: the 140T preset and discrete cards' H8 (h8_auto_), or ARC_GEMM_XW=1)
     if (!opt.dry) xw_init();
+    if (!opt.dry) w8x_init();  // (the wide W8 tile on 8-lane XMX, ARC_GEMM_W8X: zero/gemm/strategies/w8_wide.h)
     if (!opt.dry) h8p_init();  // (ARC_H8_DENSE, after the tile's check: the same file)
     if (!opt.dry && hp.ssm_nv > 0) gdnx_init();  // (the chunked DeltaNet on XMX, ARC_GDN_CHUNK=3: the same file)
     if (!opt.dry && hp.ssm_nv > 0) gdna_init();  // (its products made ahead, ARC_GDN_AHEAD: the same file)
@@ -1105,6 +1161,64 @@
   //  those kernels, yet built them at start-up, QTYPE 8's tile among them, which spills on a B580 (cbetti's log,
   //  2026-12-09). engine.h keys the cached result by it, so a MoE model after a dense one in a server checks them)
   bool xmx_check_moe() const { return hp.moe || hp.n_expert > 0; }
+  // A GEMM of a model's size (512 tokens x 17408 x 5120, the 27B's gate) on random values with two kernels, L[0] on
+  // DP4a and L[1] on XMX, in turns: whether XMX is 3 % faster. (a GPU that has not clocked up yet timed both slow, and
+  // the choice could fall to DP4a for the process: a1ex4's 140V, #128, 3 of 89 starts DP4a 16.8-18.8 ms against XMX
+  // 17.6-23.7, where a warm GPU times DP4a 11.4-12.3 and XMX 5.4-7.5; that run's prompt -15 %, 2026-12-20. So the
+  // kernels first run untimed for 150 ms or more (2 launches each at least), then two passes of 3 rounds each, both
+  // kernels in turns; each kernel's best of the two passes decides, and both passes are logged)
+  static constexpr int kSpeedM = 512, kSpeedN = 17408, kSpeedK = 5120;
+  bool gemm_speed_check(const char* what, const gemm::TileLaunch* L, int rgroup) {
+    const int SM = kSpeedM, SN = kSpeedN, SK = kSpeedK, sng = SN / 16, snsb = SK / 256;
+    uint32_t seed = 12345;
+    auto rnd = [&]() { seed = seed * 1664525u + 1013904223u; return seed; };
+    auto rndf = [&](float lo, float span) { return lo + (float)(rnd() % 10000) * (span / 10000.0f); };
+    std::vector<uint32_t> sw((size_t)sng * snsb * 4 * 16 * 16), sh((size_t)sng * snsb * 10 * 16);
+    for (auto& v : sw) v = rnd();
+    for (auto& v : sh) {
+      const float f = rndf(0.001f, 0.01f);
+      memcpy(&v, &f, 4);
+    }
+    std::vector<int8_t> sa((size_t)SM * SK);
+    for (auto& v : sa) v = (int8_t)(rnd() >> 24);
+    std::vector<float> ss((size_t)(SK / 32) * SM);
+    for (auto& v : ss) v = rndf(0.01f, 0.01f);
+    cl_mem q8 = nullptr, h8 = nullptr, a8 = nullptr, s8 = nullptr, b8 = nullptr, c8 = nullptr;
+    struct FreeAll {
+      Engine* e;
+      std::vector<cl_mem*> v;
+      ~FreeAll() { for (cl_mem* m : v) e->free_buf(*m); }
+    } free_all{this, {&q8, &h8, &a8, &s8, &b8, &c8}};
+    q8 = buf(sw.size() * 4, sw.data()), h8 = buf(sh.size() * 4, sh.data()), a8 = buf(sa.size(), sa.data());
+    s8 = buf(ss.size() * 4, ss.data()), b8 = buf((size_t)(SK / 16) * SM * 2), c8 = buf((size_t)SM * SN * 4);
+    int MM = SM, NN = SN, KK = SK, ldc = SN, coff = 0, ac = 0, rg = rgroup, s0 = 0, s1 = snsb;
+    float back = 0;
+    auto launch = [&](int x) {  // one GEMM, waited for; its time in ms
+      set_args(L[x].k, 0, q8, h8, a8, s8, b8, c8, MM, NN, KK, ldc, coff, ac, rg, s0, s1);
+      const auto t0 = std::chrono::steady_clock::now();
+      run("xmx_check", L[x].k, 2, L[x].gws, L[x].lws);
+      CL_CHECK(clEnqueueReadBuffer(cl_.queue, c8, CL_TRUE, 0, 4, &back, 0, nullptr, nullptr));
+      return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    };
+    const auto w0 = std::chrono::steady_clock::now();
+    auto warm_ms = [&] {
+      return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count();
+    };
+    for (int w = 0; w < 2 || warm_ms() < 150.0; ++w)
+      for (int x = 0; x < 2; ++x) launch(x);
+    double pass[2][2] = {{1e30, 1e30}, {1e30, 1e30}};
+    for (int p = 0; p < 2; ++p)
+      for (int r = 0; r < 3; ++r)
+        for (int x = 0; x < 2; ++x) pass[p][x] = std::min(pass[p][x], launch(x));
+    const double best[2] = {std::min(pass[0][0], pass[1][0]), std::min(pass[0][1], pass[1][1])};
+    const bool faster = best[1] < 0.97 * best[0];
+    // (which kernel was timed: gemm.cl's / gemm_x8's / gemm_w8x's W8 GEMM; the 140T / Alchemist preset's gemm_xw8 skips
+    //  this check, so a model in the preset is not judged by it: issue #71's log, 2026-11-21)
+    zlog::eprintf("inferzero: XMX speed check (a 512 x 17408 x 5120 GEMM, %s against DP4a, after a warm-up, the "
+                  "best of two passes): DP4a %.1f / %.1f ms, XMX %.1f / %.1f ms: %s\n",
+                  what, pass[0][0], pass[1][0], pass[0][1], pass[1][1], faster ? "XMX" : "DP4a");
+    return faster;
+  }
   bool xmx_check(int mode = 0) {
     zrt::LaunchReal real_;  // (run for real under runz --spill-dry: zero/clrt.h)
     // (M: 4 tiles of tm tokens, so every work-group shape below covers at least one; 64 with the default tm 16)
@@ -1137,13 +1251,13 @@
            bt = buf(tiles.size() * 4, tiles.data()), bts = buf(tstart.size() * 4, tstart.data()),
            bm = buf(rowmap.size() * 4, rowmap.data()), bw = buf(rowscale.size() * 4, rowscale.data());
     cl_mem be = nullptr;  // (Inkling's gate-up scales, an expert each)
-    cl_mem q8 = nullptr, h8 = nullptr, a8 = nullptr, s8 = nullptr, b8 = nullptr, c8 = nullptr;  // (the speed check's)
+    cl_mem q8 = nullptr, h8 = nullptr;  // (the QTYPE 7 check's)
     // (every buffer of the check freed on every way out, a throw too: audit 2026-11-18, they stayed for the process)
     struct FreeAll {
       Engine* e;
       std::vector<cl_mem*> v;
       ~FreeAll() { for (cl_mem* m : v) e->free_buf(*m); }
-    } free_all{this, {&bq, &bh, &ba, &bs, &bb, &bc, &bt, &bts, &bm, &bw, &be, &q8, &h8, &a8, &s8, &b8, &c8}};
+    } free_all{this, {&bq, &bh, &ba, &bs, &bb, &bc, &bt, &bts, &bm, &bw, &be, &q8, &h8}};
     std::string bad;
     // one case: C from c0, then launch(kernel) with the DP4a and the XMX kernel; their C must be equal bit for bit
     // (and the DP4a result finite and not all zero, or the comparison proves nothing)
@@ -1519,68 +1633,24 @@
       // (also discrete cards with 8-lane DPAS, the Alchemist A-series: gemm_x8 lost 1.6x on a 140T and is unmeasured there)
       if (mode == 0 && bad.empty() && !force && !p140_ &&
           (spd_env || (cl_.sg8 && !zrt::integrated() && !getenv("ARC_XMX_TRY")))) {
-        const int SM = 512, SN = 17408, SK = 5120, sng = SN / 16, snsb = SK / 256;
-        std::vector<uint32_t> sw((size_t)sng * snsb * 4 * 16 * 16), sh((size_t)sng * snsb * 10 * 16);
-        for (auto& v : sw) v = rnd();
-        for (auto& v : sh) {
-          const float f = rndf(0.001f, 0.01f);
-          memcpy(&v, &f, 4);
-        }
-        std::vector<int8_t> sa((size_t)SM * SK);
-        for (auto& v : sa) v = (int8_t)(rnd() >> 24);
-        std::vector<float> ss((size_t)(SK / 32) * SM);
-        for (auto& v : ss) v = rndf(0.01f, 0.01f);
-        q8 = buf(sw.size() * 4, sw.data()), h8 = buf(sh.size() * 4, sh.data()), a8 = buf(sa.size(), sa.data()),
-        s8 = buf(ss.size() * 4, ss.data()), b8 = buf((size_t)(SK / 16) * SM * 2), c8 = buf((size_t)SM * SN * 4);
         // (DP4a as it would run without XMX: the GPU's own defaults, not the discrete cards' switches (xe2_), which
         //  are dropped too if XMX loses: zero/engine.h)
-        const int wgy = 8;
-        int cgs[2];
-        cl_kernel kk[2];
+        const size_t wgy = 8;
+        gemm::TileLaunch L[2];
+        const auto shape = [&](gemm::TileLaunch& l, int cg) {
+          l.gws[0] = (size_t)kSpeedN * (kSpeedM / gemm_tm() / wgy), l.gws[1] = wgy;
+          l.lws[0] = 16 * (size_t)cg, l.lws[1] = wgy;
+        };
         {
           const bool sv = xe2_, sx = x2d_;
           xe2_ = false, x2d_ = false;
-          cgs[0] = tile_cg_for(SN);
-          kk[0] = gemm_kernel(101, true, 0, cgs[0]);
+          const int cg = tile_cg_for(kSpeedN);
+          L[0].k = gemm_kernel(101, true, 0, cg), shape(L[0], cg);
           xe2_ = sv, x2d_ = sx;
         }
-        cgs[1] = tile_cg_for(SN);
-        kk[1] = gemm_kernel(101, true, 1, cgs[1]);
-        int MM = SM, NN = SN, KK = SK, ldc = SN, coff = 0, ac = 0, rg = 4, s0 = 0, s1 = snsb;
-        float back = 0;
-        auto launch = [&](int x) {  // one GEMM, waited for; its time in ms
-          size_t gws[2] = {(size_t)SN * (SM / gemm_tm() / wgy), (size_t)wgy};
-          size_t lws[2] = {16 * (size_t)cgs[x], (size_t)wgy};
-          set_args(kk[x], 0, q8, h8, a8, s8, b8, c8, MM, NN, KK, ldc, coff, ac, rg, s0, s1);
-          const auto t0 = std::chrono::steady_clock::now();
-          run("xmx_check", kk[x], 2, gws, lws);
-          CL_CHECK(clEnqueueReadBuffer(cl_.queue, c8, CL_TRUE, 0, 4, &back, 0, nullptr, nullptr));
-          return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        };
-        // (a GPU that has not clocked up yet timed both slow, and the choice could fall to DP4a for the process:
-        //  a1ex4's 140V, #128, 3 of 89 starts DP4a 16.8-18.8 ms against XMX 17.6-23.7, where a warm GPU times DP4a
-        //  11.4-12.3 and XMX 5.4-7.5; that run's prompt -15 %, 2026-12-20. So the kernels first run untimed for
-        //  150 ms or more (2 launches each at least), then two passes of 3 rounds each, both kernels in turns; each
-        //  kernel's best of the two passes decides, and both passes are logged)
-        const auto w0 = std::chrono::steady_clock::now();
-        auto warm_ms = [&] {
-          return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count();
-        };
-        for (int w = 0; w < 2 || warm_ms() < 150.0; ++w)
-          for (int x = 0; x < 2; ++x) launch(x);
-        double pass[2][2] = {{1e30, 1e30}, {1e30, 1e30}};
-        for (int p = 0; p < 2; ++p)
-          for (int r = 0; r < 3; ++r)
-            for (int x = 0; x < 2; ++x) pass[p][x] = std::min(pass[p][x], launch(x));
-        const double best[2] = {std::min(pass[0][0], pass[1][0]), std::min(pass[0][1], pass[1][1])};
-        for (cl_mem* m : {&q8, &h8, &a8, &s8, &b8, &c8}) free_buf(*m);
-        const bool faster = best[1] < 0.97 * best[0];
-        // (which kernel was timed: gemm.cl's / gemm_x8's W8 GEMM; the 140T / Alchemist preset's gemm_xw8 skips this
-        //  check, so a model in the preset is not judged by it: issue #71's log, 2026-11-21)
-        zlog::eprintf("inferzero: XMX speed check (a 512 x 17408 x 5120 GEMM, %s against DP4a, after a warm-up, the "
-                      "best of two passes): DP4a %.1f / %.1f ms, XMX %.1f / %.1f ms: %s\n",
-                      cl_.sg8 ? "gemm_x8" : "gemm.cl -DXMX", pass[0][0], pass[1][0], pass[0][1], pass[1][1],
-                      faster ? "XMX" : "DP4a");
+        const int cg = tile_cg_for(kSpeedN);
+        L[1].k = gemm_kernel(101, true, 1, cg), shape(L[1], cg);
+        const bool faster = gemm_speed_check(cl_.sg8 ? "gemm_x8" : "gemm.cl -DXMX", L, 4);
         if (!faster) {
           xmx_slow_ = true;
           return false;

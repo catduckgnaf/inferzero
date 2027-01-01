@@ -36,7 +36,12 @@ wait "$pid" || rc=$?
 if kill -0 "$pid" 2>/dev/null; then rc=0; wait "$pid" || rc=$?; fi  # (a signal ended the first wait)
 trap - INT TERM
 if [ "$rc" = 3 ] || [ "$rc" = 4 ]; then
-  echo "inferzero: the GPU hung or was lost (exit $rc): restart the host before using the GPU again; the container waits" >&2
+  # (the server's marker tells a hung or lost GPU from the launcher's own 4, the port in use)
+  if [ -f "${ARC_DATA_DIR:-$HOME/.inferzero}/gpu_hang.txt" ]; then
+    echo "inferzero: the GPU hung or was lost (exit $rc): restart the host before using the GPU again; the container waits" >&2
+  else
+    echo "inferzero: stopped (exit $rc, the reason is above); the container waits instead of starting again" >&2
+  fi
   trap 'exit 0' INT TERM
   while :; do sleep 3600 & wait $! || true; done
 fi

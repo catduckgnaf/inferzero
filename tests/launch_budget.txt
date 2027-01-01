@@ -8,6 +8,9 @@
 # On Linux tests/test_launch_budget.sh checks the same rows; its --write records a card's rows from a run.
 # The card: the GPU's OpenCL name and PCI device id as runz prints them, written "NAME 0xID" (one OpenCL name covers
 # Meteor Lake's, Arrow Lake H's and the 140T's iGPUs; re-checked with the id 2026-12-01, the counts unchanged).
+# The 245K's rows (0x7d67) are for --ctx 8192: the automatic context takes most of that iGPU's RAM.
+# Host us of its 35B and Qwen4 (2026-12-31): 53,560 and 210,600 could never fail; main measures 650 and 950, the rows
+# leave half as much again for a busy PC.
 # Columns, tab-separated: model file, card (OpenCL name and PCI id), launches a token, floor a token, launches a 512 chunk, floor a chunk, ways, activation bytes a token, activation bytes a 512 chunk, host us a token
 # The last three (design 3.8, added 2026-12-05 on main c5354a22): ARC_LAUNCH_STATS=1 runz --bench-pp 512 --n 32, the
 # dense products' activation bytes from their plans (zero/gemm/gemm_op.h act_bytes; equal with ARC_GEMM_SHARED off and
@@ -76,9 +79,12 @@ Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) Graphics 0x7d55	886	261	182
 # MoE model's kernels are sent one by one (ARC_BATCH=0), which is the likely cause and is faster there.
 Qwen3.5-4B-UD-Q4_K_XL.gguf	Intel(R) Graphics 0x7d67	426	161	562	-	2 3 1 8 7	7119680	3740218176	2350
 Qwen3.5-9B-UD-Q4_K_XL.gguf	Intel(R) Graphics 0x7d67	426	161	562	-	2 3 1 8 7	9081344	4945033728	2330
-Qwen3.6-35B-A3B-UD-IQ4_XS.gguf	Intel(R) Graphics 0x7d67	592	241	1262	-	2 3 1 4 6 8 7	4492544	1989357824	53560
+Qwen3.6-35B-A3B-UD-IQ4_XS.gguf	Intel(R) Graphics 0x7d67	592	241	1262	-	2 3 1 4 6 8 7	4477184	1989357824	1000
+# 2026-12-31: the 27B's 512 chunk back to 1,570 launches and 17,458,740,864 bytes, as on 0x7d55. The row's 1,186 and
+# 13,432,209,024 came from one run (2026-12-28, no profile kept) that nothing repeats: nine runs, of two later
+# builds and of that run's own, all give 1,570 (8,192 and the automatic context, ARC_KERNEL_TRIM=0, an empty data folder).
 Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf	Intel(R) Graphics 0x7d67	837	321	1570	-	2 3 1 8 7	22700544	17458740864	4420
-Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf	Intel(R) Graphics 0x7d67	774	403	2081	-	2 3 1 4 6 8 7	9093632	6005613056	210600
+Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf	Intel(R) Graphics 0x7d67	774	403	2081	-	2 3 1 4 6 8 7	8970752	6005613056	1450
 Inkling-2-Mini-UD-IQ4_XS.gguf	Intel(R) Graphics 0x7d67	1307	385	2341	-	1 2 3 4 6 8 7	3977216	2231389984	226650
 Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf	Intel(R) Graphics 0x7d67	886	261	1822	-	2 3 1 8 7	17445696	16312595008	4970
 # 2026-12-24, the B580's 27B 827 -> 838 and Glimmer 961 -> 974 a token: box driver update 12-23, no code. One unchanged
@@ -99,14 +105,14 @@ Qwen3.6-35B-A3B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	633	241	137
 Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	838	321	1478	-	2 3 1 8 7	22700544	6209617536	1730
 Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	816	403	2081	-	2 3 1 4 6 8 7	8970752	3647627776	1450
 Inkling-2-Mini-UD-IQ4_XS.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	1307	385	3140	-	1 2 3 4 6 8 7	3977216	2231389984	2270
-Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	974	261	1950	-	2 3 1 8 7	17445696	9534337600	2280
+Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	871	261	1950	-	2 3 1 8 7	17445696	9534337600	2280
 Qwen3.5-4B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) A770 Graphics 0x56a0	427	161	865	-	2 3 1 8 7	7119680	1833907008	520
 Qwen3.5-9B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) A770 Graphics 0x56a0	427	161	865	-	2 3 1 8 7	9081344	2378119680	520
 Qwen3.6-35B-A3B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) A770 Graphics 0x56a0	553	241	1342	-	2 3 1 4 6 8 7	4477184	1989357824	1470
 Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf	Intel(R) Arc(TM) A770 Graphics 0x56a0	838	321	1565	-	2 3 1 8 7	22700544	6209617536	1090
 Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf	Intel(R) Arc(TM) A770 Graphics 0x56a0	736	403	2091	-	2 3 1 4 6 8 7	8970752	2758959616	2230
 Inkling-2-Mini-UD-IQ4_XS.gguf	Intel(R) Arc(TM) A770 Graphics 0x56a0	1219	385	3140	-	1 2 3 4 6 8 7	3977216	2231389984	3090
-Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) A770 Graphics 0x56a0	886	261	1770	-	2 3 1 8 7	17445696	9534337600	1070
+Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) A770 Graphics 0x56a0	783	261	1770	-	2 3 1 8 7	17445696	9534337600	1070
 Nemotron-Labs-Cascade-3-30B-A3B.i1-IQ4_XS.gguf	Intel(R) Arc(TM) A770 Graphics 0x56a0	403	-	672	-	-	7363840	3954088128	1360
 Nemotron-Labs-Cascade-3-30B-A3B.i1-IQ4_XS.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	426	-	742	-	-	7363840	3954088128	810
 # Flash Next: a small random model, its layers and mixers with every expert on the card, so its counts stand still
@@ -115,7 +121,12 @@ Nemotron-Labs-Cascade-3-30B-A3B.i1-IQ4_XS.gguf	Intel(R) Arc(TM) B580 Graphics 0x
 # Measured 2026-12-26 on main 08f68644 in the default mode (balanced), twice a card with equal counts. The A770's chunk
 # was 180 then: gdn_gates (63437932) added 3 on purpose, one launch a DeltaNet layer for chunks of 256 tokens or more
 # (the same bits, prompts up to about 3 % faster there).
-flashnext-tiny.gguf	Intel(R) Arc(TM) A770 Graphics 0x56a0	93	-	183	-	-	1021312	1059923584	310
+# 204 since 2026-12-31, on purpose: Qwen4's forms are the default on Alchemist (ARC_FN_QWEN4). The larger dense products
+# run once in H8 on XMX instead of twice in int8 (gemm_qkv, z, ssm_out, q and o: 22 -> 11 launches, and fewer
+# activation bytes), and pay for it with h8_act 8, h8_weights 6, h8_decode 3 and 15 more decode_w8. The profiled chunk
+# took 67.2 ms for 74.4. The decodes are this small model's: its experts fit on the card, so without the forms its dense
+# weights stay decoded; the real file's experts do not fit, and its weights are decoded just in time either way.
+flashnext-tiny.gguf	Intel(R) Arc(TM) A770 Graphics 0x56a0	93	-	204	-	-	1021312	741844608	310
 flashnext-tiny.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	97	-	164	-	-	1021312	1059923584	190
 #
 # The features of a model: the launches of one step of each, beside the two runs above. Both scripts read these lines:
@@ -192,20 +203,20 @@ flashnext-tiny.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	97	-	164	-	-	1021312	1
 @row	mtp-check-2	Qwen3.5-4B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	475
 @row	mtp-check-4	Qwen3.5-4B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	475
 @row	mtp-check-8	Qwen3.5-4B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	475
-@row	dflash-check-2	Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	896
-@row	dflash-check-4	Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	896
-@row	dflash-draft	Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	126
-@row	dflash-check-8	Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	1000
-@row	dspark-check-2	Inkling-2-Mini-UD-IQ4_XS.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	1860
-@row	dspark-check-4	Inkling-2-Mini-UD-IQ4_XS.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	1860
+@row	dflash-check-2	Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	647
+@row	dflash-check-4	Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	647
+@row	dflash-draft	Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	122
+@row	dflash-check-8	Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	751
+@row	dspark-check-2	Inkling-2-Mini-UD-IQ4_XS.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	1812
+@row	dspark-check-4	Inkling-2-Mini-UD-IQ4_XS.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	1812
 @row	dspark-draft	Inkling-2-Mini-UD-IQ4_XS.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	89
-@row	dspark-check-8	Inkling-2-Mini-UD-IQ4_XS.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	1860
+@row	dspark-check-8	Inkling-2-Mini-UD-IQ4_XS.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	1812
 @row	layers-card-0	Qwen3.5-4B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	215
 @row	layers-card-1	Qwen3.5-4B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	213
 @row	tensors-card-0	Qwen3.5-4B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	491
 @row	tensors-card-1	Qwen3.5-4B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	491
-@row	slots-2	Qwen3.5-4B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	498
-@row	slots-4	Qwen3.5-4B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	642
+@row	slots-2	Qwen3.5-4B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	450
+@row	slots-4	Qwen3.5-4B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	498
 @row	prompt-misses	Qwen3.6-35B-A3B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	1595
 @row	token	Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	fast	775
 @row	token	Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	precise	816
@@ -242,8 +253,8 @@ flashnext-tiny.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	97	-	164	-	-	1021312	1
 @row	prompt	Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf	Intel(R) Arc(TM) A770 Graphics 0x56a0	fast	1934
 @row	prompt	Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf	Intel(R) Arc(TM) A770 Graphics 0x56a0	precise	2091
 @row	prompt-misses	Qwen3.6-35B-A3B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) A770 Graphics 0x56a0	-	1563
-@row	slots-2	Qwen3.5-4B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) A770 Graphics 0x56a0	-	498
-@row	slots-4	Qwen3.5-4B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) A770 Graphics 0x56a0	-	642
+@row	slots-2	Qwen3.5-4B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) A770 Graphics 0x56a0	-	450
+@row	slots-4	Qwen3.5-4B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) A770 Graphics 0x56a0	-	498
 @row	tensors-card-0	Qwen3.5-4B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) A770 Graphics 0x56a0	-	491
 @row	tensors-card-1	Qwen3.5-4B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) A770 Graphics 0x56a0	-	491
 @row	token	Qwen3.5-9B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) A770 Graphics 0x56a0	fast	427

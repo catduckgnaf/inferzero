@@ -145,8 +145,10 @@ function Get-HfFiles([string]$Repo, [string[]]$Files, [string]$Hub = (Get-HfHub)
           if ($have) { $a += @("-C", "$have") }
           # (a speed limit: $env:ARC_HF_RATE in curl's form, e.g. 5M = 5 MiB/s; the launcher's Downloads dialog sets it)
           if ($env:ARC_HF_RATE -match '^\d+[KkMmGg]?$') { $a += @("--limit-rate", $env:ARC_HF_RATE) }
-          if ($token) { $a += @("-H", "Authorization: Bearer $token") }
-          & $curl @a "https://huggingface.co/$Repo/resolve/$sha/$($e.path)"
+          $url = "https://huggingface.co/$Repo/resolve/$sha/$($e.path)"
+          # (the token as curl's settings on its input)
+          if ($token) { "header = `"Authorization: Bearer $token`"" | & $curl @a "--config" "-" $url }
+          else { & $curl @a $url }
           $code = $LASTEXITCODE
           if ($code -eq 0) { break }
           # (22: --fail's HTTP error, such as a 401 / 404: trying again does not help)

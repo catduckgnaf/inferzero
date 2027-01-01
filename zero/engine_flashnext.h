@@ -46,9 +46,9 @@
     return hc_cfuse_on() && hc_flat_env() != 0 && !hc_flat_failed_ && T == 1 && hc_shape_ok() &&
            hp.hce() <= 10240 && hc_lr_pad() <= 1024;
   }
-  // ARC_HC_CNORM=1 / 0, else the kind's on Qwen4 (gemm::GpuDefaults::hc_cnorm; Flash Next only with =1: not compared
-  // there yet, and the fused norm has no check at run time; 2026-12-15): a prompt chunk's combine done inside the next
-  // mixer's norm (hc_norm_quant -DHN_ADD). Where hc_upmix runs, xn is not stored: hc_upmix computes it from the
+  // ARC_HC_CNORM=1 / 0, else the kind's on Qwen4 (gemm::GpuDefaults::hc_cnorm; on Flash Next where it takes Qwen4's
+  // forms, q4_forms; the fused norm has no check at run time; 2026-12-15): a prompt chunk's combine done inside the
+  // next mixer's norm (hc_norm_quant -DHN_ADD). Where hc_upmix runs, xn is not stored: hc_upmix computes it from the
   // streams and their 1 / rms (-DHN_RINV, -DHX_RES), and without the two-pass layout the norm writes the rows' rounding
   // residual too (-DHN_RES). The 1 / rms and those rows lie in hc_gate_, which hc_upmix leaves free. Bit for bit.
   // By default only in the mixers whose hc_upmix reads the streams (hc_mix): a fused norm that stores xn too was slower

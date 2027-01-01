@@ -128,7 +128,7 @@
   `repeat_penalty` / `repeat_last_n`, `logit_bias`, `seed` (0 is a seed too), `stop`, `max_tokens`; `logprobs` /
   `top_logprobs`; `top_k` 0 or less: no top-k (not sent: the model's own default);
   `presence_penalty` not sent: 1.5 during the reasoning on Qwen and Inkling 2 (against endless reasoning), 0 on Muse
-  Glimmer and DeepSeek-V4.1; 0 for the answer;
+  Glimmer, DeepSeek-V4.1, Nanbeige4.3 and Spark-X2.6; 0 for the answer;
   `n` > 1 (without streaming; `/v1/completions` takes `n` too); `response_format` `json_object` / `json_schema` (sampling is constrained, so the answer
   always parses and fits the schema: types, properties / required / additionalProperties, items, prefixItems
   (`items: false`: none past them), minItems / maxItems, enum, const, anyOf / oneOf, allOf (object parts merged into
@@ -217,6 +217,11 @@
   - earlier turns keep their reasoning, the template's default; `chat_template_kwargs.preserve_thinking` false (or its
     own name for it, `truncate_history_thinking` true) drops it before the last user message;
   - the prompt starts with the start token when the file asks for it (`add_bos_token`), as in llama.cpp.
+- Nanbeige4.3's chat format (`src/chat_nanbeige.h`, its GGUF template written out in C++): thinking on or off, and tool
+  calls in Qwen's tags, held to their schema as Qwen's are.
+- Spark-X2.6's chat format (`src/chat_spark.h`, its GGUF template written out in C++): `reasoning_effort` `low` or
+  `high` (`high` when none is given), or thinking off. Its tool calls are written as
+  `<tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>` and held to their schema too.
 - Prefix reuse: consecutive requests that share a prefix (agent loops) only process the new tokens.
   `"cache_prompt": false` in a request (llama.cpp's option, e.g. for benchmarks) evaluates the whole prompt: no
   cached prefix, saved conversation or prefix file is used for it.
@@ -281,13 +286,14 @@
   `server.log` (2026.12.21.03, #252); a start the test refuses exits with code 3 and rotates nothing.
 - Conversation slots (`--slots N`, inferzero): the server holds N conversations, each with its own KV cache and
   states; requests in different slots take turns step by step (by GPU time), so two clients answer at the same
-  time. When several are generating, their next tokens and drafts run in one engine pass (Qwen dense and MoE,
-  and Flash Next without a drafter; logits bit-identical to each slot alone; `ARC_NO_BATCH=1`: turns only). A step
-  waits up to `ARC_BATCH_WAIT_MS` (20 by default) for the other conversations' steps; 0 pairs the first two only. Each
+  time. When several are generating, their next tokens run in one engine pass that reads the weights once (Qwen dense
+  and MoE, Qwen4 and Flash Next; logits bit-identical to each slot alone; `ARC_NO_BATCH=1`: turns only). With a
+  drafter loaded, the server measures whether several conversations write more together by drafting or by plain steps
+  and takes the faster (`src/chats_pace.h`; `ARC_MTP_AUTO=0`: at most two draft). A step waits up to
+  `ARC_BATCH_WAIT_MS` (20 by default, at least 1) for the other conversations' steps. Each
   slot gets the context that fits N of them (streamed MoE models: 128K in all, at least 32K per slot). A step that
-  fails ends its requests and starts their conversations over. A batched pass verifies at most 8 rows, so every
-  slot's answer equals what it gets alone: two MTP slots (1 + 3 rows each) share a pass, DFlash2 slots take turns
-  (after 2026.12.21.03). Use and speeds:
+  fails ends its requests and starts their conversations over.
+  Use and speeds:
   [USAGE.md, section 3](../USAGE.md#3-managing-the-server).
 - A long prompt beside generating conversations (`--slots`): they get a step between two calls of the prompt, so they
   can stand still for seconds. `ARC_PROMPT_YIELD_MS=N` (opt-in) gives them the engine for N ms after each call, and
@@ -334,14 +340,17 @@
 - `--dflash DIR` (inferzero: `serverz`, `runz`): speculative decoding with a DFlash2 block drafter, `DIR` being
   the folder with its `config.json` and `model.safetensors` (the snapshot folder of `hf download
   z-lab/Qwen3.8-27B-DFlash2` for the 27B, `hf download incoai/Qwen3.6-35B-A3B-DFlash2` for the 35B), or a drafter's
-  `.gguf` file (Muse Glimmer: `dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf` from unsloth's Muse-Glimmer-1.5-30B-GGUF). It drafts a
+  `.gguf` file (Muse Glimmer: `dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf` from unsloth's Muse-Glimmer-1.5-30B-GGUF;
+  Nanbeige4.3: `Nanbeige4.3-3B-Dflash2-Q8_0.gguf` from Nanbeige's Nanbeige4.3-3B-Dflash2-GGUF;
+  Spark-X2.6: `Spark-X2.6-4B-DSpark.gguf` from XHToken's Spark-X2.6-4B-DSpark-GGUF, a DSpark drafter in the same form,
+  up to 7 drafts a step, cut where its own confidence falls). It drafts a
   block of 7 tokens per pass from the main model's hidden states. The model's MTP block stays loaded and each step
   picks the drafter: DFlash2 while its drafts are accepted, else MTP. Greedy answers are identical to plain decoding.
   A `.gguf` drafter is read in llama.cpp's DFlash2 form (`dflash.*` keys, Q8_0 weights). A drafter that cannot be
   read (another kind of file, a missing `config.json`) logs one line and the model runs without it; `--ctx auto`
   drops a drafter that leaves no room for the smallest context, with one warning.
-  With `--mtp` and no `--dflash`, the server looks for a drafter itself: first a `dflash-*.gguf` next to the model
-  or in a `dflash` folder beside it whose `dflash.*` keys fit it (its width, the layers it reads; one named after the
+  With `--mtp` and no `--dflash`, the server looks for a drafter itself: first a `dflash-*.gguf`
+  (or `dspark-*`, Spark-X2.6's) next to the model or in a `dflash` folder beside it whose `dflash.*` keys fit it (its width, the layers it reads; one named after the
   model first, then the Q8_0 file), then a DFlash2 repository in the Hugging Face cache. `--no-dflash` turns that off.
   A model with a DFlash2 drafter is also listed with one drafter only: `<id>-nodf` drafts with the MTP block only,
   `<id>-df` with DFlash2 only (the MTP block is not loaded); `--draft auto|mtp|dflash` (server, `runz`) does the
@@ -440,7 +449,7 @@ Several GPUs and GPU tuning:
 ```
 
 What to run on a discrete Arc card (B580 / B570 / Pro B50 / B60 / B65 / B70, A770 / A750 / A580 / A380, a Data
-Center GPU Max): [docs/xe2-tuning.md](xe2-tuning.md).
+Center GPU Max): [docs/tuning.md](tuning.md).
 
 `--gpus N` (runz and serverz) splits the model over N GPUs (Qwen3.5 / 3.6 / 3.8 dense, the 35B-A3B, Flash Next,
 Qwen4, DeepSeek-V4.1, Inkling 2, Muse Glimmer, NemoChonk and Nemotron-H), and each reads 1/N of the weights per token:

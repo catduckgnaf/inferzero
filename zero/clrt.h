@@ -7,6 +7,7 @@
 #include "../src/kcache.h"
 #include "../src/kcache_seal.h"
 #include "../src/kernel_names.h"
+#include "../src/kernel_trim.h"
 #include "../src/kernels_sum.h"
 #include "../src/state_key.h"
 #include "../src/gpu_order.h"
@@ -194,7 +195,7 @@ struct Dev {
   std::mutex stage_mu;
   ze_command_list_handle_t cl_copy = nullptr;  // (see copy_list)
   const char* cl_copy_kind = "";
-  ze_event_handle_t copy_ev[6] = {};  // (see copy_event)
+  ze_event_handle_t copy_ev[10] = {};  // (see copy_event)
   // (integrated() / xehpc() / hw_threads(), read once: they were a zeDeviceGetProperties each call, ~660 a token per
   //  shard on the GEMV path, and a split model's shard threads called them together: 4 B60s' 27B step 18.4 -> 48.8 ms,
   //  issue #4, 2026-11-21)
@@ -1283,15 +1284,16 @@ inline ze_command_list_handle_t new_copy_list(const char** kind, int* ord_out, i
   return l;
 }
 // Events the copy list signals after a batch of copies: 0 and 1 (used alternately) the main list waits on before
-// kernels read the copied memory (the wait, device scope, has the compute side invalidate its caches, which a host
-// synchronization alone does not promise); 2 and 3 the copy thread waits on before it reuses a part of its staging.
+// kernels read the copied memory (by a memory-ranges barrier on discrete cards: a plain one leaves an A770's caches
+// holding old lines, XCache::wait_copies); 2 and 3 the copy thread waits on before it reuses a part of its staging.
 // 4 and 5: the prompt checkpoints' two staging halves, signalled by the main list (CkptGather, engine_prompt.h).
+// 6 to 9: a record each, written by the expert cache's CPU threads (ARC_XPF_CPU, xcache.h).
 inline ze_event_handle_t copy_event(int i) {
   if (!D().copy_ev[0]) {
-    ze_event_pool_desc_t pd{ZE_STYPE_EVENT_POOL_DESC, nullptr, 0x1 /* host visible */, 6};
+    ze_event_pool_desc_t pd{ZE_STYPE_EVENT_POOL_DESC, nullptr, 0x1 /* host visible */, 10};
     ze_event_pool_handle_t pool = nullptr;
     ZE_CHECK(zeEventPoolCreate(C(), &pd, 1, &D().dev, &pool));
-    for (uint32_t k = 0; k < 6; ++k) {
+    for (uint32_t k = 0; k < 10; ++k) {
       ze_event_desc_t ed{ZE_STYPE_EVENT_DESC, nullptr, k, 0x4 /* signal: host scope */, 0x2 /* wait: device scope */};
       ZE_CHECK(zeEventCreate(pool, &ed, &D().copy_ev[k]));
     }
@@ -2124,6 +2126,23 @@ inline cl_int clEnqueueWriteBuffer(cl_command_queue, cl_mem b, cl_bool, size_t o
   zrt::sync();
   return CL_SUCCESS;
 }
+namespace zrt {
+// rows of n bytes, one after the other at host, to b at off, off + stride, ..: one wait for all of them
+inline cl_int write_rows(cl_mem b, size_t off, size_t stride, size_t n, size_t rows, const void* host) {
+  gpu_writes.fetch_add(1, std::memory_order_relaxed);  // (as clEnqueueWriteBuffer counts it)
+  if (rows == 0 || out_of_bounds("write", b, off, (rows - 1) * stride + n)) return -30;
+  const WhyDefault why("write");
+  const std::lock_guard<std::mutex> lk(D().stage_mu);
+  char* s = staging(rows * n);
+  sync();  // (the bounce buffer may still be read by an earlier copy)
+  memcpy(s, host, rows * n);
+  if (stride == n) n *= rows, rows = 1;
+  for (size_t r = 0; r < rows; ++r)
+    ZE_CHECK(zeCommandListAppendMemoryCopy(imm(), b->ptr + off + r * stride, s + r * n, n, nullptr, 0, nullptr));
+  sync();
+  return CL_SUCCESS;
+}
+}  // namespace zrt
 inline cl_int clEnqueueFillBuffer(cl_command_queue, cl_mem b, const void* pattern, size_t ps, size_t off, size_t n,
                                   cl_uint, const cl_event*, cl_event* ev) {
   zrt::gpu_writes.fetch_add(1, std::memory_order_relaxed);  // (a GPU buffer may change: the host CPU path's input copy is stale, engine_hostcpu.h)

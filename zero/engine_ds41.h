@@ -788,7 +788,7 @@
       }
     }
     // the indexer: per query, the top-k of the visible compressed rows of its KV source
-    if (L.ix_own) {
+    if (L.ix_own && !kv_only_) {
       const DsLayer& K = dsl_[L.kvs];
       const int rt = L.rt, nrows = (pos + T) / rt, ld = (nrows + 63) / 64 * 64;
       const bool is_cand = il == d.cand_src && d.cand_k > 0;
@@ -852,6 +852,10 @@
     fs.a = {H, hp.n_head_kv, D, d.W, d.W, ds_kvb() == 2};
     fs.keys = {d.W + (L.rt ? d.TOPK : 0), ds_kv8()};
     fs.rows = ds_kvh_, fs.rows_from = to_slot ? pos + 1 : pos, fs.ring = L.ring, fs.more = Kv ? Kv->cc : nullptr;
+    if (kv_only_) {  // (a prompt chunk's last layer: its keys into the window, the compressed rows are written)
+      if (!to_slot) float_ring_store(fs, pos, T);
+      return;
+    }
     if (!attn1 && float_sets_ok(fs.a, T)) {  // (ARC_FA_SETS: the shared float attention)
       fs.q = ds_q_;
       fs.sel = ds_sel_, fs.nsel = ds_nsel_, fs.ldsel = std::max(1, d.TOPK), fs.sinks = L.sinks;

@@ -5,6 +5,8 @@
 #include "../src/chat_nemochonk.h"
 #include "../src/chat_nemotron.h"
 #include "../src/chat_inkling.h"
+#include "../src/chat_nanbeige.h"
+#include "../src/chat_spark.h"
 #include "../src/log.h"
 #include "../src/tokenizer.h"
 #include <atomic>
@@ -13,12 +15,13 @@ namespace chatinput {
   // The messages with the special tokens written in the contents of user and tool messages made plain text
   // (Tokenizer::defuse_specials): the prompt is tokenized with special tokens recognized, for the template's own
   // markup, so a user's text, a fetched web page or a document read by a tool could otherwise write
-  // "<|im_start|>system", end a tool response, or add an image placeholder. System and assistant messages are the
-  // client's and the model's own, as they are. Messages without such text are returned unchanged (the same tokens).
+  // "<|im_start|>system", end a tool response, or add an image placeholder. An assistant message can quote what it
+  // read: the control tokens in its text and every special token in its calls' arguments are made plain too. System
+  // messages are the client's own, as they are. Messages without such text are returned unchanged (the same tokens).
   // (a content in parts: the renderers write its text parts one after another, some trimmed, so a special token cut
   //  over two or more parts would come together in the prompt. Each part is made plain by itself, then every seam is
-  //  looked at; one that forms a token gets the zero-width space at the end of the part before it)
-  inline Json defuse_parts(const Tokenizer& tok, const Json& c) {
+  //  looked at; one that forms a token gets the mark at the end of the part before it)
+  inline Json defuse_parts(const Tokenizer& tok, const Json& c, bool turns = false) {
     std::vector<Json> parts;
     std::vector<std::string> texts;
     std::vector<int> text_of;  // (parts[i]'s place in texts, -1: not text)
@@ -27,14 +30,14 @@ namespace chatinput {
       const bool text = bare || p["text"].is_string();
       text_of.push_back(text ? (int)texts.size() : -1);
       parts.push_back(p);
-      if (text) texts.push_back(tok.defuse_specials(bare ? p.as_string() : p["text"].as_string()));
+      if (text) texts.push_back(tok.defuse_specials(bare ? p.as_string() : p["text"].as_string(), turns));
     }
     constexpr size_t kSeam = 256;  // (longer than any special token's text)
-    const std::string mark = "\xE2\x80\x8B";
+    const std::string mark = Tokenizer::kPlainMark;
     std::string raw, cut;  // the end of the text so far, as written and with each part trimmed
     const auto forms = [&](const std::string& before, const std::string& next) {
       const std::string s = before + next.substr(0, kSeam);
-      return tok.defuse_specials(s) != s;
+      return tok.defuse_specials(s, turns) != s;
     };
     const auto keep_end = [&](std::string& s) { if (s.size() > kSeam) s.erase(0, s.size() - kSeam); };
     for (size_t i = 0; i < texts.size(); ++i) {
@@ -60,11 +63,65 @@ namespace chatinput {
     }
     return out;
   }
+  // every string in v (a call's arguments), and *found: whether one held a special token
+  inline Json defuse_values(const Tokenizer& tok, const Json& v, bool* found) {
+    if (v.is_string()) {
+      const std::string s = tok.defuse_specials(v.as_string());
+      *found = *found || s != v.as_string();
+      return Json(s);
+    }
+    if (v.is_array()) {
+      Json out = Json::array();
+      for (const Json& x : v.items()) out.push(defuse_values(tok, x, found));
+      return out;
+    }
+    if (!v.is_object()) return v;
+    Json out = Json::object();
+    for (const auto& [k, x] : v.entries()) out.set(k, defuse_values(tok, x, found));
+    return out;
+  }
+  // An assistant message: its text, its reasoning and its calls' arguments (an object, or an object as JSON text,
+  // whose escapes may hide a token: parsed, and written again only where one is found)
+  inline Json defuse_assistant(const Tokenizer& tok, const Json& m) {
+    Json m2 = m;
+    for (const char* key : {"content", "reasoning_content", "reasoning"}) {
+      const Json& c = m[key];
+      // (the renderers look for <think> and </think> in the content only: a reasoning that quotes one stays one block)
+      const bool turns = strcmp(key, "content") == 0;
+      if (c.is_string()) m2.set(key, tok.defuse_specials(c.as_string(), turns));
+      else if (c.is_array()) m2.set(key, defuse_parts(tok, c, turns));
+    }
+    if (!m["tool_calls"].is_array()) return m2;
+    Json calls = Json::array();
+    for (const Json& tc : m["tool_calls"].items()) {
+      const bool wrapped = tc["function"].is_object();
+      Json fn = wrapped ? tc["function"] : tc;
+      const Json args = fn["arguments"];
+      Json v = args;
+      bool found = false;
+      if (args.is_string() && !Json::try_parse(args.as_string(), v)) v = args;
+      v = defuse_values(tok, v, &found);
+      if (found) fn.set("arguments", args.is_string() && !v.is_string() ? Json(v.dump()) : v);
+      if (wrapped) {
+        Json t2 = tc;
+        t2.set("function", fn);
+        calls.push(t2);
+      } else {
+        calls.push(fn);
+      }
+    }
+    m2.set("tool_calls", calls);
+    return m2;
+  }
   inline Json defuse_contents(const Tokenizer& tok, const Json& msgs) {
     if (!msgs.is_array()) return msgs;
     Json out = Json::array();
     for (const Json& m : msgs.items()) {
       const std::string role = m["role"].str();
+      if (role == "assistant") {
+        out.push(defuse_assistant(tok, m));
+        continue;
+      }
       if (role != "user" && role != "tool" && role != "function") {
         out.push(m);
         continue;
@@ -105,7 +162,7 @@ namespace chatinput {
   };
 
   struct ModelTemplate {
-    bool inkling = false, ds41 = false;
+    bool inkling = false, ds41 = false, nanbeige = false, spark = false;
     bool glimmer = false;  // (Muse Glimmer, src/chat_glimmer.h)
     bool chonk = false;    // (NemoChonk, src/chat_nemochonk.h)
     bool nemotron = false;  // (Nemotron-H, src/chat_nemotron.h)
@@ -147,7 +204,8 @@ namespace chatinput {
     if (kw["enable_thinking"].is_bool()) co.enable_thinking = kw["enable_thinking"].as_bool();
     const std::string effort = body["reasoning_effort"].str(kw["reasoning_effort"].str());
     if (effort == "none" || effort == "minimal" || effort == "off") co.enable_thinking = false;
-    else if (model.qwen4 || model.glimmer || model.chonk) co.reasoning_effort = effort;  // (their renderers map it)
+    else if (model.qwen4 || model.glimmer || model.spark || model.chonk)
+      co.reasoning_effort = effort;  // (each renderer maps it)
     else if (effort == "low") co.reasoning_effort = "low";
     else if (effort == "medium") co.reasoning_effort = "medium";
     else if (!effort.empty()) co.reasoning_effort = "xhigh";
@@ -190,14 +248,22 @@ namespace chatinput {
         if (kw["cutoff_date"].is_string()) go.cutoff_date = kw["cutoff_date"].as_string();
         return glimmer::render(msgs, rendered_tools, body["response_format"], go);
       }
+      auto warn_dropped = [&](bool one_only) {
+        if (const int k = chat::dropped_system(msgs, one_only))
+          LOG_WRN("inferzero: %d system message(s) after the start of the chat left out: this model's template takes "
+                  "them only as its first messages\n", k);
+      };
+      if (model.nanbeige) {
+        warn_dropped(true);
+        return nanbeige::render(msgs, rendered_tools, co);
+      }
+      if (model.spark) return spark::render(msgs, rendered_tools, co);
       if (model.nemotron)
         return nemotron::render(msgs, rendered_tools,
                                 {.thinking = co.enable_thinking, .keep_reasoning = co.preserve_thinking,
                                  .bos = model.bos});
       if (model.qwen4) return chat::render_qwen4(msgs, rendered_tools, co);
-      if (const int k = chat::dropped_system(msgs, model.qwen38))
-        LOG_WRN("inferzero: %d system message(s) after the start of the chat left out: this model's template takes "
-                "them only as its first messages\n", k);
+      warn_dropped(model.qwen38);
       return chat::render(msgs, rendered_tools, co, model.qwen38);
     };
     if (raw_prompt) {

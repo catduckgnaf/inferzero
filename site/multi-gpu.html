@@ -16,7 +16,7 @@
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icon.png">
-<link rel="stylesheet" href="style.css?v=2026122601">
+<link rel="stylesheet" href="style.css?v=2026122901">
 </head>
 <body>
 <a class="skip" href="#main">Skip to the content</a>
@@ -63,20 +63,19 @@
         <tr><td>2 × Arc A770, Windows <small>Qwen3.6 35B-A3B, tg</small></td><td class="n">20.4</td><td class="n">28.3</td><td>the model does not fit one 16 GB card; on two, all of it does</td></tr>
         <tr><td>2 × Arc Pro B50, Linux <small>Qwen3.6 35B-A3B, tg</small></td><td class="n">46.8</td><td class="n">63-67</td><td>the same: the model fits only when split</td></tr>
         <tr><td>2 × Arc Pro B60, Windows <small>Qwen4 35B-A3B, tg (December)</small></td><td class="n">45.5</td><td class="n">48.7-49.1</td><td>a MoE model reads little per token, so the sums weigh more; its 4K prompt gains more (471 -> 702 tok/s)</td></tr>
-        <tr><td>2 × Arc A770, Linux <small>Qwen4 35B-A3B, tg (December)</small></td><td class="n">38.6</td><td class="n">41.8</td><td>the same; the 4K prompt 704 -> 1,219 tok/s</td></tr>
-        <tr><td>2 × Arc Pro B50, Linux <small>Gemma 4 31B split by layers, tg (December)</small></td><td
-          class="n">1.1</td><td class="n">9.7-9.9</td><td>the model does not fit one 16 GB card; 22.6 with its
-          drafter</td></tr>
+        <tr><td>2 × Arc A770, Windows <small>Qwen4 35B-A3B, by layers, tg (December)</small></td><td
+          class="n">36.2-37.2</td><td class="n">48.2-48.3</td><td>the model fits only when split; by tensors 22.7, as
+            every
+          sum goes through host memory. Its 4K prompt 563 -> 1,023 tok/s by layers, 1,216 by tensors</td></tr>
       </tbody>
     </table></div>
     <p class="note">The B70 rows: Chief-Parrott's two cards (<a
       href="https://github.com/rizagp/inferzero/issues/131#issuecomment-7811083970">#131</a>, release 2026.12.16.06).
       The Qwen4 rows: manoreken2's four B60s (<a
-      href="https://github.com/rizagp/inferzero/issues/131#issuecomment-7431377155">#131</a>, release 2026.12.05.01) and
-      zchef2k's two A770s (<a href="https://github.com/rizagp/inferzero/issues/131#issuecomment-7561520661">#131</a>,
-      2026.12.09.09), both with the sums through host memory. The Gemma 4 row (releases up to 2026.12.25.01 run
-      it): catduckgnaf's B50s (<a
-      href="https://github.com/rizagp/inferzero/pull/285">#285</a>, in release 2026.12.24.01). Two A770s with one card
+      href="https://github.com/rizagp/inferzero/issues/131#issuecomment-7431377155">#131</a>, release 2026.12.05.01),
+      with the sums through host memory, and hansong80's two A770s (<a
+      href="https://github.com/rizagp/inferzero/issues/125#issuecomment-8153079316">#125</a>, 2026.12.17.01). Two
+        A770s with one card
       in a PCIe 3.0 x4 slot: Qwen4
       generated 16.9 tok/s split by tensors and 42.0 split by layers (lact-lab, <a
       href="https://github.com/rizagp/inferzero/issues/151">#151</a>). Tokens per second. tg = generation, how fast the
@@ -94,14 +93,17 @@
   <div class="wrap">
     <h2>How to run it</h2>
     <ul>
-      <li><b>Windows launcher:</b> in the advanced options, set <b>GPUs (one model split)</b> to 2, 3 or 4 before starting the model.</li>
+      <li><b>Windows launcher:</b> tick the cards under <b>Run on</b>, choose the main one, and pick by tensors or by
+        layers under <b>Split</b>.</li>
       <li><b>Linux launcher:</b> <code>./zero-launcher.sh --gpus 2</code>. To pick the cards by number: <code>--gpus 0,2</code>, and <code>--main-gpu 1</code> for the main one.</li>
       <li><b>Server or benchmark</b> (from the package folder; <code>bin\</code> on Windows): <code>./bin/serverz -m &lt;model.gguf&gt; --gpus 2</code>, or <code>./bin/runz &lt;model.gguf&gt; --gpus 2 --bench-pp 4096 --n 128</code>.</li>
     </ul>
-    <p>Qwen models (dense, the Qwen3.6 35B-A3B, Qwen4 35B-A3B, Flash Next), Muse Glimmer and Inkling 2 Mini (since
-      2026.12.18.06 / .07, text only) split both ways, and DeepSeek-V4.1-Flash by tensors. Asked for the other
+    <p>Qwen models (dense, the Qwen3.6 35B-A3B, Qwen4 35B-A3B, Flash Next), Muse Glimmer, Inkling 2 Mini (text only),
+      Nemotron-H and NemoChonk
+      split both ways, and DeepSeek-V4.1-Flash by tensors. Asked for the other
       way, a model loads on one GPU. Several
-      conversations at once (<code>--slots</code>) work split too, and so do Qwen's pictures. If one GPU of
+      conversations at once (<code>--slots</code>) work split too, and so do Qwen's and Muse Glimmer's pictures. If
+        one GPU of
       a split fails, the server answers new requests with an error (503) at once instead of starting an answer it cannot
       finish (since 2026.12.20.02). MTP drafting (<code>--gpus N --mtp</code>) works on both kinds of split. By tensors:
       on three Pro B50s the 27B generates 40-44 % faster with 3 drafts, the same text as without drafting; MoE models
@@ -132,15 +134,14 @@ zcat /proc/config.gz | grep P2PDMA            # if the first file is missing</pr
 <pre>pair     peer   path                     20 KB (us)   40 MB (ms)       GB/s
 0 -> 1   yes    direct, copy engine            13.4         8.68        4.8
 0 -> 1   yes    via host, copy engine          18.4        14.46        2.9</pre>
-    <p class="note">Two Arc Pro B50s on PCIe 3.0 x8 (catduckgnaf, <a href="https://github.com/rizagp/inferzero/issues/59">#59</a>). With their distribution's stock kernel the direct rows failed and only the host path worked.</p>
+    <p class="note">Two Arc Pro B50s on PCIe 3.0 x8 (catduckgnaf, <a
+      href="https://github.com/rizagp/inferzero/issues/59">#59</a>).</p>
     <div class="tbl"><table>
       <thead><tr><th>System</th><th>Direct copies</th><th>Seen on</th></tr></thead>
       <tbody>
         <tr><td>Ubuntu 26.04</td><td>yes</td><td>2 × Pro B60 (<a href="https://github.com/rizagp/inferzero/issues/17">#17</a>)</td></tr>
         <tr><td>CachyOS</td><td>yes</td><td>2 × Pro B60 (<a href="https://github.com/rizagp/inferzero/issues/19">#19</a>)</td></tr>
         <tr><td>Rocky Linux 9.7</td><td>yes</td><td>Data Center GPU Max 1550 (<a href="https://github.com/rizagp/inferzero/issues/48">#48</a>)</td></tr>
-        <tr><td>Unraid 7.4.0, stock kernel</td><td>no: built without P2PDMA</td><td>2 × Pro B50 (<a href="https://github.com/rizagp/inferzero/issues/59">#59</a>)</td></tr>
-        <tr><td>Unraid 7.4.0, kernel rebuilt with P2PDMA</td><td>yes</td><td>the same two B50s</td></tr>
         <tr><td>Windows 11</td><td>no: the driver reports no peer access</td><td>4 × Pro B60, 2 × A770</td></tr>
         <tr><td>Fedora 44</td><td>yes, but direct sums reset the host on two A770s</td><td>2 × A770 (<a href="https://github.com/rizagp/inferzero/issues/156">#156</a>)</td></tr>
       </tbody>
@@ -161,7 +162,6 @@ scripts/config --enable PCI_P2PDMA
 make olddefconfig
 grep P2PDMA .config        # must still say =y</pre>
         If <code>olddefconfig</code> turned it off again, a setting it needs is off: P2PDMA needs <code>ZONE_DEVICE</code>, which needs memory hot-plug and hot-remove (<code>MEMORY_HOTPLUG</code>, <code>MEMORY_HOTREMOVE</code>). Enable those the same way, then build and install the kernel as your distribution documents, and reboot into it.</li>
-      <li><b>Unraid:</b> its stock kernel lacks it. catduckgnaf rebuilt the same kernel (6.18.60) with <code>CONFIG_PCI_P2PDMA=y</code>, and direct copies worked (<a href="https://github.com/rizagp/inferzero/issues/59">#59</a>). Rebuilding it is the way, as in the step above; keep a way back to the stock kernel.</li>
     </ol>
   </div>
 </section>
@@ -202,7 +202,7 @@ ARC_TP_P2P=0 ./bin/runz &lt;model.gguf&gt; --gpus 2 --bench-pp 4096 --n 128   # 
 
 <footer>
   <div class="wrap">
-    <div>inferzero · Apache 2.0 · <span class="mono">release 2026.12.28.01</span><br>An independent project, not made or
+    <div>inferzero · Apache 2.0 · <span class="mono">release 2026.12.31.02</span><br>An independent project, not made or
       endorsed by Intel. Intel and Arc are trademarks of Intel Corporation or its subsidiaries.</div>
     <div><a href="https://github.com/rizagp/inferzero">GitHub</a> · <a href="https://github.com/rizagp/inferzero/releases">Releases</a> · <a href="https://github.com/rizagp/inferzero/blob/main/USAGE.md">Usage guide</a> · <a href="https://github.com/rizagp/inferzero/blob/main/CHANGELOG.md">Changelog</a> · <a href="help.html#sponsor">Sponsor</a></div>
   </div>

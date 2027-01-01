@@ -469,7 +469,11 @@ static std::vector<ModelInfo> scan_models(const std::string& only = "") {
       {"Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", {"qwen4-35b-a3b", "qwen4"}},
       // (Unsloth's Muse Glimmer 1.5, the file the launchers download: its DFlash2 drafter and projector beside it)
       {"Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf", {"muse-glimmer-1.5-30b", "glimmer"}},
-      {"Nemotron-Labs-Cascade-3-30B-A3B.i1-IQ4_XS.gguf", {"nemotron-cascade-3-30b-a3b", "nemotron"}}};
+      {"Nanbeige4.3-3B-Q6_K.gguf", {"nanbeige4.3-3b", "nb3b"}},
+      {"Nanbeige4.3-3B-Q4_K_M.gguf", {"nanbeige4.3-3b-q4", "nb3b-q4"}},
+      {"Nemotron-Labs-Cascade-3-30B-A3B.i1-IQ4_XS.gguf", {"nemotron-cascade-3-30b-a3b", "nemotron"}},
+      {"Spark-X2.6-4B-Q4_K_M.gguf", {"spark-x2.6-4b", "spark"}},
+      {"Spark-X2.6-4B-Q8_0.gguf", {"spark-x2.6-4b-q8", "spark-q8"}}};
   std::vector<ModelInfo> out;
   for (size_t i = 0; i < cands.size(); ++i) {
     const Cand& c = cands[i];
@@ -564,9 +568,11 @@ static std::vector<ModelInfo> scan_models(const std::string& only = "") {
     //  weight type on a tiny model), owners' cards not yet: QUEUE.md's Glimmer row, step 6)
     m.supported = m.supported || m.arch == "muse-glimmer";
     if (m.arch == "muse-glimmer") m.note = glimmer_note();
+    m.supported = m.supported || m.arch == "nanbeige";  // (Nanbeige4.3 looped dense Transformer)
     // (Nemotron-H MoE, #245: the 30B's KL against f32 and its chats in the server, docs/before-after.md 2026-12-24)
     m.supported = m.supported || m.arch == "nemotron_h_moe";
     if (m.arch == "nemotron_h_moe") m.note = nemotron_note();
+    m.supported = m.supported || m.arch == "spark2_5";  // (Spark-X2.6, zero/engine_spark.h)
     // (NemoChonk, #283: text; its image encoder and drafter are on feat/nemochonk-features)
     m.supported = m.supported || m.arch == "nemochonk";
     if (m.arch == "nemochonk") m.note = nemochonk_note();
@@ -732,22 +738,30 @@ static bool dflash_fits(const Json& cfg, int64_t n_embd, int64_t n_layer, bool s
     if (!i.is_number() || i.as_int() < 0 || i.as_int() >= n_layer) return false;
   return same_version && !ids.empty();
 }
+// a drafter's file or repository by its name: DFlash2, or DSpark in the same GGUF form (Spark-X2.6's)
+static bool dflash_named(const std::string& lower) {
+  return lower.find("dflash") != std::string::npos || lower.find("dspark") != std::string::npos;
+}
 static bool dflash_gguf_fits(const std::filesystem::path& p, int64_t n_embd, int64_t n_layer, int64_t n_vocab,
                              const std::string& ver) {
   const std::string fn = lower_ascii(p.filename().string());
-  if (lower_ascii(p.extension().string()) != ".gguf" || fn.find("dflash") == std::string::npos) return false;
+  if (lower_ascii(p.extension().string()) != ".gguf" || !dflash_named(fn)) return false;
   try {
     const GgufFile g(p.string());
     if (g.get_str("general.architecture", "") != "dflash") return false;
-    if (!g.find("selector_hidden.weight") || !g.find("selector_predecessor.weight") ||
-        !g.find("selector_successor.weight"))
+    // (as Engine::load_dflash_gguf reads them: DSpark's Markov matrices, fc and a gate a head, or the selector's)
+    const bool dspark = g.find("markov_w1.weight") != nullptr;
+    const int64_t hd = dspark ? 256 : 128;
+    if (dspark ? !g.find("markov_w2.weight") || !g.find("fc.weight") || !g.find("blk.0.attn_gate.weight")
+               : !g.find("selector_hidden.weight") || !g.find("selector_predecessor.weight") ||
+                     !g.find("selector_successor.weight"))
       return false;
-    if (g.get_int("dflash.embedding_length", 0) != n_embd || g.get_int("dflash.attention.key_length", 128) != 128 ||
-        g.get_int("dflash.attention.value_length", 128) != 128)
+    if (g.get_int("dflash.embedding_length", 0) != n_embd || g.get_int("dflash.attention.key_length", 128) != hd ||
+        g.get_int("dflash.attention.value_length", hd) != hd)
       return false;
     const int64_t ntl = g.get_int("dflash.num_target_layers", 0);
     if (ntl > 0 && ntl != n_layer) return false;
-    const auto& pred = g.get("selector_predecessor.weight");
+    const auto& pred = g.get(dspark ? "markov_w1.weight" : "selector_predecessor.weight");
     if (n_vocab > 0 && (pred.dims.size() != 2 || (int64_t)pred.dims[1] < n_vocab ||
                         (int64_t)pred.dims[1] > n_vocab + 4096))
       return false;
@@ -848,7 +862,7 @@ static std::string find_dflash(const std::string& model, bool* on_request) {
           if (e.is_regular_file(ec)) consider_gguf(e.path());
         continue;
       }
-      if (dn.find("dflash") == std::string::npos) continue;
+      if (!dflash_named(dn)) continue;
       const std::string dv = qwen_version(dn);
       if (!ver.empty() && !dv.empty() && dv != ver) continue;  // (a drafter for another Qwen version)
       for (const auto& s : dir_list(d.path() / "snapshots")) {
@@ -995,6 +1009,12 @@ static bool kv8_model(const std::string& model, const EngineOptions& eo) {
   if (!eo.attn_int8 || (!own && m != gemm::kModeDefault)) return false;
   return model_facts(model).arch == "qwen4exp";
 }
+// (Nanbeige4.3's mode 1: other buffers than its default's, and rows a conversation saved in the default must not
+//  mix with)
+static bool nanbeige_precise(const std::string& model, const EngineOptions& eo) {
+  if ((eo.fn_precise >= 0 ? eo.fn_precise : Engine::fn_mode_env()) != 1) return false;
+  return model_facts(model).arch == "nanbeige";
+}
 static std::string ctx_key(const std::string& model, const EngineOptions& eo) {
   namespace fs = std::filesystem;
   std::error_code ec;
@@ -1026,6 +1046,9 @@ static std::string ctx_key(const std::string& model, const EngineOptions& eo) {
                                std::to_string(eo.pp_size) + sim : std::string()) +  // (a layer split: a stage's)
          "|kf/" +
          std::string(getenv("ARC_Q3_KF32") ? getenv("ARC_Q3_KF32") : "") +  // (the float K rows' size)
+         // (Nanbeige4.3's float K / V and two-pass buffers, only when set: the keys of before stay as they were)
+         (Engine::env01("ARC_NB_FLOAT") > 0 ? "|nbf" : "") + (Engine::env01("ARC_NB_Q2") > 0 ? "|nbq2" : "") +
+         (nanbeige_precise(model, eo) ? "|nb1" : "") +
          hc_rows_tag(model) +
          // (the GPU memory kept free, in MiB: a row worked out with another margin is not this plan's. The laptop's 27B
          //  got a row of the old plan back, "kept free 1.17" and "left -0.59", #117 review, 2026-12-01)
@@ -1733,20 +1756,23 @@ static std::map<std::string, bool> model_words(const ModelInfo& m) {
   // (h8: the prompt GEMMs can run H8 on this model, as Engine::h8_auto_wanted's model half: a dense Qwen3.5 / 3.8,
   //  not MoE, Flash Next or Qwen3; whether the GPU takes H8 is the launchers' PC words)
   // (moe_std, 2026-11-22: a standard Qwen MoE (qwen35moe: the 35B-A3B), not Flash Next)
+  // (qwen4: Qwen4 alone; flashnext is Flash Next and Qwen4, which share the engine's path and the three modes)
   // (by_layers, 2026-12-25: the layer split takes it, Engine::load_weights' rule: every model but DeepSeek)
-  // (dflash, 2026-12-21: drafts with a DFlash2 GGUF and has no MTP block (Muse Glimmer): the MTP block's switches are
-  //  not its, and its Drafting is Off or DFlash2)
-  const bool glim = m.arch == "muse-glimmer";
+  // (dflash, 2026-12-21: drafts with a DFlash2 or DSpark GGUF and has no MTP block (Muse Glimmer, Spark-X2.6): the MTP
+  //  block's switches are not its, and its Drafting is Off or DFlash2)
+  const bool glim = m.arch == "muse-glimmer" || m.dflash_only;
   return {{"dense", !m.moe}, {"moe", m.moe}, {"moe_std", m.moe && m.arch == "qwen35moe"}, {"qsa", m.qsa},
-          {"flashnext", m.flashnext}, {"mtp", m.mtp && !glim}, {"dflash", m.mtp && glim},
+          {"flashnext", m.flashnext}, {"qwen4", m.qwen4}, {"mtp", m.mtp && !glim}, {"dflash", m.mtp && glim},
           {"h8", !m.moe && m.arch == "qwen35"}, {"by_layers", m.supported && m.arch != "deepseek41"}};
 }
 // The modes a model really has, by Engine::mode_name's names (docs/design-three-modes.md): Qwen4 and Flash Next all
-// three; NemoChonk one int8 pass (fast) or two with its K/V cache in f16 (precise); the others one form, so none
+// three; NemoChonk one int8 pass (fast) or two with its K/V cache in f16 (precise); Nanbeige4.3 balanced and precise
+// (zero/gemm/modes.h: its fast mode is the balanced one); the others one form, so none
 static std::vector<int> model_modes(const ModelInfo& m) {
   if (!m.supported) return {};
   if (m.flashnext) return {0, 2, 1};
   if (m.arch == "nemochonk") return {0, 1};
+  if (m.arch == "nanbeige") return {2, 1};
   return {};
 }
 // the mode an entry loads in: `opt` (EngineOptions::fn_precise), else the server's --mode, else the model's own

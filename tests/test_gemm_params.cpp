@@ -41,15 +41,15 @@ struct Env {
 };
 
 struct Got {
-  int pf, t1_threads, mt_threads;
+  int pf, t1_threads, mt_threads, t1_round;
   bool grf128, mt_grf256, gemm_grf256;
   int tm, cg, split_sb, rgroup, wgy_max;
   int moe_gu, moe_dn, moe_cg;  // the experts' per-tile rows (gate / up, one token's down) and moe_gemm's CG
   int moe_hc_gr_gu_2p, moe_hc_rl_dn, moe_hc_rl_gu_1p;
   bool moe_grf256;             // moe_gemm's tiles in 256 registers
   bool operator==(const Got& o) const {
-    return pf == o.pf && t1_threads == o.t1_threads && mt_threads == o.mt_threads && grf128 == o.grf128 &&
-           mt_grf256 == o.mt_grf256 && gemm_grf256 == o.gemm_grf256 && tm == o.tm && cg == o.cg &&
+    return pf == o.pf && t1_threads == o.t1_threads && mt_threads == o.mt_threads && t1_round == o.t1_round &&
+           grf128 == o.grf128 && mt_grf256 == o.mt_grf256 && gemm_grf256 == o.gemm_grf256 && tm == o.tm && cg == o.cg &&
            split_sb == o.split_sb && rgroup == o.rgroup && wgy_max == o.wgy_max && moe_gu == o.moe_gu &&
            moe_dn == o.moe_dn && moe_cg == o.moe_cg && moe_hc_gr_gu_2p == o.moe_hc_gr_gu_2p &&
            moe_hc_rl_dn == o.moe_hc_rl_dn && moe_hc_rl_gu_1p == o.moe_hc_rl_gu_1p &&
@@ -114,6 +114,8 @@ static Got before(const Hw& h, bool xmx, bool moe, int threads, int N, const Env
   g.moe_hc_rl_dn = g.moe_hc_gr_gu_2p;
   if (bseries && threads == 1024) g.moe_hc_gr_gu_2p = 8, g.moe_hc_rl_dn = 2;  // (a Pro B50, #303)
   g.moe_hc_rl_gu_1p = bseries ? 4 : 0;
+  // (one token's rows by rounds, 2026-12-31: the B-series, Lunar and Panther Lake)
+  g.t1_round = (bseries && threads > 0) || h.id == 0x64A0 || h.id == 0xB080 ? 2 : 0;
   // (Lunar and Panther Lake: the B50's rows, 2026-12-26)
   if (h.id == 0x64A0 || h.id == 0xB080) g.moe_hc_gr_gu_2p = 8, g.moe_hc_rl_dn = 2, g.moe_hc_rl_gu_1p = 4;
   const bool moe128 = !e.moe_grf.empty() ? e.moe_grf == "128" : (!h.igpu && xmx && !h.sg8 && !xehpc_on);
@@ -149,6 +151,7 @@ static Got after(const Hw& h, bool xmx, bool moe, int threads, int N, const Env&
   g.moe_hc_gr_gu_2p = d.moe_hc_gr_gu_2p;
   g.moe_hc_rl_dn = d.moe_hc_rl_dn;
   g.moe_hc_rl_gu_1p = d.moe_hc_rl_gu_1p;
+  g.t1_round = d.gemv_round;
   const bool moe128 = !e.moe_grf.empty() ? e.moe_grf == "128" : d.moe_grf128;
   g.moe_grf256 = !(xe2 && moe128);
   return g;

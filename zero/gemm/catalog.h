@@ -46,7 +46,7 @@ constexpr uint32_t kDense = op_bit(OpKind::Dense), kGateUp = op_bit(OpKind::Gate
 //  attn_fa for the float attention, the decode for up to 8 rows; the 16-lane XMX kinds add AttnQ8x,
 //  AttnFx and AttnFxq)
 #define GEMM_COMMON_ENTRIES                                                                                            \
-  {Route::HostCpuGemv, "the CPU (zero/cpu/engine_hostcpu.h)", kDense, T1},                                             \
+  {Route::HostCpuGemv, "the CPU (zero/cpu/engine_hostcpu.h)", kDense, T1 | T2_8},                                      \
   {Route::Gemv, "decode.cl gemv, gemv_v", kDense, T1},                                                                 \
   {Route::GemvGu, "decode.cl gemv / gemv_v -DGU2", kGateUp, T1},                                                       \
   {Route::GemvMt, "decode.cl gemv_mt, gemv_mt_v", kDense, T2_8},                                                       \
@@ -84,7 +84,7 @@ inline const Entry kXeLPGPlus[] = {
     {Route::H8, "gemm_xw8.cl; gemm.cl QTYPE 110 / 111", kDense, TChunk},
     {Route::XwGu, "gemm_xw8.cl -DXW_GU", kGateUp, TChunk},
     {Route::X16, "gemm_x16.cl", kDense, TChunk},
-    {Route::Tile, "gemm_x8.cl gemm_x8; gemm.cl gemm (DP4a)", kDense, TChunk},
+    {Route::Tile, "gemm_w8x.cl; gemm_x8.cl gemm_x8; gemm.cl gemm (DP4a)", kDense, TChunk},
     {Route::ExpertRg, "moe.cl moe_rg (+ RG_XMX)", kExperts, TAny},
     {Route::ExpertGemm, "decode.cl decode_w8_*; gemm_x8.cl / gemm.cl -DMOE_TILES", kExperts, TAny},
 };
@@ -120,7 +120,7 @@ inline const Entry kXeHPG[] = {
     {Route::H8, "gemm_xw8.cl; gemm.cl QTYPE 110 / 111", kDense, TChunk},
     {Route::XwGu, "gemm_xw8.cl -DXW_GU", kGateUp, TChunk},
     {Route::X16, "gemm_x16.cl", kDense, TChunk},
-    {Route::Tile, "gemm_x8.cl gemm_x8; gemm.cl gemm (DP4a)", kDense, TChunk},
+    {Route::Tile, "gemm_w8x.cl; gemm_x8.cl gemm_x8; gemm.cl gemm (DP4a)", kDense, TChunk},
     {Route::ExpertRg, "moe.cl moe_rg (+ RG_XMX)", kExperts, TAny},
     {Route::ExpertGemm, "decode.cl decode_w8_*; gemm_x8.cl / gemm.cl -DMOE_TILES", kExperts, TAny},
 };

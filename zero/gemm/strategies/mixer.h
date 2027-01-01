@@ -188,7 +188,10 @@ int hc_down2_form(const GpuWeight& down, int Mp) const {
   if (env == 0 || (env < 0 && !gemm_defaults().hc_down2)) return 0;
   if (down.type != GGML_Q8_0 || down.gemm_qtype != GGML_Q8_0 || x16_ || down.K % 256 || down.N % 16 || Mp % 16)
     return 0;
-  if (plan_dense(down, Mp, 0, false).route != gemm::Route::Tile) return 0;
+  const gemm::Plan p = plan_dense(down, Mp, 0, false);
+  // (a K past 8,192, Flash Next's, is summed in split-K pieces by the two launches, each piece added to C: other last
+  //  bits than hc_down2's one sum, so its first-use check would refuse it on every start; 2026-12-29)
+  if (p.route != gemm::Route::Tile || p.tile.splits > 1) return 0;
   if (env == 2 && !cl_.xmx) return 3;
   if (env == 3 && !cl_.xmx && cl_.sg8) return 5;
   if (gemm_on_xmx(GGML_Q8_0)) return 2;

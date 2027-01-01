@@ -564,7 +564,7 @@
       {
         int FF = F, MM = 16, TT = B, a32 = 1, fused = 0;
         set_args(k_swiglu_, 0, dsp_gu_, FF, MM, TT, aq_, asc_, absum_, a32, fused);
-        run_rows_quant("dsp_swiglu", F, B, 16);
+        run_rows_quant("dsp_swiglu", k_swiglu_, F, B, 16);
       }
       linear("dsp_down", L.down, 16, dsp_t_, E, 0, 0, true);
       ink_add(dsp_x_, dsp_t_, dsp_x_, B * E);

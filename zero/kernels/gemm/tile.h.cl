@@ -169,6 +169,38 @@ inline int8 tile_i8_r8(short8 a, int8 b, int8 acc) {
 #define tile_i8_r8(a, b, acc) intel_sub_group_i8_i8_matrix_mad_k32((a), (b), (acc))
 #define tile_u8_r8(a, b, acc) intel_sub_group_u8_i8_matrix_mad_k32((a), (b), (acc))
 #endif
+// int8 x int8 at 8 lanes, k = 32, 8 rows (a: int8, component r = row r, lane l = its values 4l .. 4l + 3; b: lane n =
+// column n). Emulated with -DDBG_NOBCAST a wrong one, which a start check must refuse
+#ifdef TILE_EMU
+inline int tile_i8_sg8_row(uint a, int8 b, int acc) {
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+#ifdef DBG_NOBCAST
+    acc += dot_4x8packed_ss_int(a, (uint)((int*)&b)[k]);
+#else
+    acc += dot_4x8packed_ss_int(intel_sub_group_shuffle(a, k), (uint)((int*)&b)[k]);
+#endif
+  }
+  return acc;
+}
+inline int8 tile_i8_sg8(int8 a, int8 b, int8 c) {
+  return (int8)(tile_i8_sg8_row((uint)a.s0, b, c.s0), tile_i8_sg8_row((uint)a.s1, b, c.s1),
+                tile_i8_sg8_row((uint)a.s2, b, c.s2), tile_i8_sg8_row((uint)a.s3, b, c.s3),
+                tile_i8_sg8_row((uint)a.s4, b, c.s4), tile_i8_sg8_row((uint)a.s5, b, c.s5),
+                tile_i8_sg8_row((uint)a.s6, b, c.s6), tile_i8_sg8_row((uint)a.s7, b, c.s7));
+}
+inline int8 tile_i8u8_sg8(int8 a, uint8 b, int8 c) {  // (b unsigned)
+#pragma unroll
+  for (int r = 0; r < 8; ++r)
+#pragma unroll
+    for (int k = 0; k < 8; ++k)
+      ((int*)&c)[r] += dot_4x8packed_su_int(intel_sub_group_shuffle((uint)((int*)&a)[r], k), ((uint*)&b)[k]);
+  return c;
+}
+#else
+#define tile_i8_sg8(a, b, acc) intel_sub_group_i8_i8_matrix_mad_k32((a), (b), (acc))
+#define tile_i8u8_sg8(a, b, acc) intel_sub_group_i8_u8_matrix_mad_k32((a), (b), (acc))
+#endif
 
 // f16 x f16, f32 sums, k = 16, 8 rows: tile_f16_r8 at 16 lanes (a: short8, lane l = A[r][l] in component r; b: lane n =
 // column n, its 16 values as 8 half pairs, k = 2i low, 2i + 1 high), tile_f16_sg8 at 8 lanes (a: int8, lane l holds

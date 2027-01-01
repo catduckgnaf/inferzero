@@ -101,6 +101,16 @@
       for (int cg : {1, 2}) {
         add("DP4a tm " + std::to_string(tm) + " cg " + std::to_string(cg), 0, cg, tm);
         if (cl_.sg8 && xmx_ && qt >= 100) add("XMX8 tm " + std::to_string(tm) + " cg " + std::to_string(cg), 1, cg, tm);
+        // (the wide 8-lane tile, cg column groups a sub-group, two of those a work-group: gemm/strategies/w8_wide.h)
+        if (!cl_.sg8 || !cl_.xmx || !w8x_bit(qt, act32) || tm * cg > 32) continue;
+        if (Mp % (tm * wgy) || (N / 16) % (2 * cg)) continue;
+        gemm::TileParams t;
+        t.form = 2, t.tm = tm, t.cg = cg, t.wgy = wgy;
+        gemm::TileLaunch L;
+        L.k = kit_own([&] { return (L = tile_launch(qt, act32, t, Mp, N)).k; });
+        if (L.k)
+          v.push_back({"W8X tm " + std::to_string(tm) + " cg " + std::to_string(cg), L.k, {L.gws[0], L.gws[1], 1},
+                       {L.lws[0], L.lws[1], 1}});
       }
     return v;
   }
