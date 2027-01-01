@@ -10,6 +10,16 @@
   void lend_run(const GpuWeight& w, int T, cl_mem out0, cl_mem out1 = nullptr);
   uint64_t lend_beside(const GpuWeight& up, int T, int Mp);
   bool lend_beside_get(uint64_t s, const GpuWeight& up, int T);
+  struct Exchange;  // (what Lend and ExpertSplit share: the time limit, the failure, the events)
+  // (ARC_EXPERT_SPLIT=1, zero/mgpu/engine_lend_experts.h: the routed experts in slices on a layer split's GPUs)
+  struct ExpertSplit;
+  ExpertSplit* xs_ = nullptr;
+  int xs_stage_ = 0;
+  cl_mem xs_tab_ = nullptr;  // (a worker's: the slice's table and an expert's down offset, while one runs)
+  int xs_dn_ = 0;
+  bool xs_moe(Layer& L, int T, int Mp, int tm, bool q2f);
+  void xs_run(int il, cl_mem xt, int F, int up_bytes, int T, int Mp, cl_mem dst, int tm, bool q2f);
+  cl_mem xtab_of(const Layer& L) const { return xs_tab_ ? xs_tab_ : xc_->xtab[L.il]; }
   std::array<float, 3> out_hcl_ = {};  // (the head's read)
   cl_mem hcm_ = nullptr;  // (the experts' input rows, f32: read before the layer's first part writes, used after it)
   std::vector<float> small_f32(const std::string& name, size_t n) {

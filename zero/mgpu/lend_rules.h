@@ -1,7 +1,8 @@
 // What a layer split (--split layer) lends out for one short pass (ARC_HYBRID, issue #341): the large dense products of
 // a reply, by the tensor's name, and how. The tensor split's rules (tp_rules.h) say how a weight is divided for good;
 // these say which products the GPU that owns a layer may share for a pass of 1-8 rows, the weights held a second time
-// in slices. A tensor without a rule stays with its owner. A new model's names go in here, not into the engine's code.
+// in slices (ARC_HYBRID), and which weights are cut over the GPUs for good and held once (ARC_EXPERT_SPLIT). A
+// tensor without a rule stays with its owner. A new model's names go in here, not into the engine's code.
 // Pure data and arithmetic, no GPU: tests/test_lend_rules.cpp.
 #pragma once
 #include <algorithm>
@@ -16,6 +17,8 @@ namespace lend_rules {
 enum class How {
   Rows,    // the rows cut over all GPUs, each computes its rows on the same input
   Beside,  // the whole product on one other GPU, while the owner runs the routed experts
+  Slices,  // the routed experts (ARC_EXPERT_SPLIT): every GPU holds the same hidden rows of every expert of every
+           // layer, for prompts and replies, and no GPU holds a whole one. Sums in the GPUs' order: not bit for bit
 };
 
 struct Rule {
@@ -37,6 +40,8 @@ inline constexpr Rule kRules[] = {
     {"ffn_gate_shexp.weight", How::Beside, 0},  // the shared expert
     {"ffn_up_shexp.weight", How::Beside, 0},
     {"ffn_down_shexp.weight", How::Beside, 0},
+    {"ffn_up_exps.weight", How::Slices, 256},  // the routed experts: hidden rows in superblocks of 256
+    {"ffn_down_exps.weight", How::Slices, 256},
 };
 
 // a tensor's rule by its full name ("blk.7.attn_q.weight", "output.weight"), or null: it stays with its owner
@@ -78,6 +83,38 @@ inline std::vector<int> cut(int N, const std::vector<double>& shares, int unit) 
 inline bool pays(size_t bytes, double gb_s, double own, double exchange_us) {
   if (!(gb_s > 0) || !(own >= 0) || own >= 1) return false;
   return bytes / (gb_s * 1e3) * (1 - own) > exchange_us;
+}
+
+// ---- the routed experts in slices (How::Slices)
+// One layer's routed experts as the file holds them
+struct Experts {
+  int latent = 0, hidden = 0, count = 0;  // (an expert's input and output width, its hidden rows, the experts)
+  bool gate = false;                      // (a gate matrix beside up and down)
+  bool mxfp4 = false;                     // (up and down both in MXFP4)
+};
+// why this layer's experts cannot be cut into slices, or null: they can. The first version takes latent experts
+// without a gate in MXFP4 (NemoChonk's); a model with any other layer runs as without the switch
+inline const char* slices_why(const Experts& x) {
+  if (x.count < 1 || x.hidden < 1) return "no routed experts";
+  if (x.latent <= 0) return "experts without a latent space: not yet";
+  if (x.gate) return "experts with a gate matrix: not yet";
+  if (!x.mxfp4) return "experts in another weight type than MXFP4: not yet";
+  if (x.latent % 256 || x.hidden % 256) return "expert widths that are no multiple of 256";
+  return nullptr;
+}
+// the superblocks of 256 hidden rows each GPU holds, by its share: `fs` in all. A GPU may hold none. Empty: no share
+// above 0, or one that is no number
+inline std::vector<int> slices(int fs, const std::vector<double>& shares) {
+  const std::vector<int> c = cut(fs, shares, 1);
+  std::vector<int> sb;
+  for (size_t i = 0; i + 1 < c.size(); ++i) sb.push_back(c[i + 1] - c[i]);
+  return sb;
+}
+// the bytes of one GPU's slices of a layer: `count` records of sb superblocks of up rows (latent / 256 blocks of
+// `block` bytes a row of 256) and the matching down columns, each record rounded up to 4 KiB, and its table
+inline size_t slice_bytes(const Experts& x, int sb, int block) {
+  const size_t up = (size_t)sb * 256 * (x.latent / 256) * block, down = (size_t)x.latent * sb * block;
+  return sb > 0 ? ((up + down + 4095) / 4096 * 4096 + 8) * (size_t)x.count : 0;
 }
 
 }  // namespace lend_rules

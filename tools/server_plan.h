@@ -241,14 +241,16 @@ static void measure(const std::string& model, const EngineOptions& eo, const Ser
     return R.experts ? R.ram_tier + p.ckpt_reserve() : 0;
   };
   if (so.gpus > 1 && so.split_layer) {
-    const std::vector<int> c = PpEngine::cut(model, so.gpus, so.shares);
+    EngineOptions xo = eo;
+    PpEngine::expert_split(model, xo, so.gpus);  // (ARC_EXPERT_SPLIT=1: as the load decides it)
+    const std::vector<int> c = PpEngine::cut(model, so.gpus, so.shares, xo);
     // (one RAM budget for all the stages, offered by their layers, as PpEngine's load does)
     const bool auto_ram = eo.expert_ram_gb < 0 && !getenv("ARC_XRAM_GB");
     const PpEngine::RamBudget rb = PpEngine::ram_budget(so.gpus, eo, stage_host_gb, false);
     uint64_t rem = rb.total;
     for (int r = 0; r < so.gpus; ++r) {
       zrt::plan_card(PpEngine::gpu_of(r, so.gpus));
-      EngineOptions o = PpEngine::stage_options(eo, c, r);
+      EngineOptions o = PpEngine::stage_options(xo, c, r);
       if (r + 1 < so.gpus) o.stream_reserve = 0;  // (the encoders are on the last stage, GPU 0)
       if (r < (int)stage_host_gb.size() && stage_host_gb[r] >= 0) o.host_weights_gb = stage_host_gb[r];
       if (auto_ram && !zrt::integrated()) {

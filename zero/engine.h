@@ -254,6 +254,12 @@ struct EngineOptions {
   // an engine beside the chat model (the server's Qwen3-ASR): leaves the GPU's ARC_BATCH default alone
   bool side = false;
   double expert_cache_gb = 0, expert_cache_pct = 0;
+  // ARC_EXPERT_SPLIT=1 (zero/mgpu/engine_lend_experts.h), set by PpEngine, not by the user:
+  bool xs_stage = false;   // (a stage whose routed experts run in slices on all the GPUs: it holds none of its own)
+  bool xs_worker = false;  // (a GPU's worker engine: only the experts' buffers hold a whole chunk)
+  int xs_ff = 0;           // (the experts' scratch buffers for this many hidden rows; 0: the model's)
+  size_t xs_reserve = 0;   // (a stage: the bytes its GPU's slices and worker take beside it, counted in its plan)
+  std::shared_ptr<void> xs_plan;  // (Engine::ExpertSplit::Plan: what the file's header gave, PpEngine::expert_split)
   // RAM tier between the expert cache and the SSD (zero/expert_store.h set_ram), GiB: < 0 automatic (a GPU with
   // memory of its own: the free RAM less 16 GiB, shared by a split model's GPUs; an iGPU: none), 0 none
   double expert_ram_gb = -1;
@@ -2353,10 +2359,11 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       LOG_WRN("inferzero: %s, a test switch: one int8 pass, too coarse for this model (KL)\n", test);
     q2mm_ = two || fn_precise() || (two_pass_model() && fn_q2());
     if (!q2mm_) return;
-    const size_t M = max_chunk;
+    // (ARC_EXPERT_SPLIT's worker: its buffers hold a whole chunk of the experts' rows only, as alloc_buffers sizes them)
+    const size_t Mx = max_chunk, M = opt.xs_worker ? std::min(64, max_chunk) : max_chunk;
     const int maxK = aq_max_k();
-    q2_aq_ = M * maxK;
-    q2_sc_ = M * (maxK / 32) * 4;
+    q2_aq_ = opt.xs_worker ? std::max(M * maxK, Mx * hp.exp_embd()) : M * maxK;
+    q2_sc_ = q2_aq_ / 32 * 4;
     q2_ab_ = M * (maxK / 16) * 2;
     q2_defs_ = q2_defines(q2_aq_, q2_sc_, q2_ab_);
   }
@@ -3093,4 +3100,5 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
 
 #include "mgpu/engine_tp.h"  // (multi-GPU: TpEngine)
 #include "mgpu/engine_lend.h"  // (ARC_HYBRID=1: a layer split's large dense products over all its GPUs)
+#include "mgpu/engine_lend_experts.h"  // (ARC_EXPERT_SPLIT=1: its routed experts in slices on all its GPUs)
 #include "mgpu/engine_pp.h"  // (multi-GPU by layers: PpEngine, --split layer)

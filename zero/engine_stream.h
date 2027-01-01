@@ -357,6 +357,7 @@
   }
   bool all_experts_cached() const {
     if (!xc_) return false;
+    if (opt.xs_stage) return true;  // (ARC_EXPERT_SPLIT: every slice is on a GPU, outside this cache)
     const XCache& x = *xc_;
     for (size_t p = 0; p < x.pools.size(); ++p) {
       int64_t want = 0;
@@ -775,6 +776,7 @@
   void size_expert_cache() {
     const double GiB = 1073741824.0;
     const uint64_t all = xc_->all_bytes();
+    xc_->few = opt.xs_stage || opt.xs_worker;  // (ARC_EXPERT_SPLIT: the experts run from their slices)
     uint64_t want = expert_cache_want(true, *xc_);
     // at least one layer's worth of slots per pool (the experts of a few verification tokens must fit)
     want = std::max<uint64_t>(want, xc_->min_bytes());
@@ -1523,6 +1525,7 @@
  private:
   // part offsets of an expert record (gate, up, down)
   int xoff(const Layer& L, int i) const {
+    if (xs_tab_) return i == 2 ? xs_dn_ : 0;
     const auto& li = xc_->st.layers[L.il];
     return i == 0 ? 0 : i == 1 ? (int)li.part[0] : (int)(li.part[0] + li.part[1]);
   }
@@ -1544,7 +1547,7 @@
     const bool sl = (!w8_requant(type) && nsb <= 16 && N % 16 == 0 && 16 * nsb * sb_b <= 32768 &&
                      type != GGML_IQ1_M && type != GGML_IQ1_S) || sl_rq;
     if (wf > 0) w8_fast_log(wf);
-    cl_mem tab = xc_->xtab[L.il];
+    cl_mem tab = xtab_of(L);
     if (!wq) wq = moe_wq_, wh = moe_wh_;
     int NN = G * N, xo = xoff(L, i);
     // (--prof: a row and superblock's raw bytes read, its int8 words and header written, of the experts decoded)

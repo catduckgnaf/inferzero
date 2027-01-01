@@ -407,6 +407,45 @@ That property is what every speed change is held to:
     pair. The removal also frees the old output buffer, 16 rows of the q heads (128 KB on Qwen4, 256 KB on the 27B and
     35B).
   - Not measured: the 140T, 140V and B390.
+- **2026-12-31, a layer split's routed experts in slices on all its GPUs, prompts and replies, KL-checked, opt-in**
+  (`ARC_EXPERT_SPLIT=1`; `zero/mgpu/engine_lend_experts.h`, `lend_rules.h` `How::Slices`; by catduckgnaf, issue #341).
+  Before: the GPU that owns a layer runs its routed experts alone. After: every GPU holds the same hidden rows of every
+  expert of every layer (superblocks of 256: the up projection's rows, the down projection's columns), the layer's GPU
+  routes and puts the quantized latent rows and the routing's lists into host memory, a worker engine on every GPU runs
+  its slice, and the layer's GPU adds the sums in the GPUs' order. No expert is held twice; the stages hold none.
+  catduckgnaf's Pro B60 and four Pro B50s, Linux, NemoChonk UD-Q4_K_XL, `--gpus 5 --split layer --mode fast`, the
+  release 2026.12.31.02 with #342 and #366, no drafting (`main` loads no NemoChonk drafter on a layer split yet):
+
+  | | Layer split | `ARC_EXPERT_SPLIT=1` |
+  |---|---|---|
+  | 128 tokens after the code prompt, tok/s | 27.6, 27.2 | 33.0, 32.4 |
+  | The same, median of a step | 35.8, 35.9 ms | 27.9, 27.8 ms |
+  | With `ARC_HYBRID=1`, tok/s (median of a step) | 48.1 (19.6 ms) | 47.2 (19.2 ms) |
+  | A 16,384-token prompt, `--chunk 2048`, `ARC_PP_PIPE=1`, tok/s | 2,184, 2,173 | 2,183, 2,161 |
+  | The same prompt without the pipeline (the cards' own chunks), tok/s | 860, 861 | 1,219, 1,222 |
+  | KL to the f32 reference, 480 positions of code, token by token | 0.00278 | 0.00267 |
+  | Same top token there without near-ties | 460 / 463 | 459 / 463 |
+  | KL, 480 positions of prose | 0.00281 | 0.00251 |
+  | Same top token there without near-ties | 453 / 455 | 452 / 455 |
+
+  - Each GPU: 9.19 GiB with its worker for 768 hidden rows of 4,096 (the four B50s), 12.05 GiB for 1,024 (the B60; the
+    shares follow the cards' memory). A worker engine is 0.83 to 0.90 GiB of that; the plan keeps 1 GiB for it.
+  - Two runs with the switch gave the same logits bit for bit (128 tokens).
+  - The row without the pipeline was run with `ARC_EXPERT_SPLIT_LOG=1`, which waits for the GPU between a chunk's
+    parts: its value is a lower bound.
+  - With `ARC_HYBRID=1` a pass of one row gains nothing. The gains of the trial in #341 with both switches were
+    measured on passes of 2-4 rows (drafts) and four chats at once, which this table does not hold.
+  - The load: the slices are cut from the model file and copied at every load, 235 to 296 s here for 47 GiB of
+    experts, against about 125 s for the stages' own expert caches.
+  - Failsafes: `ARC_EXPERT_SPLIT_FAULT_TEST=throw` ends the request with the reason; `=hang` with `ARC_TP_TIMEOUT=5`
+    ends it after 5 s ("no answer within 5 s from GPU 3"). Qwen4 says one line at load and runs as without the
+    switch.
+  - Precise mode (two-pass activations: the residual's rows and scales go to the workers as well), 128 tokens after the
+    code prompt, off / on / on / off, median of a step: 35.6, 30.9, 31.0, 35.7 ms; the two runs with the switch gave the
+    same logits bit for bit. KL to the f32 reference, 480 positions, without / with: code 0.00026 / 0.00011, prose
+    0.00004 / 0.00030.
+  - Not measured: passes of 2-8 rows (drafting, several chats), the server, images beside it, `tests/test_tool_choice.sh`,
+    2,048 positions, a 60K prompt on this build, Windows, other cards.
 - **2026-12-30, a layer split's large dense products over all its GPUs in passes of 1-8 rows, bit for bit, opt-in**
   (`ARC_HYBRID=1`; `zero/mgpu/engine_lend.h`, `lend_rules.h`; by catduckgnaf, #360, issue #341). Before: one GPU works
   while the others wait. After: the GPU that owns a layer sends the quantized input through host memory, every GPU
