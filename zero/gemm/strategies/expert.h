@@ -581,7 +581,11 @@ std::string expert_q2f_defs(const gemm::ExpertParams& x) const {
 // (ARC_MOE_ROWS_AHEAD: decode_moe.cl -DMOE_NRS, for rows of K values; -DMOE_VBK: Q4_K / Q5_K on vblock too, which
 //  the loops need. A type without a vector decoder keeps its loop, the kernel says so)
 static std::string expert_nrs_defs(int K) { return " -DMOE_NRS -DMOE_VBK -DMOE_NSB=" + std::to_string(K / 256); }
+// ... and MXFP4's codes unpacked by arithmetic in the vector decoder of a 1-8 token pass's experts (decode.cl vblock
+// -DFP4_U; the same words): ARC_MOE_FP4_U=1, opt-in; else the four tables
 static std::string expert_nv_defs(const gemm::ExpertParams& x, uint32_t t) {
+  static const bool u = getenv("ARC_MOE_FP4_U") && atoi(getenv("ARC_MOE_FP4_U")) == 1;
+  if (t == GGML_MXFP4 && u) return " -DFP4_U";
   return t == GGML_NVFP4 && x.nv_fold ? std::string(" -DNV_FOLD") : std::string();
 }
 static constexpr const char* kGrf256 = "-cl-intel-256-GRF-per-thread ";

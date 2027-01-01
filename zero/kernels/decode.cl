@@ -2283,7 +2283,19 @@ static inline __global float* mt_dst(__global float* C, int ldc, int c_off, int 
 // memory): IQ4_XS matrices of a 4B 44-65 -> 67-70 GB/s, Q6_K output heads 66-67 -> 72 GB/s; Q4_K / Q5_K matrices were
 // as fast or faster with gemv (their decoding is cheap and every lane would reload the shared header), so they
 // stay there. Q4_0 in its regrouped GPU form: one 16-byte vector load per block.
-#if QT == IQ4_XS || QT == IQ4_NL || QT == MXFP4 || (QT == NVFP4 && NV16_ON)
+#if QT == MXFP4 && defined(FP4_U)
+// (-DFP4_U, ARC_MOE_FP4_U=1: no table, the values from the codes' bits, four a word: the magnitude m = 0..7 is m
+//  below 4, else m + (m & 3), and 2 more for 7: 0 1 2 3 4 6 8 12; then the sign, -0 as 0 without a carry. The same
+//  words)
+#define VB_TABLES 1
+inline void vb_tables(__local uint* kt, __global const uint* tabs) {}
+inline uint fp4_word(uint x) {
+  const uint lo = x & 0x03030303u, h = (x >> 2) & 0x01010101u, s = (x >> 3) & 0x01010101u;
+  const uint v = (x & 0x07070707u) + (lo & (h | (h << 1))) + ((lo & (lo >> 1) & h) << 1);
+  const uint y = v ^ ((s << 8) - s);
+  return ((y & 0x7F7F7F7Fu) + s) ^ (y & 0x80808080u);
+}
+#elif QT == IQ4_XS || QT == IQ4_NL || QT == MXFP4 || (QT == NVFP4 && NV16_ON)
 #define VB_TABLES 64
 #if QT == MXFP4 || QT == NVFP4  // (NVFP4: the same E2M1 values, kvalues_mxfp4)
 #define VB_TAB TAB_KFP4
@@ -2455,6 +2467,11 @@ inline void vblock(__global const uchar* p, int ib, __local const uint* kt, uint
 #pragma unroll
   for (int k = 0; k < 4; ++k) {
     const uint bk = k == 0 ? q.x : k == 1 ? q.y : k == 2 ? q.z : q.w;
+#if QT == MXFP4 && defined(FP4_U)
+    w[k] = fp4_word(bk);
+    w[4 + k] = fp4_word(bk >> 4);
+    continue;
+#endif
     w[k] = kt[bk & 15u] | kt[16 + ((bk >> 8) & 15u)] | kt[32 + ((bk >> 16) & 15u)] | kt[48 + ((bk >> 24) & 15u)];
     w[4 + k] = kt[(bk >> 4) & 15u] | kt[16 + ((bk >> 12) & 15u)] | kt[32 + ((bk >> 20) & 15u)] | kt[48 + (bk >> 28)];
   }
