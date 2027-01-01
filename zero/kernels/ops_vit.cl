@@ -17,7 +17,8 @@ __kernel void vit_add(__global float* x, int N, __global const float* a, int per
 // positions of patch m (pos[m] = (row, column)): pair (i, i + QD/2) of each head turns by row * base^(-i/(QD/4)) for
 // i < QD/4 and by column * base^(-(i - QD/4)/(QD/4)) after (Hugging Face Qwen3-VL, ggml GGML_ROPE_TYPE_VISION: two
 // sections of QD/4). q is pre-scaled by 1/sqrt(QD). Output per head: [nh][Mp][QD] halves. QD = head size (-DQD, default
-// 64; Qwen3.5 9B: 72). grid (nh * QD/2, M_valid).
+// 64; Qwen3.5 9B: 72). -DROPE_TURNS (NemoChonk's Pixtral encoder): the two sections take the QD/2 frequencies in turn,
+// the column's half a step after the row's. grid (nh * QD/2, M_valid).
 #ifndef QD
 #define QD 64
 #endif
@@ -28,7 +29,12 @@ __kernel void vit_qkv_rope(__global const float* qkv, __global const float* bias
   __global const float* row = qkv + (size_t)m * 3 * E + h * QD;
   __global const float* bb = bias + h * QD;
   const int2 p = pos[m];
+#ifdef ROPE_TURNS
+  const float fi = (float)(i % qt) + (i < qt ? 0.0f : 0.5f);
+  const float theta = (float)(i < qt ? p.x : p.y) * exp2(-log2_base * fi / (float)qt);
+#else
   const float theta = (float)(i < qt ? p.x : p.y) * exp2(-log2_base * (float)(i % qt) / (float)qt);
+#endif
   const float c = cos(theta), s = sin(theta), qs = rsqrt((float)QD);
   const size_t o = ((size_t)h * Mp + m) * QD;
   const float q0 = row[i] + bb[i], q1 = row[i + hf] + bb[i + hf];
@@ -259,5 +265,23 @@ __kernel void vit_attn_rows(__global const half* q, __global const half* k, __gl
 #pragma unroll
     for (int d = 0; d < HD; ++d) dst[d] = o[d] * inv;
   }
+}
+
+// NemoChonk's layers (zero/encoder.h, Desc::gated): out[m] = rms(x[m]) * w, rows of E values.
+// grid (256, M_valid), local (256, 1).
+__kernel void vit_rms(__global const float* x, int E, __global const float* w, float eps, __global float* out) {
+  const int m = get_group_id(1);
+  __global const float* xr = x + (size_t)m * E;
+  float s = 0.0f;
+  for (int i = get_local_id(0); i < E; i += get_local_size(0)) s += xr[i] * xr[i];
+  const float r = rsqrt(work_group_reduce_add(s) / E + eps);
+  for (int i = get_local_id(0); i < E; i += get_local_size(0)) out[(size_t)m * E + i] = xr[i] * r * w[i];
+}
+
+// their FFN's step: out[m][n] = silu(g) * u with h[m] = [gate | up] (2F). grid (F, M_valid).
+__kernel void vit_swiglu(__global const float* h, int F, __global float* out) {
+  const int n = get_global_id(0), m = get_global_id(1);
+  const float g = h[(size_t)m * 2 * F + n], u = h[(size_t)m * 2 * F + F + n];
+  out[(size_t)m * F + n] = g / (1.0f + exp(-g)) * u;
 }
 #endif  // VIT

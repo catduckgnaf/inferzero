@@ -29,6 +29,7 @@
 #include "../src/audio.h"
 #include "../src/audio_encoder.h"
 #include "../zero/vision_glimmer.h"
+#include "../zero/vision_pixtral.h"
 #include "../zero/vision_inkling2.h"
 #include "../zero/vision_qwen3vl.h"
 #include "../zero/encoder_bytes.h"
@@ -64,6 +65,7 @@
 static const char* qwen4_note();  // (server_catalog.h: Qwen4-35B-A3B's note in the model lists)
 static const char* ds41_note();   // (DeepSeek-V4.1's)
 static const char* glimmer_note();  // (Muse Glimmer's)
+static const char* nemochonk_note();  // (NemoChonk's)
 #include <atomic>
 #include <condition_variable>
 #include <chrono>
@@ -522,6 +524,7 @@ class Server {
       if (eng_.hp.qwen4) m.set("note", qwen4_note());  // (as --list-models says it)
       if (ds41_) m.set("note", ds41_note());
       if (glim_) m.set("note", glimmer_note());
+      if (chonk_) m.set("note", nemochonk_note());
       Json d = Json::array();
       d.push(m);
       Json r = Json::object();
@@ -698,12 +701,14 @@ class Server {
   // Qwen3-VL (Qwen3.5 / 3.6 / 3.8 mmproj): the template already writes <|vision_start|> ... <|vision_end|> around
   // each <|image_pad|>, which becomes the image's embedding rows (causal, M-RoPE positions). Inkling 2: its own
   // placeholder, its rows causal at plain positions. Muse Glimmer: its template's <|patch|> becomes
-  // <|image_start|>, the rows (causal, plain positions), <|image_end|>, as llama.cpp's mtmd writes them
+  // <|image_start|>, the rows (causal, plain positions), <|image_end|>, as llama.cpp's mtmd writes them. NemoChonk:
+  // its [IMG] becomes the rows (their [IMG_BREAK]s with them), then [IMG_END]
   void set_qvision(std::unique_ptr<ImageGridEncoder> v) {
     qvision_ = std::move(v);
-    img_tok_ = tok_.token(ink_ ? inkling::kImageToken : glim_ ? glimmer::kImageToken : "<|image_pad|>");
+    img_tok_ = tok_.token(ink_ ? inkling::kImageToken : glim_ ? glimmer::kImageToken
+                          : chonk_ ? nemochonk::kImageToken : "<|image_pad|>");
     img_beg_ = glim_ ? tok_.token("<|image_start|>") : -1;
-    img_end_ = glim_ ? tok_.token("<|image_end|>") : -1;
+    img_end_ = glim_ ? tok_.token("<|image_end|>") : chonk_ ? tok_.token("[IMG_END]") : -1;
   }
   // audio: the encoder and the tokens around its rows in the model's prompts (no model has one now)
   void set_audio(std::unique_ptr<AudioEncoder> a, int tok, int begin, int end) {
@@ -713,7 +718,7 @@ class Server {
 
  private:
   // image token ids; the embeddings are cached below, keyed by the image bytes
-  std::unique_ptr<ImageGridEncoder> qvision_;  // (Qwen's, Inkling 2's, Muse Glimmer's)
+  std::unique_ptr<ImageGridEncoder> qvision_;  // (Qwen's, Inkling 2's, Muse Glimmer's, NemoChonk's)
   int img_tok_ = -1, img_beg_ = -1, img_end_ = -1;
   std::unique_ptr<AudioEncoder> audio_;  // (its embeddings share the cache)
   int aud_tok_ = -1, aud_beg_ = -1, aud_end_ = -1;
@@ -1624,7 +1629,11 @@ static int server_main(int argc, char** argv) {
     else if (a == "--image-min-tokens") so.img_min = atoi(next().c_str());
     else if (a == "--image-max-tokens") so.img_max = atoi(next().c_str());
     else if (a == "--mtp-drafts") so.eo.mtp_drafts = to_int(a, next());
-    else if (a == "--mtp-min-p") so.eo.mtp_min_p = (float)to_double(a, next());
+    else if (a == "--mtp-min-p") {
+      so.eo.mtp_min_p = (float)to_double(a, next());
+      if (!(so.eo.mtp_min_p >= 0.0f && so.eo.mtp_min_p <= 1.0f))  // (NaN too)
+        throw std::runtime_error("--mtp-min-p: expected a probability from 0 to 1");
+    }
     else if (a == "--think-budget") so.think_budget = to_int(a, next());
     else if (a == "--preserve-thinking") so.preserve_thinking = true;
     else if (a == "--kernels") so.eo.kernel_dir = next();
@@ -1715,8 +1724,6 @@ static int server_main(int argc, char** argv) {
     if (!so.ctx_auto && so.eo.ctx < 1) throw std::runtime_error("--ctx: expected 1 or more tokens (or auto)");
     if (so.eo.chunk < 0) throw std::runtime_error("--chunk: expected 0 (auto) or more tokens");
     if (so.eo.mtp_drafts < 0) throw std::runtime_error("--mtp-drafts: expected 0 or more");
-    if (!(so.eo.mtp_min_p >= 0.0f && so.eo.mtp_min_p <= 1.0f))  // (NaN too)
-      throw std::runtime_error("--mtp-min-p: expected a probability from 0 to 1");
     // the files and folders given, checked now: what each must be, said here instead of a later, vaguer error
     namespace fs = std::filesystem;
     auto check = [](const std::string& opt, const std::string& p, bool folder, const std::string& holds) {
@@ -1778,7 +1785,7 @@ static int server_main(int argc, char** argv) {
             "  --mtp                 faster answers with the model's own drafts, the same text\n"
             "  --gpus N              one model over N GPUs (--split layer: by layers; docs/multi-gpu.md)\n"
             "  --slots N             N conversations at once (1..8)\n"
-            "  --mode NAME           fast, balanced or precise: speed against accuracy (Qwen4, Flash Next, NemoChonk,\n"
+            "  --mode NAME           fast, balanced or precise: speed against accuracy (Qwen4, Flash Next,\n"
             "                        Nanbeige4.3; --help all says what each does)\n"
             "  --think-budget N      at most N reasoning tokens a reply\n"
             "  --alias NAME          the model's id in the API (default: the file name)\n"
@@ -1851,7 +1858,7 @@ static int server_main(int argc, char** argv) {
             "                        B60 / B65 / B580) or 3 (B70 and others); 7 with DFlash2; Qwen MoE 5; 4B,\n"
             "                        Qwen4 and Flash Next 3; 9B 2)\n"
             "  --mtp-min-p P         draft a further token only while the MTP block gives the last one at least this\n"
-            "                        probability (default 0.5; lower: more drafts, higher: fewer)\n"
+            "                        probability (default 0.5, NemoChonk 0.9; lower: more drafts, higher: fewer)\n"
             "  --copy-draft          where the last tokens appeared earlier in the conversation, draft what followed\n"
             "                        them there (copy drafting; the same text, verified as any drafts); with --mtp the\n"
             "                        MTP block drafts where nothing repeats, without it such a token decodes alone\n"
@@ -1934,18 +1941,17 @@ static int server_main(int argc, char** argv) {
             "  --act256              one activation scale per 256 values in the prompt GEMMs (not 32; faster on XMX\n"
             "                        GPUs perhaps, less accurate: check the KL first)\n"
             "  --mode fast|balanced|precise   speed against accuracy, for the models with more than one mode: Qwen4\n"
-            "                        and Flash Next (all three), NemoChonk (fast and precise; balanced is its\n"
-            "                        precise) and Nanbeige4.3 (balanced, its default, and precise; fast is its\n"
-            "                        balanced); the others have one. Kept over a model switch. The web UI's model\n"
-            "                        menu changes it for one model; an API client writes -fast, -balanced or\n"
-            "                        -precise after the model's id.\n"
+            "                        and Flash Next (all three) and Nanbeige4.3 (balanced, its default, and precise;\n"
+            "                        its fast is balanced); the others have one. Kept over a model switch. The web\n"
+            "                        UI's model menu changes it for one model; an API client writes -fast, -balanced\n"
+            "                        or -precise after the model's id.\n"
             "                        fast: one int8 pass, about 1.7x the prompt speed, less exact on code and tables\n"
             "                        (Flash Next's KL on markdown 0.0033 -> 0.0415, prose 0.0073 -> 0.0109).\n"
             "                        balanced: two int8 passes, keys and values in int8 with the last 128 tokens' in\n"
             "                        f16 (one slot): nearly as exact as precise, faster and with less memory (Qwen4\n"
             "                        at 64K about 0.6 GiB). The default.\n"
             "                        precise: two int8 passes, keys and values in f16: the closest to full precision.\n"
-            "                        On Qwen4 and Flash Next it saves no conversations.\n"
+            "                        More memory, larger saved conversations.\n"
             "                        With ARC_XCPU (the CPU computing missed experts: the default on discrete 16-lane\n"
             "                        cards) the CPU's experts run one pass by default; ARC_XCPU_Q2=1: both (exact)\n"
             "  GPU: picked at start: Xe2 / Xe3 GPUs (no 8-lane sub-groups) get 16-lane kernels, and XMX for the prompt\n"
@@ -2172,7 +2178,7 @@ static int server_main(int argc, char** argv) {
     if (started)
       if (const ModelInfo* e = variant_entry(*started, want)) return e;
     // (a mode after the name of a model that has no such mode, "qwen3.5-4b-fast": that model in the form it has, not
-    //  the loaded one; and after an org/repo or a file name. NemoChonk's balanced is its precise, as in serverz --mode)
+    //  the loaded one; and after an org/repo or a file name)
     for (const char* mode : {"fast", "balanced", "precise"}) {
       const std::string suffix = std::string("-") + mode;
       if (want.size() <= suffix.size() || want.compare(want.size() - suffix.size(), suffix.size(), suffix)) continue;
@@ -2182,8 +2188,6 @@ static int server_main(int argc, char** argv) {
         if (!b && m.supported && (alias_is(m, name) || m.name == name || m.file == name || m.shortcut == name)) b = &m;
       if (!b) continue;
       if (const ModelInfo* e = variant_entry(*b, b->alias + suffix)) return e;
-      if (suffix == "-balanced")
-        if (const ModelInfo* e = variant_entry(*b, b->alias + "-precise")) return e;
       return b;
     }
     return nullptr;
@@ -2421,6 +2425,7 @@ static int server_main(int argc, char** argv) {
       if (cur->eng->hp.qwen4) j.set("note", qwen4_note());
       if (cur->eng->hp.ds41) j.set("note", ds41_note());
       if (cur->eng->hp.arch == "muse-glimmer") j.set("note", glimmer_note());
+      if (cur->eng->hp.arch == "nemochonk") j.set("note", nemochonk_note());
       sizes[cur->alias] = cur->srv->model_bytes_;
       d2.push(j);
       for (const Json& e : d.items()) d2.push(e);

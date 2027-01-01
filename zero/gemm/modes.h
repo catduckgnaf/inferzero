@@ -57,14 +57,17 @@ struct ModeForm {
   bool head_two_pass = false;  // the output head alone on two passes, in a form with one pass for the rest
 };
 
-inline ModeForm mode_form(ModeKind k, int mode) {
+// (nc_two: ARC_FN_Q2=1 on NemoChonk, its two-pass form of before 2026-12-26, no mode's any more)
+inline ModeForm mode_form(ModeKind k, int mode, bool nc_two = false) {
   constexpr ModeForm kQwen4[3] = {
       {0, KvForm::Own, false, true}, {1, KvForm::F16, true, true}, {2, KvForm::Int8Blocks, true, true}};
   // (not one_scale: its experts are padded to 768 rows, which that tile does not take)
   constexpr ModeForm kFlashNext[3] = {
       {0, KvForm::Own, false, false}, {1, KvForm::F16, true, false}, {2, KvForm::Int8Blocks, true, false}};
-  constexpr ModeForm kNemoChonk[3] = {
-      {0, KvForm::Own, false, false}, {2, KvForm::F16, true, false}, {2, KvForm::F16, true, false}};
+  // (NemoChonk: one pass passes mode 1's limits too, so it is every mode's form. UD-IQ2_XXS, 2,304 positions, a B580
+  //  and an A770: KL 0.0027 prose, 0.0029 code, 99.0 / 98.9 % the same top token; the two passes 0.0002-0.0004)
+  constexpr ModeForm kNemoChonk = {2, KvForm::Own, false, false};
+  constexpr ModeForm kNemoChonkTwo = {2, KvForm::F16, true, false};
   // (Nemotron-H: one pass gave KL 0.0405 on 480 tokens of code, 92.2 % the same top token; mode 0's candidate)
   constexpr ModeForm kNemotronH = {2, KvForm::Own, true, false};
   // (H8 dense, UD-IQ4_XS on an A770, 2,048 tokens of code / prose: KL 0.0108 / 0.0099 and 97.6 / 97.4 % the same top
@@ -89,7 +92,7 @@ inline ModeForm mode_form(ModeKind k, int mode) {
   switch (k) {
     case ModeKind::Qwen4: return kQwen4[i];
     case ModeKind::FlashNext: return kFlashNext[i];
-    case ModeKind::NemoChonk: return kNemoChonk[i];
+    case ModeKind::NemoChonk: return nc_two ? kNemoChonkTwo : kNemoChonk;
     case ModeKind::NemotronH: return kNemotronH;
     case ModeKind::Qwen35Moe: return kQwen35Moe[i];
     case ModeKind::Nanbeige: return kNanbeige[i];
@@ -101,7 +104,8 @@ inline ModeForm mode_form(ModeKind k, int mode) {
 constexpr int kModeDefault = 2;
 
 // The end of the folder name of a mode's saved states (the server's system prompts and conversations): a chat never
-// goes on from another mode's state. The default and the fast modes keep the names they had. F16 rows are not saved.
+// goes on from another mode's state. The default and the fast modes keep the names they had. F16 rows are in folders of
+// their own besides (Engine::f16_layout).
 inline const char* mode_states(ModeKind k, int mode) {
   const ModeForm f = mode_form(k, mode);
   return f.kv == KvForm::Int8Blocks ? "-kv8" : f.runs == 1 ? "-precise" : "";

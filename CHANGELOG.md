@@ -275,9 +275,6 @@
 - **A tool call cut off by the token limit is no longer reported as finished.** An answer that ran out of tokens
   (`max_tokens`, a full context) inside a tool call said `finish_reason: "tool_calls"`, and a client ran the tool with
   arguments missing. It says `length` now (`max_tokens` in the Anthropic format), on every model.
-- **NemoChonk is in the model lists** (Windows launcher, web UI, API) when its files are in a models folder, with its
-  modes Fast and Precise. Text only: its images and its drafter are not in yet, and a projector next to it is left
-  alone.
 - **Outdated code and docs cleaned up.** Out: `ARC_HC_UPMIX_AHEAD` (slower or flat on a B580 and an Arc 140T), kernel
   code that no option could turn on, and functions nothing called. The kernels that run are the same. Corrected in the
   guides: Flash Next starts in Balanced, where expert files are kept, which models split over GPUs, and the default
@@ -674,9 +671,33 @@
 - **First step of NemoChonk (Mistral 5 Nano) on the GPU: the text path, on one GPU or split over several.** The
   shared layers gained what it needs: three linear residual streams, a DeltaNet with three updates a token, latent
   experts without a gate, and the sparse attention without rotation. The real UD-IQ2_XXS file on a B580, 480 tokens
-  of prose / code against the f32 reference: KL 0.0003 / 0.0004 in the precise modes, 0.0031 / 0.0042 in fast mode.
-  `--gpus N` splits its experts (everything else whole on every GPU), `--split layer` its layers. Not ready to use:
-  images and the drafter are still to come, and its models are not in the catalog yet.
+  of prose / code against the f32 reference: KL 0.0031 / 0.0042, 98.0 / 98.9 % the same top token.
+  `--gpus N` splits its experts (everything else whole on every GPU), `--split layer` its layers.
+- **NemoChonk runs one int8 pass in every mode: prompts three times as fast.** On a Pro B60 a 4K prompt runs at 1,015
+  tok/s instead of 337, and generation at 36 instead of 31 (catduckgnaf, #283). KL against full precision is 0.003, 99 %
+  the same top token, which is inside the limits of Precise too, so the model has one mode and no choice in the menus.
+  `ARC_FN_Q2=1` brings the two passes back (KL 0.0004). Images keep the encoder's f16 products (`ARC_VIT_Q2=1`: int8).
+- **NemoChonk: its drafter, images, saved chats, and a place in the launchers.** The drafter and images have run on a Pro
+  B60 and four B50s (catduckgnaf, #283).
+  - Its drafter (`mtp-NemoChonk-*.gguf` next to the model, or `--mtp-model FILE`) drafts up to 3 tokens a step, also
+    in splits. `ref_forward` prints the drafts an f32 computation gives (`REF_MTP=FILE`).
+  - Images through its own projector (`mmproj-*.gguf`, Pixtral's encoder): up to 2,048 tokens an image, on the shared
+    encoder layers. `tools/pixtral_vit_ref` is its f32 reference. The encoder runs on XMX by default on the B-series, the
+    Arc 140V / 130V and the B390: a 924 x 924 picture takes 821 ms instead of 4,622 on a Pro B60 (catduckgnaf, #283).
+    On Alchemist and the Arc 140T / 130T its matrix products do, its attention with `ARC_VIT_ATTN_XMX=1`; not timed there
+    yet. `ARC_VIT_ATTN_XMX=0` and `ARC_VIT_XMX=0` bring the old form back.
+  - Keeping its drafter in step with a prompt or a plain token computes only what later drafts read, not the drafter's
+    experts too.
+  - Its drafts can come from the most common tokens only, opt-in (`ARC_MTP_VOCAB=65536`), with a token list of its own.
+  - The launchers download UD-IQ2_XXS with both (key `nemochonk`, 33.7 GB, ~58 GB of disk). Its licence is Mistral's
+    own: [docs/models.md](docs/models.md).
+- **Flash Next's chats and system prompts are saved to disk.** Its default mode never saved them before, so a restart or
+  a switch between chats made it read everything again. A chat of 64K tokens takes about 1.8 GiB, more with `--mtp`,
+  so the launchers' 8 GB hold about four of that length; the oldest go first. `--session-cache-gb N` changes the
+  limit, 0 turns it off for chats; `--no-prefix-cache` does for system prompts. The same now works for NemoChonk
+  with `ARC_FN_Q2=1`, for Qwen4 with `ARC_FN_PRECISE=1` and for `--attn-f32`. Qwen4's other modes saved chats already.
+- **Qwen4 and Flash Next: chats saved with `--mtp` are dropped once.** They missed the drafter layer's sparse
+  attention keys, so its drafts after a restored chat could be worse; the answers were not affected.
 - **The server and the web UI speak NemoChonk's chat format**: its text split (llama.cpp's `tekken-num3`), its
   template, reasoning, tool calls held to their schemas, and thinking levels low / high / max. It has no way to turn
   its reasoning off, so the web UI offers no "Off" for it and a request without thinking gets `low`.
@@ -722,6 +743,18 @@
 - **The expert file and packages (`serverz --pack`) take experts without a gate matrix** (NemoChonk's: up and down
   only). A record is then the up rows and the down rows; other models' files keep their layout, so none is written
   again.
+- **The CPU can compute NemoChonk's and Nemotron-H's experts** (`ARC_XCPU=1` / `--opt xcpu`, opt-in): the experts the
+  card misses, from RAM, as for the other models. Before, the switch did nothing on experts without a gate matrix. Where
+  the model runs two int8 passes, the CPU does too (`ARC_XCPU_Q2=0`: one).
+- **CPU experts take every weight type**: new are IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, Q4_0, Q4_1, Q8_1 and NVFP4, and
+  NemoChonk's BF16 / F16 / F32 experts, kept as Q8_0. All checked on the CPU against the exact values. Where CPU experts
+  are on without being asked for (Flash Next on the B-series), the new types stay on the GPU until they are measured.
+- **`tests/test_tiny_nemochonk.sh`**: NemoChonk on small models, all 26 weight types and every form of the text path;
+  a short form in `run_tests.ps1`.
+- **NemoChonk's DeltaNet with its products made ahead, opt-in** (`ARC_GDN_AHEAD=1`), and the same for 8-lane XMX
+  (Alchemist, the Arc 140T; `gdn_ahead8.cl`), there for Qwen3.5 / 3.6 / 3.8 and Qwen4 too. Not run on a GPU yet: the
+  kernels' text run on the CPU is within 0.00001 of the rule computed token by token in f64, and it compiles for these
+  GPUs without spills. Off by default until its speed and KL are measured; the B-series default for Qwen is unchanged.
 - **A MoE model in several GGUF files no longer runs on old experts after one of its files changed.** The expert file
   was matched to the first part alone. When a later part, where the experts are, was replaced or finished downloading
   after the first start, the old expert file stayed in use and the text could be garbage. It is written again now, with

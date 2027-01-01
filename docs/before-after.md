@@ -1694,6 +1694,48 @@ That property is what every speed change is held to:
   | balanced, generation | 47.6 / 58.0 tok/s | 38.1 / 40.2 tok/s |
 
   The box ran other programs meanwhile, and generation scatters too much for a verdict; balanced may lose some there.
+- **2026-12-26, NemoChonk runs one int8 pass with the int8 cache in every mode, its fast mode of before**
+  (feat/nemochonk-features; `zero/gemm/modes.h` `kNemoChonk`). The rule of docs/design-three-modes.md: a mode runs the
+  fastest form inside its limits, KL <= 0.015 with 98 % the same top token (Precise) or about 97 % (Balanced). Speed: one
+  Pro B60, UD-IQ2_XXS, real text, a 4K prompt and 128 tokens, in the order before, after, after, before (catduckgnaf,
+  #283, build 399004bd). KL against the f32 reference, prose / code, 2,304 positions, a B580 and an A770 (2026-12-23),
+  the top token without near-ties.
+
+  | | Prompt, tok/s | Generation, tok/s | KL | Same top token |
+  |---|---|---|---|---|
+  | before: two passes, f16 cache (now `ARC_FN_Q2=1`) | 337, 337 | 30.97, 30.82 | 0.0002 / 0.0004 | 99.9 / 99.9 % |
+  | after: one pass, int8 cache | 1,015, 1,015 | 36.11, 36.13 | 0.0027 / 0.0029 | 99.0 / 98.9 % |
+
+  UD-Q4_K_XL in one pass on the Pro B60 (catduckgnaf, #283): 480 tokens 0.0030 / 0.0025, 2,048 tokens 0.0025 / 0.0022,
+  98.9-99.4 %; token by token 0.0029 / 0.0024. The lowest reading of all: 98.0 % (446 of 455, a B580, 480 tokens of prose
+  on UD-IQ2_XXS). The image encoder keeps its f16 products. Not measured: the B580's and the A770's speed, UD-IQ2_XXS
+  token by token, a picture and a drafted answer in one pass. Way back: `ARC_FN_Q2=1`.
+- **2026-12-26, NemoChonk's image encoder on XMX by default on the B-series** (`VisionPixtral::kind_xmx`; the form for
+  heads of 128 is from 2026-12-25). One Pro B60, UD-IQ2_XXS with the BF16 projector, two int8 passes, `serverz`, build
+  399004bd, 924 x 924 pictures of text (1,121 tokens), the order off, on, on, off, a new server each (catduckgnaf,
+  #283). Pictures 2 / 3 / 4 of each start, the first is a warm-up; both runs of each:
+
+  | `ARC_VIT_XMX` and `ARC_VIT_ATTN_XMX` | Encoder, ms | Whole answer, s |
+  |---|---|---|
+  | both 0 (the default before) | 4,759 / 4,602 / 4,622, 4,595 / 4,667 / 4,625 | 15.0 / 15.7 / 14.2, 15.8 / 16.6 / 14.4 |
+  | both 1 (the default now) | 840 / 817 / 821, 839 / 817 / 823 | 11.9 / 11.2 / 10.4, 12.0 / 11.3 / 10.9 |
+
+  The five lines of each picture were read right in all 16 answers. The start checks against the old forms: within
+  8.0e-04 (products) and 5.7e-04 (attention) of a row's size. Not bit for bit. Where the products are int8
+  (`ARC_VIT_Q2=1`) only the attention changes: not timed. Not on 8-lane cards. Way back: both switches `=0`.
+- **2026-12-26, three of NemoChonk's opt-in switches measured on a card: no default changes** (feat/nemochonk-features,
+  no code change). One Pro B60, Xeon E5-2697A v4, UD-IQ2_XXS, two int8 passes (that build's default), build 399004bd,
+  the order off, on, on, off with the same `.lru` file (catduckgnaf, #283). tok/s, both runs of each:
+
+  | Switch | What was timed | Off | On | |
+  |---|---|---|---|---|
+  | `ARC_GDN_AHEAD=1` | prompt | 337.0, 336.8 | 336.2-336.5 | no gain: stays off |
+  | `ARC_XCPU=1` | generation, 3,661 misses | 32.65, 32.39 | 31.46, 31.09 | about 4 % slower: stays off |
+  | `ARC_MTP_VOCAB=65536` | generation with `--mtp` | 27.59, 27.65 | 27.27, 28.81 | not settled |
+
+  With `ARC_MTP_VOCAB` the tokens are the same and the time spent drafting falls from 850 to 456 ms. Drafting itself
+  loses on this card: a verification pass takes 76 ms against 29 for one token and gives 2.33 tokens, with about 26
+  expert misses a pass.
 - **2026-12-26, the DP4a expert tile of the four-scale types takes 16 tokens side by side** (`ARC_MOE_FOUR_SEQ`,
   `zero/kernels/gemm.cl` `-DFOUR_SEQ`, `gemm::GpuDefaults::moe_four_seq`). IQ2_S and IQ2_XS have four weight scales a
   64 values; the tile kept a sum for each, so only 8 tokens fitted the registers, and it ran at half the speed of the

@@ -7,7 +7,7 @@ On Windows: `zero-server start -Opt <id>` turns one on (kept for later starts), 
 ## CPU experts (`ARC_XCPU=1`)
 
 - **What it does:** A MoE model's experts that are not on the card are computed by the CPU from RAM instead of being copied over PCIe.
-- **Default:** on: Flash Next on discrete 16-lane cards (B-series, Max); off: other models, Alchemist, iGPUs; no effect on Nemotron-H and NemoChonk (experts without a gate matrix).
+- **Default:** on: Flash Next on discrete 16-lane cards (B-series, Max); off: other models, Alchemist, iGPUs.
 - **Best for:** b-series, multi-gpu, moe.
 - **Cost:** none (RAM the expert tier already uses).
 - **Output:** slightly different, checked against f32 (KL).
@@ -162,7 +162,7 @@ On Windows: `zero-server start -Opt <id>` turns one on (kept for later starts), 
 
 ## Attention: sparse (on) or full (off) (`ARC_QSA=1`)
 
-- **What it does:** For the two models with a trained attention indexer. Sparse: past 2,048 tokens of context each token reads only the 2,048 keys its indexer picks, faster on long prompts. Full: every key, the most exact. Shorter work is the same either way. The QSA 27B uses full attention unless this is on; Flash Next uses sparse, its trained form, unless this is off.
+- **What it does:** For the models with a trained attention indexer. Sparse: past 2,048 tokens of context each token reads only the 2,048 keys its indexer picks, faster on long prompts. Full: every key, the most exact. Shorter work is the same either way. The QSA 27B uses full attention unless this is on; Flash Next, Qwen4 and NemoChonk use sparse, their trained form, unless this is off.
 - **Default:** per model: the QSA 27B full attention, Flash Next sparse (its trained form).
 - **Best for:** dense, moe.
 - **Cost:** sparse is faster on long prompts, full is more exact.

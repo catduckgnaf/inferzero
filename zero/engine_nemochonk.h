@@ -30,6 +30,9 @@
     // the streams
     hp.hc_lin = true;
     hp.hc_n = I("hyper_connection.count");
+    // (its drafter's unsure drafts cost more than they give: 0.9 against 0.5, a B60 and four B50s, 3 drafts a step,
+    //  code 62.7 -> 65.6 tok/s and prose 50.6 -> 51.9, 2026-12-28)
+    hp.mtp_min_p = 0.9f;
     // the layers
     hp.rec_layers.assign(blocks, 0);
     hp.ffn_kind.assign(blocks, 0);
@@ -76,6 +79,13 @@
     for (int il = 0; il < blocks; ++il)
       if (!hp.rec_layers[il] && f_.find("blk." + std::to_string(il) + ".indexer.attn_k.weight"))
         hp.qsa_ratio[il] = 1, ++hp.n_qsa;
+    if (mtp_ext_) {  // (the drafter's layer, from its own file, adopt_mtp_file: attention with the indexer, experts)
+      hp.rec_layers.push_back(0);
+      hp.ffn_kind.push_back(2);
+      const bool ix = f_.find("blk." + std::to_string(blocks) + ".indexer.attn_k.weight") != nullptr;
+      hp.qsa_ratio.push_back(ix);
+      hp.n_qsa += ix;
+    }
     qsa_topk_env();
     if (hp.n_qsa && qsa_env() == 0) {
       hp.qsa_off = true;

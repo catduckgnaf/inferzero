@@ -69,10 +69,19 @@
     return hp.hc && !hp.qwen4 && gemm::fn_takes_qwen4(fn_qwen4_env(), gemm_defaults().fn_qwen4, mode_form());
   }
   bool q4_forms() const { return hp.qwen4 || fn_q4_forms(); }
+  // ARC_FN_Q2=1: a model of streams or of one mixer a layer runs its dense products in two int8 passes in any mode.
+  // NemoChonk gets its whole two-pass form of before 2026-12-26 back: the experts' second pass, the K/V cache in f16,
+  // the router and the small matrices as the file has them (mode_form)
+  static bool fn_q2() {
+    static const bool on = getenv("ARC_FN_Q2") && atoi(getenv("ARC_FN_Q2")) > 0;
+    return on;
+  }
   // (precise mode with the int8 K/V cache, Qwen4 and Flash Next: ARC_FN_PRECISE=2, Qwen4's default since 2026-12-22,
   //  Flash Next's since 2026-12-27; not with ARC_FN_KV16, and kv8_precise_on not with
   //  --attn-f32 either)
   bool kv8_hc() const { return mode_form().kv == gemm::KvForm::Int8Blocks && !fn_kv16(); }
+  // (float attention's f16 KV cache: the suffix of its saved states' folder, the fast mode's apart)
+  const char* f16_layout() const { return opt.attn_int8 ? "" : fn_precise() ? "-f16" : "-f16-fast"; }
   bool kv8_precise_on() const { return kv8_hc() && opt.attn_int8; }
   // the server's saved states: this mode's folder suffix, and the build their numbers come from (src/state_key.h)
   // (Flash Next with Qwen4's forms computes other numbers: a folder of its own, so that no state of the runs without
@@ -943,11 +952,7 @@
         const size_t W4 = mtp_hw() * 4;
         CL_CHECK(clEnqueueCopyBuffer(cl_.queue, x_, hver_, (size_t)q.row * W4, 0, (size_t)q.n * W4, 0, nullptr, nullptr));
       } else if (hver_) {  // (a tensor split's other shards hold no MTP block: none kept)
-        float eps = hp.eps;
-        int E = hp.n_embd, M = Mp, nn = q.n, r0 = q.row, wh = 1, a32 = 1;
-        set_args(k_rmsnorm_, 0, x_, r0, out_norm_, E, M, nn, eps, aq_, asc_, absum_, hver_, wh, a32);
-        size_t gws[2] = {256, (size_t)q.n}, lws[2] = {256, 1};
-        run("rmsnorm_quant", k_rmsnorm_, 2, gws, lws);
+        out_norm_rows("rmsnorm_quant", q.row, q.n, Mp, hver_);
       }
       if (dfl_ && !dfl_acc_.empty())  // (a tensor split's other shards hold no accumulator)
         CL_CHECK(clEnqueueCopyBuffer(cl_.queue, dfl_acc_[0], dfl_vrows_, (size_t)q.row * E4, 0, (size_t)q.n * E4, 0, nullptr, nullptr));

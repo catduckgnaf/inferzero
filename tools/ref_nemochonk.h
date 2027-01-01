@@ -192,7 +192,7 @@ inline void attention(const std::string& p, const std::vector<float>& h, int T, 
 
 // the experts and the shared expert: h the shared expert's rows, m the router's and the experts' (T x E), out T x E
 inline void experts(const std::string& p, int il, const std::vector<float>& h, const std::vector<float>& m, int T,
-                    int E, float eps, std::vector<float>& out) {
+                    int /*E*/, float eps, std::vector<float>& out) {
   const int NE = hp("expert_count"), NU = per_layer("expert_used_count", il), DL = hp("moe_latent_size");
   const int FE = per_layer("expert_feed_forward_length", il);
   const double wscale = F->get_float(A + ".expert_weights_scale", 1.0);
@@ -305,4 +305,90 @@ static void nemochonk_layers(const std::vector<int>& toks, std::vector<float>& x
     zlog::eprintf("\rlayer %d/%d", il + 1, nl);
   }
   read("hc_head_read.weight", "output_norm.weight", x);
+}
+
+// NemoChonk's drafter (REF_MTP=mtp-NemoChonk-*.gguf), after llama.cpp's build_mtp: one attention layer and experts,
+// one residual. Row t takes token t and the hidden row of position t - 1 (the main model's normed row, or for a second
+// draft the drafter's own output row): x = eh_proj [enorm(e) | hnorm(h)]; r = x + attention(attn_norm(x)); out =
+// shared_head_norm(r + shared expert(ffn_norm(r)) + experts(ffn_pre_exp_norm(x))), and the model's output head on it
+// gives the draft for position t + 1. toks, h: T rows; out T x E
+static void nemochonk_drafter_rows(GgufFile& g, const std::vector<int>& toks, const std::vector<float>& h,
+                                   std::vector<float>& out) {
+  using namespace nemochonk_ref;
+  const int T = (int)toks.size(), E = hp("embedding_length");
+  const GgufTensor& te = F->get("token_embd.weight");
+  std::vector<float> eh((size_t)T * 2 * E);
+  for (int t = 0; t < T; ++t) {
+    float* r = &eh[(size_t)t * 2 * E];
+    dequant_row(te.type, te.data + (size_t)toks[t] * (te.nbytes / te.dims[1]), E, r);
+    std::copy_n(&h[(size_t)t * E], E, r + E);
+  }
+  GgufFile* const model = F;
+  F = &g;
+  const int il = hp("block_count") - 1;
+  const std::string p = "blk." + std::to_string(il) + ".";
+  const float eps = (float)F->get_float(A + ".attention.layer_norm_rms_epsilon", 1e-5);
+  auto normed = [&](const std::string& w, const std::vector<float>& x) {
+    const auto n = vecf(p + w);
+    std::vector<float> y = x;
+    for (int t = 0; t < T; ++t) rmsnorm(&y[(size_t)t * E], E, n.data(), eps);
+    return y;
+  };
+  const auto en = vecf(p + "nextn.enorm.weight"), hn = vecf(p + "nextn.hnorm.weight");
+  for (int t = 0; t < T; ++t) {
+    rmsnorm(&eh[(size_t)t * 2 * E], E, en.data(), eps);
+    rmsnorm(&eh[((size_t)t * 2 + 1) * E], E, hn.data(), eps);
+  }
+  std::vector<float> x, a, f;
+  matmul(p + "nextn.eh_proj.weight", eh, T, x);
+  attention(p, normed("attn_norm.weight", x), T, E, a);
+  for (size_t i = 0; i < a.size(); ++i) a[i] += x[i];
+  experts(p, il, normed("ffn_norm.weight", a), normed("ffn_pre_exp_norm.weight", x), T, E, eps, f);
+  for (size_t i = 0; i < a.size(); ++i) a[i] += f[i];
+  out = normed("nextn.shared_head_norm.weight", a);
+  F = model;
+}
+
+static void head(const std::vector<float>& xs, int n, int V, std::vector<float>& out);
+
+// The drafts to compare the engine's with (runz --mtp with ARC_MTP_TRACE=1): how often the first draft at a position
+// is the main model's own choice there, and the REF_MTP_N (3) chained drafts after the prompt's greedy next token.
+// x: the main model's normed rows
+static void nemochonk_drafts(const char* path, const std::vector<int>& toks, const std::vector<float>& x, int V) {
+  GgufFile g(path);
+  const int T = (int)toks.size(), E = hp("embedding_length"), P = 32;
+  auto best = [&](const std::vector<float>& rows, int t0, int n) {
+    const std::vector<float> r(rows.begin() + (size_t)t0 * E, rows.begin() + (size_t)(t0 + n) * E);
+    std::vector<float> l;
+    head(r, n, V, l);
+    std::vector<int> b(n);
+    for (int i = 0; i < n; ++i)
+      b[i] = (int)(std::max_element(l.begin() + (size_t)i * V, l.begin() + (size_t)(i + 1) * V) - l.begin() -
+                   (size_t)i * V);
+    return b;
+  };
+  std::vector<int> tk = toks;
+  tk.push_back(best(x, T - 1, 1)[0]);
+  std::vector<float> h((size_t)E, 0.0f), o;  // (position 0 has no row before it: zeros, as the engine's)
+  h.insert(h.end(), x.begin(), x.end());
+  const int nd = getenv("REF_MTP_N") ? std::clamp(atoi(getenv("REF_MTP_N")), 1, 7) : 3;
+  std::string ids;
+  for (int d = 0; d < nd; ++d) {
+    nemochonk_drafter_rows(g, tk, h, o);
+    const int n = (int)tk.size(), id = best(o, n - 1, 1)[0];
+    if (d == 0) {
+      int same = 0;
+      for (int t = 1; t < T; t += P) {
+        const int k = std::min(P, T - t);
+        const auto a = best(o, t, k), b = best(x, t, k);
+        for (int i = 0; i < k; ++i) same += a[i] == b[i];
+      }
+      printf("drafter: the first draft is the model's choice at %d of %d positions (%.1f %%)\n", same, T - 1,
+             T > 1 ? 100.0 * same / (T - 1) : 0.0);
+    }
+    ids += (d ? "," : "") + std::to_string(id);
+    tk.push_back(id);
+    h.insert(h.end(), o.end() - E, o.end());
+  }
+  printf("drafter: after token %d: %s\n", tk[T], ids.c_str());
 }

@@ -8,6 +8,7 @@
 // A layer, rows [N][E] in x_:
 //   hn = ln1(x); h = [q | k | v] = hn . W (one matrix or three), their bias; heads(): h -> q_, k_, v_ in f16 per head
 //   x += attention . W_out, + bias; hn = ln2(x); h = act(hn . W_up + bias); x += h . W_down, + bias
+// NemoChonk's (Desc::gated): RMS norms, no biases, a gated FFN (gate's SiLU times up)
 #pragma once
 #include "engine.h"
 #include "../src/gguf.h"
@@ -31,6 +32,7 @@ class Encoder {
     const char *gemm, *attn, *ln, *bias, *add;          // the steps' names in --prof
     int act;                                            // the FFN's GELU: 1 tanh, 2 erf
     bool pairs = false;  // the file's rotary pairs are neighbouring dims (0, 1), not a half head apart (0, hd / 2)
+    bool gated = false;                                 // NemoChonk's layer
   };
   Encoder(const std::string& path, Engine& eng, const Desc& d) : f_(path), e_(eng), d_(d) {}
 
@@ -48,6 +50,7 @@ class Encoder {
     FW qkv;      // q, k and v in one matrix [3 E][E], or
     FW q, k, v;  // a matrix each
     FW out, up, down;
+    FW gate;  // (Desc::gated)
   };
   struct Span {  // rows that see each other: a picture's, or one window's of a clip
     int m0, n;
@@ -56,6 +59,7 @@ class Encoder {
   // the layers' rows: the residual, the normed rows, the products' wide rows (3 E, F), the attention's output, and
   // q / k / v in f16, 64 bytes longer than their rows (the attention kernels read a block past the last one)
   cl_mem x_ = nullptr, hn_ = nullptr, h_ = nullptr, o_ = nullptr, q_ = nullptr, k_ = nullptr, v_ = nullptr;
+  cl_mem g_ = nullptr;  // (Desc::gated: the FFN's rows)
 
   // h_'s q / k / v rows into q_, k_, v_ ([nh][Mp][hd], q scaled), with the model's rotary positions
   virtual void heads(const Layer& l, int Mp, int N) = 0;
@@ -75,7 +79,8 @@ class Encoder {
     for (size_t il = 0; il < L_.size(); ++il) {
       const Layer& l = L_[il];
       const std::vector<Span>& spans = spans_of((int)il);
-      ln(x_, l.ln1w, l.ln1b, N, hn_);
+      if (d_.gated) rms(x_, l.ln1w, hn_, N);
+      else ln(x_, l.ln1w, l.ln1b, N, hn_);
       if (l.qkv.N) {
         gemm(hn_, E, l.qkv, h_, 3 * E, 0, false, Mp, N);
       } else {
@@ -91,6 +96,12 @@ class Encoder {
         a.n = s.n, a.Mp = Mp, a.nh = n_head, a.hd = hd, a.keys = keys, a.kind_xmx = kind_xmx();
         e_.vit_attention(d_.attn, a);
       }
+      if (d_.gated) {
+        gemm(o_, E, l.out, x_, E, 0, true, Mp, N);
+        rms(x_, l.ln2w, hn_, N);
+        gated_ffn(l, Mp, N);
+        continue;
+      }
       gemm(o_, E, l.out, x_, E, 0, true, Mp, N);
       add(x_, E, l.out_b, false, N);
       ln(x_, l.ln2w, l.ln2b, N, hn_);
@@ -101,6 +112,27 @@ class Encoder {
     }
   }
 
+  // x += down . (silu(gate . hn) * (up . hn))
+  void gated_ffn(const Layer& l, int Mp, int N) {
+    const int E = n_embd, F = n_ff;
+    gemm(hn_, E, l.gate, h_, 2 * F, 0, false, Mp, N);
+    gemm(hn_, E, l.up, h_, 2 * F, F, false, Mp, N);
+    cl_kernel k = kern("vit_swiglu");
+    set_args(k, 0, h_, F, g_);
+    size_t g[2] = {(size_t)F, (size_t)N};
+    e_.run("vit_swiglu", k, 2, g, nullptr);
+    gemm(g_, F, l.down, x_, E, 0, true, Mp, N);
+  }
+
+  // out = rms(x) * w, rows of E values
+  void rms(cl_mem x, cl_mem w, cl_mem out, int n) {
+    cl_kernel k = kern("vit_rms");
+    int E = n_embd;
+    float ep = eps;
+    set_args(k, 0, x, E, w, ep, out);
+    size_t g[2] = {256, (size_t)n}, lw[2] = {256, 1};
+    e_.run("vit_rms", k, 2, g, lw);
+  }
   // ---- the weights
   std::vector<float> host(const std::string& name) const {
     const GgufTensor& t = f_.get(name);
@@ -153,11 +185,44 @@ class Encoder {
     for (Layer& l : L_) {
       for (cl_mem* m : {&l.ln1w, &l.ln1b, &l.ln2w, &l.ln2b, &l.qkv_b, &l.out_b, &l.up_b, &l.down_b})
         e_.free_buf(*m);
-      for (FW* w : {&l.qkv, &l.q, &l.k, &l.v, &l.out, &l.up, &l.down})
+      for (FW* w : {&l.qkv, &l.q, &l.k, &l.v, &l.out, &l.up, &l.down, &l.gate})
         for (cl_mem* m : {&w->w, &w->q8.raw, &w->q8.wq, &w->q8.wh}) e_.free_buf(*m);
     }
     L_.clear();
     for (cl_mem* m : {&vaq_, &vasc_, &vab_}) e_.free_buf(*m);
+  }
+  // a merger's first matrix, over s patches side by side: value c of patch p at c * s + p in the file, at p * E + c in
+  // the rows
+  FW merger(const std::string& name, int s) {
+    const std::vector<float> v = host(name);
+    const int N = (int)f_.get(name).dims.back(), K = (int)(v.size() / N);
+    if (K != s * n_embd) throw std::runtime_error("mmproj: " + std::string(d_.who) + ": unexpected shape of " + name);
+    std::vector<float> w(v.size());
+    for (int n = 0; n < N; ++n)
+      for (int p = 0; p < s; ++p)
+        for (int c = 0; c < n_embd; ++c) w[(size_t)n * K + p * n_embd + c] = v[(size_t)n * K + c * s + p];
+    return f16(w, N, K, i8_ && int8_takes(name));
+  }
+  // layer il of the tensors "<root>.blk.<il>.*" (Desc::gated)
+  void load_layer_gated(const std::string& root, int il) {
+    const std::string p = root + ".blk." + std::to_string(il) + ".";
+    Layer& l = L_.emplace_back();  // (in the list at once: a load that fails here drops it too)
+    auto mat = [&](const char* n, int rows, int cols) {
+      const std::vector<float> v = layer_rows(p, n);
+      if ((int)f_.get(p + n).dims.back() != rows || v.size() != (size_t)rows * cols)
+        throw std::runtime_error("mmproj: " + std::string(d_.who) + ": " + p + n +
+                                 " does not have the shape its header gives");
+      return f16(v, rows, cols, i8_ && int8_takes(p + n));
+    };
+    l.ln1w = f32(p + "ln1.weight");
+    l.ln2w = f32(p + "ln2.weight");
+    l.q = mat("attn_q.weight", n_embd, n_embd);
+    l.k = mat("attn_k.weight", n_embd, n_embd);
+    l.v = mat("attn_v.weight", n_embd, n_embd);
+    l.out = mat("attn_out.weight", n_embd, n_embd);
+    l.gate = mat("ffn_gate.weight", n_ff, n_embd);
+    l.up = mat("ffn_up.weight", n_ff, n_embd);
+    l.down = mat("ffn_down.weight", n_embd, n_ff);
   }
   // a layer's matrix or bias, with what the file keeps apart worked into its rows: a block's output scale (ls1 / ls2:
   // x += ls * (y . W + b)), and Desc::pairs: q's and k's rows in the order that puts a rotary pair half a head apart

@@ -32,6 +32,14 @@ $ArcModels = @(
       "not yet on every card. 32 GB laptops."
     files = @("Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf", "dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf",
       "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf") },
+  # (its drafter and image projector from the same repository, beside the model; the first start writes a 23 GB expert
+  #  file. Its licence is Mistral's own, docs/models.md: said where the model is offered)
+  [pscustomobject]@{ key = "nemochonk"; name = "NemoChonk Nano 95B-A7B (new; Mistral's licence; drafter, reads images)"
+    repo = "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"; gb = 33.7; disk = 58; ram = 32
+    plain = "Mistral's mixture of 512 experts; it always reasons. New here. Its own licence: free to use, but " +
+      "companies above US$1 billion revenue and model hosting services need Mistral's. ~58 GB of disk."
+    files = @("NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf", "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
+      "mmproj-F16.gguf") },
   # (its DFlash2 drafter from its authors' repository, put beside the model, where the server finds it)
   [pscustomobject]@{ key = "nb3b"; name = "Nanbeige4.3 3B (small and new; text only; drafter)"
     repo = "Xylolabs/Nanbeige4.3-3B-GGUF"; gb = 4.4; ram = 16

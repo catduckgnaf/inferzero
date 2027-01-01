@@ -167,6 +167,9 @@ struct Hparams {
   // Residual streams with small matrices (NemoChonk; zero/engine_streams.h): hc_n streams, a layer part reads one row
   // from them (a weight a stream, then an RMS norm) and writes its result back (streams = mix x streams + write x r)
   bool hc_lin = false;
+  // A further MTP draft is made while the block gives the last one at least this probability (--mtp-min-p sets it by
+  // hand). 0.5: Qwen 27B's best of 0.3 - 0.85
+  float mtp_min_p = 0.5f;
   // (a model of several streams: a layer part finds its input made, in hco_ and aq_, and leaves its output in hco_)
   bool streams() const { return hc || hc_lin; }
   // The DeltaNet's updates a token, each with its own k, v and beta (Qwen 1, NemoChonk 3); its lower bound on the
@@ -220,7 +223,8 @@ struct EngineOptions {
   bool mtp = false;           // load the MTP (nextn) block for speculative decoding (mtp_draft / verify)
   int mtp_drafts = 0;         // drafts per step (1..7; later ones chained on the MTP block's own output); 0 = auto:
                               // 3 for wide dense Qwen models (27B: code 7.8 -> 9.5 tok/s, text +2.5 %), else 2
-  float mtp_min_p = 0.5f;     // draft a second token only if the MTP block gives the first this probability
+  float mtp_min_p = -1.0f;    // a further draft only if the MTP block gives the last one this probability; below 0:
+                              // not given, the model's own (Engine::mtp_min_p)
   // copy drafting (QUEUE R1, 2026-11-21, opt-in): with mtp, a step whose last tokens appeared earlier in the context
   // drafts the tokens that followed them there instead of asking the drafter (mtp_draft's hist); verified as any drafts,
   // so the output stays the same. ARC_COPY_DRAFT=1 sets it too
@@ -305,6 +309,7 @@ class Engine {
   friend class VisionQwen3VL;
   friend class VisionInkling2;
   friend class VisionGlimmer;
+  friend class VisionPixtral;
   friend class AudioQwen3A;
   friend class WhisperEngine;  // (an engine without a language model, Bare)
   friend struct TpMirror;
@@ -321,6 +326,7 @@ class Engine {
   bool mtp_stop_agree(float local_max, double local_den);  // (the same stop / continue on every shard)
   Hparams hp;
   EngineOptions opt;
+  double mtp_min_p() const { return opt.mtp_min_p >= 0 ? opt.mtp_min_p : hp.mtp_min_p; }
   int ctx = 0, max_chunk = 0, pos = 0;
   // rotary position = cache position + rope_shift for text (Qwen M-RoPE: an image of gw x gh merged tokens advances
   // the rotary position by max(gw, gh) instead of gw * gh); kept by the caller with the conversation
@@ -956,7 +962,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
         LOG_WRN("inferzero: this model runs in precise mode only (the fast mode is too coarse for it): "
                 "--mode fast ignored\n");
     }
-    const bool one_form = mode_kind() == gemm::ModeKind::Other;
+    const bool one_form = mode_kind() == gemm::ModeKind::Other || mode_kind() == gemm::ModeKind::NemoChonk;
     if ((one_form || mode_kind() == gemm::ModeKind::Qwen35Moe ||
          mode_kind() == gemm::ModeKind::Nanbeige) && mode_asked() >= 0 &&
         mode_asked() != mode_form().runs && !opt.dry && first_for_device("one-form"))
@@ -1247,6 +1253,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     ckpt_count_ram();
     dfl_cap_lo_ = dfl_cap_base_ = dfl_cap_end_ = 0;
     if (hlast_) fill(hlast_, mtp_hw() * 4);
+    // (NemoChonk's drafter: two streams of a row are only carried on, so a NaN there would outlive the chat)
+    if (hp.hc_lin && mtp_x_) fill(mtp_x_, mtp_x_->size);
     for (auto& L : layers_)
       if (hp.recurrent(L.il)) {
         fill(L.conv_state, conv_bytes());
@@ -1670,8 +1678,9 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     if (!own) {  // (the PLE layer's ids when it is here)
       pp_load(0, n, Mp, x_);
       if (has_ple()) ple_embed(std::vector<int>(n, hp.ple_img >= 0 ? hp.ple_img : (int)hp.ple_eos).data(), n);
-    } else if (hp.hc) {
-      // Flash Next: each row as hc_n copies, its residual streams (as embed lays out a token's), and the PLE n-gram
+    } else if (hp.streams()) {
+      // Flash Next, NemoChonk: each row as hc_n copies, its residual streams (as embed lays out a token's), and
+      // Flash Next's PLE n-gram
       // rows of <|image_pad|> (ple.image_token_id) for its id; a row of n_embd laid out as one stream put four image
       // rows into one row's streams, and the PLE block read the last text chunk's rows
       std::copy(embd, embd + (size_t)n * hp.n_embd, x_host_.begin());
@@ -2342,7 +2351,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     acc_need_ = gemm::accuracy_run(accuracy_model(), ae);  // (its class, two where a switch asks, one under a test's)
     if (test && !fn_precise() && !opt.dry && first_for_device("accuracy"))
       LOG_WRN("inferzero: %s, a test switch: one int8 pass, too coarse for this model (KL)\n", test);
-    q2mm_ = two || fn_precise() || (two_pass_model() && getenv("ARC_FN_Q2") && atoi(getenv("ARC_FN_Q2")) > 0);
+    q2mm_ = two || fn_precise() || (two_pass_model() && fn_q2());
     if (!q2mm_) return;
     const size_t M = max_chunk;
     const int maxK = aq_max_k();
@@ -3021,7 +3030,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     const bool two = head2_ && !hw;  // (its rows fit 16, and the GEMVs run both passes: 8 at a time too)
     if ((hp.softcap > 0.0f || two) && n > 8) {
       const cl_mem lg0 = logits_;
-      const size_t hrow = (size_t)(hp.streams() ? hp.hce() : hp.n_embd) * 4;
+      const size_t hrow = (size_t)(hp.hc ? hp.hce() : hp.n_embd) * 4;
       for (int c = 0; c < n; c += 8) {
         logits_ = from(lg0, (size_t)c * nl * 4);
         head_rows(r0 + c, std::min(8, n - c), normw, hout ? from(hout, (size_t)c * hrow) : nullptr, hw);
@@ -3039,12 +3048,18 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     }
     if (hp.streams()) {  // Flash Next, NemoChonk: the final mixer of the streams is the output norm
       // (the MTP head reads the rows' residual streams before the mixer, hc * E floats each: QUEUE F34)
-      if (hout && mtp_block_) {
+      if (hout && mtp_block_ && hp.hc) {
         const size_t W4 = (size_t)hp.hce() * 4;
         CL_CHECK(clEnqueueCopyBuffer(cl_.queue, x_, hout, (size_t)r0 * W4, 0, (size_t)n * W4, 0, nullptr, nullptr));
       }
-      if (hp.hc_lin) stream_read(out_hcl_, normw, r0, n, 16, 1, hco_);
-      else  // (after the last FFN combine)
+      if (hp.hc_lin) {
+        // (NemoChonk's drafter: its only stream is the first; it reads the normed rows, the head's input)
+        stream_read(x_ == mtp_x_ ? kFirstStream : out_hcl_, normw, r0, n, 16, 1, hco_);
+        if (hout) {
+          const size_t E4 = (size_t)hp.n_embd * 4;
+          CL_CHECK(clEnqueueCopyBuffer(cl_.queue, hco_, hout, 0, 0, (size_t)n * E4, 0, nullptr, nullptr));
+        }
+      } else  // (after the last FFN combine)
         hc_mix(out_hc_norm_, out_hc_down_, out_hc_up_, n, 16, 1, r0, 2 * hp.n_layer - 1);
       if (lend_takes(H, n, 16)) lend_run(H, n, logits_);
       else linear(hw ? "lm_head_draft" : "lm_head", H, 16, logits_, nl, 0, 0, true);

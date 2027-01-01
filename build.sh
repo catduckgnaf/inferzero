@@ -14,6 +14,7 @@
 #                              encoder on a picture, zero/vision_testz.cpp; hc_up1_check: the HC mixers' up kernels
 #                              bit for bit, two sources and the weight forms, bench/hc_up1_check.cpp;
 #                              make_tiny_nemochonk: a small random NemoChonk of any weight types, for its checks;
+#                              pixtral_vit_ref: the f32 reference of its image encoder, tools/pixtral_vit_ref.cpp;
 #                              make_tiny_nemotron: the same for Nemotron-H MoE;
 #                              make_tiny_deepseek41: a small random DeepSeek-V4.1, tools/make_tiny_deepseek41.cpp;
 #                              make_tiny_flashnext: a small random Flash Next, tools/make_tiny_flashnext.cpp;
@@ -36,6 +37,7 @@ declare -A SRC=([runz]=zero/runz.cpp [serverz]=zero/serverz.cpp [mgpu_probe]=zer
                 [pp_kit]=bench/pp_kit.cpp [gemv_bench]=bench/gemv_bench.cpp [vision_testz]=zero/vision_testz.cpp
                  [hc_up1_check]=bench/hc_up1_check.cpp
                 [make_tiny_nemochonk]=tools/make_tiny_nemochonk.cpp
+                [pixtral_vit_ref]=tools/pixtral_vit_ref.cpp
                 [make_tiny_nemotron]=tools/make_tiny_nemotron.cpp
                 [make_tiny_deepseek41]=tools/make_tiny_deepseek41.cpp [make_tiny_nanbeige]=tools/make_tiny_nanbeige.cpp
                 [make_tiny_spark]=tools/make_tiny_spark.cpp
