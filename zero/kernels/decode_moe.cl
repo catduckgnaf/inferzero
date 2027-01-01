@@ -48,6 +48,10 @@ inline float situ_act(float g, float u) {
 #if VB_TYPE || defined(GRID_OFF) || (defined(MOE_VBK) && (QT == Q4_K || QT == Q5_K))
 #define MOE_VB 1
 #endif
+// (-DMOE_NRS below reads its blocks with vblock: not for a type decoded from a staged window)
+#if defined(MOE_NRS) && !defined(MOE_VB)
+#undef MOE_NRS
+#endif
 inline void moe_stage(__local uint* lgrid, __local uint* laux, __global const uint* tabs) {
 #ifdef GRID_OFF
   for (int i = get_local_id(0); i < GRID_N; i += get_local_size(0)) lgrid[i] = tabs[GRID_OFF + i];
@@ -365,6 +369,56 @@ __kernel void moe_gateup_q(__global const uchar* rg, __global const uchar* ru, i
 #endif
         }
       }
+  }
+#elif defined(MOE_NRS)
+  // (-DMOE_NRS, ARC_MOE_ROWS_AHEAD, 2-4 rows: a loop for each count of slots a tile holds, one or two, else up to TM: a
+  //  pass's 3 rows share few experts, so most tiles hold one slot, and TM's sums and tests ran for all. And the loop
+  //  unrolled (MOE_NSB, the row's superblocks) with a step's activations loaded once for its rows, so that the next
+  //  steps' loads can go ahead, as -DMOE_NSB's for one token. The same terms in the same order: bit-identical)
+#ifdef ASCT
+#define NRS_SC asc[(size_t)tok * (K / 32) + b]
+#else
+#define NRS_SC asc[(size_t)b * M + tok]
+#endif
+#ifdef MOE_NOGATE
+#define NRS_GATE(X)
+#else
+#define NRS_GATE(X) X
+#endif
+#define GU_NRS(NR, TEST, U)                                                                                            \
+  __attribute__((opencl_unroll_hint(U))) for (int sp = 0; sp < MOE_NSB; sp += 2) {                                     \
+    const int b = sp * 8 + lane;                                                                                       \
+    const bool has = MOE_NSB % 2 == 0 || sp + lane / 8 < MOE_NSB;                                                      \
+    const int sbi = has ? sp + lane / 8 : sp;                                                                          \
+    uint8 a8[NR];                                                                                                      \
+    float sa[NR];                                                                                                      \
+    __attribute__((opencl_unroll_hint(NR))) for (int m = 0; m < NR; ++m) {                                             \
+      const int tok = stok[r0 + (TEST ? min(m, nr - 1) : m)];                                                          \
+      a8[m] = has ? vload8(0, (__global const uint*)(aq + (size_t)tok * K + 32 * b)) : (uint8)0;                       \
+      sa[m] = has ? NRS_SC : 0.0f;                                                                                     \
+    }                                                                                                                  \
+    __attribute__((opencl_unroll_hint(GROWS))) for (int r = 0; r < GROWS; ++r) {                                       \
+      const int n = min(n0 + r, F - 1);                                                                                \
+      uint wg[8], wu[8];                                                                                               \
+      int gs0, gs1, us0, us1, gm0 = 0, gm1 = 0, um0 = 0, um1 = 0;                                                      \
+      float dg, du, gdmin = 0.0f, udmin = 0.0f;                                                                        \
+      NRS_GATE(vblock(XR(eg, n, sbi), lane % 8, kt, wg, &dg, &gdmin, &gs0, &gs1, &gm0, &gm1);)                         \
+      vblock(XR(eu, n, sbi), lane % 8, kt, wu, &du, &udmin, &us0, &us1, &um0, &um1);                                   \
+      __attribute__((opencl_unroll_hint(NR))) for (int m = 0; m < NR; ++m) if (!(TEST) || m < nr) {                    \
+        NRS_GATE(ag[r][m] += sa[m] * moe_term(a8[m], wg, dg, gdmin, gs0, gs1, gm0, gm1);)                              \
+        au[r][m] += sa[m] * moe_term(a8[m], wu, du, udmin, us0, us1, um0, um1);                                        \
+      }                                                                                                                \
+    }                                                                                                                  \
+  }
+  // (by 4, not the whole row: at 16 superblocks a row that spilled 37 messages on bmg-g21, by 4 none; #342)
+  if (nr == 1) {  // (uniform over the work-group)
+    GU_NRS(1, 0, 4)
+#if TM > 2
+  } else if (nr == 2) {
+    GU_NRS(2, 0, 4)
+#endif
+  } else {
+    GU_NRS(TM, 1, 1)
   }
 #else
   for (int sp = 0; sp < nsb; sp += 2) {
@@ -724,6 +778,42 @@ __kernel void moe_down_q(__global const uchar* rd, int N, int K, __global const 
         const int n = n0 + r;
         if (lane == 0 && n < N && m < nr) y[(size_t)(r0 + m) * N + n] = swt[r0 + m] * v;
       }
+  }
+#elif defined(MOE_NRS)
+  // (-DMOE_NRS: as moe_gateup_q's loops above)
+#ifndef DN_NRS_U  // (steps unrolled at once: all of them, 6 of 4 rows, spill at TM 4)
+#define DN_NRS_U 1
+#endif
+#define DN_NRS(NR, TEST)                                                                                               \
+  __attribute__((opencl_unroll_hint(DN_NRS_U))) for (int sp = 0; sp < MOE_NSB; sp += 2) {                              \
+    const int b = sp * 8 + lane;                                                                                       \
+    const bool has = MOE_NSB % 2 == 0 || sp + lane / 8 < MOE_NSB;                                                      \
+    const int sbi = has ? sp + lane / 8 : sp;                                                                          \
+    uint8 a8[NR];                                                                                                      \
+    float sa[NR];                                                                                                      \
+    __attribute__((opencl_unroll_hint(NR))) for (int m = 0; m < NR; ++m) {                                             \
+      const int row = r0 + (TEST ? min(m, nr - 1) : m);                                                                \
+      a8[m] = has ? vload8(0, (__global const uint*)(hq + (size_t)row * K + 32 * b)) : (uint8)0;                       \
+      sa[m] = has ? hsc[(size_t)b * S + row] : 0.0f;                                                                   \
+    }                                                                                                                  \
+    __attribute__((opencl_unroll_hint(GROWS))) for (int r = 0; r < GROWS; ++r) {                                       \
+      const int n = min(n0 + r, N - 1);                                                                                \
+      uint w[8];                                                                                                       \
+      int sc0, sc1, mn0 = 0, mn1 = 0;                                                                                  \
+      float d, dmin = 0.0f;                                                                                            \
+      vblock(XR(ed, n, sbi), lane % 8, kt, w, &d, &dmin, &sc0, &sc1, &mn0, &mn1);                                      \
+      __attribute__((opencl_unroll_hint(NR))) for (int m = 0; m < NR; ++m) if (!(TEST) || m < nr)                      \
+        acc[r][m] += sa[m] * moe_term(a8[m], w, d, dmin, sc0, sc1, mn0, mn1);                                          \
+    }                                                                                                                  \
+  }
+  if (nr == 1) {
+    DN_NRS(1, 0)
+#if TM > 2
+  } else if (nr == 2) {
+    DN_NRS(2, 0)
+#endif
+  } else {
+    DN_NRS(TM, 1)
   }
 #else
   for (int sp = 0; sp < nsb; sp += 2) {
