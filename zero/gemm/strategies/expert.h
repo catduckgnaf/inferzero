@@ -683,6 +683,10 @@ template <typename F> void with_expert_args(cl_kernel k, int at, int il, const s
     set();
     LOG_INF("inferzero: layer %d's expert addresses taken again for the launch tried again\n", il);
   });
+  static std::once_flag said;
+  std::call_once(said, [] {
+    LOG_INF("inferzero: one token's expert addresses as kernel arguments (ARC_MOE_ADDR)\n");
+  });
   set();
   const zrt::NoRecord direct;
   launch();
