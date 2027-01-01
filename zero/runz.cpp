@@ -1574,8 +1574,9 @@ static int run_main(int argc, char** argv) {
             "engine:\n"
             "  --ctx N               context (default: what the prompt needs)     --chunk N   prompt tokens per step\n"
             "  --feed-step N         feed the prompt in calls of N tokens (tests resuming mid-prompt)\n"
-            "  --bench-fed           --bench-pp's steps take the text's own next tokens, not the model's: two forms whose\n"
-            "                        answers differ are timed on the same tokens (a MoE model's misses follow the text)\n"
+            "  --bench-fed           --bench-pp's steps take the text's own next tokens, not the model's: forms\n"
+            "                        whose answers differ, timed on the same tokens (a MoE model's misses\n"
+            "                        follow the text)\n"
             "  --first-layers N      a speed test, not a use: the model's first N layers alone, then its norm and\n"
             "                        head (a MoE model whose experts then all fit the GPU). The text means nothing.\n"
             "                        With --bench-pp the text goes on in place of the generated tokens\n"
@@ -1896,7 +1897,7 @@ static int run_main(int argc, char** argv) {
       const size_t want = (size_t)n_gen * (prof_gen ? 2 : 1);
       fed.assign(toks.begin() + bench_pp, toks.begin() + std::min(toks.size(), bench_pp + want));
       if (fed.size() < want) {
-        zlog::eprintf("%s: the text has only %zu tokens after the prompt, %zu wanted\n",
+        zlog::eprintf("%s: only %zu tokens of text after the prompt, %zu wanted\n",
                       bench_fed ? "--bench-fed" : "--first-layers", fed.size(), want);
         return 1;
       }
