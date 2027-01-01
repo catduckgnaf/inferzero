@@ -6,7 +6,8 @@
 //
 // What it changes in the numbers: an input row has one int8 scale, not one every 32 values, and a weight row one int8
 // scale over the file's 4-bit values. The products and the sum a token are otherwise as before. Buffers: the weight
-// rows' scales (xm_rows_, ~1.5 MB a layer), made at an expert's first use; for a chunk my_ and mh_ hold halves and
+// rows' scales (xm_rows_, ~1.5 MB a layer), made once an expert: at load for those in a slot or in the RAM tier, whose
+// records the kernels may read in place (ARC_XHOST=2), else at its first use; for a chunk my_ and mh_ hold halves and
 // asct_ the tokens' scales.
 //
 // The records are turned as they are read (ExpertStore::turn), and no other kernel reads a turned record. So
@@ -17,7 +18,8 @@
   std::vector<cl_mem> xm_rows_;
   std::vector<std::vector<char>> xm_done_;  // layer -> the experts whose scales are there
   int xm_forgets_ = 0;                      // (XCache::forgets when they were made)
-  cl_mem xm_ids_ = nullptr, xm_span_ = nullptr;
+  cl_mem xm_ids_ = nullptr;  // (xm_rows: its experts' addresses [NE], then their numbers)
+  cl_mem xm_span_ = nullptr;
   cl_mem xm_a1_ = nullptr;  // (a small pass's FFN input with one scale a row: 8 rows of int8, then their scales)
   bool xe_done_ = false;    // (this chunk's outputs are in my_ already)
   bool xs_done_ = false;    // (msh_ holds halves: moe_xm_combine)
@@ -42,8 +44,8 @@
     return e >= 0 ? e == 1 : gemm_defaults().moe_xm;
   }
   // Which layers' records are turned: called once, after init_xmx and before the expert cache's first read. Anything
-  // that reads a record another way (the CPU's experts, zero-copy from the RAM tier, the debug check, kept decoded
-  // copies, a split model) leaves them all as the file has them
+  // that reads a record another way (the CPU's experts, ARC_XHOST=1, the debug check, kept decoded copies, a split
+  // model) leaves them all as the file has them
   void moe_turn_setup() {
     if (!xc_ || !moe_xm_asked()) return;
     const char* why = nullptr;
@@ -56,7 +58,7 @@
     else if (tp_on()) why = "not on a tensor split";
     else if (moe_seg_env()) why = "not with ARC_MOE_SEG";
     else if (xcpu_on()) why = "not with ARC_XCPU";
-    else if (getenv("ARC_XHOST") && atoi(getenv("ARC_XHOST")) != 0) why = "not with ARC_XHOST";
+    else if (XCache::xhost_mode() == 1) why = "not with ARC_XHOST=1";
     else if (getenv("ARC_XVERIFY") && atoi(getenv("ARC_XVERIFY")) != 0) why = "not with ARC_XVERIFY";
     else if (getenv("ARC_MOE_W8_CACHE_GB")) why = "not with ARC_MOE_W8_CACHE_GB";
     if (why) {
@@ -102,31 +104,71 @@
         xm_rows_[l] = buf(xm_rows_dn() + (size_t)hp.n_expert * hp.n_embd * 2);
         xm_done_[l].assign(hp.n_expert, 0);
       }
-    xm_ids_ = buf((size_t)hp.n_expert * 4);
+    xm_ids_ = buf((size_t)hp.n_expert * 12);
     xm_a1_ = buf(8 * (size_t)hp.n_embd + 64);
     st.turn_rb = std::move(rb);
     LOG_INF("inferzero: %d layers' experts with one scale a row, their records turned (ARC_MOE_XM)\n", n);
   }
 
-  // the scales of this layer's resident experts that have none yet
-  void xm_rows(const Layer& L) {
+  // The scales of this layer's experts that have none yet. kXmUse: before the layer's kernels, its experts in a slot
+  // and those this step reads in the RAM tier; kXmTier: the tier's; kXmAll: both. Returns how many it made. The
+  // addresses go in a table of its own, not through the layer's row in host memory: ensure() may just have written it,
+  // and a kernel can still see the entries of before (engine_moe.h, issue #56)
+  enum XmRows { kXmUse, kXmTier, kXmAll };
+  int xm_rows(const Layer& L, XmRows what = kXmUse) {
     // (the cache forgot its records: some had failed to load and were zeros, and their scales with them)
     if (std::exchange(xm_forgets_, xc_->forgets) != xc_->forgets)
       for (auto& d : xm_done_) std::fill(d.begin(), d.end(), (char)0);
     auto& done = xm_done_[L.il];
+    const size_t NE = hp.n_expert, row = (size_t)L.il * NE;
+    std::vector<uint64_t> tab;  // (empty in nearly every call: no allocation)
     std::vector<int> ids;
-    for (int e = 0; e < hp.n_expert; ++e)
-      if (!done[e] && xc_->cached(L.il, e)) ids.push_back(e);
-    if (ids.empty()) return;
-    CL_CHECK(clEnqueueWriteBuffer(cl_.queue, xm_ids_, CL_TRUE, 0, ids.size() * 4, ids.data(), 0, nullptr, nullptr));
+    for (size_t e = 0; e < NE; ++e) {
+      if (done[e]) continue;
+      const int s = xc_->where[row + e];
+      uint64_t a = 0;
+      if (s >= 0 && what != kXmTier)
+        a = (uint64_t)xc_->pools[xc_->pool_of[L.il]].addr[s];
+      else if (s < 0 && (what != kXmUse || xc_->xh_busy(row + e)))
+        a = (uint64_t)xc_->st.ram_src(L.il, (int)e);
+      if (!a) continue;
+      if (tab.empty()) tab.resize(NE + (NE + 1) / 2, 0);
+      tab[e] = a;
+      ids.push_back((int)e);
+    }
+    if (ids.empty()) return 0;
+    memcpy(tab.data() + NE, ids.data(), ids.size() * 4);
+    CL_CHECK(clEnqueueWriteBuffer(cl_.queue, xm_ids_, CL_TRUE, 0, NE * 8 + ids.size() * 4, tab.data(), 0, nullptr,
+                                  nullptr));
     for (int s = 0; s < 2; ++s) {
       cl_kernel k = xm_kernel("xm_rows", s ? "-DXM_ROWS -DXM_PL" : "-DXM_ROWS -DXM_PL -DXM_GU");
       const int o0 = xoff(L, s ? 2 : 0), o1 = xoff(L, 1);
-      set_args(k, 0, xc_->xtab[L.il], o0, o1, s ? from(xm_rows_[L.il], xm_rows_dn()) : xm_rows_[L.il], xm_ids_);
+      set_args(k, 0, xm_ids_, o0, o1, s ? from(xm_rows_[L.il], xm_rows_dn()) : xm_rows_[L.il], from(xm_ids_, NE * 8));
       size_t gws[2] = {(size_t)(s ? hp.n_embd : 2 * hp.n_ff_exp), ids.size()}, lws[2] = {16, 1};
       run("moe_rows", k, 2, gws, lws);
     }
     for (int e : ids) done[e] = 1;
+    return (int)ids.size();
+  }
+  // Outside a request: at load every expert in a slot or the tier, while the server fills the tier those it added. The
+  // kernels have run when it returns (a record of the tier may be given to another expert later). A failure leaves the
+  // rest to their first use
+  void xm_rows_ahead(XmRows what) {
+    if (!xc_ || xc_->st.turn_rb.empty()) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    int n = 0;
+    try {
+      for (const Layer& L : layers_)
+        if (xm_turned(L)) n += xm_rows(L, what);
+      if (n) clFinish(cl_.queue);
+    } catch (const std::exception& e) {
+      for (auto& d : xm_done_) std::fill(d.begin(), d.end(), (char)0);
+      LOG_WRN("inferzero: the experts' row scales: %s; they are made when an expert is used\n", e.what());
+      return;
+    }
+    if (what == kXmAll)
+      LOG_INF("inferzero: the row scales of %d experts made at load in %.2f s (ARC_MOE_XM)\n", n,
+              std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
   }
 
   // ---- a pass of 1 - 8 rows: gate and up as sums (mh_ [slot][2][F] floats), then the down with its input made inside

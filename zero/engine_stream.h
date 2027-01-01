@@ -467,8 +467,7 @@
                     "(%.1f GiB) and room to pack them: the rest are read from the SSD\n", st.ram_cap() / GiB,
                     tp_on() ? " a GPU" : "", (need - st.ram_cap()) / GiB, comp / GiB);
     }
-    // (turned records, ARC_MOE_XM: their kernels need every expert's row scales, made on the GPU's copy)
-    x.xh_auto_ = st.turn_rb.empty() && !zrt::integrated() && st.ram_cap() >= need && !gemm_defaults().xhost_auto_off;
+    x.xh_auto_ = !zrt::integrated() && st.ram_cap() >= need && !gemm_defaults().xhost_auto_off;
   }
   // ARC_XBUF not set (2026-11-27, the user: "only when needed then, like in manoreken2's DeepSeek"): the expert file is
   // read through the OS file cache when the GPU's expert cache and the RAM tier cannot hold every expert, and the RAM
@@ -822,6 +821,7 @@
     xc_->st.plain.open();
     tier_fit_free_ram();
     cache_to_budget();  // (an iGPU on Windows: before the lines below, which say what is left)
+    xm_rows_ahead(kXmAll);
     zrt::print_memory();
     // (where the staging counts: a discrete card's in host memory, beside the cache; ARC_XSTAGE_VRAM=1 on the card's)
     const char* stage_at = zrt::integrated()  ? ""
