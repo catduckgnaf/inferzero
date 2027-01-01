@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **The dense Qwen3.5, 3.6 and 3.8, and Qwen4 in Balanced: prompts 7 to 13 % faster on Arc B-series cards.** The
+  DeltaNet layers take a prompt in blocks of 16 tokens on the matrix units. On a B580 a 4,096-token prompt goes from
+  3,110 to 3,315 tok/s on Qwen4 UD-IQ4_XS in Balanced, its default mode, and from 2,144 to 2,422 on Qwen3.8 27B
+  (IQ3_S); Qwen3.5 9B from 7,278 to 8,093. Not the same bit for bit: Qwen4's KL in Balanced is 0.0104 instead of
+  0.0102 on prose and 0.0123 instead of 0.0111 on code, under the limit of 0.015; the 27B's is level. On for the
+  B-series and, not timed yet, the Arc 140V / 130V and B390. Precise, Qwen4 in Fast, the Qwen3.6 35B, Flash Next and
+  split models are as they were. No more GPU memory. From MarkusSecundus's fork for the Arc 140V (NOTICE), with a
+  state that stays as exact over a long prompt as before; `ARC_GDN_XM=0` turns it off.
+
+## 2027-01-02: released as 2027.01.02.01
+
 - **MoE models: a memory shortage can no longer mix up experts where kernels are recorded in lists.** With every expert
   on the card, the kernels of several layers go to the GPU in one list. If the card ran out of memory just as such a
   list was handed over (another program had taken some), the engine gave a part of its expert cache back and kept a

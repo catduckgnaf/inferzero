@@ -113,6 +113,84 @@ before the two changes above, which keep the bits). One token at a time moves mo
 | one token at a time, code | 0.01681 (3,902) | 0.02012 (3,881) |
 | one token at a time, prose | not run yet | not run yet |
 
+- **2027-01-02, the block DeltaNet keeps the state's decay apart from its 16-bit floats, and is the default**
+  (`ARC_GDN_XM`; the dense Qwen3.5 / 3.6 / 3.8 in Fast and Balanced, Qwen4 in Balanced, on the B-series and, by
+  architecture, the Arc 140V / 130V and B390; the rest keeps the earlier kernels). A block multiplied the
+  state by its decay as a 16-bit float and rounded the product, an error that grew with the prompt. Now a 32-bit float
+  a head takes the decay, and a block only halves the state, which is exact. A B580, `gst0.0`, Qwen4 UD-IQ4_XS:
+
+  | KL, prose / code | Earlier kernels | Blocks of 2027-01-01 | The decay apart |
+  |---|---|---|---|
+  | Balanced, 4K, against f32 | 0.01018 / 0.01105 | 0.01072 / 0.01255 | 0.01040 / 0.01233 |
+  | Precise, 4K, against f32 (not taken there) | 0.00778 / 0.00939 | 0.00896 / 0.01139 | 0.00896 / 0.00990 |
+  | Balanced, tokens 12K to 16K, from `gdn_recur`'s logits (all in 32-bit floats; no f32 reference is that long) | 0.01093 / 0.00521 | 0.01491 / 0.00787 | 0.01131 / 0.00577 |
+  | Fast, the same | 0.0246 / 0.0125 | 0.02659 / 0.01429 | 0.02666 / 0.01230 |
+
+  - The 27B in Balanced, against f32: 0.00113 / 0.00125 -> 0.00112 / 0.00126.
+  - Not the Qwen3.6 35B UD-IQ4_XS: its KL in Fast, 2,048 positions, goes over 0.015 on one code text. A B580,
+    `gdm0.0`, earlier kernels -> the decay apart: 0.01106 -> 0.01570, a second code text 0.00583 -> 0.00623. One
+    position, 847, makes the difference: 2.74 -> 10.95 there, and 0.00973 -> 0.01036 without it. The next position
+    reads as the reference in both forms (KL 0.000, the blocks of 2027-01-01, `nrt0.0`), so the state is not damaged
+    there. Changes that leave the DeltaNet alone move that position as far (`od2`): the experts with one scale 5.73,
+    and with two passes of the dense products on top 8.18. `ARC_GDN_XM=1` still runs the blocks on it. Tool choice:
+    240 -> 239 of 240 in Fast and in Balanced.
+  - Speed, the earlier kernels -> the default, `gdm0.0`, 4,096 tokens, whole Qwen4, warm: Balanced 3,108.6 / 3,111.3 ->
+    3,314.0 / 3,315.2 tok/s (+6.6 %); Fast, where it is not the default, 4,394.1 / 4,393.0 -> 4,441.2 / 4,447.9 (+1.2 %).
+    Launches of a 512-token chunk: Qwen4 2,081 -> 2,021, the 27B 1,478 -> 1,382, the 9B 676 -> 628, the 4B 490 -> 442.
+  - Not Qwen4 in Fast: `tests/test_tool_choice.sh`, right answers of 240, `gdm0.0` and again `tqa0.0`: the earlier
+    kernels 214, the blocks 198 (22 lost, 6 gained), the earlier kernels' sums in another order
+    (`ARC_GDN_AHEAD=0`) 206 (15 lost, 7 gained). So about half of the loss is what any reordering does, but one question
+    is not: f32 starts its answer with a tool call at p 0.9999, the three forms at 0.92, 0.016 and 0.99, and the
+    blocks lost all six answers to it. Balanced 205 -> 209; the 27B loses none in either mode.
+  - Speed, the blocks of 2027-01-01 -> the decay apart: Qwen4's first 16 layers 8,170.9 / 8,166.6 -> 8,171.1 / 8,164.9
+    tok/s in Balanced, 11,197.6 / 11,221.2 -> 11,162.3 / 11,164.8 in Fast (-0.4 %); the whole model, its warm third runs,
+    3,286.4 / 3,287.2 -> 3,288.7 / 3,288.5; the 9B, 300 tokens, 3,175.6 / 3,170.2 -> 3,173.4 / 3,171.5.
+  - Removed: the form without it, and the one with the convolution in a launch of its own (as fast: the 9B at 4K 8,084.5 /
+    8,093.0 against 8,089.4 / 8,096.0).
+
+- **2027-01-01, the block DeltaNet's gated norm rotates its rows for the output product itself** (`gx_norm_rot`, with
+  `ARC_GDN_XM`; where that product runs in H8 in one pass: Qwen4's Fast mode, Qwen3.5 / 3.6 / 3.8). Before: the norm's
+  rows through memory as 32-bit floats, then `h8r_act`. Bit for bit the two launches (9B, Qwen4, 27B; last chunks of 9,
+  17, 100 and 4,095 tokens, with NaN in the buffers past the end). A B580, 4,096 tokens, `nrt0.0`, two turns each:
+
+  | Prompt | tok/s before -> after | Norm and rotations, ms |
+  |---|---|---|
+  | Qwen3.5 9B UD-Q4_K_XL, Fast | 8,078.2 / 8,086.8 -> 8,211.9 / 8,184.9 | 37.6 -> 30.7 |
+  | Qwen3.8 27B IQ3_S, first 16 layers | 10,998.7 / 11,047.5 -> 11,096.4 / 11,105.0 | 27.3 -> 22.9 |
+  | Qwen4 UD-IQ4_XS, Fast, first 16 layers | 11,256.0 / 11,221.5 -> 11,295.9 / 11,296.5 | 10.6 -> 7.2 |
+  | The same, 1,024 tokens | 6,534.2 / 6,504.1 -> 6,550.5 / 6,562.8 | |
+  | Qwen4, the whole model | 4,130.2 / 4,151.4 -> 4,153.1 / 4,153.4 | 27.3 -> 18.4 |
+
+  - Not taken: one token a read with 128 registers (9B 8,140.8 / 8,169.2, 27B 11,026.6 / 10,992.7, Qwen4's first 16
+    layers 11,276.5 / 11,267.9).
+
+- **2027-01-01, the DeltaNet of prompt chunks in blocks of 16 tokens on the matrix units, every mode** (`ARC_GDN_XM`, then `=2`,
+  `zero/kernels/gdn_xm.cl`; the form of 2027-01-02 above replaced it). Before: `gdn_ahead.cl`'s three kernels. A B580,
+  `gxd0.1`, two turns each, before -> after:
+
+  | Prompt | tok/s | DeltaNet, ms of the prompt |
+  |---|---|---|
+  | Qwen4 UD-IQ4_XS, Balanced, 4,096 tokens | 3,085.8 / 3,086.4 -> 3,288.6 / 3,290.0 | 129.8 -> 47.2 |
+  | Qwen4, Precise, first 16 layers, 4,096 | 6,903.4 / 6,909.2 -> 7,317.6 / 7,318.8 | 51.8 -> 18.9 |
+  | Qwen3.8 27B IQ3_S, Balanced, 4,096 | 2,143.4 / 2,144.3 -> 2,421.4 / 2,423.2 | 360.2 -> 95.9 |
+  | Qwen3.5 9B UD-Q4_K_XL, Fast, 300 | 3,073.6 / 3,073.7 -> 3,173.3 / 3,176.9 | 6.6 -> 3.0 |
+
+  - KL against f32, before -> after, prose then code: Qwen4 Balanced 0.01018 -> 0.01072, 0.01105 -> 0.01255; Precise
+    0.00778 -> 0.00896, 0.00939 -> 0.01139; the 27B Balanced 0.00113 -> 0.00109, 0.00125 -> 0.00121. Qwen4 and Flash
+    Next keep the earlier DeltaNet in Precise.
+  - What each part takes of Qwen4's KL, prose / code, 4,096 positions (the limit in Balanced and Precise is 0.015):
+
+    | Part | Fast | Balanced | Precise |
+    |---|---|---|---|
+    | The mode before these parts | 0.02036 / 0.02319 | 0.01018 / 0.01105 | 0.00778 / 0.00939 |
+    | Mixers in 16-bit floats (`ARC_HC_XM`) | -0.00002 / -0.00030 | not used there | not used there |
+    | DeltaNet in blocks (`ARC_GDN_XM=2`) | -0.00025 / -0.00122 | +0.00054 / +0.00150 | +0.00118 / +0.00200 |
+    | Experts with one scale a row (`ARC_MOE_XM`, off) | +0.00077 / +0.00081 | not run | not run |
+    | For scale: `gdn_recur` for `gdn_ahead`, the same sums in another order | +0.00032 / -0.00127 | not run | not run |
+
+    Each part was read alone against its own base (the experts on top of the mixers), not all of them together.
+    In Fast, a mere change of the order of sums moves the KL as much as these parts do.
+
 - **2027-01-01, the RAM tier leaves more RAM free above what the GPU driver keeps, and gives some back when the system
   swaps** (`grow`, `give_back`, `zero/xram_plan.h`; `plat::gpu_host_limit`; `tier_give_back`, `zero/engine_stream.h`;
   `ARC_XTIER_GIVE=0` turns the giving back off). Before, an automatic tier short of the experts the GPU's cache does not

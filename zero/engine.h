@@ -3012,6 +3012,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
 #include "gemm/strategies/expert_xm.h"  // (Qwen4's experts with one scale a row, ARC_MOE_XM)
 #include "gemm/strategies/mixer_xm.h"  // Qwen4's mixers in 16-bit floats, their rows turned (ARC_HC_XM)
 #include "gemm/strategies/expert_x.h"  // (the expert GEMMs on XMX from the raw rows, ARC_MOE_RG_XMX: the plan's X1)
+#include "gemm/strategies/gdn_xm.h"  // (the DeltaNet of a prompt chunk in blocks of 16 tokens, ARC_GDN_XM)
 #include "gemm/strategies/ink_attn.h"  // (Inkling 2's prompt attention on XMX, ARC_ATTN_PLAN=tile=3)
 #include "engine_moe.h"  // (Mixture-of-experts FFN (qwen35moe, Flash Next))
 #include "engine_moe_seg.h"  // (ARC_MOE_SEG: the experts' gate / up decoded once per layer-major segment)

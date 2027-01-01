@@ -8,6 +8,9 @@ This product includes software from other projects:
 - src/iq_tables.h (the IQ quantization formats' codebook grids) and src/unicode_tables.h: extracted from ggml, MIT
   license, Copyright (c) 2023-2026 The ggml authors.
 
+- zero/kernels/gdn_xm.cl and zero/gemm/strategies/gdn_xm.h (the DeltaNet of a prompt chunk in blocks of 16 tokens,
+  ARC_GDN_XM): from inferzero-140V by MarkusSecundus, a fork of this project for the Arc 140V, Apache License 2.0. Both
+  files were changed here.
 - zero/kernels/moe_xm.cl, moe_xe.cl and hc_xm.cl, zero/gemm/strategies/expert_xm.h and mixer_xm.h, and the turned
   records in zero/expert_store.h (Qwen4's experts with one scale a row, ARC_MOE_XM, and its mixers in 16-bit floats,
   ARC_HC_XM): from inferzero-140V by MarkusSecundus, a fork of this project for the Arc 140V, Apache License 2.0. Every

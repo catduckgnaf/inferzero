@@ -177,6 +177,10 @@ int main() {
           !d(K::Xe3LPG, 0).gdn_ahead && !d(K::Xe2LPG, 0).gdn_ahead && !d(K::XeHPG, 4096).gdn_ahead &&
           !d(K::XeLPG, 896).gdn_ahead &&
           !d(K::XeLPGPlus, 1024).gdn_ahead && !d(K::XeLP, 0).gdn_ahead && !d(K::XeHPC, 0).gdn_ahead);
+  def("a prompt chunk's DeltaNet in blocks of 16 tokens on 16-lane XMX only",
+      d(K::Xe2HPG, 1280).gdn_xm && d(K::Xe2HPG, 2048).gdn_xm && d(K::Xe2LPG, 0).gdn_xm && d(K::Xe3LPG, 0).gdn_xm &&
+          !d(K::XeHPG, 4096).gdn_xm && !d(K::XeLPGPlus, 1024).gdn_xm && !d(K::XeLPG, 896).gdn_xm &&
+          !d(K::XeLP, 0).gdn_xm && !d(K::XeHPC, 0).gdn_xm);
   bool f32x_rest = false;
   for (int k = 0; k < (int)K::Count; ++k) f32x_rest = f32x_rest || (!like_b((K)k) && d((K)k, 0).f32_xmx);
   def("a prompt chunk's f32 products on XMX on the B-series (2026-12-24), Lunar and Panther Lake (2026-12-26)",

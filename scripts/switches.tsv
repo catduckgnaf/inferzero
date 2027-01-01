@@ -111,6 +111,7 @@ ARC_GDN_ROWS	DeltaNet	yes	docs	opt-in everywhere (bit for bit, 4 rows a sub-grou
 ARC_GDN_SLOTS	DeltaNet	yes	kind	several chats' DeltaNet conv and recurrence in one launch each, bit for bit: the default on Alchemist, the B-series, Xe-LPG and the iGPUs with XMX since 2026-12-28 (an A770 with 8 chats -9 % a step)
 ARC_GDN_SPEC_FUSE	DeltaNet	yes	kind	the default on Alchemist and the 140T since 2026-12-20 (bit for bit: A770s +15-31 % generation with MTP, #223; a 140T +6.3 %, #127); other kinds to measure before default
 ARC_GDN_XEMU	tests	no	kind,test	stays hidden: test / log / profile
+ARC_GDN_XM	DeltaNet	yes	kind	on by default on 16-lane XMX for the dense Qwen3.5 / 3.6 / 3.8, not in Precise, and Qwen4 in Balanced (KL-checked): the DeltaNet of a prompt chunk in blocks of 16 tokens and 16-bit floats; 0 off
 ARC_GEMM_2D	the prompt GEMMs	yes	sweep,kind	catalog + tuner
 ARC_GEMM_2D_PF	the prompt GEMMs	yes	sweep,kind	catalog + tuner
 ARC_GEMM_CG	the prompt GEMMs	yes	sweep,kind	catalog + tuner

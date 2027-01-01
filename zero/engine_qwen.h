@@ -179,6 +179,8 @@
       lg.reset();
       if (npu) npu_qkv_finish(L, Mp);
     }
+    // (ARC_GDN_XM: a prompt chunk's conv, recurrence, norm and output in blocks of 16 tokens, strategies/gdn_xm.h)
+    if (gx_on(L, T, Mp)) return gx_run(L, T, Mp, bigc, zc, gbc, eps_l2, act32_for(true));
     // (ARC_GDN_SPEC_FUSE=1: the gates fused in a verification pass too — gdn_recur makes them from the raw ab rows
     //  the pass saves, so gdn_gates never runs; with the switch off a pass keeps the separate launch, its replay
     //  needs the processed gates)

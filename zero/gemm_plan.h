@@ -84,7 +84,7 @@ std::string plan_fused(const std::string& k, const std::string& o, const std::st
   if (plan_has(o, "-DQ2F")) f.push_back("two int8 passes in one read");
   if (k == "rmsnorm_h8r") f.push_back("norm+rot");
   if (k == "attn_gate_h8r") f.push_back("attn gate+rot");
-  if (k == "gated_norm_h8r") f.push_back("gated norm+rot");
+  if (k == "gated_norm_h8r" || k == "gx_norm_rot") f.push_back("gated norm+rot");
   if (h8_fsrc_ && k.rfind("h8r_", 0) == 0) f.push_back("swiglu+rot");  // (ARC_H8_SWI: the rotation reads gate / up)
   if (plan_has(o, "-DH8F")) f.push_back("quant+f32 copy");
   if (k == "rmsnorm_quant") f.push_back("norm+quant");

@@ -791,7 +791,7 @@
   // (the sums in another order), KL-checked. Checked at start as gdnx_
   static constexpr int kGdnAheadMin = 256;
   static constexpr size_t kGdnaKq = 12288 * 4, kGdnaAb = 2176 * 4;  // (bytes a block of 32 tokens: KQ_REC, AB_REC)
-  std::string gdna_src_;
+  std::string gdna_src_, gdnxm_src_;
   bool gdna_ = false;
   // (ARC_GDN_AHEAD: the piece's tokens, 0 off, -1 not set)
   static int gdn_ahead_env() {
