@@ -1893,7 +1893,7 @@ static int run_main(int argc, char** argv) {
                     toks.size());
       return 1;
     }
-    if (eo.first_layers > 0 || bench_fed) {  // (the text's own next tokens for the steps: a wrong one changes the experts used)
+    if (eo.first_layers > 0 || bench_fed) {  // (the text's own tokens: a wrong one changes the experts used)
       const size_t want = (size_t)n_gen * (prof_gen ? 2 : 1);
       fed.assign(toks.begin() + bench_pp, toks.begin() + std::min(toks.size(), bench_pp + want));
       if (fed.size() < want) {
