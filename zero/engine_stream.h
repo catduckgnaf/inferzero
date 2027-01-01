@@ -776,6 +776,7 @@
     const double GiB = 1073741824.0;
     const uint64_t all = xc_->all_bytes();
     uint64_t want = expert_cache_want(true, *xc_);
+    if (!moe_turn_by_room(want)) want = expert_cache_want(false, *xc_);  // (ARC_MOE_XM=2, expert_xm.h)
     // at least one layer's worth of slots per pool (the experts of a few verification tokens must fit)
     want = std::max<uint64_t>(want, xc_->min_bytes());
     xc_->set_cache(want);

@@ -12,7 +12,9 @@
 //
 // The records are turned as they are read (ExpertStore::turn), and no other kernel reads a turned record. So
 // moe_turn_setup decides once, before the first record is read and after the XMX check, and a layer it turned takes
-// the kernels here in every pass. The mode is the engine's own (a server's variant is an engine and cache of its own)
+// the kernels here in every pass. ARC_MOE_XM=2 (moe_turn_by_room) takes them back where too many experts are read from
+// the SSD, before the cache is made, so still before the first record. The mode is the engine's own
+// (a server's variant is an engine and cache of its own)
 
   // layer -> its rows' scales, halves: gate and up [NE][2][F], then down [NE][E]
   std::vector<cl_mem> xm_rows_;
@@ -39,15 +41,28 @@
   size_t xm_groups() const { return std::max<size_t>(1, zrt::cores64()); }
   size_t xm_rows_dn() const { return (size_t)hp.n_expert * 2 * hp.n_ff_exp * 2; }  // (the down's scales in xm_rows_)
 
-  bool moe_xm_asked() const {
-    static const int e = getenv("ARC_MOE_XM") ? atoi(getenv("ARC_MOE_XM")) != 0 : -1;
-    return e >= 0 ? e == 1 : gemm_defaults().moe_xm;
+  // (kXmByRoom: a kind's default, and ARC_MOE_XM=2)
+  enum XmMode { kXmNever, kXmAlways, kXmByRoom };
+  XmMode moe_xm_mode() const {
+    static const char* const e = getenv("ARC_MOE_XM");
+    if (!e) return gemm_defaults().moe_xm ? kXmByRoom : kXmNever;
+    return atoi(e) == 0 ? kXmNever : atoi(e) == 2 ? kXmByRoom : kXmAlways;
+  }
+  // Where kXmByRoom takes them, nullptr elsewhere. cache: the bytes the expert cache may have. One token's gain shows
+  // only without misses, a prompt's also where the card streams; a tier that holds only what the cache drops lost
+  // 2.6 % of generation on a B580 (11 GB of RAM) and keeps the shared tiles
+  const char* moe_xm_room(uint64_t cache) const {
+    if (xc_->share_of(cache) >= 1.0) return "every expert fits on the GPU";
+    if (!xc_->st.complement() && xc_->st.ram_cap() >= xtier_share(*xc_))
+      return "the RAM tier holds every expert the GPU does not";
+    return nullptr;
   }
   // Which layers' records are turned: called once, after init_xmx and before the expert cache's first read. Anything
   // that reads a record another way (the CPU's experts, ARC_XHOST=1, the debug check, kept decoded copies, a split
   // model) leaves them all as the file has them
   void moe_turn_setup() {
-    if (!xc_ || !moe_xm_asked()) return;
+    const XmMode mode = xc_ ? moe_xm_mode() : kXmNever;
+    if (mode == kXmNever) return;
     const char* why = nullptr;
     if (!hp.qwen4 || !hp.hc || hp.n_embd != 2048 || hp.n_ff_exp != 512 || hp.n_ff_exp_pad != 512 ||
         hp.n_expert_used != 8)
@@ -65,6 +80,8 @@
       if (getenv("ARC_MOE_XM")) LOG_WRN("inferzero: ARC_MOE_XM: not taken (%s)\n", why);
       return;
     }
+    // (not even the whole card would do: no kernel is built for it)
+    if (mode == kXmByRoom && !moe_xm_room(device_mem())) return moe_xm_no_room();
     auto& st = xc_->st;
     std::vector<std::array<uint32_t, 3>> rb(st.layers.size(), {0u, 0u, 0u});
     int n = 0;
@@ -107,7 +124,31 @@
     xm_ids_ = buf((size_t)hp.n_expert * 12);
     xm_a1_ = buf(8 * (size_t)hp.n_embd + 64);
     st.turn_rb = std::move(rb);
-    LOG_INF("inferzero: %d layers' experts with one scale a row, their records turned (ARC_MOE_XM)\n", n);
+    if (mode == kXmAlways)
+      LOG_INF("inferzero: %d layers' experts with one scale a row, their records turned (ARC_MOE_XM)\n", n);
+  }
+  void moe_xm_no_room() const {
+    LOG_INF("inferzero: the experts stay on the shared tiles: neither the GPU nor the RAM tier holds them all "
+            "(ARC_MOE_XM)\n");
+  }
+  // kXmByRoom, once the weights and buffers are there and before the cache takes its room (size_expert_cache): cache
+  // is what it would get. False: taken back, the records stay as in the file and the scales' buffers are free again,
+  // so the cache is sized anew
+  bool moe_turn_by_room(uint64_t cache) {
+    auto& st = xc_->st;
+    if (st.turn_rb.empty() || moe_xm_mode() != kXmByRoom) return true;
+    if (const char* why = moe_xm_room(cache)) {
+      const auto n = std::count_if(st.turn_rb.begin(), st.turn_rb.end(), [](const auto& r) { return r[0] != 0; });
+      LOG_INF("inferzero: %d layers' experts with one scale a row, their records turned: %s (ARC_MOE_XM)\n", (int)n,
+              why);
+      return true;
+    }
+    st.turn_rb.clear();
+    for (cl_mem& m : xm_rows_) free_buf(m);
+    xm_rows_.clear(), xm_done_.clear();
+    free_buf(xm_ids_), free_buf(xm_a1_);
+    moe_xm_no_room();
+    return false;
   }
 
   // The scales of this layer's experts that have none yet. kXmUse: before the layer's kernels, its experts in a slot

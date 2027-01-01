@@ -419,7 +419,7 @@ $overrides["MOE_ONE_RES"] = "with ARC_MOE_ONE: the experts' matrices that keep t
 $overrides["MOE_ONE_T8"] = "on on Alchemist and the iGPUs with 8-lane XMX since 2026-12-28 (bit for bit; an A770, " +
   "Qwen4 balanced pp4096 +0.8 to +1.4 %); the 16-lane kinds and Xe-LPG to time"
 $overrides["MOE_XM"] = "opt-in (KL-checked): Qwen4's fast mode with one scale a row on 16-lane XMX; a B580 to " +
-  "measure, then the B-series and the Arc 140V / 130V"
+  "measure, then the B-series and the Arc 140V / 130V; =2 only where the GPU or the RAM tier holds every expert"
 $overrides["MOE_XE"] = "with ARC_MOE_XM: a prompt tile in one work-group; =0 four launches"
 $overrides["MOE_XS"] = "with ARC_MOE_XM: a chunk's shared expert the same way; =0 the dense layer's products"
 $overrides["OUTCH"] = "opt-in (accuracy only, at a cost; the 27B's KL): the owners' coding task tests decide"
