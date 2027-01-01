@@ -103,6 +103,16 @@ Qwen4 35B UD-IQ4_XS, Fast, an Arc B580, generation in tok/s, each form run twice
 With 11 GB the forms do not miss the same number of experts (6,096 / 5,046 and 4,723 / 6,392), so the 1 % there is this
 text's.
 
+The KL against f32 over 4,096 positions, limit 0.05 in Fast (the mixers in 16-bit floats in both columns; measured before
+the two changes above, which keep the bits). One token at a time moves most:
+
+| KL (same top token) | today's experts | one scale a row |
+|---|---|---|
+| a prompt of 4,096 tokens, prose | 0.02034 (3,826) | 0.02111 (3,800) |
+| a prompt of 4,096 tokens, code | 0.02289 (3,840) | 0.02370 (3,830) |
+| one token at a time, code | 0.01681 (3,902) | 0.02012 (3,881) |
+| one token at a time, prose | not run yet | not run yet |
+
 - **2027-01-01, the RAM tier leaves more RAM free above what the GPU driver keeps, and gives some back when the system
   swaps** (`grow`, `give_back`, `zero/xram_plan.h`; `plat::gpu_host_limit`; `tier_give_back`, `zero/engine_stream.h`;
   `ARC_XTIER_GIVE=0` turns the giving back off). Before, an automatic tier short of the experts the GPU's cache does not
