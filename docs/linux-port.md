@@ -90,7 +90,8 @@ and since 2026-11-18 Docker and Kubernetes files (`docker/`; Docker has run on U
   at open as on Windows.
 - 2026-11-13: `plat::AsyncFile` for the expert file's unbuffered reads (`zero/expert_store.h`): on Linux `O_DIRECT`
   + `pread` at the start of each read (one in flight a thread; since 2027-01-02 four threads read,
-  `ARC_XREAD_THREADS`). Windows bit-identical (the 35B-A3B, Flash Next streaming its experts, the 4B, against 2026.11.13.02). Next in step 1: the
+  `ARC_XREAD_THREADS`). Windows bit-identical (the 35B-A3B, Flash Next streaming its experts, the
+  4B, against 2026.11.13.02). Next in step 1: the
   expert file's writing (`ExpertStore::build`), Whisper's wide paths (`src/whisper.h`), then sockets.
 - 2026-11-13: the expert file's writing through `plat::DirectWriter` and small helpers (page-aligned memory, the
   working-set trim, replace / remove a file): `zero/expert_store.h` has no Windows calls left. Windows bit-identical (two
