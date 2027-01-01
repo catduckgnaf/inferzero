@@ -1536,25 +1536,20 @@
     static const bool e = getenv("ARC_COPY_DRAFT") && atoi(getenv("ARC_COPY_DRAFT")) != 0;
     return opt.copy_draft || e;
   }
-  static std::vector<int> copy_lookup(const std::vector<int>& h, int tok, int max_drafts) {
-    // (the 4B, 256 tokens, MTP 42.0 tok/s on a code edit, 29.4 on a summary: longest first from 8 down to 4 58.5 /
-    //  30.2, from 4 to 2 56.8 / 28.7 (the summary's 2-token matches 27 % right); 3 to 2 51.6 / 28.1)
+  // (the search itself: src/copy_draft.h)
+  // ARC_COPY_FOLLOW=1 (opt-in): while the tokens written since the last copy are the ones that followed its place, the
+  // next copy reads on from there, not from the most recent match, which in a rewritten file is often a line that only
+  // looks the same. The same text either way: the drafts are checked. A mirrored shard keeps its own copy_follow_,
+  // fed by the same calls, so every shard picks the same place.
+  static bool copy_follow_on() {
+    static const bool v = getenv("ARC_COPY_FOLLOW") && atoi(getenv("ARC_COPY_FOLLOW")) != 0;
+    return v;
+  }
+  copy_draft::Follow copy_follow_;
+  std::vector<int> copy_lookup(const std::vector<int>& h, int tok, int max_drafts) {
     static const int ng = getenv("ARC_COPY_NGRAM") ? std::clamp(atoi(getenv("ARC_COPY_NGRAM")), 1, 16) : 8;
     static const int nmin = getenv("ARC_COPY_MIN") ? std::clamp(atoi(getenv("ARC_COPY_MIN")), 1, ng) : std::min(ng, 4);
-    const int L = (int)h.size() + 1;  // (s[L - 1] = tok)
-    auto s = [&](int i) { return i == L - 1 ? tok : h[i]; };
-    for (int n = std::min(ng, L - 1); n >= nmin; --n) {
-      // j: the last token of an earlier match (j < L - 1), the drafts s[j + 1 ..]
-      for (int j = L - 2; j >= n - 1; --j) {
-        int k = 0;
-        while (k < n && s(j - k) == s(L - 1 - k)) ++k;
-        if (k < n) continue;
-        std::vector<int> d;
-        for (int i = j + 1; i < L && (int)d.size() < max_drafts; ++i) d.push_back(s(i));
-        return d;
-      }
-    }
-    return {};
+    return copy_draft::lookup(h, tok, max_drafts, ng, nmin, copy_follow_on() ? &copy_follow_ : nullptr);
   }
   bool copy_used_ = false;
   bool last_draft_copy() const { return copy_used_; }  // the drafts of the last mtp_draft were copied (R1)

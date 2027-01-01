@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Copy drafting can keep its place; opt-in, `ARC_COPY_FOLLOW=1`. Not measured on a GPU yet.** With `--copy-draft`
+  the drafts are the tokens after the most recent earlier place where the last 8 down to 4 tokens appear. In a file
+  that is being rewritten, that place is often a line that only looks the same, and its drafts are wrong. With the
+  switch, the next copy reads on from the place of the last one for as long as the tokens written since are the ones
+  that followed there, and searches only when they are not. The text is the same either way, because every draft is
+  checked by the model. A replay without a model, 40 edits of this repository's files (309,190 tokens in a stand-in
+  tokenizer, the old file as the prompt and the new one as the answer): 91.4 % of the copied drafts accepted without,
+  98.7 % with, which a cost model puts at about 6 % more tokens/s on such an edit; a file written from nothing is level.
+  Without the switch the search is the one it was (`tests/test_copy_follow.cpp` compares the two on 4,000 contexts); the
+  search now lives in `src/copy_draft.h`.
 - **Several GPUs with `--split layer`: a mixture-of-experts model's routed experts computed by all the cards at once;
   opt-in, `ARC_EXPERT_SPLIT=1`** (by catduckgnaf, issue #341). Every card holds the same part of every expert, and no
   card holds a whole one. Faster answers, and prompts as fast or faster; with `ARC_PP_PIPE=1` a long prompt can get

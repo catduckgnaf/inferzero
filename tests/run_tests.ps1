@@ -242,6 +242,7 @@ if (Test-Path .\bin\test_audio.exe) { Unit "audio: streamed resampling, WAV, MP4
 Unit "expert cache pools" .\bin\test_xcache_pools.exe @() "ALL OK"
 Unit "the RAM tier's free space: merged, no slivers, slots (#133)" .\bin\test_tier_free.exe @() "ALL OK"
 Unit "drafting off only while it loses (#122's numbers)" .\bin\test_draft_guard.exe @() "ALL OK"
+Unit "copy drafting's search, and its place kept (ARC_COPY_FOLLOW)" .\bin\test_copy_follow.exe @() "ALL OK"
 Unit "several chats: drafting or plain steps, the faster kept" .\bin\test_chats_pace.exe @() "ALL OK"
 Unit "a long prompt's calls, checkpoints and retries" .\bin\test_prompt_plan.exe @() "ALL OK"
 Unit "the data folder under a name outside the code page (#131)" .\bin\test_app_dir.exe @() "test_app_dir: all passed"

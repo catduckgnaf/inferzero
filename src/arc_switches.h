@@ -35,6 +35,7 @@ inline constexpr std::string_view kArcSwitches[] = {
     "ARC_CHECK_ROUTES",
     "ARC_CONV_GRF",
     "ARC_COPY_DRAFT",
+    "ARC_COPY_FOLLOW",
     "ARC_COPY_MIN",
     "ARC_COPY_NGRAM",
     "ARC_CT",
