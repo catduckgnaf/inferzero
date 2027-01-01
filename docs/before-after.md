@@ -103,8 +103,8 @@ Qwen4 35B UD-IQ4_XS, Fast, an Arc B580, generation in tok/s, each form run twice
 With 11 GB the forms do not miss the same number of experts (6,096 / 5,046 and 4,723 / 6,392), so the 1 % there is this
 text's.
 
-The KL against f32 over 4,096 positions, limit 0.05 in Fast (the mixers in 16-bit floats in both columns; measured before
-the two changes above, which keep the bits). One token at a time moves most:
+The KL against f32 over 4,096 positions, limit 0.05 in Fast (the mixers in 16-bit floats in both columns; measured
+before the two changes above, which keep the bits). One token at a time moves most:
 
 | KL (same top token) | today's experts | one scale a row |
 |---|---|---|
