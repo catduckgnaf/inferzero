@@ -438,8 +438,12 @@ That property is what every speed change is held to:
   - The load: the slices are cut from the model file and copied at every load, 235 to 296 s here for 47 GiB of
     experts, against about 125 s for the stages' own expert caches.
   - Failsafes: `ARC_EXPERT_SPLIT_FAULT_TEST=throw` ends the request with the reason; `=hang` with `ARC_TP_TIMEOUT=5`
-    ends it after 5 s ("no answer within 5 s from GPU 3"). Precise mode (two-pass activations) and Qwen4 each say one
-    line at load and run as without the switch.
+    ends it after 5 s ("no answer within 5 s from GPU 3"). Qwen4 says one line at load and runs as without the
+    switch.
+  - Precise mode (two-pass activations: the residual's rows and scales go to the workers as well), 128 tokens after the
+    code prompt, off / on / on / off, median of a step: 35.6, 30.9, 31.0, 35.7 ms; the two runs with the switch gave the
+    same logits bit for bit. KL to the f32 reference, 480 positions, without / with: code 0.00026 / 0.00011, prose
+    0.00004 / 0.00030.
   - Not measured: passes of 2-8 rows (drafting, several chats), the server, images beside it, `tests/test_tool_choice.sh`,
     2,048 positions, a 60K prompt on this build, Windows, other cards.
 - **2026-12-30, a layer split's large dense products over all its GPUs in passes of 1-8 rows, bit for bit, opt-in**

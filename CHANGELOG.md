@@ -10,7 +10,7 @@
   prompt pipeline 861 -> 1,222 tokens/s, with it 2,178 -> 2,172. With `ARC_HYBRID=1` as well, an answer of one row
   a pass gains nothing (48.1 -> 47.2). The results are not the same bit for bit, but the same in every run, and as
   close to the f32 reference as before (KL 0.0027 against 0.0028 on code). The first version takes NemoChonk's experts
-  in MXFP4 in Fast mode: with any other model, weight type or mode the load says one line and runs as without the
+  in MXFP4, in Fast and Precise: with any other model or weight type the load says one line and runs as without the
   switch. The load takes two to three minutes longer here, because the parts are cut from the model file each time. If a
   card fails or does not answer within `ARC_TP_TIMEOUT`, the request fails and the model has to be loaded again.
 - **Qwen4 in Balanced, the default mode, writes faster once a chat is longer than 2,048 tokens.** The attention of one
