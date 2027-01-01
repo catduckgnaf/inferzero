@@ -416,6 +416,8 @@ $overrides["MOE_ONE"] = "on in Qwen4's fast mode on a B580 and a B60, in its pre
   "as on the cards of the same lanes, else opt-in (KL-checked): the speed and KL on " +
   "each GPU kind decide"
 $overrides["MOE_ONE_RES"] = "with ARC_MOE_ONE: the experts' matrices that keep their weights' residual"
+$overrides["MOE_ADDR"] = "opt-in, discrete cards (bit for bit: one token's experts' addresses from the GPU's memory " +
+  "or as arguments, not over PCIe): the A770 and the B-series to measure, then the default where it wins"
 $overrides["MOE_ONE_T8"] = "on on Alchemist and the iGPUs with 8-lane XMX since 2026-12-28 (bit for bit; an A770, " +
   "Qwen4 balanced pp4096 +0.8 to +1.4 %); the 16-lane kinds and Xe-LPG to time"
 $overrides["MOE_XM"] = "opt-in (KL-checked): Qwen4's fast mode with one scale a row on 16-lane XMX; a B580 to " +

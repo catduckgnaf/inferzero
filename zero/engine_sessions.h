@@ -1064,6 +1064,10 @@
   cl_mem xt_tab_ = nullptr;  // (a split token's expert-table row on the GPU, ARC_XSPLIT_TAB; layer_moe)
   uint8_t* xt_tab_h_ = nullptr;  // (its host staging, a slot per layer, copied without a wait; layer_moe)
   std::vector<int> xt_hit_h_, xt_miss_h_;
+  // (ARC_MOE_ADDR: the whole expert table in the GPU's memory, engine_stream.h xtab_near; the tile list stream_layer
+  //  read for one token)
+  cl_mem xtab_near_ = nullptr;
+  std::vector<int> stream_tl_;
   int moe_group_ = 0;
   // residual stream of a prompt segment (up to lm_seg_ tokens) for layer-major prefill, and its per-chunk views
   cl_mem x_all_ = nullptr;

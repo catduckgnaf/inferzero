@@ -866,7 +866,8 @@
       cl_kernel k = kernel("ops", "", "ple_gate");
       int e = E, hc = hp.hc_n;
       set_args(k, 0, hc_gate_, hco_, x_, L.ple_nk, L.ple_nq, L.ple_nc, e, hc, eps, hc_xn_, hc_gate_);
-      size_t gws[2] = {256, (size_t)T}, lws[2] = {256, 1};
+      // (a few rows: a work-group a stream, or a row's streams wait for one another with the GPU nearly empty)
+      size_t gws[2] = {(size_t)256 * (T <= 8 ? hc : 1), (size_t)T}, lws[2] = {256, 1};
       run("ple", k, 2, gws, lws);
     }
     // (debug, ARC_DBG_PLE=file: the last row's key, value, streams, gated values and their norms, then the streams

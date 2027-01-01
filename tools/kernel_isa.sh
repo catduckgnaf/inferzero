@@ -42,7 +42,9 @@ asm=$(find "$out" -name ".text.$kern.asm" | head -1)
 #  scratch surface, "load.ugm.d32x32t.a32.ss[a0.2][A-0x10000]", which never says "scratch". Before 2026-12-04 only the
 #  first was counted, so every Xe2 spill read 0: h8r_act -DQ2 on bmg-g21 has 10 of them)
 sc=$(grep -ciE 'scratch|ugm[^;]*\.ss\[' "$asm")  # (grep -c prints 0 and fails on no match: no '|| echo' here)
-ins=$(grep -cE "^\s+\(?[A-Za-z0-9~&|.]*\)?\s*[a-z][a-z0-9_.]* \(" "$asm")
+# (the lines that run without the lanes' mask start with "(W)" in the first column, and inline code with M1_NM is all
+#  such lines: until 2027-01-01 only indented lines were counted, 1,723 of h8r_decode16's 4,181)
+ins=$(sed -E 's/^\s*(\([^)]*\))?\s*//' "$asm" | grep -E '^[a-z][A-Za-z0-9_.]*(\s|$)' | grep -cvE '^illegal')
 spl=$(printf '%s\n' "$log" | grep -ioE "allocated [0-9]+ regs and spilled[^,;]*" | head -1)
 # (the split DPAS, dpasw, works on a fused EU pair only: a kernel whose .ze_info says require_disable_eufusion runs
 #  without the pair, and each sub-group gets its own four activation rows twice: wrong results. The compiler sets it

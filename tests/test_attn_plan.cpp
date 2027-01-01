@@ -442,6 +442,19 @@ int main() {
     }
     check(def == 1 && got[0] == 0 && got[1] == 1 && got[2] == 2,
           std::string("QSA's decode split, ") + hw.what + ": default " + std::to_string(def));
+    // (the f16 window's keys a split, 2026-12-29: 32 by default on every kind; 0 one split, others rounded up)
+    const std::pair<const char*, int> rks[] = {{"", 32}, {"rk=0", 0}, {"rk=16", 16}, {"rk=33", 64}, {"rk=999", 128}};
+    for (const auto& [plan, want] : rks) {
+      Sw s;
+      s.plan = plan;
+      const int rk = gemm::plan_attention(in, env_of(s)).rk;
+      check(rk == want, std::string("the f16 window's split, ") + hw.what + ", '" + plan + "': " + std::to_string(rk));
+      gemm::AttnIn fn = in;
+      fn.flash_next = true;
+      const int own = gemm::plan_attention(fn, env_of(s)).rk;
+      check(own == (*plan ? want : gemm::kind_entry(in.kind).attn.dec_rk_fn),
+            std::string("... Flash Next's, ") + hw.what + ", '" + plan + "': " + std::to_string(own));
+    }
     // (attn_fxq for the sparse masks' prompt chunks, 2026-12-16: off by default but for Qwen4 on the B-series, and on
     //  Lunar and Panther Lake since 2026-12-26; qfx=1 on, 0 off; any other value left out)
     Sw f, g, h;

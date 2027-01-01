@@ -2,12 +2,44 @@
 
 ## Unreleased
 
+- **Files with 16-bit weights load faster and with less RAM** (reported by manoreken2, #131). The engine turns such
+  matrices into 8 bits while loading, and the output head was first written out whole as floats: 2.65 GB for
+  DeepSeek-V4.1's. It now goes 1,024 rows at a time, and every such matrix is written straight where it stays. On an
+  A770, Xiaomi-OCR (BF16) loads in 2.46 instead of 2.85 s with at most 334 instead of 1,301 MB of RAM. The same weights
+  byte for byte. Files whose weights the GPU reads as they are load as before.
+- **Qwen4 and Flash Next: two small savings, the answers the same bit for bit.** A prompt's sparse attention no longer
+  scores blocks of text that none of its rows can look at: on a B580 that step takes 2.1 instead of 5.5 ms of a
+  4K prompt's first 16 layers (an A770: 3.3 instead of 6.9), and a 16K prompt runs 0.6 % faster there; on the A770 the
+  whole prompt is level. And the gate of the n-gram block uses more of the GPU for each written token: 1.0 instead of
+  2.4 ms over 64 tokens on the B580, 2.4 instead of 4.3 on the A770, which makes the first 16 layers write 0.5 % and
+  about 0.3 % faster. On for every GPU; these two have been timed.
+- **Qwen4 in Balanced, the default mode, writes faster once a chat is longer than 2,048 tokens.** The attention of one
+  token read the newest keys, up to 128 kept in 16-bit floats, in a single piece for each group of heads. They are now
+  shared out 32 at a time, and the older keys are shared over the ones the token really looks at (that part by lact-lab,
+  #317). On a B580 this step takes 30 instead of 167 microseconds a layer, and the whole model writes 56.2 instead of
+  52.2 tokens/s with UD-IQ4_XS; on an A770 it takes 60 instead of 277, and the first 24 of the 40 layers run 12 %
+  faster. The answers stay about as exact (KL on the B580 0.0069 instead of 0.0073 on prose, 0.0078 instead of 0.0081 on
+  code; on the A770 0.0075 instead of 0.0076 and 0.0077 instead of 0.0072), though not the same bit for bit. On for
+  every GPU; the B580 and the A770 have been timed. Flash Next stays as it was until its accuracy with this is
+  measured (`ARC_ATTN_PLAN=rk=32` turns it on). Fast, Precise and servers with several chats at once are as they were.
+- **Qwen4 files with IQ3_S experts: more exact prompts.** Since 2026.12.24.01 the prompt's expert product rounded
+  IQ3_S weights about four times too coarsely (they used 31 of 127 steps). The rounding error's power falls to a 14th;
+  on a B580, Fast, the KL goes from 0.0186 to 0.0165 on prose and from 0.0191 to 0.0159 on code. The speed does not
+  change. Only prompt chunks of 1,280 tokens or more had it (2,048 on iGPUs without XMX), not shorter ones and not
+  generation. It concerns Qwen4 on the GPUs where one scale a row is the default: B580, B60, Pro B50, 140V / 130V,
+  B390 and iGPUs without XMX in every mode, the A-series and the 140T / 130T in Balanced and Precise. Also any model
+  with `ARC_MOE_ONE=1`.
 - **Nemotron on Arc cards: long prompts faster, the answers unchanged.** Not every layer of this model has experts, and
   a prompt read a layer's missing experts ahead only when the very next layer had some. It now looks for the next layer
   that has them. Nemotron Cascade 3 IQ4_XS on a B580, prompts of 4,096 tokens: the first after a load 843 -> 1,526
   tok/s, later ones 1,355 -> 1,735; on an A770 610 -> 772 and 800 -> 810. NemoChonk on the B580: 295 -> 309 and
   385 -> 397; on the A770 311 -> 337, but later prompts 359 -> 353. On for the A-series, the B-series and the
   iGPUs with XMX (these not timed); `ARC_XPF_NEXT=0` turns it off.
+
+- **Windows: stopping a server while it still loads no longer ends in an error, and waits as it should.** The start that
+  waited for that server removed its state file first; the stop then failed on the missing file, before its wait for
+  the old server to end and its GPU memory to be freed (CNBFTSDE, #123). A server started right after could load beside
+  that memory. The log's line on the filled expert cache now also says how much of the time went into reading the SSD.
 
 ## 2026-12-31: released as 2026.12.31.02
 

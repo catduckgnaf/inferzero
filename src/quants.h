@@ -441,19 +441,23 @@ inline void repack_rows(uint32_t type, const uint8_t* data, int K, int n0, int N
   }
 }
 
-// Quantizes f32 rows [N][K] to GGUF Q8_0 blocks (so small f32 matrices can use the int8 GEMM path).
-inline std::vector<uint8_t> quantize_rows_q8_0(const float* src, int N, int K) {
-  std::vector<uint8_t> out((size_t)N * (K / 32) * 34);
+// Quantizes f32 rows [N][K] to GGUF Q8_0 blocks (so small f32 matrices can use the int8 GEMM path). The _to forms, here
+// and below, write every byte of the N rows at `out` and read none of them.
+inline void quantize_rows_q8_0_to(uint8_t* out, const float* src, int N, int K) {
   for (size_t b = 0; b < (size_t)N * (K / 32); ++b) {
     const float* v = src + b * 32;
     float amax = 0;
     for (int i = 0; i < 32; ++i) amax = std::fmax(amax, std::fabs(v[i]));
     const float d = amax / 127.0f, inv = d > 0 ? 1.0f / d : 0.0f;
-    uint8_t* blk = out.data() + b * 34;
+    uint8_t* blk = out + b * 34;
     const uint16_t dh = f32_to_fp16(d);
     memcpy(blk, &dh, 2);
     for (int i = 0; i < 32; ++i) blk[2 + i] = (uint8_t)(int8_t)std::lrintf(v[i] * inv);
   }
+}
+inline std::vector<uint8_t> quantize_rows_q8_0(const float* src, int N, int K) {
+  std::vector<uint8_t> out((size_t)N * (K / 32) * 34);
+  quantize_rows_q8_0_to(out.data(), src, N, K);
   return out;
 }
 
@@ -467,15 +471,14 @@ inline void copy_rows_q8_0(const uint8_t* src, int n, int kt, int K, int n0, std
 
 // Quantizes f32 rows [N][K] to GGUF Q4_0 blocks as llama.cpp's quantize_row_q4_0_ref: d = (the value of largest
 // magnitude) / -8, q = min(15, (int)(v / d + 8.5)), element i in the low nibble of byte i, element i + 16 in the high.
-inline std::vector<uint8_t> quantize_rows_q4_0(const float* src, int N, int K) {
-  std::vector<uint8_t> out((size_t)N * (K / 32) * 18);
+inline void quantize_rows_q4_0_to(uint8_t* out, const float* src, int N, int K) {
   for (size_t b = 0; b < (size_t)N * (K / 32); ++b) {
     const float* v = src + b * 32;
     float amax = 0, mx = 0;
     for (int i = 0; i < 32; ++i)
       if (std::fabs(v[i]) > amax) amax = std::fabs(v[i]), mx = v[i];
     const float d = mx / -8.0f, id = d != 0 ? 1.0f / d : 0.0f;
-    uint8_t* blk = out.data() + b * 18;
+    uint8_t* blk = out + b * 18;
     const uint16_t dh = f32_to_fp16(d);
     memcpy(blk, &dh, 2);
     for (int i = 0; i < 16; ++i) {
@@ -483,20 +486,23 @@ inline std::vector<uint8_t> quantize_rows_q4_0(const float* src, int N, int K) {
       blk[2 + i] = (uint8_t)(q0 | (q1 << 4));
     }
   }
+}
+inline std::vector<uint8_t> quantize_rows_q4_0(const float* src, int N, int K) {
+  std::vector<uint8_t> out((size_t)N * (K / 32) * 18);
+  quantize_rows_q4_0_to(out.data(), src, N, K);
   return out;
 }
 
 // rows of K floats to Q5_0 blocks, as ggml's reference: d = the value of largest magnitude / -16, q = x / d + 16.5
 // truncated, at most 31; the fifth bits in qh (bit i: value i), the low four in qs (value j low, j + 16 high)
-inline std::vector<uint8_t> quantize_rows_q5_0(const float* src, int N, int K) {
-  std::vector<uint8_t> out((size_t)N * (K / 32) * 22);
+inline void quantize_rows_q5_0_to(uint8_t* out, const float* src, int N, int K) {
   for (size_t b = 0; b < (size_t)N * (K / 32); ++b) {
     const float* v = src + b * 32;
     float amax = 0, mx = 0;
     for (int i = 0; i < 32; ++i)
       if (std::fabs(v[i]) > amax) amax = std::fabs(v[i]), mx = v[i];
     const float d = mx / -16.0f, id = d != 0 ? 1.0f / d : 0.0f;
-    uint8_t* blk = out.data() + b * 22;
+    uint8_t* blk = out + b * 22;
     const uint16_t dh = f32_to_fp16(d);
     memcpy(blk, &dh, 2);
     uint32_t qh = 0;
@@ -508,6 +514,10 @@ inline std::vector<uint8_t> quantize_rows_q5_0(const float* src, int N, int K) {
     }
     memcpy(blk + 2, &qh, 4);
   }
+}
+inline std::vector<uint8_t> quantize_rows_q5_0(const float* src, int N, int K) {
+  std::vector<uint8_t> out((size_t)N * (K / 32) * 22);
+  quantize_rows_q5_0_to(out.data(), src, N, K);
   return out;
 }
 
@@ -762,20 +772,28 @@ inline void dequant_row(uint32_t type, const uint8_t* row, int K, float* out) {
 // Rows of any type dequant_row reads, as Q8_0, 1,024 rows at a time: the same bytes as decoding the whole matrix and
 // quantizing it (each Q8_0 row stands alone), at a peak of ~1,024 x K floats instead of N x K (a vocab-sized output head
 // of 248,320 x 5,120 was 5.1 GB at once; the Researcher's review, 2026-11-21). row_bytes: the source's bytes a row
-// (to: Q8_0, or Q4_0 for a drafter's float rows)
-inline std::vector<uint8_t> requant_rows(uint32_t to, uint32_t type, const uint8_t* data, size_t row_bytes, int N,
-                                         int K) {
+// (to: Q8_0, or Q4_0 / Q5_0 for a drafter's float rows and the output head). Each piece is written where it stays:
+// every byte of matrix_bytes(to, N, K) at `out`
+inline void requant_rows_to(uint8_t* out, uint32_t to, uint32_t type, const uint8_t* data, size_t row_bytes, int N,
+                            int K) {
   const int R = 1024;
-  const bool q4 = to == GGML_Q4_0;
-  std::vector<uint8_t> out;
-  out.reserve((size_t)N * (K / 32) * (q4 ? 18 : 34));
+  if (to != GGML_Q8_0 && to != GGML_Q4_0 && to != GGML_Q5_0)
+    throw std::runtime_error("requant_rows: Q8_0, Q4_0 or Q5_0");
+  const size_t rb = matrix_bytes(to, 1, K);
   std::vector<float> f((size_t)std::min(N, R) * K);
   for (int n0 = 0; n0 < N; n0 += R) {
     const int n = std::min(R, N - n0);
     for (int r = 0; r < n; ++r) dequant_row(type, data + (size_t)(n0 + r) * row_bytes, K, f.data() + (size_t)r * K);
-    const std::vector<uint8_t> q = q4 ? quantize_rows_q4_0(f.data(), n, K) : quantize_rows_q8_0(f.data(), n, K);
-    out.insert(out.end(), q.begin(), q.end());
+    uint8_t* o = out + (size_t)n0 * rb;
+    if (to == GGML_Q4_0) quantize_rows_q4_0_to(o, f.data(), n, K);
+    else if (to == GGML_Q5_0) quantize_rows_q5_0_to(o, f.data(), n, K);
+    else quantize_rows_q8_0_to(o, f.data(), n, K);
   }
+}
+inline std::vector<uint8_t> requant_rows(uint32_t to, uint32_t type, const uint8_t* data, size_t row_bytes, int N,
+                                         int K) {
+  std::vector<uint8_t> out(matrix_bytes(to, N, K));
+  requant_rows_to(out.data(), to, type, data, row_bytes, N, K);
   return out;
 }
 inline std::vector<uint8_t> requant_rows_q8_0(uint32_t type, const uint8_t* data, size_t row_bytes, int N, int K) {

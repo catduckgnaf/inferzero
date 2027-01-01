@@ -196,6 +196,10 @@ Unit "The models' modes: old switches, saved options, presets, kept choices" (Ge
 Unit "zero-server restart: the options it takes over, and the ones it leaves" (Get-Command powershell).Source @(
   "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
   "tests\test_restart_options.ps1") "test_restart_options: all passed"
+Unit "zero-server stop: its state file already gone, the wait for the old server still done" (
+  Get-Command powershell).Source @(
+  "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+  "tests\test_server_stop.ps1") "test_server_stop: all passed"
 Unit "Inkling 2's DSpark drafter: found next to the model, passed by zero-server (dry runs)" (Get-Command powershell).Source @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tests\test_dspark.ps1") "test_dspark: all passed"
 Unit "The list of ARC_* switches the programs read is current (src/arc_switches.h)" (Get-Command powershell).Source @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tests\test_switch_list.ps1") "is current"
 Unit "Every kernel has a route in docs/routes.md (the migration leaves none behind)" (Get-Command powershell).Source @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tests\test_route_table.ps1") " 0 problem\(s\)"

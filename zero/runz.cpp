@@ -2958,8 +2958,8 @@ static int run_main(int argc, char** argv) {
       if (r == runs - 1)  // (a prompt that read experts under a name of its own: a run without misses is not one)
         zrt::print_launches(prd ? "prompt-misses" : "prompt", (double)pln,
                             std::to_string(bench_pp) + " rows, " + std::to_string(prd) + " experts read");
+      fflush(stdout);  // (a run stopped before its end shows how far it came)
     }
-    fflush(stdout);
     eng.placement_recheck("after the prompt runs");  // (ARC_XPLACE=3 only, issue #123)
     // (--prof: the table is the last prompt pass alone. Profiling stayed on before 2026-12-03, so the plain tokens
     //  below joined the table (a 512 chunk's launches counted with the generated tokens', test_launch_budget's chunk

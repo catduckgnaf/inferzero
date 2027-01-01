@@ -459,7 +459,9 @@ function Stop-Arc {
     if (-not $st -or -not $st.port -or "$($st.port)" -eq "$Port") {
       $p = $(if ($st -and $st.pid) { Get-Process -Id $st.pid -ErrorAction SilentlyContinue })
       if ($p -and $p.ProcessName -eq "serverz") { Stop-One $p; $stopped = $true }
-      Remove-Item $stateFile -Force
+      # (gone already: the start that waited for this server saw it end and removed the file first. As an error it
+      #  ended this function before the wait below, and the next server started beside the old one's memory; #123)
+      Remove-Item -LiteralPath $stateFile -Force -ErrorAction SilentlyContinue
     }
   }
   # a server started by hand on the same port

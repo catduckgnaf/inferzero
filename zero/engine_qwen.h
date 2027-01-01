@@ -487,24 +487,28 @@
     for (int r0 = 0; r0 < T; r0 += 256) {
       const int R = std::min(256, T - r0);
       int rr = r0;
+      // (the blocks its last row sees: no row's selection reads a score past its own. Rows that see no more than they
+      //  may select take all of them and read none)
+      const int seen = (p0 + rr + R) / QR;
+      const size_t sb = (size_t)(seen + 63) / 64 * 64;
       // (ARC_QSA_RT: query rows per qsa_score_rt work-group, each block's keys read once for them; 1 = qsa_score,
       //  one row per work-group. Flash Next 32K prompt: qsa_score 13.8 -> 2.4 s, 131-146 -> 153-154 tok/s, the same
       //  logits)
       static const int qrt_env = getenv("ARC_QSA_RT") ? std::max(1, atoi(getenv("ARC_QSA_RT"))) : 8;
       // (its local q block, qrt x heads x 128 floats, within 32 KB: Xe-LPG has 64 KB of local memory in all)
       const int qrt = std::min(qrt_env, std::max(1, 32768 / (H * hp.qsa_dim * 4)));
-      if (qrt > 1) {
+      if (seen > ntop && qrt > 1) {
         cl_kernel k = kernel("ops", defs + " -DQRT=" + std::to_string(qrt), "qsa_score_rt");
         int RR = R;
         set_args(k, 0, qsa_qx_, L.pk, rr, p0, RR, qsa_sc_, lds);
         if (hw) set_args(k, 7, hw);
-        size_t gws[2] = {(size_t)(lds + 63) / 64 * 64, (size_t)(R + qrt - 1) / qrt}, lws[2] = {64, 1};
+        size_t gws[2] = {sb, (size_t)(R + qrt - 1) / qrt}, lws[2] = {64, 1};
         run("qsa_score", k, 2, gws, lws);
-      } else {
+      } else if (seen > ntop) {
         cl_kernel k = kernel("ops", defs, "qsa_score");
         set_args(k, 0, qsa_qx_, L.pk, rr, p0, qsa_sc_, lds);
         if (hw) set_args(k, 6, hw);
-        size_t gws[2] = {(size_t)(lds + 63) / 64 * 64, (size_t)R}, lws[2] = {64, 1};
+        size_t gws[2] = {sb, (size_t)R}, lws[2] = {64, 1};
         run("qsa_score", k, 2, gws, lws);
       }
       {
@@ -512,7 +516,7 @@
         qsa_listed_ = T <= 8 && qsa_tl_ && attn_plan().qsl && (qmw + 255) / 256 <= 8 && QR <= 16 && 16 % QR == 0;
         if (qsa_listed_ || T > 8 || !qsa_select_par(defs, R, lds, rr, p0, nt, qmw, QR)) {
           // (the scores in local memory, sized for the last row's blocks: QSA_SLMN, qsa_slm_words)
-          const int slmn = qsa_slm_words((p0 + rr + R) / QR);
+          const int slmn = qsa_slm_words(seen);
           const std::string sdefs = defs + (qsa_listed_ ? " -DQSA_LIST" : "") + (qsa_scan() ? " -DQSA_SCAN" : "") +
                                     (slmn ? " -DQSA_SLMN=" + std::to_string(slmn) : std::string());
           cl_kernel k = kernel("ops", sdefs, "qsa_select");
@@ -578,11 +582,18 @@
     //  the same: bit for bit. Qwen4 35B fast mode, 8K prompt, tg64 18.03 -> 18.24 tok/s)
     const int hs = kv_v4r() ? 1 : attn_hs_for(hpg), nsp = hpg / hs, nsp_s = hpg / attn_hs_for(hpg);
     // (the plan's qsl: the split over the row's seen tiles, qsa_tl_, toward dec_sg sub-groups, at most apart_'s 512
-    //  splits; 0: the earlier key ranges, 32-256 keys a split toward 512 sub-groups)
-    const bool qlist = qsa_listed_ && kv8_win() == 0;
+    //  splits; 0: the earlier key ranges, 32-256 keys a split toward 512 sub-groups. With KV8's f16 ring the last
+    //  splits cover [wstart, p] in f16 while the listed splits cover the int8 tiles below wstart: without QLIST, QSA's
+    //  ~80 % sink / tail keys left most 256-key splits empty on Qwen4 balanced)
+    // (rkeys: the ring's keys a split; wstart is at most kv8_win() keys back: as many splits for every row. 0: the
+    //  earlier form entirely, its key ranges too)
+    const int rkeys = attn_plan().rk, rsplits = rkeys ? (kv8_win() + rkeys - 1) / rkeys : 1;
+    const bool qlist = qsa_listed_ && (kv8_win() == 0 || rkeys > 0);
     cl_kernel kd = kernel("ops", "-cl-intel-256-GRF-per-thread -DHD=" + std::to_string(hd) +
                                      " -DHPG=" + std::to_string(hpg) + " -DHS=" + std::to_string(hs) + " -DTPW=1" +
-                                     sb_opt(hd) + q + (qlist ? " -DQLIST" : "") + kv8_ring_opt(), "attn_decode");
+                                     sb_opt(hd) + q + (qlist ? " -DQLIST" : "") + kv8_ring_opt() +
+                                     (qlist && kv8_ring() > 0 && rkeys ? " -DRING_KEYS=" + std::to_string(rkeys) : ""),
+                          "attn_decode");
     int nn = nh, cp = ctx, w = 0;
     if (qlist && attn_plan().qsl == 2) qsa_list_check(L, T, pos0);
     struct Split {
@@ -600,10 +611,22 @@
         int old_end = p + 1 > W ? ((p + 1 - W + SW - 1) / SW) * SW : 0;
         const int rv = (kv8_ring_from_ + SW - 1) / SW * SW;
         if (rv > old_end) old_end = rv;
-        S = SW;
-        ns = old_end / SW + 1;
-        wsplit = ns - 1;
         wstart = old_end;
+        if (qlist) {
+          const int cap_ns = apart_splits() / 4;
+          int ns_q = 0;
+          if (wstart > 0) {
+            const int lim = std::min(p + 1, wstart);
+            const int tiles = std::min((lim + 15) / 16, hp.qsa_topk / std::max(1, L.qr) + 2), gs = nkv * nsp_s;
+            ns_q = std::clamp((qsa_dec_sg() + gs - 1) / gs, 1, std::max(1, std::min(cap_ns - rsplits, tiles / 2)));
+          }
+          wsplit = ns_q;
+          ns = ns_q + rsplits;
+        } else {
+          S = SW;
+          ns = old_end / SW + 1;
+          wsplit = ns - 1;
+        }
       } else if (qlist) {
         const int tiles = std::min(p / 16 + 1, hp.qsa_topk / std::max(1, L.qr) + 2), gs = nkv * nsp_s;  // (as attn_fa's)
         ns = std::clamp((qsa_dec_sg() + gs - 1) / gs, 1, std::max(1, std::min(512, tiles / 2)));  // (2 tiles a split at least)
@@ -617,11 +640,11 @@
         if (!(split_of(p + rows) == sp)) break;
       int S = sp.S, ns = sp.ns, wsplit = sp.wsplit, wstart = sp.wstart, kstart = 0, pp = p, row = t;
       set_args(kd, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cp, nn, pp, apart_, row, w, kstart, S, qsa_mask_, qmw);
-      if (kv8_ring() > 0) set_args(kd, 16, qrope_, L.kc, L.vc, kv8_ring(), wsplit, wstart);
       if (qlist) {
-        int tls = qsa_tls(ctx);
-        set_args(kd, 16, qsa_tl_, tls, ns);
+        int tls = qsa_tls(ctx), nsq_arg = kv8_ring() > 0 ? std::max(1, wsplit) : ns;
+        set_args(kd, 16, qsa_tl_, tls, nsq_arg);
       }
+      if (kv8_ring() > 0) set_args(kd, qlist ? 19 : 16, qrope_, L.kc, L.vc, kv8_ring(), wsplit, wstart);
       size_t gws[3] = {(size_t)ns * 16, (size_t)(nkv * nsp), (size_t)rows}, lws[3] = {16, (size_t)nsp, 1};
       launch_bytes(attn_bytes(nkv, hd, p + rows, rows, nh, ns), attn_ops(nh, hd, p, rows, hp.qsa_topk));
       v4w_arg(kd, L);

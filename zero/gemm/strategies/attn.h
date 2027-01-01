@@ -26,7 +26,7 @@ const gemm::AttnPlan& attn_plan() const {
     in.hd = hp.head_dim, in.fx_hd = hp.inkling ? 256 : hp.head_dim, in.inkling = hp.inkling;
     in.xmx16 = (cl_.xmx && !cl_.sg8) || (attn_xemu() && !attn_xemu8());
     in.xmx8 = (cl_.xmx && cl_.sg8) || attn_xemu8();
-    in.qwen4 = q4_forms();
+    in.qwen4 = q4_forms(), in.flash_next = mode_kind() == gemm::ModeKind::FlashNext;
     in.qwen3 = hp.qwen3, in.rope_norm = hp.rope_norm, in.gate = hp.attn_gate;
     in.rope_halves = hp.rope_halves;
     in.fx_sized = hp.arch == "nanbeige";
