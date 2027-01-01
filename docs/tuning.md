@@ -1343,6 +1343,13 @@ fastest same-bits forms -6.4 % of a 4K chunk; Inkling 2 -1.5 %.
 - Never a speed to publish, and a form that wins here is timed on the whole model too, where a miss changes which
   kernels run. One GPU, no drafter, not DeepSeek-V4.1 or Inkling 2. `serverz` does not have it.
 
+### Two forms whose answers differ: `runz --bench-fed` (2027-01-02)
+
+- After its prompt, `--bench-pp` feeds the whole model its own greedy tokens. Two forms whose logits differ then write
+  two texts, and with experts read from RAM or the SSD the text decides the misses, so also the tok/s.
+- `--bench-fed` feeds the text's own next tokens instead, the same ones to every form. Compare the misses too: what is
+  left of a difference belongs to the forms and the size of their cache.
+
 ## 18. Switches for tests, debugging and tuning (not user options)
 
 These are read by the engine but are not in the options catalog (`scripts/options.tsv`, [options.md](options.md)).
