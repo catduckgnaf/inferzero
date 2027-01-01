@@ -349,6 +349,17 @@ class Server {
     can_preserve_ = q4_ || nanbeige_ || nemo_ ||
                     (!q38_ && g.get_str("tokenizer.chat_template").find("preserve_thinking") != std::string::npos);
     defaults_.temperature = (float)g.get_float("general.sampling.temp", 1.0);
+    // (ARC_TEMP=x: the temperature of a request that names none, in place of the file's; 0: greedy)
+    if (const char* v = getenv("ARC_TEMP")) {
+      char* end = nullptr;
+      const float x = strtof(v, &end);
+      if (end != v && !*end && x >= 0.0f && x <= 5.0f) {
+        defaults_.temperature = x;
+        LOG_INF("ARC_TEMP: temperature %g for requests that name none\n", (double)x);
+      } else {
+        LOG_WRN("ARC_TEMP=%s is not a temperature from 0 to 5: ignored\n", v);
+      }
+    }
     defaults_.top_p = (float)g.get_float("general.sampling.top_p", 0.95);
     // (NemoChonk's file names a temperature, top_p and min_p and no top_k: none then, -1)
     defaults_.top_k = (int)g.get_int("general.sampling.top_k", e.hp.arch == "nemochonk" ? -1 : 20);

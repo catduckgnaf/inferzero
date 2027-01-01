@@ -298,6 +298,8 @@
   can stand still for seconds. `ARC_PROMPT_YIELD_MS=N` (opt-in) gives them the engine for N ms after each call, and
   `ARC_PROMPT_CALL=N` makes the calls N tokens long while others generate (a multiple of `--chunk` that divides 8192;
   just-in-time weights, or `--split layer` with `ARC_PP_PIPE=1`). The prompt takes longer by the time it gives away; alone it runs as before
+- `ARC_TEMP=x` (0 to 5) sets the temperature of requests that name none, in place of the model file's; 0 is greedy. A
+  request's own `temperature` still wins.
 - Session cache: when a request belongs to another conversation (a new Pi session, or switching back to an older
   one), the server saves the conversation it holds to disk (KV cache, DeltaNet states; `%USERPROFILE%\.inferzero\zero\sessions`)
   and loads a saved one that matches the request, instead of processing its whole prompt again. New conversations

@@ -469,6 +469,7 @@ inline constexpr std::string_view kArcSwitches[] = {
     "ARC_STREAMS_QZ",
     "ARC_STREAM_WIDE",
     "ARC_SYSMAN_VRAM",
+    "ARC_TEMP",
     "ARC_TEST_DRIVER",
     "ARC_TIGHT_SMALL",
     "ARC_TOOL_CONSTRAINT",
