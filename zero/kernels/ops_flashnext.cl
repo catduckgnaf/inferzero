@@ -163,6 +163,8 @@ __kernel void hc_norm_quant(__global float* res, int r0, __global const float* w
 // A router in f32: f32 input rows x [T][K] against BF16 weight rows (Flash Next's precise mode) (the file's own, exact in f32), RT rows x TT tokens
 // per sub-group so that each weight and input load serves several products (one row x one token per sub-group re-reads
 // the weights for every token: 744 ms of a 4K prompt). grid (16 * N / RT, ceil(T / TT)), local (16, 1)
+// (-DGEMV_SWAP, ARC_F32_SWAP, RT = TT = 1, T >= 3: the same sums with token on global id 0 and the row on
+//  global id 1, grid (T, 16 * N), local (1, 16). The one-token routing epilogue and 1-2 rows keep the grid above)
 // -DW_F32: f32 weight rows (a router that is F32 in its file: Qwen4's)
 #ifdef W_F32
 #define GW_T float
@@ -183,7 +185,11 @@ __kernel void hc_norm_quant(__global float* res, int r0, __global const float* w
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void gemv_bf16(__global const float* x, int K, __global const GW_T* w, int N, int T, __global float* out,
                         int ldo MR_ARG) {
+#ifdef GEMV_SWAP
+  const int n0 = get_global_id(1) / 16 * RT, t0 = get_global_id(0) * TT, lane = get_sub_group_local_id();
+#else
   const int n0 = get_global_id(0) / 16 * RT, t0 = get_global_id(1) * TT, lane = get_sub_group_local_id();
+#endif
   float acc[RT][TT];
 #pragma unroll
   for (int r = 0; r < RT; ++r)

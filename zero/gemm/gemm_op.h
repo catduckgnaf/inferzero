@@ -179,6 +179,7 @@ struct F32In {
 struct F32Params {
   int form = 0;        // 0 gemv_bf16, 1 hc_gemm_f32, 2 gemm_f32_x (XMX)
   int rt = 1, tt = 1;  // gemv_bf16: rows and tokens a sub-group (-DRT, -DTT)
+  bool swap = false;   // gemv_bf16: token on global id 0, row on global id 1 (-DGEMV_SWAP, ARC_F32_SWAP)
   int rows = 16;       // hc_gemm_f32: rows a work-group (-DHCF_ROWS, ARC_HCF_ROWS)
   int nb = 1;          // hc_gemm_f32: output columns a work-item (-DHCF_NB, ARC_HCF_NB)
   int lanes = 16;      // gemm_f32_x: DPAS lanes (-DLN) and tokens a sub-group (-DTM)

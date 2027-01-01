@@ -79,6 +79,7 @@ inline constexpr std::string_view kArcSwitches[] = {
     "ARC_EXPERT_SPLIT_FAULT_TEST",
     "ARC_EXPERT_SPLIT_LOG",
     "ARC_EXPERT_SPLIT_SHARES",
+    "ARC_F32_SWAP",
     "ARC_F32_XMX",
     "ARC_F32_XMX_TM",
     "ARC_FAIL_PASS",

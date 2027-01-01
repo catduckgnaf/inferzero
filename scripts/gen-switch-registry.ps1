@@ -94,7 +94,7 @@ $rules = @(
   @('^(GEMM_|IQ3S_TILE|RG_IMUL|W8_MINS|W8SB_|W8_RESIDENT|W8_PARTIAL_GB|W8_FAST|WIDE_ROWS)', 'the prompt GEMMs', 'yes'),
   @('^W8_ROWS$', 'the prompt GEMMs', 'yes'),
   @('^(TIGHT_SMALL|DENSE_FOLD|NO_GU_FLT|NO_QKV_FLT|NO_QZ_FLT|NO_QZAB16|GPREP_GRF|CT$)', 'the prompt GEMMs', 'yes'),
-  @('^(GEMV|GV|HEAD_Q|MT_STACK|NORM_ONE)', 'the generation GEMVs and the head', 'yes'),
+  @('^(GEMV|GV|HEAD_Q|MT_STACK|NORM_ONE|F32_SWAP)', 'the generation GEMVs and the head', 'yes'),
   @('^(ATTN_|FA_|QWEN_DSPLIT|QWEN_DS_S|QWEN_PS|KV8_PRECISE|KV_V4R|KV_V8R|KV_BLK|ROPE_TAB)', 'attention', 'yes'),
   @('^(GDN_|CONV_GRF)', 'DeltaNet', 'yes'),
   @('^(MOE_|TP_RG_GU|NVFP4_FOLD)', 'the experts', 'yes'),
@@ -484,6 +484,8 @@ $overrides["MOE_ROUTE_EPI"] = "the experts' routing in the router's own launch (
   "the default on Alchemist since 2026-12-24; =1 on, =0 off"
 $overrides["MOE_COMBINE"] = "opt-in everywhere (bit for bit, barrier-free 128-GRF vectorized moe_combine with " +
   "sub-group broadcast of inv / sgate): the other kinds to measure, then the default where it wins"
+$overrides["F32_SWAP"] = "opt-in, bit for bit: gemm_router's gemv_bf16 from 3 rows with token and row axes " +
+  "swapped, grid (T, 16 * N), local (1, 16); =1 on, off otherwise"
 $overrides["F32_XMX"] = "KL-checked, not bit for bit: a prompt chunk's f32 products (Qwen4's precise router, its " +
   "PLE block) on XMX in BF16 halves: the default on the B-series since 2026-12-24; =1 on, =0 off; =2 / =3 " +
   "emulated, tests"

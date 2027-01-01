@@ -17,7 +17,7 @@ void linear_f32(const char* name, const gemm::F32In& a, const std::source_locati
   gemm_run(op);
 }
 void run_f32(const char* name, const gemm::F32In& a) {
-  const gemm::Plan p = plan_f32(a);
+  const gemm::Plan p = plan_f32(a, name);
   gemm_check_plan(gemm::OpKind::F32, p, name, nullptr);  // (the layer on: its catalog entry, ARC_GEMM_PLAN's line)
   if (zrt::launch_stats)  // (the activation-bytes budget, gemm_op.h act_bytes_f32)
     gemm::act_bytes_n.fetch_add(gemm::act_bytes_f32(p, (uint64_t)a.K, (uint64_t)a.N, (uint64_t)a.T, (uint64_t)a.Mp),
@@ -29,7 +29,7 @@ void run_f32(const char* name, const gemm::F32In& a) {
 // up to 8 rows (one token: enough sub-groups to keep the reads going; 4 rows gave a router only 68), 4 x 4 beyond (a
 // router's 4K prompt 744 -> 229 ms). The PLE block's rows up to 8 through gemv_bf16 (one read of the rows for all;
 // hc_gemm_f32's 16-row tiles made a generated token ~5 % slower on the laptop), the tiles beyond
-gemm::Plan plan_f32(const gemm::F32In& a) {
+gemm::Plan plan_f32(const gemm::F32In& a, const char* name = nullptr) {
   gemm::Plan p;
   p.route = gemm::Route::F32;
   p.shape = gemm::shape_of(a.T);
@@ -59,6 +59,20 @@ gemm::Plan plan_f32(const gemm::F32In& a) {
     f.form = 0;
     p.why = "gemv_bf16";
     f.rt = f.tt = a.T > 8 ? 4 : 1;
+    // (ARC_F32_SWAP=1: the router's one-row one-token form from 3 rows with token and row axes swapped, the same sums
+    //  bit for bit. Off by default. The one-token routing epilogue and 1-2 rows keep the grid below)
+    static const int swap_on = getenv("ARC_F32_SWAP") ? atoi(getenv("ARC_F32_SWAP")) : 0;
+    if (swap_on != 0 && swap_on != 1) {
+      static std::once_flag bad;
+      std::call_once(bad, [] { zlog::eprintf("inferzero: ARC_F32_SWAP=%d ignored (0 or 1)\n", swap_on); });
+    }
+    f.swap = swap_on == 1 && f.rt == 1 && f.tt == 1 && a.T >= 3 && name && !std::strcmp(name, "gemm_router");
+    if (f.swap) {
+      static std::once_flag said;
+      std::call_once(said, [] {
+        zlog::eprintf("inferzero: ARC_F32_SWAP=1: gemm_router uses the swapped grid (T, 16 * N) from 3 rows\n");
+      });
+    }
   }
   return p;
 }
@@ -69,15 +83,21 @@ void mm_f32(const char* name, const gemm::F32In& a, const gemm::F32Params& f) {
     throw std::logic_error(std::string("gemv_bf16 ") + name + ": an input stride other than K, or silu inputs");
   // (the experts' routing in the epilogue, gemv.h MRouteEpi)
   const bool mr = mroute_.armed && f.rt == 1 && f.tt == 1 && a.T == 1;
+  const bool swap = f.swap && !mr && f.rt == 1 && f.tt == 1;
   cl_kernel k = kernel("ops", "-DRT=" + std::to_string(f.rt) + " -DTT=" + std::to_string(f.tt) +
-                                  (a.wtype == GGML_F32 ? " -DW_F32" : "") +
+                                  (a.wtype == GGML_F32 ? " -DW_F32" : "") + (swap ? " -DGEMV_SWAP" : "") +
                                   (mr ? " -DMROUTE" + mroute_.defs : std::string()),
                        "gemv_bf16");
   int K = a.K, N = a.N, nt = a.T, ld = a.ldc;
   set_args(k, 0, a.in, K, a.w, N, nt, a.C, ld);
   if (mr) mroute_args(k, 7);
-  size_t gws[2] = {(size_t)16 * ((N + f.rt - 1) / f.rt), (size_t)(a.T + f.tt - 1) / f.tt}, lws[2] = {16, 1};
-  run(name, k, 2, gws, lws);
+  if (swap) {
+    size_t gws[2] = {(size_t)a.T, (size_t)16 * ((N + f.rt - 1) / f.rt)}, lws[2] = {1, 16};
+    run(name, k, 2, gws, lws);
+  } else {
+    size_t gws[2] = {(size_t)16 * ((N + f.rt - 1) / f.rt), (size_t)(a.T + f.tt - 1) / f.tt}, lws[2] = {16, 1};
+    run(name, k, 2, gws, lws);
+  }
 }
 // C [Mp][ldc] = in [Mp][ld_in] (K columns; lo_in: silu(in / hc_n) of the first hc_lr, zeros past them) times the exact
 // rows w [N][K] (BF16 or f32), f32 sums: the mixers' f32 GEMMs, and the PLE block's in precise mode. (Moved from
