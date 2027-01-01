@@ -39,7 +39,7 @@ inline int find(const std::vector<int>& h, int tok, int ng, int nmin) {
 // since are the ones that follow there, the next copy reads on from the same place, not from the most recent match:
 // in a file being rewritten the most recent match of 8 tokens is often a line that only looks the same (a replay of
 // 40 edits of this repository's files, 309,190 tokens in a stand-in tokenizer: 91.4 % of the copied drafts accepted
-// without, 98.7 % with; not measured on a GPU).
+// without, 98.7 % with; on GPUs an edit +6 %, code and prose 3-4 % lower: CHANGELOG.md).
 struct Follow {
   int src = -1;  // the last token of the match the last copy used (an index in s), -1: none
   int len = 0;   // L at that lookup

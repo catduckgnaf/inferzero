@@ -1353,7 +1353,7 @@ user's log could not show whether it ran).
 |---|---|
 | `ARC_COPY_DRAFT=1` | copy drafting without `--copy-draft`: drafts copied from an earlier place in the context where the last tokens appear (`zero/engine_drafters.h`) |
 | `ARC_COPY_NGRAM=n` / `ARC_COPY_MIN=m` | copy drafting's match length: the last n tokens (default 8) down to m (default 4) |
-| `ARC_COPY_FOLLOW=1` | copy drafting reads on from the place of its last copy while the tokens written since are the ones that followed there, and searches only when they are not (`src/copy_draft.h`). Opt-in, the same text; not measured on a GPU yet |
+| `ARC_COPY_FOLLOW=1` | copy drafting reads on from the place of its last copy while the tokens written since are the ones that followed there, and searches only when they are not (`src/copy_draft.h`). Opt-in, the same text. NemoChonk on five cards: an edit 128.7 -> 136.8 tok/s, code 84.0 -> 80.5, prose 65.1 -> 63.1 |
 | `ARC_QSA_ALWAYS=1` | QSA's sparse attention even where every row sees all its blocks (a test of the sparse path) |
 | `ARC_DBG_PLE=file` | Flash Next: the last row's key, value, streams and gated values written to a file, to compare with `tools/ref_forward REF_DBG_PLE` |
 | `ARC_WDDM_BUDGET_TEST=A,B` | a test, an integrated GPU on Windows: the budget taken as A GiB before the expert cache is allocated and as B once it is filled, so the cache's give-back runs with RAM to spare |
