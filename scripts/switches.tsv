@@ -562,6 +562,7 @@ ARC_XPREDICT_MIN	the expert cache and its file	no	kind	stays with ARC_XPREDICT: 
 ARC_XRAM_FILL	the expert cache and its file	no	kind	registry row
 ARC_XRAM_GB	the expert cache and its file	no	kind,userdoc	stays: a user option
 ARC_XRAM_PLAIN	the expert cache and its file	no	docs	opt-in until manoreken2 measures it on four B60s (#131, 2026-12-25)
+ARC_XREAD_THREADS	the expert cache and its file	no	kind	registry row
 ARC_XSPLIT	the expert cache and its file	no	kind	registry row
 ARC_XSPLIT_TAB	the expert cache and its file	no	kind	registry row
 ARC_XSPLIT_TP	the expert cache and its file	no	docs	stays hidden: test / log / profile
