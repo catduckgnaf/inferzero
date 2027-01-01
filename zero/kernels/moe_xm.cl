@@ -407,12 +407,24 @@ typedef int8 acc_t; typedef ushort8 act_t;
 #elif defined(XM_GU)
 // gate and up: g, u [slot][2][NN] floats, the sums alone (xm_dn1 makes the activation). act [token][KK] int8, fa its
 // scales by token. An item is 16 rows of the gate or of the up. grid (threads * 16), local (16 * threads a group)
+// -DXM_HALF (few items for the GPU's threads): two threads take an item, each half of its inputs, and add their sums,
+// whole numbers, in local memory: the same bits. An even number of threads a group, two or more for each item
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void xm_gu1(__global const ulong* xaddr, int xo0, int xo1, __global const int* tiles,
     __global const uchar* act, __global float* out,
                      __global const float* fa, __global const int* stok, __global const ushort* xs) {
-  const int step = get_num_sub_groups() * get_num_groups(0);
+#ifdef XM_HALF
+  __local uint hs[32 * TMX * 16];
+  const int pr = get_sub_group_id() / 2, hf = get_sub_group_id() % 2, t0 = hf * (KK / 128), t1 = t0 + KK / 128;
+  const int vi = get_group_id(0) + pr * get_num_groups(0);
+  const bool on = vi < tiles[0] * 2 * (NN / 16);
+  acc_t s = 0;
+  float fx[TMX];
+  if (on) {
+#else
+  const int step = get_num_sub_groups() * get_num_groups(0), t0 = 0, t1 = KK / 64;
   for (int vi = get_group_id(0) + get_sub_group_id() * get_num_groups(0); vi < tiles[0] * 2 * (NN / 16); vi += step) {
+#endif
     const int ti = vi / (2 * (NN / 16)), b = vi % (2 * (NN / 16)), pt = b / (NN / 16), r = b % (NN / 16);
     __global const int* tl = tiles + 1 + 3 * ti;
     const int e = tl[0], r0 = tl[1], nr = tl[2];
@@ -428,25 +440,43 @@ __kernel void xm_gu1(__global const ulong* xaddr, int xo0, int xo1, __global con
     hdr_t h = 0, n;
     acc_t ac;
     float d = 0;
-    int x = 0, xq = SBQ;
+    int x = t0 / 4 * SBD, xq = x + SBQ;
     XM_2D1(n, p, x, HDW_) XM_2D1(raw, p, xq, 8)
     XM_DEF1(w)
     XM_ZEROS(ac)
     act_t a0, a1;
 #define XM_IN(t) _Pragma("unroll") for (int i = 0; i < TMX; ++i) { const ushort2 v = \
     intel_sub_group_block_read_us2(ar[i] + (t) * 32); ((ushort*)&a0)[i] = v.x, ((ushort*)&a1)[i] = v.y; }
-    XM_IN(0)
-    __attribute__((opencl_unroll_hint(1))) for (int t = 0; t < KK / 64; ++t) {
+    XM_IN(t0)
+    __attribute__((opencl_unroll_hint(1))) for (int t = t0; t < t1; ++t) {
       const int i2 = 2 * (t & 3);
-      if (i2 == 0) { h = n, d = xm_d(h) * ia, x += SBD; XM_2D1(n, p, x, HDW_) }
+      // (the reads ahead stop at the last block: the item's own again, not what lies behind the matrix)
+      if (i2 == 0) { h = n, d = xm_d(h) * ia, x = min(x + SBD, (t1 / 4 - 1) * SBD); XM_2D1(n, p, x, HDW_) }
       XM_DEC0(w, raw, h, d, i2)
       XM_MULS(ac, a0, w)
       XM_DEC1(w, raw, h, d, i2 + 1)
-      xq += i2 == 6 ? 8 + SBQ : 8;
+      xq += t + 1 == t1 ? 0 : i2 == 6 ? 8 + SBQ : 8;
       XM_2D(raw, p, xq, 8)
       XM_MULS(ac, a1, w)
-      XM_IN(min(t + 1, KK / 64 - 1))
+      XM_IN(min(t + 1, t1 - 1))
     }
+#ifdef XM_HALF
+    XM_COPY(s, ac)
+    _Pragma("unroll") for (int i = 0; i < TMX; ++i) fx[i] = xa * f[i];
+    if (hf) _Pragma("unroll") for (int i = 0; i < TMX; ++i)
+      intel_sub_group_block_write(hs + (pr * TMX + i) * 16, as_uint(((int*)&s)[i]));
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (on && !hf) {
+    const int ti = vi / (2 * (NN / 16)), b = vi % (2 * (NN / 16)), r0 = tiles[2 + 3 * ti], nr = tiles[3 + 3 * ti];
+    _Pragma("unroll") for (int i = 0; i < min(TMX, nr); ++i) {
+      const int v = ((int*)&s)[i] + as_int(intel_sub_group_block_read(hs + (pr * TMX + i) * 16));
+      intel_sub_group_block_write((__global uint*)out + (size_t)(r0 + i) * 2 * NN + b * 16,
+                                  as_uint(convert_float(v) * fx[i]));
+    }
+  }
+}
+#else
     acc_t s;
     XM_COPY(s, ac)
     _Pragma("unroll") for (int i = 0; i < TMX; ++i)
@@ -454,6 +484,7 @@ __kernel void xm_gu1(__global const ulong* xaddr, int xo0, int xo1, __global con
           as_uint(convert_float(((int*)&s)[i]) * (xa * f[i])));
   }
 }
+#endif
 #else
 // the down projection: gu [slot][2][KK] floats, h = silu(gate) up in int8 with one scale made by each item itself; out
 // [slot][NN] floats times the slots' weights. An item is 32 rows

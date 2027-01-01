@@ -78,7 +78,7 @@
     try {  // (every kernel a turned layer can need, built before a record is turned)
       for (const char* d : {"-DXM_ROWS -DXM_PL -DXM_GU", "-DXM_ROWS -DXM_PL"}) xm_kernel("xm_rows", d);
       for (int T : {1, 2, 4, 8}) {
-        xm_kernel("xm_gu1", "-DXM_GU" + xm_tmx(T), false);
+        xm_kernel("xm_gu1", xm_gu1_defs(T), false);
         xm_kernel("xm_dn1", xm_tmx(T), T > 2);
       }
       xm_kernel("xm_quant1", "-DXM_SMALL", false);
@@ -136,6 +136,12 @@
     const ProfX p = prof_x(8);
     if (p.known) launch_bytes(p.experts * part + p.slots * 8192ull);
   }
+  // (an item is 16 rows of an expert's gate or up. At one row a B580 has 1,280 threads for 512 items: then two threads
+  //  an item, each half of its inputs)
+  std::string xm_gu1_defs(int T) const {
+    const size_t items = (size_t)T * hp.n_expert_used * 2 * hp.n_ff_exp / 16;
+    return "-DXM_GU" + xm_tmx(T) + (items <= xm_groups() * 32 ? " -DXM_HALF" : "");
+  }
   void moe_xm_gu1(const Layer& L, int T, cl_mem tiles, cl_mem xtab) {
     xm_rows(L);
     cl_mem fs = from(xm_a1_, 8 * (size_t)hp.n_embd);
@@ -145,7 +151,7 @@
       size_t gws[2] = {64, (size_t)T}, lws[2] = {64, 1};
       run("moe_quant", k, 2, gws, lws);
     }
-    cl_kernel k = xm_kernel("xm_gu1", "-DXM_GU" + xm_tmx(T), false);
+    cl_kernel k = xm_kernel("xm_gu1", xm_gu1_defs(T), false);
     const int o0 = xoff(L, 0), o1 = xoff(L, 1);
     set_args(k, 0, xtab, o0, o1, tiles, xm_a1_, mh_, fs, stok_, xm_rows_[L.il]);
     size_t gws[1] = {xm_groups() * 1024}, lws[1] = {1024};
