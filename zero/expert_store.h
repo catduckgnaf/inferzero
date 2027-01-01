@@ -20,6 +20,7 @@
 #include "../src/stop_signal.h"  // (Linux: the thread that receives a stop)
 #include "io_beat.h"
 #include "plain_tier.h"
+#include "read_pool.h"
 #include <array>
 #include <immintrin.h>
 #include "tier_free.h"
@@ -537,6 +538,7 @@ struct ExpertStore {
     if (op == 1) throw std::runtime_error("cannot open " + path);
     if (op == 2) throw std::runtime_error("cannot create the read events");
     buffered_ = xbuf_forced() == 1;
+    set_read_threads();
   }
   // ARC_XBUF: 1 / 0 force the OS file cache on / off; -1, not set: the engine's rule decides (xbuf_auto)
   static int xbuf_forced() {
@@ -956,8 +958,35 @@ struct ExpertStore {
     plain.copy(c, plain.in);
     for (const auto& m : made) plain.publish(m.first, m.second);
   }
+  // Linux: the reads in flight at once, each on a thread of its own, as a read there returns when it is done: 4, or
+  // one after the other on a hard disk, whose head would go back and forth. ARC_XREAD_THREADS=N: 1 to kQD. Windows
+  // has kQD in flight whatever this says
+  int read_threads_ = 1;
+  void set_read_threads() {
+#ifndef _WIN32
+    static const char* const e = getenv("ARC_XREAD_THREADS");
+    read_threads_ = e && *e ? std::clamp(atoi(e), 1, (int)kQD) : af_.on_hard_disk() ? 1 : 4;
+#endif
+  }
   void read_ssd(const std::vector<Req>& reqs, Slot* slots) {
     if (reqs.empty()) return;
+    if (read_threads_ > 1) {
+      pool_.run(reqs.size(), read_threads_ - 1, [&](size_t i, int w) {
+        const Req& r = reqs[i];
+        const LayerInfo& L = layers[r.layer];
+        const int s = w ? w : slots[0].id;  // (a caller's own slot is 0 or kQD, a thread's between them)
+        if (af_.start(s, r.dst, (uint32_t)L.rec, L.off + (uint64_t)r.expert * L.rec) && af_.finish(s)) {
+          bytes_read += L.rec;
+        } else {
+          const std::string why = "expert read failed (" + std::to_string(af_.error(s)) + ")";
+          if (!zero_failed) throw ExpertReadError(why);
+          zero_record(r, why);
+        }
+        g_expert_reads_done.fetch_add(1, std::memory_order_relaxed);
+      });
+      reads += reqs.size();
+      return;
+    }
     size_t next = 0, done = 0;
     int busy = 0;
     size_t of[2 * kQD] = {};  // (slot -> the request it reads)
@@ -1052,6 +1081,7 @@ struct ExpertStore {
   static constexpr int kQD = 16;
   Slot slots_[2 * kQD] = {};
   plat::AsyncFile af_;  // (the expert file, unbuffered or, ARC_XBUF, through the OS file cache; slots_[i] reads on its slot i)
+  ReadPool pool_;       // (ARC_XREAD_THREADS: its threads read on af_'s slots 1 to kQD - 1; gone before af_ is)
   bool buffered_ = false;  // (af_ opened through the OS file cache: ARC_XBUF, or the engine's rule)
 
   struct Header {

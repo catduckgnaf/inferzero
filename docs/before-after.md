@@ -80,6 +80,22 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2027-01-02, Linux: four expert reads at once** (`ARC_XREAD_THREADS`; every MoE model whose experts come from the
+  SSD). A read on Linux returns when it is done, and the engine asked for one after the other. Now four threads read,
+  each a record of its own; on a hard disk, by the kernel's `rotational` flag, it stays one. Windows had 16 in flight
+  before and is as it was. A B580, `prd0.0`, Qwen4 UD-IQ4_XS in Fast, an NVMe SSD on PCIe 4.0 x4, logits equal:
+
+  | First prompt after a start | One read | Four |
+  |---|---|---|
+  | 4,096 tokens, mean of 4 runs in turns | 1,262 tok/s | 1,981 tok/s (+57 %) |
+  | 1,024 tokens, the same | 306 tok/s | 450 tok/s (+47 %) |
+  | the cache's fill, 7.65 GB | 5.2 s | 2.7 s |
+
+  - 4,096 tokens with 1 / 2 / 4 / 8 / 16 threads, two runs each: 1,244 / 2,006 / 2,193 / 1,970 / 1,909 tok/s.
+  - Later prompts find their experts in RAM and are as they were. Not timed: other models, a SATA
+    SSD, a network or FUSE drive, btrfs and ZFS (no flag to read on the last four: four threads). A virtual disk may
+    say that it turns: one read then, as before.
+
 - **2027-01-02, the block DeltaNet keeps the state's decay apart from its 16-bit floats, and is the default**
   (`ARC_GDN_XM`; the dense Qwen3.5 / 3.6 / 3.8 in Fast and Balanced, Qwen4 in Balanced, on the B-series and, by
   architecture, the Arc 140V / 130V and B390; the rest keeps the earlier kernels). A block multiplied the
