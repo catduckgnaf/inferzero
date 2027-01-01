@@ -87,6 +87,7 @@ QTYPE 7 of `gemm.cl` (`kGemmQ8M`).
 | `moe_xm.cl` | `moe_side4` | item 7 | ExpertTiles strategy, routing, input and shared down of 2-4 rows (not launched yet) | KL against f32, the B580 | opt-in (`ARC_MOE_XM`) |
 | `moe_xm.cl` | `xm_combine` | item 7 | ExpertTiles strategy, the experts' sum of a chunk | KL against f32, the B580 | opt-in (`ARC_MOE_XM`) |
 | `moe_xm.cl` | `xm_dn1` | item 7 | ExpertTiles strategy, down of 1-8 rows | KL against f32, the B580 | opt-in (`ARC_MOE_XM`) |
+| `moe_xm.cl` | `xm_dn1c` | item 7 | ExpertTiles strategy, down of one row on 16 cores or more | bits against `xm_dn1`, the B580 | opt-in (`ARC_MOE_XM`) |
 | `moe_xm.cl` | `xm_dn4` | item 7 | ExpertTiles strategy, down and sum of 2-4 rows on 8 cores (not launched yet) | KL against f32, the B580 | opt-in (`ARC_MOE_XM`) |
 | `moe_xm.cl` | `xm_gather` | item 7 | ExpertTiles strategy, a chunk's tile inputs (`ARC_MOE_XE=0`) | KL against f32, the B580 | opt-in (`ARC_MOE_XM`) |
 | `moe_xm.cl` | `xm_gu1` | item 7 | ExpertTiles strategy, gate / up of 1-8 rows | KL against f32, the B580 | opt-in (`ARC_MOE_XM`) |
