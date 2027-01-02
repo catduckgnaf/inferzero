@@ -846,7 +846,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     k_tp_add_ = k_tp_pack_ = k_tp_moe_mask_ = k_tp_moe_scatter_ = k_tp_moe_tiles1_ = k_tp_moe_combine_ = nullptr;
     k_tp_moe_combine_vec_ = k_tp_half_ = k_tp_rs_sum_ = k_tp_rs_add_ = k_tp_rs_add_r_ = nullptr;
     for (cl_program p : progs_) clReleaseProgram(p);
-    if (xc_) xc_->gpu_row(-1, nullptr);  // (xt_tab_ goes with the buffers below)
+    if (xc_) xc_->gpu_row(-1, nullptr), xc_->gpu_table(nullptr);  // (xt_tab_, xtab_near_ go with the buffers below)
     for (auto it = mems_.rbegin(); it != mems_.rend(); ++it)  // sub-buffers (created later) before their parents
       if (*it) clReleaseMemObject(*it);
     // (weights in host memory, plan_tight; the expert lists' and the CPU experts' host buffers: in this GPU's context)
@@ -1140,12 +1140,15 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       opt.slots = 1;
     }
     if (opt.slots > 1) add_slots(opt.slots);  // (before the expert cache takes what is left)
+    if (stream_ && opt.dry) gpu_bytes += xm_plan_ = moe_xm_plan_bytes();  // (a load has them by now, expert_xm.h)
     w8_part_auto();  // (ARC_W8_PARTIAL_GB=auto: resident W8 in the room the context left, engine_load.h)
     if (xc_) {
       lm_late_step(*xc_);
       size_expert_cache();
     } else if (stream_ && opt.dry && opt.plan) {
       plan_expert_cache();  // (the plan calculator: the same steps on a cache that is only planned, engine_stream.h)
+    } else if (xm_plan_) {  // (--ctx auto's dry load)
+      moe_xm_plan_by_room();
     }
     moe_w8_cache_init();  // (ARC_MOE_W8_CACHE_GB: decoded W8 expert groups in the room left after the expert cache)
     note_load_memory();

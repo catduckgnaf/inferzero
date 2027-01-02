@@ -140,7 +140,10 @@
     //  and moe_gemm read the scan's tstart. Not on a split model, which masks between the three)
     static const bool rows_on = !getenv("ARC_MOE_ROUTE_ROWS") || atoi(getenv("ARC_MOE_ROUTE_ROWS")) != 0;
     const bool route_rows = rows_on && T >= 2 && T <= 8 && (xt || tm <= 8) && !q2g && ex.rg_tm == 16 && !tp_moe();
+    if (pre) xm_in_ = false;
     if (!pre || mroute_.ran) {  // (routed: an earlier step, or in the router's launch)
+    } else if (T == 1 && !q2g && xt) {  // (ARC_MOE_XM: with the experts' input beside it, expert_xm.h)
+      moe_xm_route1(rl);
     } else if (T == 1 && !q2g) {  // one token: its NU experts are the tiles
       cl_kernel k = kernel("moe", defs, "moe_route1");
       set_args(k, 0, rl, sgate_, mtiles_, stok_, swt_, minv_);
@@ -312,6 +315,12 @@
       if (skip_x) xc_->skip_layer(L.il, T * NU);  // (each row's experts: which rows share one is not read)
       if (skip_x && T == 1 && xc_->xhost()) xhost_record(L.il, NU);
     }
+    // (ARC_MOE_ADDR: the table from the GPU's memory, or this token's experts as the kernels' arguments; expert.h)
+    if (skip_x && T <= 8 && (moe_addr() & 1) && !xc_->xhost() && !ex.use_gemm && L.il >= 0 && L.il < xc_->NL)
+      xtab_l = xtab_near(L.il);
+    // (pre: ARC_MOE_SEG's third step reads no list of its own, so stream_tl_ would be another layer's)
+    bool xd_on = (moe_addr() & 2) && xc_ && !skip_x && pre && T == 1 && NU <= 8 && hp.moe_std && !ex.use_gemm &&
+                 !tp_moe();
     std::vector<std::pair<int, int>> xmiss;  // (ARC_XCPU: the misses (expert, slot) the CPU computes, zero/cpu/engine_xcpu.h)
     bool hits_early = false;  // (the split's hits queued right after the routing read, below)
     gap_on_ = false;  // (set by the split path's read below; not left over from a layer that threw)
@@ -371,6 +380,7 @@
         xt_miss_h_.swap(all);
         xt_hit_h_.assign(1, 0);
       }
+      xd_on = xd_on && expert_args_fit(xt_hit_h_) && expert_args_fit(xt_miss_h_);  // (else the lists are copied)
       const int nh = xt_hit_h_[0], ng = xt_miss_h_[0];
       // (2026-11-22, #57: the two lists through host memory of their own, copied without a wait. Each blocking write
       //  waited twice (clrt.h's shared bounce buffer), four host waits a split layer: with ARC_XCPU=1 on a B60, ~2 s of
@@ -384,6 +394,7 @@
           xt_miss_ = buf(nb);
         }
         static const bool list_sync = getenv("ARC_XLIST_SYNC") && atoi(getenv("ARC_XLIST_SYNC")) != 0;
+        if (xd_on) return;  // (the kernels take the lists as arguments)
         if (list_sync) {
           CL_CHECK(clEnqueueWriteBuffer(cl_.queue, xt_hit_, CL_TRUE, 0, xt_hit_h_.size() * 4, xt_hit_h_.data(), 0,
                                         nullptr, nullptr));
@@ -413,9 +424,13 @@
         xc_->hits_launch(L.il, xt_hit_h_);  // (what shrink() keeps if one of these launches runs out of memory)
         write_lists();
         gap_end(0);  // (the hits' kernels before the misses' reads, or the CPU's)
-        experts("moe_gateup", ep, gemm::Route::ExpertSmall, [&] { mm_expert_small_gu(L, ex_for(nh), T, Mp, xt_hit_, xtab_l); });
+        experts("moe_gateup", ep, gemm::Route::ExpertSmall, [&] {
+          mm_expert_small_gu(L, ex_for(nh), T, Mp, xt_hit_, xtab_l, nullptr, nullptr, 0, xd_on ? &xt_hit_h_ : nullptr);
+        });
         quant_h();
-        experts("moe_down", ep, gemm::Route::ExpertSmall, [&] { mm_expert_small_dn(L, ex_for(nh), T, xt_hit_, xtab_l); });
+        experts("moe_down", ep, gemm::Route::ExpertSmall, [&] {
+          mm_expert_small_dn(L, ex_for(nh), T, xt_hit_, xtab_l, xd_on ? &xt_hit_h_ : nullptr);
+        });
         // (flush any recorded batch so the hits' kernels start executing on the GPU while ensure() reads/copies misses)
         if (XCache::copy_overlap_on()) zrt::flush(zrt::D());
         tiles = xt_miss_;
@@ -447,7 +462,10 @@
     //      Linux showed the same race (issue #74: Flash Next with a cold cache, KL against f32 0.88 mean / 10.3 max,
     //      10 of 13 top tokens; with 1: 0.0075 / 0.026, 13 of 13, as ARC_XSPLIT=0). Nothing in it is Alchemist's: the
     //      read is the same on every GPU. (Also no longer computed from the first engine's GPU for all of a split)
-    if (tiles == xt_miss_ && xt_miss_ && xgpu) {  // (no GPU misses left: no kernel reads the table)
+    // (ARC_MOE_ADDR bit 2: each launch below takes its addresses itself, after ensure(): no table to race with)
+    const std::vector<int>* const xd =
+        !xd_on ? nullptr : tiles == xt_miss_ && xt_miss_ ? &xt_miss_h_ : tl1.empty() ? &stream_tl_ : &tl1;
+    if (tiles == xt_miss_ && xt_miss_ && xgpu && !xd_on) {  // (no GPU misses left: no kernel reads the table)
       static const int xs_tab = getenv("ARC_XSPLIT_TAB") ? atoi(getenv("ARC_XSPLIT_TAB")) : 1;
       if (xs_tab == 1) {
         const size_t nb = (size_t)hp.n_expert * 8;
@@ -521,14 +539,14 @@
       if (xm) {
         moe_xm_gu(L, T, Mp);
       } else if (xm1) {
-        moe_xm_gu1(L, T, tiles, xtab_l);
+        moe_xm_gu1(L, T, tiles, xtab_l, xd);
       } else if (ex.gu == gemm::Route::ExpertRg) {
         moe_rg(L, 0, Mp, ex);
       } else if (ex.gu == gemm::Route::ExpertGemm) {
         moe_gemm(L, 0, Mp, ex);
       } else if (ex.gu == gemm::Route::ExpertSmall) {
         // (ARC_XCPU: none when the CPU takes all of the layer's experts)
-        if (xgpu) swq_ran = mm_expert_small_gu(L, exs, T, Mp, tiles, xtab_l, &swq, gu, Fs);
+        if (xgpu) swq_ran = mm_expert_small_gu(L, exs, T, Mp, tiles, xtab_l, &swq, gu, Fs, xd);
       } else {
         mm_expert_tile_gu(L, ex, Mp, defs);
       }
@@ -572,13 +590,13 @@
       if (xm) {
         moe_xm_dn(L);
       } else if (xm1) {
-        moe_xm_dn1(L, T, tiles, xtab_l);
+        moe_xm_dn1(L, T, tiles, xtab_l, xd);
       } else if (ex.dn == gemm::Route::ExpertRg) {
         moe_rg(L, 2, Mp, ex);
       } else if (ex.dn == gemm::Route::ExpertGemm) {
         moe_gemm(L, 2, Mp, ex);
       } else if (ex.dn == gemm::Route::ExpertSmall) {
-        if (xgpu) mm_expert_small_dn(L, exs, T, tiles, xtab_l);
+        if (xgpu) mm_expert_small_dn(L, exs, T, tiles, xtab_l, xd);
       } else {
         mm_expert_tile_dn(L, ex, defs);
       }

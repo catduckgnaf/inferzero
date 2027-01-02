@@ -197,6 +197,7 @@ static void report(const std::string& model, const EngineOptions& eo, const Serv
   printf("  RAM tier %.2f GiB%s%s; staging %.0f MiB %s\n", R.ram_tier / G,
          !R.ram_tier ? "" : R.complement ? " (the experts the GPU's cache does not hold)" : " (the experts read first)",
          R.ram_note.c_str(), R.stage / 1048576.0, zrt::plan_as.integrated ? "(the GPU's memory is the RAM)" : "in RAM");
+  if (R.xm_layers) printf("  %d layers' experts with one scale a row (ARC_MOE_XM)\n", R.xm_layers);
   if (!so.plan_trace.empty()) {
     if (so.gpus > 1) printf("  trace: not replayed for a split model (each GPU caches its own experts)\n");
     else replay(so.plan_trace, R, pe.mtp && pe.mtp_block);

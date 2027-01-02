@@ -93,24 +93,24 @@ QTYPE 7 of `gemm.cl` (`kGemmQ8M`).
 | `moe.cl` | `moe_route1` | item 7 | ExpertTiles prologue / epilogue: routing, scan, scatter, combine (every MoE model and the TP shards use them); its body also runs in the router's own launch, `ARC_MOE_ROUTE_EPI` (`-DMROUTE` of `gemv` / `gemv_v` / `gemv_bf16` / `ink_mm_f32_sg`) | golden 35B / Inkling, test_route | old default |
 | `moe.cl` | `moe_silu_mul` | item 7 | ExpertTiles prologue / epilogue: routing, scan, scatter, combine (every MoE model and the TP shards use them); its body also runs in the router's own launch, `ARC_MOE_ROUTE_EPI` (`-DMROUTE` of `gemv` / `gemv_v` / `gemv_bf16` / `ink_mm_f32_sg`) | golden 35B / Inkling, test_route | old default |
 | `moe.cl` | `moe_route_rows` | item 7 | ExpertTiles prologue: the routing, scan and scatter of a check's 2-8 rows in one launch (`ARC_MOE_ROUTE_ROWS`); not on a split model nor with tiles of 16 slots | test_route (the three kernels' ids, weights, slots and tiles) | old default |
+| `moe.cl` | `moe_row_quant` | item 7 | ExpertTiles strategy, the input of 1-8 rows; one token's is made in `moe_route1`'s launch | KL against f32, the B580 | default, 16 lanes; a card only where it and the RAM tier hold every expert (`ARC_MOE_XM`) |
 | `moe.cl` | `moe_scan` | item 7 | ExpertTiles prologue / epilogue: routing, scan, scatter, combine (every MoE model and the TP shards use them) | golden 35B / Inkling, test_route | old default |
 | `moe.cl` | `moe_scatter` | item 7 | ExpertTiles prologue / epilogue: routing, scan, scatter, combine (every MoE model and the TP shards use them) | golden 35B / Inkling, test_route | old default |
 | `moe_one.cl` | `moe_one` | item 7 | ExpertTiles strategy, the experts with one scale a column and a token | KL against f32 (prompt), the B580 | on in Qwen4's fast mode on a B580 and a B60, in its precise modes there and on every Alchemist card with DPAS, else opt-in (`ARC_MOE_ONE`) |
 | `moe_one.cl` | `moe_one_act` | item 7 | ExpertTiles strategy, the experts with one scale a column and a token | KL against f32 (prompt), the B580 | on in Qwen4's fast mode on a B580 and a B60, in its precise modes there and on every Alchemist card with DPAS, else opt-in (`ARC_MOE_ONE`) |
-| `moe_xe.cl` | `xe_mm` | item 7 | ExpertTiles strategy, a tile from its input rows to its outputs | KL against f32, the B580 | opt-in (`ARC_MOE_XM`) |
-| `moe_xe.cl` | `xs_mm` | item 7 | ExpertTiles strategy, the shared expert of a chunk | KL against f32, the B580 | opt-in (`ARC_MOE_XM`) |
-| `moe_xe.cl` | `xs_stage` | item 7 | ExpertTiles strategy, the shared expert's rows at one scale | KL against f32, the B580 | opt-in (`ARC_MOE_XM`) |
-| `moe_xm.cl` | `moe_side4` | item 7 | ExpertTiles strategy, routing, input and shared down of 2-4 rows (not launched yet) | KL against f32, the B580 | opt-in (`ARC_MOE_XM`) |
-| `moe_xm.cl` | `xm_combine` | item 7 | ExpertTiles strategy, the experts' sum of a chunk | KL against f32, the B580 | opt-in (`ARC_MOE_XM`) |
-| `moe_xm.cl` | `xm_dn1` | item 7 | ExpertTiles strategy, down of 1-8 rows | KL against f32, the B580 | opt-in (`ARC_MOE_XM`) |
-| `moe_xm.cl` | `xm_dn4` | item 7 | ExpertTiles strategy, down and sum of 2-4 rows on 8 cores (not launched yet) | KL against f32, the B580 | opt-in (`ARC_MOE_XM`) |
-| `moe_xm.cl` | `xm_gather` | item 7 | ExpertTiles strategy, a chunk's tile inputs (`ARC_MOE_XE=0`) | KL against f32, the B580 | opt-in (`ARC_MOE_XM`) |
-| `moe_xm.cl` | `xm_gu1` | item 7 | ExpertTiles strategy, gate / up of 1-8 rows | KL against f32, the B580 | opt-in (`ARC_MOE_XM`) |
-| `moe_xm.cl` | `xm_mm` | item 7 | ExpertTiles strategy, gate / up or down of a chunk (`ARC_MOE_XE=0`) | KL against f32, the B580 | opt-in (`ARC_MOE_XM`) |
-| `moe_xm.cl` | `xm_quant1` | item 7 | ExpertTiles strategy, the input of 1-8 rows | KL against f32, the B580 | opt-in (`ARC_MOE_XM`) |
-| `moe_xm.cl` | `xm_quant` | item 7 | ExpertTiles strategy, the down's inputs (`ARC_MOE_XE=0`) | KL against f32, the B580 | opt-in (`ARC_MOE_XM`) |
-| `moe_xm.cl` | `xm_rows` | item 7 | ExpertTiles strategy, the weight rows' scales, once an expert | KL against f32, the B580 | opt-in (`ARC_MOE_XM`) |
-| `moe_xm.cl` | `xm_scale` | item 7 | ExpertTiles strategy, a chunk's token scales | KL against f32, the B580 | opt-in (`ARC_MOE_XM`) |
+| `moe_xe.cl` | `xe_mm` | item 7 | ExpertTiles strategy, a tile from its input rows to its outputs | KL against f32, the B580 | default, 16 lanes; a card only where it and the RAM tier hold every expert (`ARC_MOE_XM`) |
+| `moe_xe.cl` | `xs_mm` | item 7 | ExpertTiles strategy, the shared expert of a chunk | KL against f32, the B580 | default, 16 lanes; a card only where it and the RAM tier hold every expert (`ARC_MOE_XM`) |
+| `moe_xe.cl` | `xs_stage` | item 7 | ExpertTiles strategy, the shared expert's rows at one scale | KL against f32, the B580 | default, 16 lanes; a card only where it and the RAM tier hold every expert (`ARC_MOE_XM`) |
+| `moe_xm.cl` | `moe_side4` | item 7 | ExpertTiles strategy, routing, input and shared down of 2-4 rows (not launched yet) | KL against f32, the B580 | not launched |
+| `moe_xm.cl` | `xm_combine` | item 7 | ExpertTiles strategy, the experts' sum of a chunk | KL against f32, the B580 | default, 16 lanes; a card only where it and the RAM tier hold every expert (`ARC_MOE_XM`) |
+| `moe_xm.cl` | `xm_dn1` | item 7 | ExpertTiles strategy, down of 1-8 rows | KL against f32, the B580 | default, 16 lanes; a card only where it and the RAM tier hold every expert (`ARC_MOE_XM`) |
+| `moe_xm.cl` | `xm_dn4` | item 7 | ExpertTiles strategy, down and sum of 2-4 rows on 8 cores (not launched yet) | KL against f32, the B580 | not launched |
+| `moe_xm.cl` | `xm_gather` | item 7 | ExpertTiles strategy, a chunk's tile inputs (`ARC_MOE_XE=0`) | KL against f32, the B580 | opt-in (`ARC_MOE_XE=0`) |
+| `moe_xm.cl` | `xm_gu1` | item 7 | ExpertTiles strategy, gate / up of 1-8 rows | KL against f32, the B580 | default, 16 lanes; a card only where it and the RAM tier hold every expert (`ARC_MOE_XM`) |
+| `moe_xm.cl` | `xm_mm` | item 7 | ExpertTiles strategy, gate / up or down of a chunk (`ARC_MOE_XE=0`) | KL against f32, the B580 | opt-in (`ARC_MOE_XE=0`) |
+| `moe_xm.cl` | `xm_quant` | item 7 | ExpertTiles strategy, the down's inputs (`ARC_MOE_XE=0`) | KL against f32, the B580 | opt-in (`ARC_MOE_XE=0`) |
+| `moe_xm.cl` | `xm_rows` | item 7 | ExpertTiles strategy, the weight rows' scales, once an expert | KL against f32, the B580 | default, 16 lanes; a card only where it and the RAM tier hold every expert (`ARC_MOE_XM`) |
+| `moe_xm.cl` | `xm_scale` | item 7 | ExpertTiles strategy, a chunk's token scales | KL against f32, the B580 | default, 16 lanes; a card only where it and the RAM tier hold every expert (`ARC_MOE_XM`) |
 | `moe_xw8.cl` | `moe_xw8` | item 7 (8-lane XMX: the 140T, Alchemist) | ExpertTiles strategy, the experts' wide tile | contributors (A770, 140T) | old default |
 | `ops.cl` | `conv_state_update` | Phase 2 | the DeltaNet chain (its own kernels, prologue / epilogue around them) | golden | old default |
 | `ops.cl` | `gated_norm_h8r` | Phase 2 | GEMM prologue / epilogue (norm, quantization, rotation) | golden, gemm_check fused forms | old default |

@@ -448,6 +448,40 @@
   bool tier_idle_step();  // (zero/mgpu/engine_pp.h)
   uint64_t ram_tier_cap_bytes() const { return xc_ ? xc_->st.ram_capacity() : 0; }
  private:
+  // A tier that is the cache's complement, beside a cache that holds `cached` bytes of the experts: comp, the experts
+  // left to it, need, with the room to pack them, and to, the size it will have: its own, or what an automatic one
+  // grows to (avail: the RAM free then)
+  struct TierFit {
+    uint64_t comp = 0, need = 0, to = 0, avail = 0;
+  };
+  TierFit tier_fit(XCache& x, uint64_t cached) {
+    ExpertStore& st = x.st;
+    TierFit f;
+    const uint64_t all = x.all_bytes();
+    f.comp = all > cached ? all - cached : 0;
+    if (st.slot()) {  // (the experts left out, at the mean record, each in a slot)
+      uint64_t n = 0;
+      for (uint64_t r : x.lrec) n += r ? (uint64_t)x.nloc() : 0;
+      if (n && all) f.comp = (uint64_t)((double)f.comp / ((double)all / n) * st.slot());
+    }
+    f.need = f.comp + xram::pack_room(f.comp);
+    f.to = st.ram_cap();
+    // (an automatic size short of that grows towards it, 2026-12-17: it starts from half the free RAM before the
+    //  cache's size is known. StealthDrifter's B580 (#133), 12.5 GB free: 6.1 GiB, 7.05 GB read from the SSD a
+    //  request; 8.0 set by hand: 0.22 GB. One GPU: a split's GPUs share the RAM, their sizes come from its own plan)
+    if (tier_auto_ && !tp_on() && opt.pp_size <= 1 && f.to < f.need) {
+      uint64_t nb = 0, nu = 0;
+      const bool win = zrt::video_budget(nb, nu, true) && nb > 0;
+      // (1 byte: Windows has no room left; 0 would be "not known")
+      const uint64_t room =
+          win ? std::max<uint64_t>(1, xram::room(nb, nu, xram_known_mapped(&x), 1, false).per_gpu) : 0;
+      // (4 GiB left free, as the other automatic sizes: the server keeps a prompt in RAM only above 2 GiB free)
+      // (more above what the GPU driver keeps of host memory, xram::grow)
+      f.avail = plat::ram_available_gpu();
+      f.to = xram::grow(f.to, f.need, f.avail, (4ull << 30) + ckpt_reserve(), room, plat::gpu_host_limit());
+    }
+    return f;
+  }
   void fit_tier_to_complement(XCache& x) {
     ExpertStore& st = x.st;
     x.xh_auto_ = false;  // (ARC_XHOST unset: =2 only where the tier is found to hold every expert the cache lacks)
@@ -468,35 +502,13 @@
       }
     }
     if (!st.complement()) return;
-    const uint64_t all = x.all_bytes(), cached = x.cache_real_bytes();
-    uint64_t comp = all > cached ? all - cached : 0;
-    if (st.slot()) {  // (the experts left out, at the mean record, each in a slot)
-      uint64_t n = 0;
-      for (uint64_t r : x.lrec) n += r ? (uint64_t)x.nloc() : 0;
-      if (n && all) comp = (uint64_t)((double)comp / ((double)all / n) * st.slot());
-    }
-    const uint64_t need = comp + xram::pack_room(comp);
-    // (an automatic size short of that grows towards it, 2026-12-17: it starts from half the free RAM before the
-    //  cache's size is known. StealthDrifter's B580 (#133), 12.5 GB free: 6.1 GiB, 7.05 GB read from the SSD a
-    //  request; 8.0 set by hand: 0.22 GB. One GPU: a split's GPUs share the RAM, their sizes come from its own plan)
-    if (tier_auto_ && !tp_on() && opt.pp_size <= 1 && st.ram_cap() < need) {
-      uint64_t nb = 0, nu = 0;
-      const bool win = zrt::video_budget(nb, nu, true) && nb > 0;
-      // (1 byte: Windows has no room left; 0 would be "not known")
-      const uint64_t room =
-          win ? std::max<uint64_t>(1, xram::room(nb, nu, xram_known_mapped(&x), 1, false).per_gpu) : 0;
-      const uint64_t was = st.ram_cap();
-      // (4 GiB left free, as the other automatic sizes: the server keeps a prompt in RAM only above 2 GiB free)
-      // (more above what the GPU driver keeps of host memory, xram::grow)
-      const uint64_t avail = plat::ram_available_gpu();
-      const uint64_t to =
-          xram::grow(was, need, avail, (4ull << 30) + ckpt_reserve(), room, plat::gpu_host_limit());
-      if (to > was) {
-        st.set_ram(to);
-        zlog::eprintf("inferzero: the RAM tier raised from %.1f to %.1f GiB, towards the experts the GPU's cache does "
-                      "not hold (%.1f GiB), leaving the system at least %.1f GiB\n", was / GiB, to / GiB, comp / GiB,
-                      (avail > to ? avail - to : 0) / GiB);
-      }
+    const TierFit f = tier_fit(x, x.cache_real_bytes());
+    const uint64_t comp = f.comp, need = f.need;
+    if (const uint64_t was = st.ram_cap(); f.to > was) {
+      st.set_ram(f.to);
+      zlog::eprintf("inferzero: the RAM tier raised from %.1f to %.1f GiB, towards the experts the GPU's cache does "
+                    "not hold (%.1f GiB), leaving the system at least %.1f GiB\n", was / GiB, f.to / GiB, comp / GiB,
+                    (f.avail > f.to ? f.avail - f.to : 0) / GiB);
     }
     if (tier_auto_ && st.ram_cap() > need) {
       if (say)
@@ -509,8 +521,7 @@
                     "(%.1f GiB) and room to pack them: the rest are read from the SSD\n", st.ram_cap() / GiB,
                     tp_on() ? " a GPU" : "", (need - st.ram_cap()) / GiB, comp / GiB);
     }
-    // (turned records, ARC_MOE_XM: their kernels need every expert's row scales, made on the GPU's copy)
-    x.xh_auto_ = st.turn_rb.empty() && !zrt::integrated() && st.ram_cap() >= need && !gemm_defaults().xhost_auto_off;
+    x.xh_auto_ = !zrt::integrated() && st.ram_cap() >= need && !gemm_defaults().xhost_auto_off;
   }
   // ARC_XBUF not set (2026-11-27, the user: "only when needed then, like in manoreken2's DeepSeek"): the expert file is
   // read through the OS file cache when the GPU's expert cache and the RAM tier cannot hold every expert, and the RAM
@@ -765,6 +776,7 @@
     uint64_t cache = 0, all = 0, stage = 0, ram_tier = 0;
     std::string ram_note;
     bool complement = false, tier_scan = true;  // (the tier's mode: ExpertStore::complement, XCache::tier_scan)
+    int xm_layers = 0;        // (the layers whose experts take one scale a row, ARC_MOE_XM)
     std::vector<uint64_t> lrec;
     int nloc = 0;
     xpools::Plan pools;
@@ -798,7 +810,9 @@
       x.st.set_complement(xtier_complement(x, ram));
     }
     lm_late_step(x);
+    moe_xm_plan_by_room(x);
     plan_.before = gpu_bytes;
+    plan_.xm_layers = xm_plan_ ? moe_xm_layers(x.st) : 0;
     const uint64_t want = std::max<uint64_t>(expert_cache_want(false, x), x.min_bytes());
     // (set_cache's pools and cache_bytes, without their memory: more than two record sizes take the plan's pools)
     plan_.pools = xpools::choose(x.lrec, x.nloc(), want);
@@ -818,6 +832,7 @@
   void size_expert_cache() {
     const double GiB = 1073741824.0;
     const uint64_t all = xc_->all_bytes();
+    moe_turn_by_room();  // (ARC_MOE_XM's default, expert_xm.h; its buffers go first where the rule says no)
     uint64_t want = expert_cache_want(true, *xc_);
     // at least one layer's worth of slots per pool (the experts of a few verification tokens must fit)
     want = std::max<uint64_t>(want, xc_->min_bytes());
@@ -866,6 +881,7 @@
     xc_->st.plain.open();
     tier_fit_free_ram();
     cache_to_budget();  // (an iGPU on Windows: before the lines below, which say what is left)
+    xm_rows_ahead(kXmAll);
     zrt::print_memory();
     // (where the staging counts: a discrete card's in host memory, beside the cache; ARC_XSTAGE_VRAM=1 on the card's)
     const char* stage_at = zrt::integrated()  ? ""
@@ -1319,6 +1335,20 @@
     }
     return s;
   }
+  // Layer il's row of the expert table in the GPU's own memory (ARC_MOE_ADDR bit 1): in host memory every expert launch
+  // reads its addresses over PCIe before its weights. The whole table is written once every expert is cached
+  // (layer_moe's skip_x), and again only when a row has changed, after the kernels before it (XCache::write_table)
+  cl_mem xtab_near(int il) {
+    const size_t ne = hp.n_expert, n = (size_t)(xc_->NL + 1) * ne;  // (+ 1 row: an id of n_expert reads the next one)
+    if (!xtab_near_) {
+      xtab_near_ = buf(n * 8);
+      xc_->gpu_table(xtab_near_->ptr);
+      LOG_INF("inferzero: every expert is cached: the expert table in the GPU's memory (ARC_MOE_ADDR), %zu KiB\n",
+              n * 8 / 1024);
+    }
+    if (!xc_->table_current(il)) xc_->write_table();
+    return from(xtab_near_, il * ne * 8);
+  }
   void stream_layer(Layer& L, int T, bool gemm, const int* tl1 = nullptr) {
     const int NU = hp.n_expert_used;
     const auto h0 = hclk::now();
@@ -1333,6 +1363,7 @@
       // (NU tiles; fewer on a split model's GPU, its experts' only)
       ids.resize((size_t)std::clamp(tl[0], 0, NU));
       for (size_t k = 0; k < ids.size(); ++k) ids[k] = tl[1 + 3 * k];
+      stream_tl_.swap(tl);
     } else {
       CL_CHECK(clEnqueueReadBuffer(cl_.queue, mids_, CL_TRUE, 0, ids.size() * 4, ids.data(), 0, nullptr, nullptr));
     }

@@ -161,7 +161,7 @@
         mh_ = buf(S * F * 4);
         my_ = buf(S * hp.exp_embd() * 4);
       }
-      mhq_ = buf(S * F * (q2_ ? 2 : 1));
+      mhq_ = buf(S * F * (q2_ ? 2 : 1) + xm_past());
       mhsc_ = buf(S * (F / 32) * 4 * (q2_ ? 2 : 1));
       if (q2_) {  // (two-pass mode: the down input's residual at these offsets; the up projection apart from the gate)
         q2m_hq_ = S * F;
