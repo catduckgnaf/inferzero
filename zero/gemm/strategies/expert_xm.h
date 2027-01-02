@@ -12,7 +12,10 @@
 //
 // The records are turned as they are read (ExpertStore::turn), and no other kernel reads a turned record. So
 // moe_turn_setup decides once, before the first record is read and after the XMX check, and a layer it turned takes
-// the kernels here in every pass. The mode is the engine's own (a server's variant is an engine and cache of its own)
+// the kernels here in every pass. The kind's default takes them back where the GPU's cache and the RAM tier do not hold
+// every expert (moe_turn_by_room), before the cache is made, so still before the first record: an expert read from the
+// SSD costs more CPU time here than the kernels save. The choice holds for the run, whatever the cache or the tier give
+// back later. The mode is the engine's own (a server's variant is an engine and cache of its own)
 
   // layer -> its rows' scales, halves: gate and up [NE][2][F], then down [NE][E]
   std::vector<cl_mem> xm_rows_;
@@ -24,6 +27,7 @@
   bool xm_four_ = false;    // (a prompt's tiles in four launches: ARC_MOE_XE=0, or xe_mm spills with this driver)
   bool xe_done_ = false;    // (this chunk's outputs are in my_ already)
   bool xs_done_ = false;    // (msh_ holds halves: moe_xm_combine)
+  uint64_t xm_plan_ = 0;    // (a dry load: the bytes it counts for them, moe_xm_plan_bytes)
 
   bool xm_turned(const Layer& L) const { return xc_ && xc_->st.turned(L.il); }
   // (built with -DXCACHE: the kernels take the experts' addresses from a table, zrt's indirect access)
@@ -40,9 +44,24 @@
   size_t xm_groups() const { return std::max<size_t>(1, zrt::cores64()); }
   size_t xm_rows_dn() const { return (size_t)hp.n_expert * 2 * hp.n_ff_exp * 2; }  // (the down's scales in xm_rows_)
 
-  bool moe_xm_on() const {  // (the kind's default or the switch)
+  static const char* moe_xm_env() {  // (nullptr: not set)
     static const char* const e = getenv("ARC_MOE_XM");
-    return e && *e ? atoi(e) != 0 : gemm_defaults().moe_xm;
+    return e && *e ? e : nullptr;
+  }
+  bool moe_xm_on() const {  // (the kind's default or the switch)
+    return moe_xm_env() ? atoi(moe_xm_env()) != 0 : gemm_defaults().moe_xm;
+  }
+  // The default's rule (ARC_MOE_XM=1: always): the GPU's expert cache, `cache` bytes of it, and the RAM tier hold every
+  // expert. A B580 with UD-IQ4_XS, 44 % of the experts cached: with a tier of 11 GB, which holds the rest, generation
+  // gained 3.2 %, with 4 GB it lost 1.6 to 1.8 % and a 4K prompt 1.7 to 2.2 % (2027-01-02). The tier's size is the one
+  // it will have beside that cache (tier_fit)
+  bool moe_xm_held(XCache& x, uint64_t cache) {
+    cache = std::max<uint64_t>(std::min(cache, x.all_bytes()), x.min_bytes());
+    if (x.share_of(cache) >= 1.0) return true;
+    if (!x.st.ram_cap()) return false;
+    if (!x.st.complement()) return x.st.ram_cap() >= xtier_share(x);
+    const TierFit f = tier_fit(x, x.real_bytes_of(cache));
+    return f.to >= f.need;
   }
   // (why none of this model's experts can take them on this GPU in this mode, nullptr: they can; a dry load, which
   //  checks no XMX, goes by what the GPU says it has)
@@ -76,14 +95,36 @@
   //  behind its rows, alloc_buffers; my_ is four times what its rows take)
   static constexpr size_t kXmPast = 512;
   size_t xm_past() const { return xc_ && !xc_->st.turn_rb.empty() ? kXmPast : 0; }
+  int moe_xm_layers(const ExpertStore& st) const {
+    int n = 0;
+    for (size_t l = 0; l < st.layers.size(); ++l) n += moe_xm_layer(st, l);
+    return n;
+  }
   // What moe_turn_setup will allocate, for a dry load (--ctx auto, --plan-for): 0 where the shared tiles will run
   uint64_t moe_xm_plan_bytes() {
     if (!moe_xm_on() || moe_xm_refused()) return 0;
     XCache x;
     plan_cache_layout(x);
-    uint64_t n = 0;
-    for (size_t l = 0; l < x.st.layers.size(); ++l) n += moe_xm_layer(x.st, l);
+    const uint64_t n = moe_xm_layers(x.st);
     return n ? n * xm_layer_bytes() + xm_ids_bytes() + xm_a1_bytes() + kXmPast : 0;
+  }
+  // ... and the load's own choice by room on a cache that is only planned (x: its layout and its tier), where
+  // moe_turn_by_room makes it: the bytes are not counted where it says no
+  void moe_xm_plan_by_room(XCache& x) {
+    if (!xm_plan_ || moe_xm_env() || moe_xm_held(x, expert_cache_want(false, x))) return;
+    gpu_bytes -= std::exchange(xm_plan_, 0);
+  }
+  void moe_xm_plan_by_room() {
+    if (!xm_plan_ || moe_xm_env()) return;
+    XCache x;
+    plan_cache_layout(x);
+    std::string note;
+    const uint64_t ram = xram_size(x, note);
+    if (ram >= (1ull << 30)) {  // (as plan_expert_cache: the tier's table only)
+      x.st.set_ram(ram);
+      x.st.set_complement(xtier_complement(x, ram));
+    }
+    moe_xm_plan_by_room(x);
   }
   // (these kernels' inline code changes values in place, so none may spill: kernel_spill, clrt.h)
   // told: the driver's answers, for the log
@@ -105,6 +146,8 @@
       return;
     }
     auto& st = xc_->st;
+    // (not even the whole card would do: no kernel is built for it)
+    if (!moe_xm_env() && moe_xm_layers(st) && !moe_xm_held(*xc_, device_mem())) return moe_xm_no_room();
     std::vector<std::array<uint32_t, 3>> rb(st.layers.size(), {0u, 0u, 0u});
     int n = 0;
     for (size_t l = 0; l < st.layers.size(); ++l)
@@ -149,8 +192,27 @@
     xm_ids_ = buf(xm_ids_bytes());
     xm_a1_ = buf(xm_a1_bytes());
     st.turn_rb = std::move(rb);
-    LOG_INF("inferzero: %d layers' experts with one scale a row, their records turned (ARC_MOE_XM)%s\n", n,
-            xm_four_ ? ", a prompt's tiles in four launches (ARC_MOE_XE)" : "");
+  }
+  void moe_xm_no_room() const {
+    LOG_INF("inferzero: the experts keep a scale for every 32 columns: the GPU's cache and the RAM tier (%.1f GiB) do "
+            "not hold all %.1f GiB of them (ARC_MOE_XM=1: one scale a row all the same)\n",
+            xc_->st.ram_cap() / 1073741824.0, xc_->all_bytes() / 1073741824.0);
+  }
+  // The default's choice, once the weights and buffers are there and before the cache takes its room
+  // (size_expert_cache). No: the records stay as in the file and the buffers are free again
+  void moe_turn_by_room() {
+    auto& st = xc_->st;
+    if (st.turn_rb.empty()) return;
+    if (moe_xm_env() || moe_xm_held(*xc_, expert_cache_want(false, *xc_))) {
+      LOG_INF("inferzero: %d layers' experts with one scale a row, their records turned (ARC_MOE_XM)%s\n",
+              moe_xm_layers(st), xm_four_ ? ", a prompt's tiles in four launches (ARC_MOE_XE)" : "");
+      return;
+    }
+    st.turn_rb.clear();
+    for (cl_mem& m : xm_rows_) free_buf(m);
+    xm_rows_.clear(), xm_done_.clear();
+    free_buf(xm_ids_), free_buf(xm_a1_);
+    moe_xm_no_room();
   }
 
   // The scales of this layer's experts that have none yet. kXmUse: before the layer's kernels, its experts in a slot

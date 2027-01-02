@@ -8,9 +8,11 @@
   writing goes from 78.1 to 80.1 tok/s on prose and from 74.8 to 76.5 on code. Less exact than before, within Fast's
   limit of 0.05: KL 0.0177 instead of 0.0153 on prose and 0.0201 instead of 0.0168 on code, one token at a time. Tool
   calls: 216 of 240 right instead of 214. About 60 MB of GPU memory more, taken from the expert cache. On for the
-  B-series and, not timed yet, the Arc 140V / 130V and B390. Only where a file's experts are IQ4_XS and Q4_K: all
-  layers of UD-IQ4_XS, 8 of 40 in UD-IQ3_XXS. Balanced, Precise and split models are as they were. From
-  MarkusSecundus's fork for the Arc 140V (NOTICE); `ARC_MOE_XM=0` turns it off.
+  B-series and, not timed yet, the Arc 140V / 130V and B390, where the GPU's cache and the RAM tier together hold every
+  expert. Where they do not, it stays off and a log line says so: with 11 GB of RAM for the experts writing gained
+  3.2 %, with 4 GB it lost 1.6 to 1.8 %. Only where a file's experts are IQ4_XS and Q4_K: all layers of UD-IQ4_XS, 8 of
+  40 in UD-IQ3_XXS. Balanced, Precise and split models are as they were. From MarkusSecundus's fork for the Arc 140V
+  (NOTICE); `ARC_MOE_XM=0` turns it off, `=1` on whatever the room.
 
 - **Linux: a faster first prompt after a start on MoE models whose experts come from the SSD, +57 % on Qwen4.** Four
   experts are read at once instead of one after the other. On a B580 with Qwen4 UD-IQ4_XS in Fast and an NVMe SSD, the

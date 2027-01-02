@@ -448,6 +448,40 @@
   bool tier_idle_step();  // (zero/mgpu/engine_pp.h)
   uint64_t ram_tier_cap_bytes() const { return xc_ ? xc_->st.ram_capacity() : 0; }
  private:
+  // A tier that is the cache's complement, beside a cache that holds `cached` bytes of the experts: comp, the experts
+  // left to it, need, with the room to pack them, and to, the size it will have: its own, or what an automatic one
+  // grows to (avail: the RAM free then)
+  struct TierFit {
+    uint64_t comp = 0, need = 0, to = 0, avail = 0;
+  };
+  TierFit tier_fit(XCache& x, uint64_t cached) {
+    ExpertStore& st = x.st;
+    TierFit f;
+    const uint64_t all = x.all_bytes();
+    f.comp = all > cached ? all - cached : 0;
+    if (st.slot()) {  // (the experts left out, at the mean record, each in a slot)
+      uint64_t n = 0;
+      for (uint64_t r : x.lrec) n += r ? (uint64_t)x.nloc() : 0;
+      if (n && all) f.comp = (uint64_t)((double)f.comp / ((double)all / n) * st.slot());
+    }
+    f.need = f.comp + xram::pack_room(f.comp);
+    f.to = st.ram_cap();
+    // (an automatic size short of that grows towards it, 2026-12-17: it starts from half the free RAM before the
+    //  cache's size is known. StealthDrifter's B580 (#133), 12.5 GB free: 6.1 GiB, 7.05 GB read from the SSD a
+    //  request; 8.0 set by hand: 0.22 GB. One GPU: a split's GPUs share the RAM, their sizes come from its own plan)
+    if (tier_auto_ && !tp_on() && opt.pp_size <= 1 && f.to < f.need) {
+      uint64_t nb = 0, nu = 0;
+      const bool win = zrt::video_budget(nb, nu, true) && nb > 0;
+      // (1 byte: Windows has no room left; 0 would be "not known")
+      const uint64_t room =
+          win ? std::max<uint64_t>(1, xram::room(nb, nu, xram_known_mapped(&x), 1, false).per_gpu) : 0;
+      // (4 GiB left free, as the other automatic sizes: the server keeps a prompt in RAM only above 2 GiB free)
+      // (more above what the GPU driver keeps of host memory, xram::grow)
+      f.avail = plat::ram_available_gpu();
+      f.to = xram::grow(f.to, f.need, f.avail, (4ull << 30) + ckpt_reserve(), room, plat::gpu_host_limit());
+    }
+    return f;
+  }
   void fit_tier_to_complement(XCache& x) {
     ExpertStore& st = x.st;
     x.xh_auto_ = false;  // (ARC_XHOST unset: =2 only where the tier is found to hold every expert the cache lacks)
@@ -468,35 +502,13 @@
       }
     }
     if (!st.complement()) return;
-    const uint64_t all = x.all_bytes(), cached = x.cache_real_bytes();
-    uint64_t comp = all > cached ? all - cached : 0;
-    if (st.slot()) {  // (the experts left out, at the mean record, each in a slot)
-      uint64_t n = 0;
-      for (uint64_t r : x.lrec) n += r ? (uint64_t)x.nloc() : 0;
-      if (n && all) comp = (uint64_t)((double)comp / ((double)all / n) * st.slot());
-    }
-    const uint64_t need = comp + xram::pack_room(comp);
-    // (an automatic size short of that grows towards it, 2026-12-17: it starts from half the free RAM before the
-    //  cache's size is known. StealthDrifter's B580 (#133), 12.5 GB free: 6.1 GiB, 7.05 GB read from the SSD a
-    //  request; 8.0 set by hand: 0.22 GB. One GPU: a split's GPUs share the RAM, their sizes come from its own plan)
-    if (tier_auto_ && !tp_on() && opt.pp_size <= 1 && st.ram_cap() < need) {
-      uint64_t nb = 0, nu = 0;
-      const bool win = zrt::video_budget(nb, nu, true) && nb > 0;
-      // (1 byte: Windows has no room left; 0 would be "not known")
-      const uint64_t room =
-          win ? std::max<uint64_t>(1, xram::room(nb, nu, xram_known_mapped(&x), 1, false).per_gpu) : 0;
-      const uint64_t was = st.ram_cap();
-      // (4 GiB left free, as the other automatic sizes: the server keeps a prompt in RAM only above 2 GiB free)
-      // (more above what the GPU driver keeps of host memory, xram::grow)
-      const uint64_t avail = plat::ram_available_gpu();
-      const uint64_t to =
-          xram::grow(was, need, avail, (4ull << 30) + ckpt_reserve(), room, plat::gpu_host_limit());
-      if (to > was) {
-        st.set_ram(to);
-        zlog::eprintf("inferzero: the RAM tier raised from %.1f to %.1f GiB, towards the experts the GPU's cache does "
-                      "not hold (%.1f GiB), leaving the system at least %.1f GiB\n", was / GiB, to / GiB, comp / GiB,
-                      (avail > to ? avail - to : 0) / GiB);
-      }
+    const TierFit f = tier_fit(x, x.cache_real_bytes());
+    const uint64_t comp = f.comp, need = f.need;
+    if (const uint64_t was = st.ram_cap(); f.to > was) {
+      st.set_ram(f.to);
+      zlog::eprintf("inferzero: the RAM tier raised from %.1f to %.1f GiB, towards the experts the GPU's cache does "
+                    "not hold (%.1f GiB), leaving the system at least %.1f GiB\n", was / GiB, f.to / GiB, comp / GiB,
+                    (f.avail > f.to ? f.avail - f.to : 0) / GiB);
     }
     if (tier_auto_ && st.ram_cap() > need) {
       if (say)
@@ -764,6 +776,7 @@
     uint64_t cache = 0, all = 0, stage = 0, ram_tier = 0;
     std::string ram_note;
     bool complement = false, tier_scan = true;  // (the tier's mode: ExpertStore::complement, XCache::tier_scan)
+    int xm_layers = 0;        // (the layers whose experts take one scale a row, ARC_MOE_XM)
     std::vector<uint64_t> lrec;
     int nloc = 0;
     xpools::Plan pools;
@@ -797,7 +810,9 @@
       x.st.set_complement(xtier_complement(x, ram));
     }
     lm_late_step(x);
+    moe_xm_plan_by_room(x);
     plan_.before = gpu_bytes;
+    plan_.xm_layers = xm_plan_ ? moe_xm_layers(x.st) : 0;
     const uint64_t want = std::max<uint64_t>(expert_cache_want(false, x), x.min_bytes());
     // (set_cache's pools and cache_bytes, without their memory: more than two record sizes take the plan's pools)
     plan_.pools = xpools::choose(x.lrec, x.nloc(), want);
@@ -817,6 +832,7 @@
   void size_expert_cache() {
     const double GiB = 1073741824.0;
     const uint64_t all = xc_->all_bytes();
+    moe_turn_by_room();  // (ARC_MOE_XM's default, expert_xm.h; its buffers go first where the rule says no)
     uint64_t want = expert_cache_want(true, *xc_);
     // at least one layer's worth of slots per pool (the experts of a few verification tokens must fit)
     want = std::max<uint64_t>(want, xc_->min_bytes());

@@ -1140,13 +1140,15 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       opt.slots = 1;
     }
     if (opt.slots > 1) add_slots(opt.slots);  // (before the expert cache takes what is left)
-    if (stream_ && opt.dry) gpu_bytes += moe_xm_plan_bytes();  // (ARC_MOE_XM: a load has them by now, expert_xm.h)
+    if (stream_ && opt.dry) gpu_bytes += xm_plan_ = moe_xm_plan_bytes();  // (a load has them by now, expert_xm.h)
     w8_part_auto();  // (ARC_W8_PARTIAL_GB=auto: resident W8 in the room the context left, engine_load.h)
     if (xc_) {
       lm_late_step(*xc_);
       size_expert_cache();
     } else if (stream_ && opt.dry && opt.plan) {
       plan_expert_cache();  // (the plan calculator: the same steps on a cache that is only planned, engine_stream.h)
+    } else if (xm_plan_) {  // (--ctx auto's dry load)
+      moe_xm_plan_by_room();
     }
     moe_w8_cache_init();  // (ARC_MOE_W8_CACHE_GB: decoded W8 expert groups in the room left after the expert cache)
     note_load_memory();

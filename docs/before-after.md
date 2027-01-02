@@ -84,8 +84,9 @@ That property is what every speed change is held to:
 
 An expert's products take each input row with one scale, where every token had one for each 32 columns. Fast mode only,
 and only the layers whose experts are IQ4_XS with a Q4_K down: 40 of 40 in UD-IQ4_XS, 8 in UD-IQ3_XXS, none in
-UD-IQ2_XXS. On for the B-series, and by architecture, not timed, the Arc 140V / 130V and B390. An Arc B580, UD-IQ4_XS,
-tok/s, the means of the turns:
+UD-IQ2_XXS. On for the B-series, and by architecture, not timed, the Arc 140V / 130V and B390, where the GPU's expert
+cache and the RAM tier hold every expert (the table after this one). An Arc B580, UD-IQ4_XS, tok/s, the means of the
+turns:
 
 | | Earlier experts | One scale a row |
 |---|---|---|
@@ -97,6 +98,25 @@ tok/s, the means of the turns:
 | the same, code | 74.80 | 76.51 (+2.3 %) |
 | a 4,096-token prompt, a RAM tier of 11 GB | 4,423 | 4,545 (+2.8 %) |
 | UD-IQ3_XXS, a 4,096-token prompt | 4,280 | 4,316 (+0.8 %) |
+
+With less RAM for the experts, 44 % of them in the GPU's cache; generation is 640 tokens, both forms fed the same text,
+each form four times in turns:
+
+| | Earlier experts | One scale a row |
+|---|---|---|
+| a RAM tier of 11 GB, which holds all the rest (`xmd0.0`): generation, prose | 68.21 | 70.38 (+3.2 %) |
+| a 4,096-token prompt, warm, prose | 4,439 | 4,565 (+2.8 %) |
+| 4 GB, the rest read from the SSD, `ARC_XBUF=0` (`xmr0.0`): generation, prose | 51.45 | 50.54 (-1.8 %) |
+| generation, code | 45.54 | 44.83 (-1.6 %) |
+| a 4,096-token prompt, warm, prose | 2,586 | 2,531 (-2.2 %) |
+| the same, code | 2,571 | 2,529 (-1.7 %) |
+| 4 GB and 43 GB of RAM free for the OS file cache (`xmd0.0`): generation, prose | 67.03 | 66.71 (-0.5 %) |
+| a 4,096-token prompt, warm, prose | 3,357 | 3,429 (+2.1 %) |
+
+A record read while a token waits is turned on the CPU first, and the smaller cache misses 1 to 2 % more: 0.6 ms more
+a token with 4 GB, above what the kernels save. So without the switch the load asks once, before the cache is made,
+whether the cache and the tier hold every expert, and says in the log when they do not. `--ctx auto` and `--plan-for`
+decide the same way. An Arc 140V has no RAM tier: its GPU share must hold every expert, 16.25 GiB of UD-IQ4_XS.
 
 - Launches: 775 -> 736 a token, 2,173 -> 1,927 a prompt chunk of 512 tokens with expert misses.
 - The cache holds 37 experts fewer (4,489 -> 4,452, about 60 MB): on the same tokens it misses 2.3 % more on prose and

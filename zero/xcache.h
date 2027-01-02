@@ -760,14 +760,22 @@ struct XCache {
   // The RAM tier's complement is all_bytes() less this (issue #133, xbuf_auto's "GPU cache + RAM tier")
   uint64_t cache_real_bytes() const {
     uint64_t s = 0;
-    for (size_t p = 0; p < pools.size(); ++p) {
-      uint64_t sum = 0;
-      int k = 0;
-      for (size_t l = 0; l < lrec.size() && l < pool_of.size(); ++l)
-        if (pool_of[l] == (int)p && lrec[l]) sum += lrec[l], ++k;
-      s += k ? (uint64_t)((double)pools[p].n * sum / k) : (uint64_t)pools[p].n * pools[p].rec;
-    }
+    for (size_t p = 0; p < pools.size(); ++p) s += pool_real_bytes(pool_of, (int)p, pools[p].n, pools[p].rec);
     return std::min(s, cache_bytes);
+  }
+  // (the same of a cache that set_cache would make of `bytes`)
+  uint64_t real_bytes_of(uint64_t bytes) const {
+    const xpools::Plan G = xpools::choose(lrec, nloc(), bytes);
+    uint64_t s = 0;
+    for (size_t p = 0; p < G.n.size(); ++p) s += pool_real_bytes(G.pool_of, (int)p, G.n[p], G.rec[p]);
+    return s;
+  }
+  uint64_t pool_real_bytes(const std::vector<int>& of, int p, int n, uint64_t rec) const {
+    uint64_t sum = 0;
+    int k = 0;
+    for (size_t l = 0; l < lrec.size() && l < of.size(); ++l)
+      if (of[l] == p && lrec[l]) sum += lrec[l], ++k;
+    return k ? (uint64_t)((double)n * sum / k) : (uint64_t)n * rec;
   }
   // Least bytes set_cache takes: every pool holds at least one layer's experts (a prompt chunk uses all of them).
   uint64_t min_bytes() const {
