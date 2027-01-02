@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Qwen4 in Fast on Arc B-series cards: short prompts about 23 % faster, long ones 3 %, writing 2.5 %.** The experts
+  take each row of their input with one scale, in fewer and larger steps on the matrix units. On a B580 with UD-IQ4_XS a
+  1,024-token prompt goes from 1,036 to 1,274 tok/s, a 4,096-token one from 4,431 to 4,564, and on the same text
+  writing goes from 78.1 to 80.1 tok/s on prose and from 74.8 to 76.5 on code. Less exact than before, within Fast's
+  limit of 0.05: KL 0.0177 instead of 0.0153 on prose and 0.0201 instead of 0.0168 on code, one token at a time. Tool
+  calls: 216 of 240 right instead of 214. About 60 MB of GPU memory more, taken from the expert cache. On for the
+  B-series and, not timed yet, the Arc 140V / 130V and B390. Only where a file's experts are IQ4_XS and Q4_K: all
+  layers of UD-IQ4_XS, 8 of 40 in UD-IQ3_XXS. Balanced, Precise and split models are as they were. From
+  MarkusSecundus's fork for the Arc 140V (NOTICE); `ARC_MOE_XM=0` turns it off.
+
 - **Linux: a faster first prompt after a start on MoE models whose experts come from the SSD, +57 % on Qwen4.** Four
   experts are read at once instead of one after the other. On a B580 with Qwen4 UD-IQ4_XS in Fast and an NVMe SSD, the
   first 4,096-token prompt goes from 1,262 to 1,981 tok/s, and the cache fills in 2.7 s instead of 5.2. The same

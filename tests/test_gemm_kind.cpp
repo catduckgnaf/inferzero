@@ -265,15 +265,17 @@ int main() {
             d(K::XeLPGPlus, 1024).h8_dense_ink && !gemm::defaults_for(K::XeLPGPlus, false, 1024, false).h8_dense_ink &&
             d(K::XeHPG, 4096).h8_dense && !nod.h8_dense && d(K::XeHPG, 4096).xdeep_off_ink && !nod.h8_dense_ink);
   }
-  {  // (Qwen4's experts with one scale a row, ARC_MOE_XM: opt-in until a B580's runs decide. Its mixers in 16-bit
-     //  floats, ARC_HC_XM: the kinds of 16-lane XMX, 2027-01-01)
-    bool any = false, mix = !gemm::defaults_for(K::Xe2HPG, false, 1280, true).hc_xm;
+  {  // (Qwen4's experts with one scale a row, ARC_MOE_XM, 2027-01-02, and its mixers in 16-bit floats, ARC_HC_XM,
+     //  2027-01-01: the kinds of 16-lane XMX)
+    const gemm::GpuDefaults nod = gemm::defaults_for(K::Xe2HPG, false, 1280, true);
+    bool experts = !nod.moe_xm, mix = !nod.hc_xm;
     for (int k = 0; k < (int)K::Count; ++k)
       for (uint32_t t : {0u, 512u, 1280u, 2048u}) {
-        any = any || d((K)k, t).moe_xm;
-        mix = mix && d((K)k, t).hc_xm == ((K)k == K::Xe2HPG || (K)k == K::Xe2LPG || (K)k == K::Xe3LPG);
+        const bool x16 = (K)k == K::Xe2HPG || (K)k == K::Xe2LPG || (K)k == K::Xe3LPG;
+        experts = experts && d((K)k, t).moe_xm == x16;
+        mix = mix && d((K)k, t).hc_xm == x16;
       }
-    def("Qwen4's experts with one scale a row: off by default on every kind", !any);
+    def("Qwen4's experts with one scale a row: on the B-series, Lunar and Panther Lake, with DPAS", experts);
     def("Qwen4's mixers in 16-bit floats: on the B-series, Lunar and Panther Lake, with DPAS", mix);
   }
   {  // (a prompt reads the next layer with experts ahead, ARC_XPF_NEXT: the kinds with XMX, 2026-12-31)

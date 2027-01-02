@@ -947,7 +947,15 @@ class PpEngine {
 // (one GPU's cache a call, so a step stays ~32 MiB on a split too; a GPU that has none of its own, or a split model
 //  that broke, has nothing to fill)
 inline bool Engine::tier_idle_step() {
-  auto one = [](Engine& e) { return e.xc_ && e.xc_->tier_idle_step(); };
+  auto one = [](Engine& e) {
+    if (!e.xc_) return false;
+    const bool more = e.xc_->tier_idle_step();
+    if (e.xc_->st.turn_rb.empty()) return more;
+    zrt::Dev* const was = std::exchange(zrt::cur, e.xc_->dev_);  // (ARC_MOE_XM: its kernels on this engine's GPU)
+    e.xm_rows_ahead(e.kXmTier);
+    zrt::cur = was;
+    return more;
+  };
   if (tp_front_) {
     if (tp_front_->broken()) return false;
     for (int r = 0; r < tp_front_->gpus(); ++r)

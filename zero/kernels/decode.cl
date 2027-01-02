@@ -774,8 +774,25 @@ inline void decode32(const uchar* p, int ib, const uint* grid, const uint* aux, 
 #define XROW(base, off, e, NR, n, sb) ((__global const uchar*)xaddr[e] + (off) + ((size_t)(n) * nsb + (sb)) * BBP)
 #define XBASE(base, off, e, NR) ((__global const uchar*)xaddr[e] + (off))
 #define XARGS_W8 , __global const ulong* xaddr, int xe0, int xn, int xoff
-#define XARGS_GU , __global const ulong* xaddr, int xog, int xou
-#define XARGS_D , __global const ulong* xaddr, int xod
+// -DMOE_XD (ARC_MOE_ADDR bit 2: one token whose experts the CPU has read): the tiles are arguments, xd_n of them, each
+// its slot | expert << 8 and its record's address, so neither the tile list nor the table is read
+#ifdef MOE_XD
+#define XD_ARGS , int xd_n, int8 xd_at, ulong8 xd_rec
+inline int xd_int(int8 v, int i) {
+  const int4 a = i & 4 ? v.hi : v.lo;
+  const int2 b = i & 2 ? a.hi : a.lo;
+  return i & 1 ? b.y : b.x;
+}
+inline ulong xd_ulong(ulong8 v, int i) {
+  const ulong4 a = i & 4 ? v.hi : v.lo;
+  const ulong2 b = i & 2 ? a.hi : a.lo;
+  return i & 1 ? b.y : b.x;
+}
+#else
+#define XD_ARGS
+#endif
+#define XARGS_GU , __global const ulong* xaddr, int xog, int xou XD_ARGS
+#define XARGS_D , __global const ulong* xaddr, int xod XD_ARGS
 #else
 #define XROW(base, off, e, NR, n, sb) ((base) + (((size_t)(e) * (NR) + (n)) * nsb + (sb)) * BBP)
 #define XBASE(base, off, e, NR) ((base) + (size_t)(e) * (NR) * nsb * BBP)
