@@ -12,10 +12,10 @@
 //
 // The records are turned as they are read (ExpertStore::turn), and no other kernel reads a turned record. So
 // moe_turn_setup decides once, before the first record is read and after the XMX check, and a layer it turned takes
-// the kernels here in every pass. The kind's default takes them back where the GPU's cache and the RAM tier do not hold
-// every expert (moe_turn_by_room), before the cache is made, so still before the first record: an expert read from the
-// SSD costs more CPU time here than the kernels save. The choice holds for the run, whatever the cache or the tier give
-// back later. The mode is the engine's own (a server's variant is an engine and cache of its own)
+// the kernels here in every pass. A discrete card's default takes them back where its cache and the RAM tier do not
+// hold every expert (moe_turn_by_room), before the cache is made, so still before the first record: an expert read from
+// the SSD costs more CPU time here than the kernels save. The choice holds for the run, whatever the cache or the tier
+// give back later. The mode is the engine's own (a server's variant is an engine and cache of its own)
 
   // layer -> its rows' scales, halves: gate and up [NE][2][F], then down [NE][E]
   std::vector<cl_mem> xm_rows_;
@@ -54,8 +54,10 @@
   // The default's rule (ARC_MOE_XM=1: always): the GPU's expert cache, `cache` bytes of it, and the RAM tier hold every
   // expert. A B580 with UD-IQ4_XS, 44 % of the experts cached: with a tier of 11 GB, which holds the rest, generation
   // gained 3.2 %, with 4 GB it lost 1.6 to 1.8 % and a 4K prompt 1.7 to 2.2 % (2027-01-02). The tier's size is the one
-  // it will have beside that cache (tier_fit)
+  // it will have beside that cache (tier_fit). An iGPU takes them whatever its cache holds: it has no tier, its experts
+  // are a far larger share of a token, and the fork's gains were measured on an Arc 140V (no run of ours on one)
   bool moe_xm_held(XCache& x, uint64_t cache) {
+    if (zrt::integrated()) return true;
     cache = std::max<uint64_t>(std::min(cache, x.all_bytes()), x.min_bytes());
     if (x.share_of(cache) >= 1.0) return true;
     if (!x.st.ram_cap()) return false;

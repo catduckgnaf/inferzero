@@ -84,9 +84,9 @@ That property is what every speed change is held to:
 
 An expert's products take each input row with one scale, where every token had one for each 32 columns. Fast mode only,
 and only the layers whose experts are IQ4_XS with a Q4_K down: 40 of 40 in UD-IQ4_XS, 8 in UD-IQ3_XXS, none in
-UD-IQ2_XXS. On for the B-series, and by architecture, not timed, the Arc 140V / 130V and B390, where the GPU's expert
-cache and the RAM tier hold every expert (the table after this one). An Arc B580, UD-IQ4_XS, tok/s, the means of the
-turns:
+UD-IQ2_XXS. On for the B-series where the card's expert cache and the RAM tier hold every expert (the table after this
+one), and by architecture, not timed by us, for the Arc 140V / 130V and B390. An Arc B580, UD-IQ4_XS, tok/s, the means of
+the turns:
 
 | | Earlier experts | One scale a row |
 |---|---|---|
@@ -116,9 +116,11 @@ each form four times in turns:
 A record read while a token waits is turned on the CPU first, and the smaller cache misses 1 to 2 % more: 0.6 ms more
 a token with 4 GB, above what the kernels save. So without the switch the load asks once, before the cache is made,
 whether the cache and the tier hold every expert, and says in the log when they do not. `--ctx auto` and `--plan-for`
-decide the same way. An Arc 140V has no RAM tier: its GPU share must hold every expert, 16.25 GiB of UD-IQ4_XS.
+decide the same way. The rule is for cards: an iGPU has no RAM tier and a larger part of its token in the experts, and
+the fork's gains were measured on an Arc 140V, so there the form is on whatever the cache holds.
 
-- Launches: 775 -> 736 a token, 2,173 -> 1,927 a prompt chunk of 512 tokens with expert misses.
+- Launches: 775 -> 736 a token once the experts in use have their rows' scales, 755 in the launch budget's run right
+  after a load, which makes them (`moe_rows`, `tkl0.0`); 2,173 -> 1,927 a prompt chunk of 512 tokens with expert misses.
 - The cache holds 37 experts fewer (4,489 -> 4,452, about 60 MB): on the same tokens it misses 2.3 % more on prose and
   1.1 % more on code, which the speeds above include.
 - With each form writing its own text, generation read 69.2 -> 65.1 tok/s: that text misses 28 % more experts. So

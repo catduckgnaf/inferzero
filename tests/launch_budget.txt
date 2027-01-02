@@ -159,6 +159,8 @@ flashnext-tiny.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	97	-	164	-	-	1021312	1
 # another line name, so it is an ERROR here and not a row). Qwen4 UD-IQ4_XS does not fit in 12 or 16 GB, so its prompt
 # rows (fast, precise) are prompt-misses lines too, and Flash Next's in its default mode (94 GB, read from the
 # SSD: 4 to 12 minutes a run on a box with 48 GB of RAM: --timeout 1800).
+# Qwen4 fast's token on the B580: 736 launches and 19 moe_rows, the weight rows' scales (ARC_MOE_XM) of experts used for
+# the first time, one launch a layer that has some. On a text whose experts have been used the same build counts 736.
 @run	picture-300	Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf	-	picture	135	-	vision_testz {m} {f:mmproj-BF16.gguf} bench/small-text.png 300
 @run	picture-1110	Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf	-	picture	135	-	vision_testz {m} {f:mmproj-BF16.gguf} bench/small-text.png 1110
 @run	audio-30s	Qwen3-ASR-1.7B-Q8_0.gguf	-	audio	120	-	asr_testz {m} {f:mmproj-Qwen3-ASR-1.7B-Q8_0.gguf} {wav} --no-text
@@ -218,7 +220,7 @@ flashnext-tiny.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	97	-	164	-	-	1021312	1
 @row	slots-2	Qwen3.5-4B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	450
 @row	slots-4	Qwen3.5-4B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	498
 @row	prompt-misses	Qwen3.6-35B-A3B-UD-IQ4_XS.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	-	1595
-@row	token	Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	fast	736
+@row	token	Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	fast	755
 @row	token	Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	precise	816
 @row	token	Qwen3.5-9B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	fast	427
 @row	prompt	Qwen3.5-9B-UD-Q4_K_XL.gguf	Intel(R) Arc(TM) B580 Graphics 0xe20b	fast	628

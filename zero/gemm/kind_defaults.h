@@ -516,7 +516,7 @@ struct GpuDefaults {
   bool moe_one_fast = false;
   // ... from records whose rows lie side by side, IQ4_XS and Q4_K on 16-lane XMX with cores of 64 threads (ARC_MOE_XM,
   // expert_xm.h; KL-checked, not bit for bit): the B-series (a B580) and, by architecture, Lunar and Panther Lake
-  // since 2027-01-02, where the GPU's cache and the RAM tier hold every expert (moe_turn_by_room)
+  // since 2027-01-02, a card only where its cache and the RAM tier hold every expert (moe_turn_by_room)
   bool moe_xm = false;
   // Qwen4's mixers in fast mode in 16-bit floats, their rows laid side by side at load (ARC_HC_XM, mixer_xm.h;
   // KL-checked, not bit for bit): the B-series (a B580) and, by architecture, Lunar and Panther Lake since 2027-01-01
