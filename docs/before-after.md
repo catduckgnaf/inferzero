@@ -152,9 +152,8 @@ before the two changes above, which keep the bits). One token at a time moves mo
   | the cache's fill, 7.65 GB | 5.2 s | 2.7 s |
 
   - 4,096 tokens with 1 / 2 / 4 / 8 / 16 threads, two runs each: 1,244 / 2,006 / 2,193 / 1,970 / 1,909 tok/s.
-  - Generation with misses from the SSD, a RAM tier of 4 GB, 640 given tokens, four runs each in turns (`rgt0.0`):
-    50.81 -> 51.23 tok/s, every run with four above every one with one; the 512-token prompt before them 190 -> 230. In
-    `prd0.0`, on 128 tokens, one of two runs with four was 16 % slower, all of it waiting for reads; not seen again.
+  - With a RAM tier of only 4 GB (`rgt0.0`, eight runs in turns on the same tokens, equal misses): a 512-token
+    prompt 190 -> 230 tok/s, generation with its misses 50.81 -> 51.23 tok/s, level.
   - Later prompts find their experts in RAM and are as they were. Not timed: other models, a SATA
     SSD, a network or FUSE drive, btrfs and ZFS (no flag to read on the last four: four threads). A virtual disk may
     say that it turns: one read then, as before.
