@@ -297,6 +297,12 @@ if (Test-Path .\bin\test_mtp_vocab_tier.exe) {
   Unit "MTP vocab tier fallback" .\bin\test_mtp_vocab_tier.exe @() "test_mtp_vocab_tier: all passed"
 }
 Unit "tool call streaming" .\bin\tool_stream_test.exe @("3000") "ALL OK"
+if (Test-Path .\bin\test_deepseek_chat.exe) {
+  Unit "DeepSeek-V4.1 chat and streamed calls" .\bin\test_deepseek_chat.exe @() "ALL OK"
+}
+if (Test-Path .\bin\test_tool_constraint.exe) {
+  Unit "DeepSeek-V4.1 tool constraints" .\bin\test_tool_constraint.exe @() "DSML: all passed"
+}
 # (it needs a model's vocabulary: the 4B's, 40 steps a call, ~4 min on the laptop; 400, the PR's full run, ~30 min)
 if (-not $Model4B) { Skip "tool constraint memo (same verdicts)" "no -Model4B (its vocabulary)" }
 else { Unit "tool constraint memo (same verdicts)" .\bin\test_tool_constraint.exe @($Model4B, "40") "0 mismatches" }

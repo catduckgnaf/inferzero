@@ -7,6 +7,9 @@
   first 4,096-token prompt goes from 1,262 to 1,981 tok/s, and the cache fills in 2.7 s instead of 5.2. The same
   results bit for bit. On a hard disk it stays one read at a time; `ARC_XREAD_THREADS=N` sets the number. Windows
   already read several at once.
+- **DeepSeek-V4.1 checks tool calls against their schemas.** The server checks names, required parameters, values
+  and the DSML string flag as it draws tokens. It skips a malformed call so later complete calls still reach the
+  client. A call cut short by the token limit stays out of the list. Thanks to manoreken2 for the contribution.
 
 - **The dense Qwen3.5, 3.6 and 3.8, and Qwen4 in Balanced: prompts 7 to 13 % faster on Arc B-series cards.** The
   DeltaNet layers take a prompt in blocks of 16 tokens on the matrix units. On a B580 a 4,096-token prompt goes from

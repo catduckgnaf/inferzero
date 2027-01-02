@@ -3,7 +3,8 @@
 // from its start): for each call below, at every token of it, the verdict on EVERY token of the model's vocabulary
 // must be the same, in the vocabulary's order and in a shuffled one (the memo's verdicts must not depend on which
 // candidates came first). Also times a whole-vocabulary step both ways.
-// usage: test_tool_constraint model.gguf [max steps per call, default 400]
+// No arguments: DeepSeek's DSML prefixes and refusals, without a model. With a model, also run the Qwen sweep.
+// usage: test_tool_constraint [model.gguf [max steps per call, default 400]]
 #include "../src/tokenizer.h"
 #include "../tools/tool_constraint.h"
 #include "tool_constraint_ref.h"
@@ -86,10 +87,185 @@ static std::vector<Case> cases() {
   return c;
 }
 
+static int dsml_tests() {
+  const Json tools = Json::parse(R"JSON([
+    {"function":{"name":"put","parameters":{"type":"object","required":["text","n"],
+      "additionalProperties":false,"$defs":{"Mode":{"enum":["","a","abc"]},"N":{"type":"integer","minimum":2}},
+      "properties":{
+        "text":{"type":"string"},"n":{"type":"integer","enum":[1,10,12]},
+        "mode":{"$ref":"#/$defs/Mode"},"maybe":{"type":["string","null"]},
+        "num":{"type":["integer","boolean"]},"plain":{"type":["string"]},
+        "choice":{"anyOf":[{"$ref":"#/$defs/Mode"},{"$ref":"#/$defs/N"}]},
+        "list":{"type":"array","items":{"$ref":"#/$defs/N"}},
+        "item":{"type":"object","required":["ok"],"properties":{"ok":{"type":"boolean"}}},
+        "small":{"type":"string","maxLength":2},"any":{},"code":{"enum":[20,21]}}}}},
+    {"name":"ping","parameters":{"properties":{}}},
+    {"name":"none","parameters":{"additionalProperties":false}},
+    {"name":"empty"},
+    {"name":"ref","parameters":{"$ref":"#/$defs/P","$defs":{
+      "P":{"properties":{"b":{"$ref":"#/$defs/B"}},"required":["b"]},"B":{"type":"boolean"}}}},
+    {"namespace":{"name":"net"},"function":{"name":"send","parameters":{
+      "additionalProperties":{"$ref":"#/$defs/B"},"$defs":{"B":{"type":"boolean"}}}}}
+  ])JSON");
+  int fails = 0;
+  auto expect = [&](bool ok, const std::string& what) {
+    if (!ok) ++fails, printf("FAIL DSML %s\n", what.c_str());
+  };
+  tcon::DsmlCall c(tools), memo(tools);
+  const std::string invoke = deepseek::kInvoke, param = deepseek::kParam, end = deepseek::kParamEnd;
+  const std::string done = deepseek::kInvokeEnd, close = c.close(), tail = done + close;
+  const std::string put = invoke + "put\">", ping = invoke + "ping\">", send = invoke + "net::send\">";
+  auto flag = [&](const std::string& key) { return param + key + "\" string=\""; };
+  auto raw = [&](const std::string& key) { return flag(key) + "true\">"; };
+  auto json = [&](const std::string& key) { return flag(key) + "false\">"; };
+  const std::string text = put + raw("text"), n = text + end + json("n"), base = n + "1" + end;
+  const std::string mode = base + raw("mode"), choice = base + json("choice");
+  const std::string first = "\n" + put + "\n" + deepseek::render_arguments(Json::parse(R"JSON({
+    "arguments":{"text":"<x>\"\\\n</x>é","n":12,"mode":"","maybe":null,"num":true,"plain":"",
+                 "choice":"abc","list":[2,3],"item":{"ok":false},"any":{"k":"v"},"code":20}
+  })JSON")) + "\n" + done;
+  const std::string block = first + "\n" + ping + "\n\n" + done + "\n" + close;
+  auto prefixes = [&](const std::string& call) {
+    for (size_t i = 0; i <= call.size(); ++i) {
+      const std::string p = call.substr(0, i);
+      const auto want = i == call.size() ? tcon::DONE : tcon::PARTIAL;
+      tcon::Step step(memo, p, true);
+      bool ok = c.check(p) == want && memo.check(p) == want;
+      for (const char* token : {"x", "<", "</", " ", "true", "false", "\"", ">", deepseek::kDsml})
+        ok = ok && step.ok(token) == (c.check(p + token) != tcon::FAIL);
+      if (i != call.size()) ok = ok && step.ok(call.substr(i, 1)) && step.ok(call.substr(i));
+      if (!ok) {
+        expect(false, "split at byte " + std::to_string(i) + " after " + p);
+        break;
+      }
+    }
+  };
+  prefixes(block);
+  prefixes(mode + "a" + end + json("maybe") + "null" + end + json("num") + "3" + end + tail);
+  prefixes(choice + "2" + end + raw("maybe") + "yes" + end + raw("any") + end + tail);
+  prefixes(base + json("any") + "1.2e3  " + end + tail);
+  prefixes(invoke + "ref\">" + json("b") + "true" + end + tail);
+  prefixes(n + "10" + end + done + send + json("custom") + "true" + end + tail);
+  prefixes(invoke + "empty\">" + tail);
+  prefixes(invoke + "none\">" + tail);
+  expect(c.special_ok(deepseek::kDsml) && !c.special_ok(deepseek::kEos), "special tokens");
+  expect(!c.may_stop(first), "stop before block close");
+
+  // The opener and closer may each end with a one-byte token. A quoted block in reasoning opens nothing.
+  std::string s = std::string(c.open()) + block;
+  size_t from = s.npos;
+  expect(!c.advance(s, 0, s.npos, from) && from == s.npos, "open reasoning");
+  s += "</think>";
+  const size_t answer = s.size(), start = answer + strlen(c.open());
+  expect(!c.advance(s, 0, answer, from) && from == s.npos, "quoted block");
+  const std::string full = std::string(c.open()) + block;
+  for (size_t i = 0; i < full.size(); ++i) {
+    s += full[i];
+    const bool last = i + 1 == full.size();
+    expect(c.advance(s, s.size() - 1, answer, from) == last, "block end at " + std::to_string(i));
+    expect(from == (s.size() < start || last ? s.npos : start), "block start at " + std::to_string(i));
+  }
+
+  auto bad = [&](const std::string& call) {
+    expect(c.check(call) == tcon::FAIL, "accepted " + call);
+    tcon::Step step(memo, call.substr(0, call.size() - 1), true);
+    expect(!step.ok(call.substr(call.size() - 1)), "memo accepted " + call);
+  };
+  bad(close);
+  bad("</");
+  bad(invoke + "bogus");
+  bad(invoke + "pu\"");
+  bad(invoke + "other::put\">");
+  bad(invoke + "send\">");
+  bad(put + "</");
+  bad(put + done);
+  bad(text + end + done);
+  bad(put + param + "unknown");
+  bad(text + end + raw("text"));
+  bad(ping + deepseek::kOpenHead);
+  bad(invoke + "none\">" + param);
+  bad(invoke + "empty\">" + param);
+  bad(invoke + "ref\">" + done);
+  bad(invoke + "ref\">" + json("b") + "2");
+  bad(send + raw("extra"));
+  bad(send + json("extra") + "1");
+  bad(put + flag("text") + "f");
+  bad(put + flag("text") + "truX");
+  bad(put + flag("n") + "t");
+  bad(base + flag("num") + "t");
+  bad(base + flag("plain") + "f");
+  bad(base + flag("mode") + "f");
+  bad(base + flag("code") + "t");
+  bad(base + json("maybe") + "1");
+  bad(base + json("maybe") + " \"x\"");
+  bad(base + json("num") + "2.");
+  bad(base + json("any") + "oops" + end);
+  bad(base + json("any") + "\"x\"");
+  bad(base + json("any") + end);
+  bad(base + json("any") + "1e<");
+  bad(base + json("any") + "[1,<");
+  bad(base + json("code") + "22");
+  bad(base + json("list") + "[1]");
+  bad(base + json("item") + "{}");
+  bad(base + json("item") + R"({"ok":"yes"})");
+  bad(base + raw("small") + "abc");
+  bad(n + "11");
+  bad(n + "1.0");
+  bad(mode + "ab<");
+  bad(mode + "abcd");
+  bad(choice + "true");
+  bad(choice + "1<");
+  bad(base + raw("choice") + "b");
+  bad(text + deepseek::kCloseHead + ">");
+  bad(text + param);
+  bad(text + deepseek::kOpenHead + " typo");
+  bad(text + done);
+  bad(text + close);
+  bad(text + deepseek::kCalls);
+  bad(base + json("any") + "[\"" + deepseek::kCloseHead + " broken");
+  bad(base + json("any") + "[\"" + param);
+  bad(block + "text");
+  bad(block + "\n");
+  bad(block + c.open());
+  for (const std::string& broken : {text + param, text + deepseek::kCloseHead + ">"}) {
+    for (size_t i = text.size(); i < broken.size(); ++i) {
+      tcon::Step step(memo, broken.substr(0, i), true);
+      expect(!step.ok(broken.substr(i)), "accepted broken marker split at " + std::to_string(i));
+    }
+  }
+
+  tcon::DsmlCall single(tools, false);
+  expect(single.check(first + close) == tcon::DONE && single.check(first + "<") == tcon::PARTIAL, "single call");
+  expect(single.check(first + deepseek::kOpenHead) == tcon::FAIL && single.check(block) == tcon::FAIL,
+         "parallel calls off");
+  std::string only;
+  const std::string required = deepseek::forced_call(tools, "", only);
+  expect(required == "\n\n" + std::string(c.open()) + "\n" + invoke && only.empty(), "required prefix");
+  expect(c.check(required.substr(c.open_call(required)) + "ping\">" + tail) == tcon::DONE, "required choice");
+  const std::string named = deepseek::forced_call(tools, "send", only);
+  expect(only == "net::send" && named == required + only + "\">\n", "named prefix");
+  tcon::DsmlCall one(tools);
+  one.only(only);
+  expect(one.check(named.substr(one.open_call(named)) + tail) == tcon::DONE, "named choice");
+  expect(one.check(ping + tail) == tcon::FAIL && one.check(send + done + ping + tail) == tcon::FAIL,
+         "named choice applies to every invoke");
+  expect(deepseek::forced_call(tools, "unknown", only) == required && only.empty(), "unknown choice");
+
+  const std::string long_text = text + std::string(65536, 'a');
+  memo.set_prefix(long_text);
+  memo.set_prefix(long_text + "</");
+  expect(memo.check(long_text + end + json("n") + "1" + end + tail) == tcon::DONE, "long text");
+  expect(memo.check(long_text + close) == tcon::FAIL, "bad close after long text");
+  memo.set_prefix(base);
+  expect(memo.check(base + tail) == tcon::DONE && memo.check(ping + tail) == tcon::DONE, "new prefix");
+  return fails;
+}
+
 int main(int argc, char** argv) {
+  if (dsml_tests()) return 1;
   if (argc < 2) {
-    fprintf(stderr, "usage: test_tool_constraint model.gguf [max steps per call]\n");
-    return 2;
+    printf("DSML: all passed\n");
+    return 0;
   }
   const int max_steps = argc > 2 ? atoi(argv[2]) : 400;
   GgufFile gf(argv[1]);

@@ -60,11 +60,19 @@ static void answer(const std::string& raw, bool think, const std::string& reason
   for (size_t i = 1; i <= s.size(); ++i) {
     st.update(s.substr(0, i), false, dr, dc);
     r += dr, t += dc;
-    const size_t k = st.partial_tool_calls(s.substr(0, i), false).size();
+    const auto partial = st.partial_tool_calls(s.substr(0, i), false);
+    const size_t k = partial.size();
     if (k < n) check("fewer calls", "more", what + ": streamed calls");
+    if (k > p.tool_calls.size()) check("extra call", "none", what + ": streamed calls");
+    for (size_t j = 0; j < k && j < p.tool_calls.size(); ++j) {
+      check(partial[j].name, p.tool_calls[j].name, what + ": streamed name");
+      check(partial[j].args, p.tool_calls[j].arguments.dump(), what + ": streamed arguments");
+    }
     n = k;
   }
   st.update(s, true, dr, dc);
+  check(std::to_string(st.partial_tool_calls(s, true).size()), std::to_string(p.tool_calls.size()),
+        what + ": final streamed calls");
   check(r + dr, p.reasoning, what + ": streamed reasoning");
   check(t + dc, p.content, what + ": streamed content");
 }
@@ -121,6 +129,27 @@ int main() {
   const std::string quoted = "like" + call + "</|DSML| calls> so";
   answer(quoted + "</think>Yes" + kE, true, quoted, "Yes", "", "a call the reasoning quotes");
   answer("<|DSML| calls>\nnothing", false, "", "<|DSML| calls>\nnothing", "", "no call in the block: kept as text");
+  const std::string open = "<|DSML| calls>\n", close = "</|DSML| calls>";
+  const std::string cut = "<|DSML| invoke name=\"cut\">\n"
+                          "<|DSML| parameter name=\"x\" string=\"true\">one</|DSML| parameter>\n";
+  const std::string next = "<|DSML| invoke name=\"next\">\n"
+                           "<|DSML| parameter name=\"y\" string=\"true\"></|DSML| parameter>\n"
+                           "<|DSML| parameter name=\"z\" string=\"false\">null</|DSML| parameter>\n"
+                           "</|DSML| invoke>\n";
+  const std::string parsed = R"(next{"y":"","z":null};)";
+  answer(open + cut, false, "", open + cut, "", "cut after a whole parameter");
+  answer(call + cut, false, "", "", done, "cut after a whole parameter in a second invoke");
+  answer(open + cut + close + next, false, "", open + cut + close + next, "", "nothing borrowed past the block");
+  answer(open + next + close + "ignored" + next, false, "", "", parsed, "no calls past the block");
+  answer(open + cut + next + close, false, "", "", parsed, "no invoke close before another call");
+  answer(call + cut + "bad</|DSML| invoke>\n" + next + close, false, "", "", done + parsed,
+         "bad middle call skipped");
+  answer(open + "<|DSML| invoke name=\"lost\n" + next + close, false, "", "", parsed, "unclosed name");
+  answer(open + cut + "<|DSML| parameter name=\"bad\" string=\"true\">lost\n" + next + close,
+         false, "", "", parsed, "unclosed value before another call");
+  answer(open + cut + "<|DSML| parameter name=\"a\" string=\"bad\">x</|DSML| parameter></|DSML| invoke>" +
+             next + close, false, "", "", parsed, "bad flag");
+  answer(open + next, false, "", "", parsed, "complete invoke before a cut block");
   answer("<|DSML| calls>\n<|DSML| invoke name=\"get\">\n<|DSML| parameter name=\"n\" string=\"false\">two</|DSML| "
          "parameter>\n</|DSML| invoke>\n</|DSML| calls>", false, "", "", R"(get{"n":"two"};)",
          "a value that is not JSON");

@@ -50,7 +50,7 @@
       std::string fname = tc["function"]["name"].str(tc["name"].str());
       // (a name that is not one of the tools: no call to it can pass the constraint, and every token scanned the
       //  whole vocabulary, the engine held, to the end of the context: audit 2026-11-18. Then any tool, as "required")
-      if (!fname.empty() && offered.is_array()) {
+      if (!ds41_ && !fname.empty() && offered.is_array()) {
         bool known = false;
         for (const Json& t : offered.items()) known = known || t["function"]["name"].str(t["name"].str()) == fname;
         if (!known) fname.clear();
@@ -63,8 +63,7 @@
         // (Spark-X's name ends where the next tag starts, so the forced text cannot end it: the constraint knows this
         //  tool only, else "get" went on as "get_all")
         if (spark_) force_only = fname;
-        force_tool = ds41_ ? std::string(deepseek::kNlCalls) + "\n" + deepseek::kInvoke +
-                                   (fname.empty() ? std::string() : fname + "\">\n")
+        force_tool = ds41_ ? deepseek::forced_call(offered, fname, force_only)
                      : spark_ ? "<tool_call>" + fname
                      : chonk_ ? nemochonk::kCalls + (fname.empty() ? std::string() : fname + nemochonk::kArgs)
                             : "<tool_call>\n<function=" + (fname.empty() ? std::string() : fname + ">\n");
@@ -87,15 +86,14 @@
         jc = std::make_unique<jcon::Checker>(sch.is_object() ? sch : Json::object(), false);
       }
     }
-    // tool calls (the Qwen and NemoChonk formats): while a call is open, only tokens that keep it well formed and
-    // fitting its tool's schema (tools/tool_constraint.h; ARC_TOOL_CONSTRAINT=0 turns it off)
+    // While a call is open, draw only tokens that keep it within its tool's schema. ARC_TOOL_CONSTRAINT=0 opts out.
     std::unique_ptr<tcon::ToolCon> tcc;
     {
       const char* e = getenv("ARC_TOOL_CONSTRAINT");
       if (input.constrain_tools && offered.is_array() && offered.size() && !no_calls && !(e && std::string(e) == "0")) {
         if (chonk_) tcc = std::make_unique<tcon::NemoCall>(offered);
-        // Inkling 2, DeepSeek and Muse Glimmer have no tool constraint yet.
-        else if (!ink_ && !ds41_ && !glim_) tcc = std::make_unique<tcon::QwenCall>(offered, call_tags());
+        else if (ds41_) tcc = std::make_unique<tcon::DsmlCall>(offered, body["parallel_tool_calls"].as_bool(true));
+        else if (!ink_ && !glim_) tcc = std::make_unique<tcon::QwenCall>(offered, call_tags());
         if (tcc && !force_only.empty()) tcc->only(force_only);
         if (tcc && tcc->empty()) tcc.reset();
       }
@@ -864,7 +862,7 @@
           t = forced.front();
           forced.erase(forced.begin());
           took_forced = true;
-        } else if (tcc && call_from != std::string::npos && answering) {  // (Qwen calls only after reasoning)
+        } else if (tcc && call_from != std::string::npos && answering) {
           // inside a tool call: a token that keeps the call valid. As the JSON output (#145, 2026-12-10, llama.cpp's
           // order): the whole chain's draw, then one test of the drawn token; the allowed tokens' draw only when it
           // is refused (tools/sampler.h sample_first). The first token tested is the drawn one, so the counter is the
@@ -901,6 +899,7 @@
                     vis(tok_.piece(refused)).c_str(), t >= 0 ? vis(tok_.piece(t)).c_str() : "-");
           }
           ++n_tool_tok;
+          if (t < 0 && ds41_) break;  // (no continuation fits, keep an unfinished invoke out of the answer's calls)
           if (t < 0) t = sampler.sample(logits, gen);
         } else if (answering && jc) {
           const std::string ans = text.substr(co.enable_thinking && !bare ? tclose + think_close_.size() : 0);
@@ -1081,20 +1080,17 @@
                  !chat::refuse_early_stop(ans_guard, text.substr(think_at)))
           ans_guard = 0;
       }
-      if (tcc) {  // the open tool call, followed piece by piece (the markers are single tokens; a little slack anyway)
-        const size_t from = before > 16 ? before - 16 : 0;
-        // (Qwen: a <tool_call> its reasoning writes is no call: taken as one, the answer after </think> failed the
-        //  constraint at every token, each a scan of the whole vocabulary, and the real call went unchecked)
-        const bool thinking = chonk_ ? !nemochonk::past_reasoning(text)
-                                     : co.enable_thinking && text.find(think_close_) == std::string::npos;
-        if (call_from == std::string::npos && !thinking) {
-          const size_t o = text.find(tcc->open(), from);
-          if (o != std::string::npos) call_from = o + strlen(tcc->open());
-        }
-        if (call_from != std::string::npos && tcc->closed(text, call_from, from) != std::string::npos)
-          call_from = std::string::npos;
-      }
       bool hit_stop = false;
+      if (tcc) {
+        // A call quoted in the reasoning must not constrain the answer. DeepSeek's one block ends the turn.
+        size_t answer = 0;
+        if (chonk_) answer = nemochonk::past_reasoning(text) ? 0 : text.npos;
+        else if (co.enable_thinking) {
+          answer = text.find(think_close_);
+          if (answer != text.npos) answer += think_close_.size();
+        }
+        if (tcc->advance(text, before, answer, call_from)) hit_stop = ds41_;
+      }
       for (const auto& s : stops) {
         // (cut at the match in the recent tail, not at an earlier copy of the stop string in the text)
         const size_t at = s.empty() || text.size() < s.size()

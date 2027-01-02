@@ -6,12 +6,15 @@
 //
 // Qwen 3.x: after <tool_call>: <function=NAME> then <parameter=KEY> VALUE </parameter> blocks, </function>
 // </tool_call>; a string value is the raw text, other types are JSON (checked with jcon against the schema). Spark-X's
-// calls likewise with their own tags (src/call_tags.h).
+// calls likewise with their own tags (src/call_tags.h). DeepSeek puts several calls in one block and marks each
+// value as text or JSON. NemoChonk writes the arguments as one JSON object.
 #pragma once
 #include "../src/call_tags.h"
+#include "../src/chat_deepseek.h"
 #include "../src/chat_nemochonk.h"
 #include "../src/json.h"
 #include "json_constraint.h"
+#include <cctype>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -49,9 +52,10 @@ class ToolCon {
   // candidates are the call plus one token each). A format that can resume keeps what it parsed of the call, so
   // that a check costs the part being written and not the whole call; no verdict changes.
   virtual void set_prefix(const std::string& /*call*/) {}
+  // Step has already put the prefix in its buffer. A candidate needs no comparison of those bytes.
+  virtual Res check_next(const std::string& s) const { return check(s); }
   bool empty() const { return tools_.empty(); }
-  // Calls to tool `name` alone (before the first check). For a forced call whose format has no sign of its own after
-  // the name: "get" could go on as "get_all"
+  // A named choice applies to every invoke in a block. Set it before the first check.
   void only(const std::string& name) {
     std::erase_if(tools_, [&](const auto& t) { return t.first != name; });
   }
@@ -63,12 +67,30 @@ class ToolCon {
     return o + strlen(open());
   }
 
+  // Follow the markers completed by this piece. A marker may span many pieces, including the last byte alone.
+  // answer is npos while reasoning is open. Return true when this piece closed the call.
+  bool advance(const std::string& text, size_t before, size_t answer, size_t& call) const {
+    if (answer == text.npos) return false;
+    auto from = [&](size_t len) { return before < len ? 0 : before - len + 1; };
+    if (call == text.npos) {
+      const size_t n = strlen(open());
+      const size_t o = text.find(open(), std::max(answer, from(n)));
+      if (o == text.npos) return false;
+      call = o + n;
+    }
+    if (closed(text, call, from(strlen(close()))) == text.npos) return false;
+    call = text.npos;
+    return true;
+  }
+
  protected:
   // tools: the request's "tools" (OpenAI form: [{type: function, function: {name, parameters}}])
-  explicit ToolCon(const Json& tools) {
+  explicit ToolCon(const Json& tools, std::string (*name)(const Json&) = nullptr,
+                   const Json& missing = Json::object()) {
     for (const Json& t : tools.items()) {
       const Json& f = t.has("function") ? t["function"] : t;
-      if (!f["name"].str().empty()) tools_.push_back({f["name"].str(), f["parameters"].is_object() ? f["parameters"] : Json::object()});
+      if (f["name"].str().empty()) continue;
+      tools_.push_back({name ? name(t) : f["name"].str(), f["parameters"].is_object() ? f["parameters"] : missing});
     }
   }
   // the parameters of tool `name` (nullptr if none); *prefix: some tool's name starts with `name`
@@ -84,14 +106,64 @@ class ToolCon {
   std::vector<std::pair<std::string, Json>> tools_;
 };
 
+// Calls with one tag per parameter share the key rules and a JSON checker per schema.
+class TaggedCall : public ToolCon {
+ protected:
+  using ToolCon::ToolCon;
+  struct Params {
+    const Json& schema;
+    const std::vector<std::string>& seen;
+    const Json& props = schema["properties"];
+    const Json& addl = schema["additionalProperties"];
+    bool any_key = addl.is_object() || addl.as_bool(false) || (!props.is_object() && !addl.is_bool());
+
+    bool used(const std::string& name) const {
+      return std::find(seen.begin(), seen.end(), name) != seen.end();
+    }
+    bool complete() const {
+      for (const Json& q : schema["required"].items())
+        if (!used(q.str())) return false;
+      return true;
+    }
+    bool key_ok(const std::string& key, bool prefix) const {
+      if (!prefix && used(key)) return false;
+      if (any_key) return prefix || !key.empty();
+      for (const auto& [name, v] : props.entries()) {
+        (void)v;
+        if (!used(name) && (prefix ? name.compare(0, key.size(), key) == 0 : name == key)) return true;
+      }
+      return false;
+    }
+    const Json& value(const std::string& key) const {
+      static const Json any = Json::object();
+      return props[key].is_null() ? (addl.is_object() ? addl : any) : props[key];
+    }
+  };
+  mutable std::unordered_map<const Json*, std::unique_ptr<jcon::Checker>> checkers_;
+  jcon::Checker& checker(const Json& vs, const Json* params) const {
+    auto it = checkers_.find(&vs);
+    if (it == checkers_.end()) it = checkers_.emplace(&vs, std::make_unique<jcon::Checker>(vs, false, params)).first;
+    return *it->second;
+  }
+  // A number at the end of the text could still grow. Whitespace settles it for the JSON checker.
+  static bool finished(jcon::Checker& ck, const std::string& v) {
+    return ck.check(v + "\n") == DONE;
+  }
+  static const Json& deref(const Json& root, const Json& schema) {
+    const Json* at = &schema;
+    for (int hop = 0; hop < 8 && at->has("$ref"); ++hop) at = &jcon::ref_target(root, (*at)["$ref"].str());
+    return *at;
+  }
+};
+
 // Qwen 3.x (chat.h render / parse_tool_calls): <tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n
 // ... </function>\n</tool_call>. Between the parts up to two whitespace characters; a string value is any text without
 // "</parameter>" or "<parameter=" (the parser would end it there) but in a whole call it quotes (chat::value_end);
 // other types are JSON values of their schema.
-class QwenCall : public ToolCon {
+class QwenCall : public TaggedCall {
  public:
   explicit QwenCall(const Json& tools, const CallTags& tags = kQwenTags)
-      : ToolCon(tools), g_(tags), kend_(tags.value_end), closing_((tags.newlines ? "\n" : "") + kend_) {}
+      : TaggedCall(tools), g_(tags), kend_(tags.value_end), closing_((tags.newlines ? "\n" : "") + kend_) {}
   const char* open() const override { return "<tool_call>"; }
   const char* close() const override { return "</tool_call>"; }
   // (the tags, where a model has them as tokens of their own)
@@ -157,9 +229,7 @@ class QwenCall : public ToolCon {
       //  "get" a candidate "<" ends the name, "_all" goes on with it)
       if (live && i + (g_.eat_name_end ? 0 : 1) <= base_) at_ = At{i, params, {}};
     }
-    const Json& props = (*params)["properties"];
-    const Json& addl = (*params)["additionalProperties"];
-    const bool any_key = addl.is_object() || addl.as_bool(false) || (!props.is_object() && !addl.is_bool());
+    const Params keys{*params, seen};
     for (;;) {
       // the next part: a parameter, or the end of the function (only once every required parameter is there)
       size_t j = i;
@@ -173,8 +243,7 @@ class QwenCall : public ToolCon {
       if (!full_p && pre_p) return PARTIAL;  // ("<": a parameter or the end, "<p...": a parameter)
       if (!full_p && !full_f && !pre_f) return FAIL;
       if (!full_p) {  // the end of the function: only with every required parameter
-        for (const Json& q : (*params)["required"].items())
-          if (std::find(seen.begin(), seen.end(), q.str()) == seen.end()) return FAIL;
+        if (!keys.complete()) return FAIL;
         i = j;
         if ((r = literal(s, i, g_.func_end)) != DONE) return r;
         if (kf != close() && (r = ws_lit(s, i, close())) != DONE) return r;
@@ -185,18 +254,8 @@ class QwenCall : public ToolCon {
       const size_t k0 = i;
       while (i < s.size() && s[i] != g_.param_end[0] && s[i] != '\n') ++i;
       const std::string key = s.substr(k0, i - k0);
-      auto key_ok = [&](bool pre) {
-        if (std::find(seen.begin(), seen.end(), key) != seen.end() && !pre) return false;
-        if (any_key) return !key.empty() || pre;
-        for (const auto& [name2, v] : props.entries()) {
-          (void)v;
-          if (std::find(seen.begin(), seen.end(), name2) != seen.end()) continue;
-          if (pre ? name2.compare(0, key.size(), key) == 0 : name2 == key) return true;
-        }
-        return false;
-      };
-      if (i >= s.size()) return key_ok(true) ? PARTIAL : FAIL;
-      if (s[i] != g_.param_end[0] || !key_ok(false)) return FAIL;
+      if (i >= s.size()) return keys.key_ok(key, true) ? PARTIAL : FAIL;
+      if (s[i] != g_.param_end[0] || !keys.key_ok(key, false)) return FAIL;
       seen.push_back(key);
       if ((r = literal(s, i, g_.param_end)) != DONE) return r;
       if ((r = literal(s, i, g_.value)) != DONE) return r;
@@ -207,12 +266,9 @@ class QwenCall : public ToolCon {
       while (ve.tag == chat::ValueEnd::CALL) ve = chat::value_end(s, ve.at + 1, g_);  // (a lone one: text here)
       if (ve.tag == chat::ValueEnd::NEXT) return FAIL;
       const size_t e = ended && ve.tag == chat::ValueEnd::OPEN ? chat::last_calls(s, i, false, g_) : ve.at;
-      static const Json any = Json::object();
       // (a $ref followed first, to its type and enum: a parameter that is one, pydantic's nested models, had no
       //  "type" here and took any text)
-      const Json* at = props[key].is_null() ? (addl.is_object() ? &addl : &any) : &props[key];
-      for (int hop = 0; hop < 8 && at->has("$ref"); ++hop) at = &jcon::ref_target(*params, (*at)["$ref"].str());
-      const Json& vs = *at;
+      const Json& vs = deref(*params, keys.value(key));
       const bool is_str = vs["type"].is_string() && vs["type"].str() == "string";
       // a string with an enum: one of its values, raw text as any string here (it was any text: list_files'
       // scope "this chat" passed, and the server took it as "all")
@@ -255,7 +311,7 @@ class QwenCall : public ToolCon {
       // (checked as a value that has ended: a number at the text's end is PARTIAL to jcon, "12" may become "123", which
       //  refused every token after an integer's </parameter> to the call's end, each draw a scan of the whole
       //  vocabulary: 7 tokens of every read_file with a section, Qwen 3.5 4B's tool calls at ~14 tok/s instead of ~18)
-      if (!is_str && vs.has("type") && checker(vs, params).check(v + "\n") != DONE) return FAIL;
+      if (!is_str && vs.has("type") && !finished(checker(vs, params), v)) return FAIL;
       i = e + kend.size();
       if (live && !ended && i <= base_) {
         at_.i = i;
@@ -276,13 +332,6 @@ class QwenCall : public ToolCon {
   size_t base_ = 0;
   bool priming_ = false;
   mutable At at_;
-  // a parameter's checker, made once (it was made, schema copied, for every check)
-  mutable std::unordered_map<const Json*, std::unique_ptr<jcon::Checker>> checkers_;
-  jcon::Checker& checker(const Json& vs, const Json* params) const {
-    auto it = checkers_.find(&vs);
-    if (it == checkers_.end()) it = checkers_.emplace(&vs, std::make_unique<jcon::Checker>(vs, false, params)).first;
-    return *it->second;
-  }
   static void skip_ws(const std::string& s, size_t& i) {
     for (int n = 0; n < 2 && i < s.size() && (s[i] == '\n' || s[i] == ' '); ++n) ++i;
   }
@@ -290,6 +339,184 @@ class QwenCall : public ToolCon {
     skip_ws(s, i);
     if (i >= s.size()) return PARTIAL;
     return literal(s, i, t);
+  }
+};
+
+// DeepSeek writes one block of invokes. The flag has to fit before its first letter is drawn, when the model
+// has yet to write the value that tells a string from the other types of a union.
+class DsmlCall : public TaggedCall {
+ public:
+  explicit DsmlCall(const Json& tools, bool parallel = true)
+      : TaggedCall(tools, deepseek::tool_name, no_params()), parallel_(parallel) {}
+  const char* open() const override { return deepseek::kCalls; }
+  const char* close() const override { return deepseek::kCallsEnd; }
+  bool special_ok(const std::string& piece) const override {
+    return piece == deepseek::kDsml || piece == close();
+  }
+
+  void set_prefix(const std::string& p) override {
+    if (p.compare(0, prefix_.size(), prefix_) != 0) at_ = At();
+    prefix_ = p;
+    if (read(p, at_, true) == FAIL) at_ = At();
+  }
+  Res check(const std::string& s) const override {
+    if (!prefix_.empty() && s.compare(0, prefix_.size(), prefix_) == 0) return check_next(s);
+    At at;
+    return read(s, at, false);
+  }
+  Res check_next(const std::string& s) const override {
+    At at = at_;
+    return read(s, at, false);
+  }
+
+ private:
+  static constexpr CallTags g = deepseek::kTags;
+  bool parallel_;
+  // Omitting parameters declares a tool without arguments. An explicit {} still allows any keys.
+  static Json no_params() {
+    Json p = Json::object();
+    p.set("properties", Json::object());
+    return p;
+  }
+  // Ask the value's checker which first bytes fit. This follows refs and alternatives and includes untyped enums.
+  struct Forms {
+    jcon::Checker& ck;
+    bool raw, free, json = false;
+    explicit Forms(jcon::Checker& c) : ck(c), raw(c.check("\"") != FAIL), free(raw && c.free_string_after("\"")) {
+      for (char b : std::string("{[tfn-0123456789"))
+        if (c.check(std::string(1, b)) != FAIL) {
+          json = true;
+          break;
+        }
+    }
+  };
+  mutable std::unordered_map<const Json*, Forms> forms_;
+  struct At {
+    size_t pos = 0, scan = 0;
+    const Json* params = nullptr;
+    std::vector<std::string> seen;
+    bool called = false, raw = false;
+    const Forms* value = nullptr;
+  };
+  At at_;
+  std::string prefix_;
+
+  // A lone '<' can still begin either tag. Refuse a branch as soon as only that branch remains.
+  static Res either(const std::string& s, size_t& i, const char* a, const char* b, bool& second) {
+    size_t j = i;
+    const Res r = a ? literal(s, j, a) : FAIL;
+    second = r == FAIL;
+    if (second) return b ? literal(s, i, b) : FAIL;
+    i = j;
+    return r;
+  }
+
+  Res read(const std::string& s, At& at, bool prime) const {
+    for (;;) {
+      if (at.value) {
+        const Res r = value(s, at, prime);
+        if (r != DONE) return r;
+        at.value = nullptr;
+      }
+      size_t i = at.pos;
+      while (i < s.size() && (s[i] == '\n' || s[i] == ' ')) ++i;
+      at.pos = i;
+      if (i == s.size()) return PARTIAL;
+      bool closing;
+      Res r;
+      if (!at.params) {
+        const char* next = !at.called || parallel_ ? g.func : nullptr;
+        r = either(s, i, next, at.called ? close() : nullptr, closing);
+        if (r != DONE) return r;
+        if (closing) return i == s.size() ? DONE : FAIL;
+        const size_t n = i;
+        while (i < s.size() && s[i] != g.name_end && s[i] != '<' && s[i] != '\n') ++i;
+        bool prefix;
+        const Json* params = find(s.substr(n, i - n), &prefix);
+        if (i == s.size()) return prefix ? PARTIAL : FAIL;
+        if (!params) return FAIL;
+        if ((r = literal(s, i, deepseek::kTagEnd)) != DONE) return r;
+        at.params = params;
+        at.pos = i;
+        continue;
+      }
+      const Params keys{deref(*at.params, *at.params), at.seen};
+      const bool more = jcon::more_keys(keys.props, keys.any_key, at.seen);
+      r = either(s, i, more ? g.param : nullptr, keys.complete() ? g.func_end : nullptr, closing);
+      if (r != DONE) return r;
+      if (closing) {
+        at.called = true;
+        at.params = nullptr;
+        at.seen.clear();
+        at.pos = i;
+        continue;
+      }
+      const size_t k = i;
+      while (i < s.size() && s[i] != g.param_end[0] && s[i] != '<' && s[i] != '\n') ++i;
+      const std::string key = s.substr(k, i - k);
+      if (!keys.key_ok(key, i == s.size())) return FAIL;
+      if ((r = literal(s, i, g.param_end)) != DONE) return r;
+      const Json& vs = keys.value(key);
+      const Forms& f = forms_.try_emplace(&vs, checker(vs, at.params)).first->second;
+      bool json;
+      if ((r = either(s, i, f.raw ? "true" : nullptr, f.json ? "false" : nullptr, json)) != DONE) return r;
+      if ((r = literal(s, i, g.value)) != DONE) return r;
+      at.seen.push_back(key);
+      at.raw = !json;
+      at.value = &f;
+      at.pos = at.scan = i;
+    }
+  }
+
+  // Until a DSML head is whole, a tail such as "</" may still be ordinary text. A close can start only after
+  // a complete value. Keep the ambiguous bytes for the next step, even when the bar itself was split.
+  static Res value(const std::string& s, At& at, bool prime) {
+    const Forms& f = *at.value;
+    size_t end = s.size(), after = end;
+    Res marker = FAIL;
+    bool head = false;
+    for (size_t p = s.find('<', at.scan); p != s.npos; p = s.find('<', p + 1)) {
+      if (s.compare(p, strlen(deepseek::kOpenHead), deepseek::kOpenHead) == 0) return FAIL;
+      head = s.compare(p, strlen(deepseek::kCloseHead), deepseek::kCloseHead) == 0;
+      after = p;
+      marker = literal(s, after, g.value_end);
+      if (marker != FAIL) { end = p; break; }
+      if (head) return FAIL;
+    }
+    const size_t from = at.scan;
+    at.scan = chat::hold_tags(s, from, end, {deepseek::kOpenHead, deepseek::kCloseHead});
+    if (at.raw && f.free) {
+      // Free text needs only the new bytes checked for UTF-8 and markers.
+      for (size_t p = from; p < end;) {
+        if ((unsigned char)s[p] < 0x80) { ++p; continue; }
+        const int n = jcon::utf8_len(s, p);
+        if (!n) return FAIL;
+        if (n < 0) { at.scan = std::min(at.scan, p); return PARTIAL; }
+        p += (size_t)n;
+      }
+    } else {
+      std::string v = s.substr(at.pos, end - at.pos);
+      if (at.raw) {
+        v = Json(v).dump();
+        v.pop_back();
+      } else {
+        // A JSON string would evade the flag on a union or an untyped parameter.
+        const size_t first = v.find_first_not_of(" \n\r\t");
+        if (first != v.npos && v[first] == '"') return FAIL;
+        if (prime) f.ck.set_prefix(v);
+      }
+      if (marker == FAIL) return f.ck.check(v) == FAIL ? FAIL : PARTIAL;
+      const bool complete = at.raw ? f.ck.check(v + '"') == DONE
+                                  : !v.empty() && isdigit((unsigned char)v.back()) ? finished(f.ck, v)
+                                  : f.ck.check(v) == DONE;
+      if (!complete) {
+        if (head) return FAIL;
+        return f.ck.check(v + s.substr(end)) == FAIL ? FAIL : PARTIAL;
+      }
+    }
+    if (marker != DONE) return PARTIAL;
+    at.pos = after;
+    return DONE;
   }
 };
 
@@ -400,7 +627,7 @@ class Step {
   bool fits(const char* p, size_t n) {
     buf_.resize(base_);
     buf_.append(p, n);
-    return tc_.check(buf_) != FAIL;
+    return (memo_ ? tc_.check_next(buf_) : tc_.check(buf_)) != FAIL;
   }
   ToolCon& tc_;
   std::string buf_;
