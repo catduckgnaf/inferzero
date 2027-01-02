@@ -77,6 +77,121 @@ rest in the order given), so you can pick the main card and tick the others in a
 - Windows: `zero-server start -MainGpu 1 -Gpus 0,2` (the launcher window's own GPU order field, Advanced, is the same
   `-GpuOrder`: the list follows it). Checked in Windows PowerShell 5.1 and PowerShell 7 on a computer with one GPU, not yet on several.
 
+## Which split, and balancing VRAM across cards
+
+There are three ways to run one model over several cards. This section says when to try which, and how to move memory
+from a full card to one with room.
+
+**Read the numbers as percentages.** They come from different releases, drivers, cards and prompts, and the speeds have
+moved since the older ones: three Pro B50s read a 4K prompt of the same 35B at 1,528 tokens/s on 2026-12-04 and at
+2,296 on 2026-12-09, with a newer release. Compare the two sides of one row, which ran on the same
+machine, never tokens/s between rows. A percentage can change with a release too, so time your own model both ways.
+
+### The three options
+
+| | Option | How | One reply | Long prompts | Memory |
+|---|---|---|---|---|---|
+| 1 | Tensor split | `--gpus N` (the default) | every card works on every token, and waits for the others' sums after every layer | the sums are large, so the slowest link sets the pace | what a model's rules do not divide is on every card, for some models the context too |
+| 2 | Layer split | `--gpus N --split layer` | the cards take turns: about one card's speed | one hand-off a chunk; `ARC_PP_PIPE=1` has all cards work at once | each layer and its context on one card only |
+| 3 | Hybrid layer split | option 2 with `ARC_HYBRID=1` and `ARC_PP_PIPE=1` | as 2, but the large dense products are computed by all cards | as 2 with the pipeline | as 2, and the shared slices are held twice (0.75 to 7 GiB in all so far) |
+
+"Hybrid layer" is this page's name for option 3: still a layer split, each layer with its context on one card, but
+the other cards compute part of that layer's large products instead of waiting. It is not a tensor split and a layer
+split in one model. It is opt-in, and needs fast mode, every expert on the cards and all cards on one driver; the load
+says when it is left out. With a DFlash2 drafter the prompt pipeline runs serially.
+
+So far it has only won on Linux with B-series cards. On two A770s under Windows it made replies 41 to 48 % slower, as
+each exchange between the cards takes about 0.4 ms there (lact-lab, #341). Leave `ARC_HYBRID` off on such a machine.
+
+### Where to start
+
+| Your setup | Try first | Why |
+|---|---|---|
+| A dense model (Qwen3.8 27B, Muse Glimmer), two to four alike cards | 1 | nearly all of its weights divide, so each card reads less a token |
+| The same, a card on x4, long prompts matter most | 2, or 3 on Linux with B-series cards | the sums of a prompt wait for the slow link; replies may still be faster with 1 |
+| A MoE model (Qwen4 35B-A3B, NemoChonk) | 3 on Linux with B-series cards, else 2 | few weights are read a token, so the waits for the sums weigh more |
+| The Qwen3.6 35B-A3B and its fine-tunes | 1 and 2, timed | it has gone both ways, see below |
+| Cards of different kinds (an A770 with a B580) | 2 | the tensor split needs one kind, or cards of one die such as a Pro B60 with Pro B50s |
+| A MoE model that fits one card | one card | a split can be slower; the other card can run a second model |
+
+### Examples
+
+Tensor split against layer split, the same machine and model in each row. Plus: the tensor split is faster.
+
+| Model | Cards | Reply | Prompt | From |
+|---|---|---|---|---|
+| Muse Glimmer 1.5 30B IQ3_S (dense) | 2 Pro B60, PCIe 5.0 x8 | +71 % | +79 % (128K) | SergeyDevWeb, #121 |
+| Muse Glimmer 1.5 30B Q8_0 (dense) | the same | +83 % | +80 % (128K) | SergeyDevWeb, #121 |
+| Qwen3.8 27B IQ3_S (dense) | 2 Pro B60, one in an x4 slot | +57 % | -45 % (4K) | MaineTim, #44 |
+| Qwen3.6 35B-A3B fine-tune Q4_K_M (MoE) | 3 Pro B50, PCIe 3.0 x8 / x8 / x4 | about +18 % | about -7 % | catduckgnaf, #59 |
+| Qwen3.8 35B-A3B distill Q4_K_M (MoE) | 2 A770, PCIe 4.0 x8, Linux | -9 % | +9 % (4K) | zchef2k, #131 |
+| Qwen4 35B-A3B UD-IQ4_XS (MoE) | 2 A770, Windows | -53 % | +19 % (4K) | hansong80, #125 |
+| Qwen4 35B-A3B UD-Q4_K_M with MTP (MoE) | 2 Pro B60, PCIe 5.0 x8 | -33 % | +13 % (128K) | SergeyDevWeb, #121 |
+
+In the Qwen4 row with MTP fewer drafts were accepted on the tensor split, which is part of the difference.
+
+What hybrid layer adds to a plain layer split (`ARC_HYBRID=1`, replies):
+
+| Model | Cards | Reply | From |
+|---|---|---|---|
+| NemoChonk UD-Q4_K_XL | Pro B60 and 4 Pro B50 | +61 % | catduckgnaf, #360 |
+| A dense Qwen 9B Q8_0 / with MTP | the same | +62 % / +37 % | catduckgnaf, #360 |
+| Qwen4 35B-A3B Q4_K_M with MTP | the same | +6 % | catduckgnaf, #360 |
+| NemoChonk UD-Q4_K_XL | 2 Pro B70 | +23 % | Chief-Parrott, #360 |
+| Qwen3.8 27B IQ3_S (dense) | 2 Pro B70 | +23 % | hibagus, #360 |
+| Qwen3.8 27B, Qwen3.5 9B, Qwen4 35B-A3B, Tiel-Coder 35B-A3B | 2 A770, Windows | -41 to -48 % | lact-lab, #341 |
+
+Hybrid layer against the tensor split: NemoChonk UD-Q4_K_XL fine-tune with MTP, a Pro B60 and four Pro B50s (PCIe 3.0,
+two of them x4), Linux, one chat of 16,384 (catduckgnaf, #341 and #372):
+
+| Tensor split | Code | Prose | Editing | 12K prompt |
+|---|---|---|---|---|
+| `ARC_TP_WEIGHTS=2.4,1,1,1,0.5`, 74 % of the B60's experts on the card, same build | +27 % | +20 % | -6 % | +127 % |
+| `ARC_TP_WEIGHTS=1.6,1,1,1,1`, every expert on the cards, two days and a build later | +14 % | +18 % | -10 % | +100 % |
+
+Fitting every expert narrowed the gap on code and did not close it. Editing, where most drafts are accepted, is the one
+case where the tensor split won. The second row compares two builds, so read it as a direction. For this model the
+tensor split also repeats each chat's context on every card: at 2 x 245,760 only 62 to 82 % of a card's experts fit,
+while the layer split holds all of them at 4 x 262,144.
+
+### Moving memory between the cards
+
+A drafter, the image encoder and the largest share of the work are on GPU 0, so it fills first. Give it less of the
+model:
+
+| Split | Setting | What moves |
+|---|---|---|
+| Tensor | `ARC_TP_WEIGHTS=0.8,1.2` (an environment variable) | FFN columns, experts, DeltaNet heads, vocabulary rows |
+| Layer | `--tensor-split 2,3` | whole layers, each with its context |
+
+`--tensor-split` is for the layer split only, in spite of its name. In both, the first number is GPU 0's, in the order
+of `ARC_GPU_ORDER`.
+
+1. Start with a little less on GPU 0 and `--ctx auto`, or with the `--ctx` you need.
+2. Read the lines of the load. Each card says what it could hold, and the smallest number is the context you get:
+
+   ```
+   --ctx auto: shard 0 (GPU 0, 15.60 GiB): 217088 tokens      (tensor split, with weights set)
+   --ctx auto: shard 1 (GPU 1, 15.60 GiB): 204800 tokens
+   --ctx auto: stage 0 (GPU 1, layers 0-23): ... tokens       (layer split)
+   ```
+
+3. Take work from the card with the smallest number, and stop when they are close.
+4. For a MoE model, look at `expert cache ... (100 % of ...)` on every card as well. Below 100 % the rest is read from
+   RAM or the SSD. A smaller `--ctx` often gives more speed than a better balance.
+
+What it did on four Pro B50s (Qwen4 35B-A3B Q4_K_M with MTP, tensor split, 4 x 262,144, one run each):
+`ARC_TP_WEIGHTS=0.7,1,1,1` raised the experts on GPU 0 from 67 to 90 %, and with them one chat by 6 %, four chats by
+8 % and a 16K prompt by 1 %.
+
+**Weights are for memory, not for a slow link.** With one of three Pro B50s on x4 instead of x8, replies were 2 %
+slower (35B-A3B, tensor split), and giving that card less work won 1.4 % on prompts and nothing on replies. Put the
+x4 card last with `ARC_GPU_ORDER` instead: GPU 0 does the most.
+
+**A layer split can look lopsided and be right.** catduckgnaf's NemoChonk server runs `--tensor-split 3,11,10,9,7`
+with the Pro B60, its largest card, first. That card also holds the head, the drafter, the image encoder and the
+largest slices of the experts (split experts, #371, not on `main`), so it gets the fewest layers.
+
 ## Two ways to split: by tensors or by layers (`--split`, 2026-11-21)
 
 `runz --gpus N --split tensor` (the default) is everything below: each layer's matrices are cut over the GPUs, and
