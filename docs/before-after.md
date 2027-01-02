@@ -80,12 +80,39 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
-### One token's experts with one scale a row: scales at load, one kernel fewer (2027-01-02; `ARC_MOE_XM`, off by default)
+### Qwen4's experts with one scale a row are Fast's default on 16-lane XMX (2027-01-02, `ARC_MOE_XM`)
 
-Qwen4 35B UD-IQ4_XS, Fast, an Arc B580, generation in tok/s, each form run twice or four times in turns.
+An expert's products take each input row with one scale, where every token had one for each 32 columns. Fast mode only,
+and only the layers whose experts are IQ4_XS with a Q4_K down: 40 of 40 in UD-IQ4_XS, 8 in UD-IQ3_XXS, none in
+UD-IQ2_XXS. On for the B-series, and by architecture, not timed, the Arc 140V / 130V and B390. An Arc B580, UD-IQ4_XS,
+tok/s, the means of the turns:
 
-- The weight rows' scales of every expert in the cache or the RAM tier are made at load (0.09 s for 10,240 experts), so a
-  missing expert is read in the RAM tier again instead of copied first. The logits are the same bits, fed 1, 2, 4 and 8
+| | Earlier experts | One scale a row |
+|---|---|---|
+| a 4,096-token prompt, warm (`xmf0.0`) | 4,431 | 4,564 (+3.0 %) |
+| a 1,024-token prompt, warm | 1,036 | 1,274 (+23 %) |
+| the first 4,096-token prompt after a start, four expert reads at once (`prd0.0`) | 2,049 | 2,088 (+1.9 %) |
+| the first 1,024-token prompt, the same | 448 | 565 (+26 %) |
+| generation, 640 tokens after 4,096, both fed the same prose (`bfd0.0`) | 78.06 | 80.08 (+2.6 %) |
+| the same, code | 74.80 | 76.51 (+2.3 %) |
+| a 4,096-token prompt, a RAM tier of 11 GB | 4,423 | 4,545 (+2.8 %) |
+| UD-IQ3_XXS, a 4,096-token prompt | 4,280 | 4,316 (+0.8 %) |
+
+- Launches: 775 -> 736 a token, 2,173 -> 1,927 a prompt chunk of 512 tokens with expert misses.
+- The cache holds 37 experts fewer (4,489 -> 4,452, about 60 MB): on the same tokens it misses 2.3 % more on prose and
+  1.1 % more on code, which the speeds above include.
+- With each form writing its own text, generation read 69.2 -> 65.1 tok/s: that text misses 28 % more experts. So
+  forms whose logits differ are compared on given tokens (`runz --bench-fed`).
+- On Linux with one expert read at a time the first 4,096-token prompt lost 9.6 % (1,244 -> 1,125): a missing record is
+  turned on the CPU after it is read. With four reads at once the loss is gone.
+- KL against f32 over 4,096 positions, limit 0.05 in Fast, in the last table below. Tool choice: 214 -> 216 of 240.
+- A prompt's tile runs in one kernel that takes every register of a thread. Where the GPU's driver says that it spills,
+  the four kernels of `ARC_MOE_XE=0` run instead (ocloc 26.40 spills one register on the B390, none elsewhere).
+
+The steps before, generation in tok/s, each form run twice or four times in turns:
+
+- The weight rows' scales of every expert in the cache or the RAM tier are made at load (0.09 s for 10,240 experts), so
+  a missing expert is read in the RAM tier again instead of copied first. The logits are the same bits, fed 1, 2, 4 and 8
   tokens at a time with misses.
 - One token's down projection makes each expert's input in every item of 32 outputs. The other kernel (`xm_dn1c`: once a
   core, two threads an item) is gone: the same bits, and slower in every pair.
@@ -111,7 +138,23 @@ before the two changes above, which keep the bits). One token at a time moves mo
 | a prompt of 4,096 tokens, prose | 0.02034 (3,826) | 0.02111 (3,800) |
 | a prompt of 4,096 tokens, code | 0.02289 (3,840) | 0.02370 (3,830) |
 | one token at a time, code | 0.01681 (3,902) | 0.02012 (3,881) |
-| one token at a time, prose | not run yet | not run yet |
+| one token at a time, prose | 0.01530 (3,835) | 0.01768 (3,827) |
+
+- **2027-01-02, Linux: four expert reads at once** (`ARC_XREAD_THREADS`; every MoE model whose experts come from the
+  SSD). A read on Linux returns when it is done, and the engine asked for one after the other. Now four threads read,
+  each a record of its own; on a hard disk, by the kernel's `rotational` flag, it stays one. Windows had 16 in flight
+  before and is as it was. A B580, `prd0.0`, Qwen4 UD-IQ4_XS in Fast, an NVMe SSD on PCIe 4.0 x4, logits equal:
+
+  | First prompt after a start | One read | Four |
+  |---|---|---|
+  | 4,096 tokens, mean of 4 runs in turns | 1,262 tok/s | 1,981 tok/s (+57 %) |
+  | 1,024 tokens, the same | 306 tok/s | 450 tok/s (+47 %) |
+  | the cache's fill, 7.65 GB | 5.2 s | 2.7 s |
+
+  - 4,096 tokens with 1 / 2 / 4 / 8 / 16 threads, two runs each: 1,244 / 2,006 / 2,193 / 1,970 / 1,909 tok/s.
+  - Later prompts find their experts in RAM and are as they were. Not timed: other models, a SATA
+    SSD, a network or FUSE drive, btrfs and ZFS (no flag to read on the last four: four threads). A virtual disk may
+    say that it turns: one read then, as before.
 
 - **2027-01-02, the block DeltaNet keeps the state's decay apart from its 16-bit floats, and is the default**
   (`ARC_GDN_XM`; the dense Qwen3.5 / 3.6 / 3.8 in Fast and Balanced, Qwen4 in Balanced, on the B-series and, by
@@ -185,7 +228,7 @@ before the two changes above, which keep the bits). One token at a time moves mo
     | The mode before these parts | 0.02036 / 0.02319 | 0.01018 / 0.01105 | 0.00778 / 0.00939 |
     | Mixers in 16-bit floats (`ARC_HC_XM`) | -0.00002 / -0.00030 | not used there | not used there |
     | DeltaNet in blocks (`ARC_GDN_XM=2`) | -0.00025 / -0.00122 | +0.00054 / +0.00150 | +0.00118 / +0.00200 |
-    | Experts with one scale a row (`ARC_MOE_XM`, off) | +0.00077 / +0.00081 | not run | not run |
+    | Experts with one scale a row (`ARC_MOE_XM`, off at the time) | +0.00077 / +0.00081 | not run | not run |
     | For scale: `gdn_recur` for `gdn_ahead`, the same sums in another order | +0.00032 / -0.00127 | not run | not run |
 
     Each part was read alone against its own base (the experts on top of the mixers), not all of them together.

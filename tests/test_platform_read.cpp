@@ -30,6 +30,26 @@ int main() {
   plat::AsyncFile file;
   if (file.open(path, 2)) return 4;
   unlink(path);
+  {  // (the disk's flag: a disk's own, a partition's from the folder above, none)
+    struct stat st;
+    char root[] = "/tmp/inferzero-disk-XXXXXX";
+    if (stat("/tmp", &st) || !mkdtemp(root)) return 12;
+    const std::string r = root, id = std::to_string(major(st.st_dev)) + ":" + std::to_string(minor(st.st_dev));
+    auto put = [](const std::string& dir, char c) {
+      std::filesystem::create_directories(dir + "/queue");
+      if (FILE* f = fopen((dir + "/queue/rotational").c_str(), "w")) fputc(c, f), fputc('\n', f), fclose(f);
+    };
+    const bool none = file.on_hard_disk(root);
+    std::filesystem::create_directories(r + "/" + id);
+    put(r, '1');
+    const bool above = file.on_hard_disk(root);
+    put(r + "/" + id, '0');
+    const bool ssd = file.on_hard_disk(root);
+    put(r + "/" + id, '1');
+    const bool disk = file.on_hard_disk(root);
+    std::filesystem::remove_all(r);
+    if (none || !above || ssd || !disk) return 13;
+  }
   if (!file.start(0, usm, 4096, 4096) || !file.finish(0) || memcmp(usm, expected + 4096, 4096)) return 5;
   if (faults != 1) return 6;
   if (!file.start(0, usm, 4096, 0) || !file.finish(0) || memcmp(usm, expected, 4096)) return 7;

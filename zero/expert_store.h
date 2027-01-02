@@ -538,6 +538,7 @@ struct ExpertStore {
     if (op == 1) throw std::runtime_error("cannot open " + path);
     if (op == 2) throw std::runtime_error("cannot create the read events");
     buffered_ = xbuf_forced() == 1;
+    set_read_threads();
   }
   // ARC_XBUF: 1 / 0 force the OS file cache on / off; -1, not set: the engine's rule decides (xbuf_auto)
   static int xbuf_forced() {
@@ -957,20 +958,20 @@ struct ExpertStore {
     plain.copy(c, plain.in);
     for (const auto& m : made) plain.publish(m.first, m.second);
   }
-  // ARC_XREAD_THREADS=N (Linux, 1 to kQD): the reads in flight at once, each on a thread of its own, as a read there
-  // returns when it is done. 1: one after the other. Windows has kQD in flight whatever this says
-  static int read_threads() {
-#ifdef _WIN32
-    return 1;
-#else
-    static const int n = getenv("ARC_XREAD_THREADS") ? std::clamp(atoi(getenv("ARC_XREAD_THREADS")), 1, (int)kQD) : 1;
-    return n;
+  // Linux: the reads in flight at once, each on a thread of its own, as a read there returns when it is done: 4, or
+  // one after the other on a hard disk, whose head would go back and forth. ARC_XREAD_THREADS=N: 1 to kQD. Windows
+  // has kQD in flight whatever this says
+  int read_threads_ = 1;
+  void set_read_threads() {
+#ifndef _WIN32
+    static const char* const e = getenv("ARC_XREAD_THREADS");
+    read_threads_ = e && *e ? std::clamp(atoi(e), 1, (int)kQD) : af_.on_hard_disk() ? 1 : 4;
 #endif
   }
   void read_ssd(const std::vector<Req>& reqs, Slot* slots) {
     if (reqs.empty()) return;
-    if (read_threads() > 1) {
-      pool_.run(reqs.size(), read_threads() - 1, [&](size_t i, int w) {
+    if (read_threads_ > 1) {
+      pool_.run(reqs.size(), read_threads_ - 1, [&](size_t i, int w) {
         const Req& r = reqs[i];
         const LayerInfo& L = layers[r.layer];
         const int s = w ? w : slots[0].id;  // (a caller's own slot is 0 or kQD, a thread's between them)
